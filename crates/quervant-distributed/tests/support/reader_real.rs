@@ -13,17 +13,18 @@
 #![allow(clippy::duplicate_mod)]
 #![allow(clippy::too_many_lines)]
 
-#[path = "../../tests/control/fixture.rs"]
+#[path = "../control/fixture.rs"]
 mod cluster_fixture;
 #[path = "../../../quervant-objectstore/tests/support/credentials.rs"]
 mod credentials;
-#[path = "../../tests/control/pki.rs"]
+#[path = "../control/pki.rs"]
 mod pki;
 #[path = "../../../quervant-objectstore/tests/support/rustfs_fixture.rs"]
 mod rustfs_fixture;
-#[path = "../../tests/support/publication.rs"]
+#[path = "../support/publication.rs"]
 mod support_publication;
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -72,10 +73,13 @@ use quervant_objectstore::{
 };
 
 use cluster_fixture::ClusterFixture;
+use etcd_client::{Compare, Txn, TxnOp};
+use quervant_distributed::control::encode_live;
 use support_publication::PublicationFixture;
 
 use super::reader::{
-    GuardedReaderAuthority, ReaderConfig, ReaderError, ReaderLifecycle, ReaderObservation,
+    GuardedReaderAuthority, InProcessReaderProbe, ReaderConfig, ReaderError, ReaderLifecycle,
+    ReaderObservation,
 };
 use super::{LocalOwner, LocalProofSource, ProofFailure};
 
@@ -217,6 +221,45 @@ fn second_profile_with(bootstrap_slots: u8) -> NodeProfile {
         FailureDomain::new(2).unwrap(),
         RoleMask::BOTH,
         NodeCapacity::new(2, 2, bootstrap_slots, 12, 16).unwrap(),
+    )
+    .unwrap()
+}
+
+fn third_profile_with(bootstrap_slots: u8) -> NodeProfile {
+    third_profile_domain_with(bootstrap_slots, 3)
+}
+
+fn third_profile_domain_with(bootstrap_slots: u8, domain: u32) -> NodeProfile {
+    NodeProfile::new(
+        NodeId::new(3).unwrap(),
+        FailureDomain::new(domain).unwrap(),
+        RoleMask::BOTH,
+        NodeCapacity::new(2, 2, bootstrap_slots, 12, 16).unwrap(),
+    )
+    .unwrap()
+}
+
+/// Reader-only incumbent used by the wrong-domain admission control. It cannot
+/// compete for a writer intent, so the only new `AddReader` candidate is the
+/// separately configured third node.
+fn local_reader_profile_with(bootstrap_slots: u8) -> NodeProfile {
+    NodeProfile::new(
+        node(),
+        FailureDomain::new(1).unwrap(),
+        RoleMask::READER,
+        NodeCapacity::new(2, 0, bootstrap_slots, 12, 16).unwrap(),
+    )
+    .unwrap()
+}
+
+/// Writer-only incumbent keeps writer intent away from the draining reader and
+/// cannot be selected as a new reader candidate.
+fn second_writer_profile() -> NodeProfile {
+    NodeProfile::new(
+        NodeId::new(2).unwrap(),
+        FailureDomain::new(2).unwrap(),
+        RoleMask::WRITER,
+        NodeCapacity::new(0, 2, 0, 12, 16).unwrap(),
     )
     .unwrap()
 }
@@ -753,6 +796,10 @@ struct PauseStore<S = S3ObjectStore> {
     gets: Mutex<Vec<String>>,
     deletes: AtomicU64,
     pause: Mutex<Option<Pause>>,
+    /// Number of CURRENT reads issued through this wrapper.
+    current_gets: AtomicU64,
+    /// Pause the exact (1-based) CURRENT read after its provider GET returns.
+    current_pause: Mutex<Option<(u64, Pause)>>,
     completed: Mutex<Option<(String, usize)>>,
 }
 
@@ -763,6 +810,8 @@ impl<S: ObjectStore> PauseStore<S> {
             gets: Mutex::new(Vec::new()),
             deletes: AtomicU64::new(0),
             pause: Mutex::new(None),
+            current_gets: AtomicU64::new(0),
+            current_pause: Mutex::new(None),
             completed: Mutex::new(None),
         }
     }
@@ -771,6 +820,32 @@ impl<S: ObjectStore> PauseStore<S> {
         self.gets.lock().unwrap().clear();
         self.deletes.store(0, Ordering::SeqCst);
         *self.completed.lock().unwrap() = None;
+    }
+
+    /// Pause the exact 1-based CURRENT read after the real provider GET
+    /// completes, so a caller can change authority between that read and the
+    /// following fenced CAS without altering the returned bytes.
+    fn arm_current_pause(
+        &self,
+        at: u64,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (arrived, arrived_rx) = tokio::sync::oneshot::channel();
+        let (release, release_rx) = tokio::sync::oneshot::channel();
+        // `at` is relative to this arm, so completed lifecycle reads cannot
+        // consume the pause.
+        self.current_gets.store(0, Ordering::SeqCst);
+        *self.current_pause.lock().unwrap() = Some((
+            at,
+            Pause {
+                mode: PauseMode::AfterProvider,
+                arrived,
+                release: release_rx,
+            },
+        ));
+        (arrived_rx, release)
     }
 
     fn completed_provider_read(&self) -> Option<(String, usize)> {
@@ -851,7 +926,14 @@ impl<S: ObjectStore> ObjectStore for PauseStore<S> {
         limits: &TransferLimits,
     ) -> Result<Vec<u8>, ObjectStoreError> {
         self.gets.lock().unwrap().push(key.as_str().to_owned());
-        let pause = if key.as_str().contains("/data/") {
+        let pause = if key.as_str().ends_with("/authority/CURRENT") {
+            let ordinal = self.current_gets.fetch_add(1, Ordering::SeqCst) + 1;
+            let mut armed = self.current_pause.lock().unwrap();
+            match armed.as_ref() {
+                Some((at, _)) if *at == ordinal => armed.take().map(|(_, pause)| pause),
+                _ => None,
+            }
+        } else if key.as_str().contains("/data/") {
             self.pause.lock().unwrap().take()
         } else {
             None
@@ -898,19 +980,97 @@ struct RealReaderRig {
     root: Arc<S3ObjectStore>,
     writer: Arc<S3ObjectStore>,
     reader: Arc<PauseStore>,
-    lifecycle: ReaderLifecycle<PauseStore>,
+    lifecycle: Arc<ReaderLifecycle<PauseStore>>,
     authority: Arc<GuardedReaderAuthority>,
     workspace: PathBuf,
     verifier: PublicationVerifier,
     schema: Schema,
     enrollment: EnrollmentEntry,
     roster: EnrollmentRoster,
+    capacity: quervant_distributed::capacity::CapacityRoster,
     reader_assignment: Assignment,
+    second: Option<Arc<RealReaderNode>>,
     second_renewal: Option<(
         tokio::sync::oneshot::Sender<()>,
         tokio::task::JoinHandle<()>,
     )>,
+    third_renewal: Option<(
+        tokio::sync::oneshot::Sender<()>,
+        tokio::task::JoinHandle<()>,
+    )>,
     published: Option<PreparedGeneration>,
+}
+
+/// One additional actual local reader owner used by the composed target cases.
+struct RealReaderNode {
+    authority: Arc<GuardedReaderAuthority>,
+    lifecycle: Arc<ReaderLifecycle<PauseStore>>,
+    reader: Arc<PauseStore>,
+    workspace: PathBuf,
+    assignment: Assignment,
+}
+
+/// Test-only exact-node probe dispatcher for composed multi-owner cases.
+///
+/// Each enrolled node maps to its own actual [`ReaderLifecycle`] and local
+/// owner; an unknown node is unavailable rather than a substituted binding.
+struct MultiNodeProbe {
+    cluster: quervant_distributed::catalog::ClusterId,
+    native: u64,
+    lifecycles: Vec<(NodeId, Arc<ReaderLifecycle<PauseStore>>)>,
+}
+
+impl crate::control::placement::ReaderSlotProbe for MultiNodeProbe {
+    fn probe<'a>(
+        &'a self,
+        request: &'a crate::control::placement::SlotProbeRequest,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = crate::control::placement::SlotProbeResult>
+                + Send
+                + 'a,
+        >,
+    > {
+        let lifecycle = self
+            .lifecycles
+            .iter()
+            .find(|(node, _)| *node == request.assignment.node_id())
+            .map(|(_, lifecycle)| Arc::clone(lifecycle));
+        Box::pin(async move {
+            if request.cluster != self.cluster || request.native != self.native {
+                return crate::control::placement::SlotProbeResult::Unavailable;
+            }
+            match lifecycle {
+                Some(lifecycle) => lifecycle.probe_slot(request),
+                None => crate::control::placement::SlotProbeResult::Unavailable,
+            }
+        })
+    }
+}
+
+impl RealReaderNode {
+    async fn keepalive(&self) {
+        self.authority.refresh().await;
+    }
+
+    async fn reconcile(&self, assignment: Assignment) -> Result<ReaderObservation, ReaderError> {
+        self.keepalive().await;
+        self.lifecycle.reconcile(assignment).await
+    }
+
+    async fn pin(
+        &self,
+        assignment: Assignment,
+    ) -> Result<super::reader::ReaderPin<super::ScopedObjectStore<PauseStore>>, ReaderError> {
+        self.keepalive().await;
+        self.lifecycle.pin(assignment).await
+    }
+
+    async fn report(&self, assignment: Assignment) -> Result<GuardedReportOutcome, ReaderError> {
+        self.authority
+            .report_status(&self.lifecycle, assignment)
+            .await
+    }
 }
 
 impl RealReaderRig {
@@ -944,6 +1104,103 @@ impl RealReaderRig {
         materializations: u64,
         pause_before_finish: bool,
         second_node: bool,
+    ) -> Self {
+        Self::start_staged_target(
+            label,
+            reader_capacity,
+            bootstrap_slots,
+            materializations,
+            pause_before_finish,
+            second_node,
+            2,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn start_staged_target(
+        label: &str,
+        reader_capacity: u8,
+        bootstrap_slots: u8,
+        materializations: u64,
+        pause_before_finish: bool,
+        second_node: bool,
+        target_readers: u8,
+    ) -> Self {
+        Self::start_staged_inner(
+            label,
+            reader_capacity,
+            bootstrap_slots,
+            materializations,
+            pause_before_finish,
+            second_node,
+            target_readers,
+            false,
+            3,
+            false,
+            false,
+        )
+        .await
+    }
+
+    /// Three enrolled live nodes with actual local owners for nodes one and
+    /// two, used by the composed target-two acceptance case.
+    async fn start_staged_three(
+        label: &str,
+        reader_capacity: u8,
+        bootstrap_slots: u8,
+        materializations: u64,
+        target_readers: u8,
+    ) -> Self {
+        Self::start_staged_inner(
+            label,
+            reader_capacity,
+            bootstrap_slots,
+            materializations,
+            false,
+            true,
+            target_readers,
+            true,
+            3,
+            false,
+            false,
+        )
+        .await
+    }
+
+    /// Wrong-domain admission fixture: a reader-only incumbent (node 1), a
+    /// writer-only incumbent (node 2), and one distinct third node whose
+    /// immutable domain is supplied before registration.
+    async fn start_staged_writer_domain(label: &str, third_domain: u32) -> Self {
+        Self::start_staged_inner(
+            label,
+            2,
+            2,
+            2,
+            false,
+            true,
+            1,
+            true,
+            third_domain,
+            true,
+            true,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn start_staged_inner(
+        label: &str,
+        reader_capacity: u8,
+        bootstrap_slots: u8,
+        materializations: u64,
+        pause_before_finish: bool,
+        second_node: bool,
+        target_readers: u8,
+        third_node: bool,
+        third_domain: u32,
+        local_reader_only: bool,
+        second_writer_only: bool,
     ) -> Self {
         let schema = text_schema();
         let cluster = ClusterFixture::start().await;
@@ -999,11 +1256,34 @@ impl RealReaderRig {
             )
             .unwrap()
         });
+        let third_enrollment = third_node.then(|| {
+            EnrollmentEntry::new(
+                format!("d03-node-{:016x}", 3),
+                cluster.pki.nodes[2].fingerprint,
+                NodeId::new(3).unwrap(),
+                incarnation(),
+                ServiceRole::SearchNode,
+            )
+            .unwrap()
+        });
         let mut entries = vec![enrollment.clone()];
         entries.extend(second_enrollment.iter().cloned());
+        entries.extend(third_enrollment.iter().cloned());
         let roster = EnrollmentRoster::new(cid(), cluster.native(), entries).unwrap();
-        let local_profile = profile_with(reader_capacity, bootstrap_slots);
-        let second_profile = second_node.then(|| second_profile_with(bootstrap_slots));
+        let local_profile = if local_reader_only {
+            local_reader_profile_with(bootstrap_slots)
+        } else {
+            profile_with(reader_capacity, bootstrap_slots)
+        };
+        let second_profile = second_node.then(|| {
+            if second_writer_only {
+                second_writer_profile()
+            } else {
+                second_profile_with(bootstrap_slots)
+            }
+        });
+        let third_profile =
+            third_node.then(|| third_profile_domain_with(bootstrap_slots, third_domain));
         let mut enrollment_coord = Coordinator::with_enrollment(
             cluster.endpoints(&cluster.pki.coord_a),
             CoordinatorId::new(1).unwrap(),
@@ -1021,25 +1301,44 @@ impl RealReaderRig {
                 .await
                 .expect("configure node 2");
         }
+        if let Some(profile) = third_profile {
+            enrollment_coord
+                .configure_node(profile)
+                .await
+                .expect("configure node 3");
+        }
         enrollment_coord
-            .manage_index(index_id(), PlacementPolicy::new(2, 2, 3, 3, 4).unwrap())
+            .manage_index(
+                index_id(),
+                PlacementPolicy::new(target_readers, 2, 3, 3, 4).unwrap(),
+            )
             .await
             .expect("manage index");
+        let local_roles = if local_reader_only {
+            RoleMask::READER
+        } else {
+            RoleMask::BOTH
+        };
         let mut agent = NodeAgent::new_guarded(
             cluster.endpoints(&cluster.pki.nodes[0]),
             node(),
-            Advertisement::new(RoleMask::BOTH, 1, 0).unwrap(),
+            Advertisement::new(local_roles, 1, 0).unwrap(),
             incarnation(),
         );
         assert!(matches!(
             agent.tick().await.expect("guarded registration"),
             NodeTick::Registered { .. }
         ));
+        let second_roles = if second_writer_only {
+            RoleMask::WRITER
+        } else {
+            RoleMask::BOTH
+        };
         let mut second_agent = if second_node {
             let mut other = NodeAgent::new_guarded(
                 cluster.endpoints(&cluster.pki.nodes[1]),
                 NodeId::new(2).unwrap(),
-                Advertisement::new(RoleMask::BOTH, 1, 0).unwrap(),
+                Advertisement::new(second_roles, 1, 0).unwrap(),
                 incarnation(),
             );
             assert!(matches!(
@@ -1064,6 +1363,8 @@ impl RealReaderRig {
                 .await
                 .expect("node 2 enrolment");
         }
+        // The third node is enrolled only after it registers, so the initial
+        // deterministic two-owner placement cannot select it first.
         // The enrollment coordinator has no further role. Relinquish leadership
         // so the ordinary D04 control coordinator can acquire it immediately.
         let _ = enrollment_coord.resign().await;
@@ -1074,7 +1375,10 @@ impl RealReaderRig {
         acquire(&mut coord).await;
         let mut reader_assignment =
             ensure_assignments(&mut coord, &cluster, &mut agent, second_agent.as_mut()).await;
-        if let Some(other) = second_agent.as_mut() {
+        let mut second_assignment: Option<Assignment> = None;
+        if target_readers >= 2
+            && let Some(other) = second_agent.as_mut()
+        {
             let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
             loop {
                 agent.tick().await.expect("renew node 1");
@@ -1082,8 +1386,9 @@ impl RealReaderRig {
                 coord.tick().await.expect("two-node placement tick");
                 let mut reader = ControlReader::new(cluster.endpoints(&cluster.pki.observer));
                 let view = reader.view().await.expect("two-node desired view");
-                if let Some((local, _foreign)) = desired_reader_pair(&view, logical_shard(0)) {
+                if let Some((local, foreign)) = desired_reader_pair(&view, logical_shard(0)) {
                     reader_assignment = local;
+                    second_assignment = Some(foreign);
                     break;
                 }
                 if tokio::time::Instant::now() >= deadline {
@@ -1113,17 +1418,82 @@ impl RealReaderRig {
                 tokio::time::sleep(std::time::Duration::from_millis(100)).await;
             }
         }
-        // Reader credentials are provisioned from the observed desired
-        // placement and only before any reader observation or activation.
-        provision_exact_recovery_grants(&cluster, logical_shard(0), second_node).await;
-        let second_renewal = second_agent.map(|mut other| {
+        // The third node registers only after the deterministic two-owner
+        // placement is established, so it cannot displace a required owner.
+        let third_authority = if third_node {
+            let mut other = NodeAgent::new_guarded(
+                cluster.endpoints(&cluster.pki.nodes[2]),
+                NodeId::new(3).unwrap(),
+                Advertisement::new(RoleMask::BOTH, 1, 0).unwrap(),
+                incarnation(),
+            );
+            assert!(matches!(
+                other.tick().await.expect("node 3 registration"),
+                NodeTick::Registered { .. }
+            ));
+            Some(Arc::new(GuardedReaderAuthority::new(
+                other,
+                third_enrollment.clone().expect("third enrolment"),
+            )))
+        } else {
+            None
+        };
+        let third_renewal = third_authority.as_ref().map(|authority| {
+            let authority = Arc::clone(authority);
             let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel();
             let keeper = tokio::spawn(async move {
                 while tokio::time::timeout(std::time::Duration::from_secs(2), &mut stop_rx)
                     .await
                     .is_err()
                 {
-                    other.tick().await.expect("node 2 lease renewal");
+                    authority.refresh().await;
+                }
+            });
+            (stop_tx, keeper)
+        });
+        if third_node {
+            assert_eq!(
+                coord
+                    .resign()
+                    .await
+                    .expect("D04 resign for node 3 enrolment"),
+                quervant_distributed::control::ChangeOutcome::Changed
+            );
+            let mut third_coord = Coordinator::with_enrollment(
+                cluster.endpoints(&cluster.pki.coord_a),
+                CoordinatorId::new(3).unwrap(),
+                roster.clone(),
+            )
+            .expect("node 3 enrolment coordinator");
+            acquire(&mut third_coord).await;
+            third_coord
+                .enrol_node(NodeId::new(3).unwrap(), incarnation())
+                .await
+                .expect("node 3 enrolment");
+            let _ = third_coord.resign().await;
+            acquire(&mut coord).await;
+        }
+        // Reader credentials are provisioned from the observed desired
+        // placement and only before any reader observation or activation.
+        provision_exact_recovery_grants(
+            &cluster,
+            logical_shard(0),
+            second_node && target_readers >= 2,
+        )
+        .await;
+        let second_authority = match (second_agent, second_enrollment.clone()) {
+            (Some(other), Some(entry)) => Some(Arc::new(GuardedReaderAuthority::new(other, entry))),
+            _ => None,
+        };
+        let second_renewal = second_authority.as_ref().map(|authority| {
+            let authority = Arc::clone(authority);
+            let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel();
+            let keeper = tokio::spawn(async move {
+                while tokio::time::timeout(std::time::Duration::from_secs(2), &mut stop_rx)
+                    .await
+                    .is_err()
+                {
+                    authority.refresh().await;
                 }
             });
             (stop_tx, keeper)
@@ -1154,7 +1524,7 @@ impl RealReaderRig {
         let capacity_share = |profile: NodeProfile| {
             quervant_distributed::capacity::NodeShare::new(
                 u64::from(profile.capacity().reader_slots()),
-                2,
+                u64::from(profile.capacity().writer_slots()),
                 materializations,
                 32,
                 4096,
@@ -1185,16 +1555,34 @@ impl RealReaderRig {
                 .unwrap(),
             );
         }
+        if let Some(profile) = third_profile {
+            capacity_entries.push(
+                quervant_distributed::capacity::CapacityEntry::new(
+                    profile,
+                    capacity_share(profile),
+                    3,
+                    "/var/lib/quervant/node-3",
+                )
+                .unwrap(),
+            );
+        }
         let capacity = quervant_distributed::capacity::CapacityRoster::new(
             cid(),
             cluster.native(),
             capacity_entries,
         )
         .unwrap();
-        if let Some(foreign_profile) = second_profile {
+        if target_readers >= 2
+            && let Some(foreign_profile) = second_profile
+        {
             let mut reader = ControlReader::new(cluster.endpoints(&cluster.pki.observer));
             let view = reader.view().await.expect("independent two-node view");
-            assert_eq!(view.nodes().len(), 2, "both configured nodes are visible");
+            let expected_nodes = if third_node { 3 } else { 2 };
+            assert_eq!(
+                view.nodes().len(),
+                expected_nodes,
+                "every configured live node is visible"
+            );
             assert!(
                 view.managed()
                     .iter()
@@ -1206,7 +1594,7 @@ impl RealReaderRig {
             assert_eq!(foreign.node_id(), foreign_profile.node_id());
             assert_eq!(*view.nodes()[0].profile(), local_profile);
             assert_eq!(*view.nodes()[1].profile(), foreign_profile);
-            assert_eq!(capacity.entries().len(), 2);
+            assert_eq!(capacity.entries().len(), expected_nodes);
             assert_eq!(*capacity.entries()[0].profile(), local_profile);
             assert_eq!(*capacity.entries()[1].profile(), foreign_profile);
             assert_eq!(capacity.entries()[0].host_id(), 1);
@@ -1233,7 +1621,7 @@ impl RealReaderRig {
         let authority = Arc::new(GuardedReaderAuthority::new(agent, enrollment.clone()));
         let owner = Arc::new(
             LocalOwner::new(
-                capacity,
+                capacity.clone(),
                 node(),
                 authority.clone() as Arc<dyn LocalProofSource>,
             )
@@ -1245,7 +1633,48 @@ impl RealReaderRig {
             .with_max_concurrent_ranges(2)
             .with_max_concurrent_segment_fills(2);
         let authority_dyn: Arc<dyn super::reader::ReaderAuthority> = authority.clone();
-        let lifecycle = ReaderLifecycle::new(owner, authority_dyn, Arc::clone(&reader), config);
+        let lifecycle = Arc::new(ReaderLifecycle::new(
+            owner,
+            authority_dyn,
+            Arc::clone(&reader),
+            config,
+        ));
+        let second = match (second_authority, second_assignment) {
+            (Some(second_authority), Some(assignment)) => {
+                let second_reader = Arc::new(PauseStore::new(fixture.reader_store(0)));
+                let second_workspace = temp_workspace(&format!("{label}-node2"));
+                std::fs::create_dir_all(&second_workspace).unwrap();
+                let second_owner = Arc::new(
+                    LocalOwner::new(
+                        capacity.clone(),
+                        assignment.node_id(),
+                        second_authority.clone() as Arc<dyn LocalProofSource>,
+                    )
+                    .expect("second reader owner"),
+                );
+                let mut second_config = ReaderConfig::new(&second_workspace);
+                second_config.transfer = RemoteTransferConfig::default()
+                    .with_max_total_http_requests(4)
+                    .with_max_concurrent_ranges(2)
+                    .with_max_concurrent_segment_fills(2);
+                let second_authority_dyn: Arc<dyn super::reader::ReaderAuthority> =
+                    second_authority.clone();
+                let second_lifecycle = Arc::new(ReaderLifecycle::new(
+                    second_owner,
+                    second_authority_dyn,
+                    Arc::clone(&second_reader),
+                    second_config,
+                ));
+                Some(Arc::new(RealReaderNode {
+                    authority: second_authority,
+                    lifecycle: second_lifecycle,
+                    reader: second_reader,
+                    workspace: second_workspace,
+                    assignment,
+                }))
+            }
+            _ => None,
+        };
 
         Self {
             cluster,
@@ -1261,8 +1690,11 @@ impl RealReaderRig {
             schema,
             enrollment,
             roster,
+            capacity,
             reader_assignment,
+            second,
             second_renewal,
+            third_renewal,
             published: None,
         }
     }
@@ -1300,6 +1732,13 @@ impl RealReaderRig {
 
     async fn keepalive(&self) {
         self.authority.refresh().await;
+    }
+
+    async fn stop_second_renewal(&mut self) {
+        if let Some((stop, keeper)) = self.second_renewal.take() {
+            let _ = stop.send(());
+            let _ = keeper.await;
+        }
     }
 
     async fn reconcile(&self, assignment: Assignment) -> Result<ReaderObservation, ReaderError> {
@@ -1441,14 +1880,25 @@ impl RealReaderRig {
             .expect("revoke enrolment");
     }
 
-    async fn finish(mut self) {
+    async fn finish(self) {
+        self.finish_after_restarts(0).await;
+    }
+
+    async fn finish_after_restarts(mut self, restarts: u32) {
         if let Some((stop, keeper)) = self.second_renewal.take() {
             let _ = stop.send(());
             keeper.await.expect("node 2 renewal task");
         }
+        if let Some((stop, keeper)) = self.third_renewal.take() {
+            let _ = stop.send(());
+            keeper.await.expect("node 3 renewal task");
+        }
+        if let Some(second) = self.second.as_ref() {
+            let _ = std::fs::remove_dir_all(&second.workspace);
+        }
         let _ = std::fs::remove_dir_all(&self.workspace);
         let _ = std::fs::remove_dir_all(self.verifier.workspace_root());
-        self.cluster.finish().await;
+        self.cluster.finish_after_restarts(restarts).await;
     }
 }
 
@@ -3318,7 +3768,7 @@ async fn reader_real_r05b_two_slot_overlap_and_private_parents() {
 // D05-D — guarded reader reports at the real combined boundary.
 // ---------------------------------------------------------------------------
 
-#[path = "../../tests/control/reader_report_real.rs"]
+#[path = "../control/reader_report_real.rs"]
 mod reader_report_real;
 
 #[tokio::test]
@@ -3337,4 +3787,2127 @@ async fn reader_report_real_t8_stale_identity_and_divergent_pointer() {
 #[ignore = "requires owned three-member etcd and pinned RustFS; run tests/distributed/run-publication.sh"]
 async fn reader_report_real_t9_drain_cleanup_and_lease_loss() {
     reader_report_real::t9_drain_cleanup_and_lease_loss().await;
+}
+
+/// Seed one canonical live report for a foreign node through root-only
+/// fixture access. This is fixture preparation, never a product write path.
+async fn seed_real_live_report(
+    rig: &RealReaderRig,
+    node: NodeId,
+    assignment: Assignment,
+    report: ReaderReport,
+) {
+    use crate::control::types::StoredReport;
+    let key = quervant_distributed::control::live_key(node);
+    let mut raw = rig.cluster.raw_client(&rig.cluster.pki.root).await;
+    let pair = raw.try_exact(&key).await.expect("read live").expect("live");
+    let mut live = crate::control::decode_live(&pair.value, &CID_BYTES, rig.cluster.native())
+        .expect("decode live");
+    // The live format allows at most one report per (index, shard), so a
+    // fixture rewrites that exact slot even when the assignment revision moved.
+    live.reports.retain(|stored| {
+        !(stored.index_id == assignment.shard().index()
+            && stored.shard == assignment.shard().shard())
+    });
+    live.reports.push(StoredReport {
+        index_id: assignment.shard().index(),
+        shard: assignment.shard().shard(),
+        assignment_rev: assignment.assignment_revision(),
+        report,
+    });
+    live.reports.sort_by_key(StoredReport::order_key);
+    live.report_seq = live.report_seq.checked_add(1).expect("report seq");
+    let bytes = encode_live(&CID_BYTES, rig.cluster.native(), &live);
+    let txn = Txn::new()
+        .when([Compare::mod_revision(
+            key.clone(),
+            etcd_client::CompareOp::Equal,
+            pair.mod_revision,
+        )])
+        .and_then([TxnOp::put(
+            key,
+            bytes,
+            Some(etcd_client::PutOptions::new().with_lease(live.lease_id)),
+        )])
+        .or_else(Vec::new());
+    let (succeeded, _) = raw.try_txn(txn).await.expect("seed report txn");
+    assert!(
+        succeeded,
+        "report seed applied at the observed live revision"
+    );
+}
+
+/// Seed one extra canonical desired reader row through root-only fixture
+/// access. This prepares the target+1 P-1 excess case without inventing a
+/// product write path; the guarded Coordinator still makes the only decision.
+async fn seed_real_second_reader(rig: &RealReaderRig, node: NodeId) -> Assignment {
+    use crate::control::types::ReaderRecord;
+    let key = quervant_distributed::control::state_key();
+    let mut raw = rig.cluster.raw_client(&rig.cluster.pki.root).await;
+    let pair = raw
+        .try_exact(&key)
+        .await
+        .expect("read state")
+        .expect("state");
+    let mut state =
+        crate::control::decode_state(&pair.value, &CID_BYTES, rig.cluster.native()).expect("state");
+    let revision = state.state_rev + 1;
+    state.state_rev = revision;
+    state.last_writing_term = state.last_writing_term.max(1);
+    let assignment = Assignment::new(
+        rig.shard(),
+        AssignmentRole::Reader,
+        node,
+        incarnation(),
+        AssignmentRevision::new(revision).unwrap(),
+    )
+    .unwrap();
+    let managed = state
+        .managed
+        .iter_mut()
+        .find(|managed| managed.index_id == rig.shard().index())
+        .expect("managed index");
+    managed.shards[0].readers.push(ReaderRecord {
+        node_id: node,
+        incarnation: incarnation(),
+        assignment_rev: assignment.assignment_revision(),
+        mode: ReaderMode::Assign,
+    });
+    managed.shards[0]
+        .readers
+        .sort_by_key(|reader| reader.node_id);
+    let bytes = crate::control::encode_state(&CID_BYTES, rig.cluster.native(), &state);
+    raw.try_put(&key, &bytes).await.expect("seed desired");
+    assignment
+}
+
+/// Fixture-only reassignment: advance one existing desired reader row to a new
+/// assignment revision while leaving every physical owner untouched. This is
+/// setup for the exact-owner admission boundary, never a product placement path.
+async fn rewrite_reader_assignment_revision(rig: &RealReaderRig, node: NodeId) -> Assignment {
+    let key = quervant_distributed::control::state_key();
+    let mut raw = rig.cluster.raw_client(&rig.cluster.pki.root).await;
+    let pair = raw
+        .try_exact(&key)
+        .await
+        .expect("read state")
+        .expect("state");
+    let mut state =
+        crate::control::decode_state(&pair.value, &CID_BYTES, rig.cluster.native()).expect("state");
+    let revision = state.state_rev + 1;
+    state.state_rev = revision;
+    state.last_writing_term = state.last_writing_term.max(1);
+    let managed = state
+        .managed
+        .iter_mut()
+        .find(|managed| managed.index_id == rig.shard().index())
+        .expect("managed index");
+    let reader = managed.shards[0]
+        .readers
+        .iter_mut()
+        .find(|reader| reader.node_id == node)
+        .expect("exact desired reader");
+    reader.assignment_rev = AssignmentRevision::new(revision).unwrap();
+    let assignment = Assignment::new(
+        rig.shard(),
+        AssignmentRole::Reader,
+        node,
+        reader.incarnation,
+        reader.assignment_rev,
+    )
+    .unwrap();
+    let bytes = crate::control::encode_state(&CID_BYTES, rig.cluster.native(), &state);
+    raw.try_put(&key, &bytes).await.expect("seed reassignment");
+    assignment
+}
+
+// ---------------------------------------------------------------------------
+// D05-D2 composed real-boundary helpers.
+// ---------------------------------------------------------------------------
+
+fn d2_pointer(
+    rig: &RealReaderRig,
+) -> Arc<crate::control::placement::ObjectStorePointerReader<PauseStore>> {
+    Arc::new(crate::control::placement::ObjectStorePointerReader::new(
+        Arc::clone(&rig.reader),
+    ))
+}
+
+fn d2_local_probe(rig: &RealReaderRig) -> Arc<InProcessReaderProbe<PauseStore>> {
+    Arc::new(InProcessReaderProbe::new(
+        Arc::clone(&rig.lifecycle),
+        cid(),
+        rig.cluster.native(),
+    ))
+}
+
+/// Test-only exact-request recorder around the production in-process probe (or
+/// a composed multi-owner dispatcher). It only observes the forwarded request
+/// and result; it never reconciles, opens, pins or writes.
+struct RecordingProbe {
+    inner: Arc<dyn crate::control::placement::ReaderSlotProbe>,
+    requests: Mutex<Vec<crate::control::placement::SlotProbeRequest>>,
+    results: Mutex<Vec<crate::control::placement::SlotProbeResult>>,
+}
+
+impl RecordingProbe {
+    fn new(inner: Arc<dyn crate::control::placement::ReaderSlotProbe>) -> Self {
+        Self {
+            inner,
+            requests: Mutex::new(Vec::new()),
+            results: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn requests(&self) -> Vec<crate::control::placement::SlotProbeRequest> {
+        self.requests.lock().unwrap().clone()
+    }
+
+    fn results(&self) -> Vec<crate::control::placement::SlotProbeResult> {
+        self.results.lock().unwrap().clone()
+    }
+}
+
+impl crate::control::placement::ReaderSlotProbe for RecordingProbe {
+    fn probe<'a>(
+        &'a self,
+        request: &'a crate::control::placement::SlotProbeRequest,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = crate::control::placement::SlotProbeResult>
+                + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(async move {
+            self.requests.lock().unwrap().push(*request);
+            let result = self.inner.probe(request).await;
+            self.results.lock().unwrap().push(result.clone());
+            result
+        })
+    }
+}
+
+async fn d2_recording_guarded(
+    rig: &RealReaderRig,
+    id: u64,
+    inner: Arc<dyn crate::control::placement::ReaderSlotProbe>,
+) -> (Coordinator, Arc<RecordingProbe>) {
+    let probe = Arc::new(RecordingProbe::new(inner));
+    let guarded = d2_guarded_with(
+        rig,
+        id,
+        probe.clone() as Arc<dyn crate::control::placement::ReaderSlotProbe>,
+    )
+    .await;
+    (guarded, probe)
+}
+
+async fn root_desired_pair(rig: &RealReaderRig) -> (Vec<u8>, i64) {
+    let mut raw = rig.cluster.raw_client(&rig.cluster.pki.root).await;
+    let pair = raw
+        .try_exact(&quervant_distributed::control::state_key())
+        .await
+        .expect("root desired read")
+        .expect("desired record");
+    (pair.value, pair.mod_revision)
+}
+
+async fn d2_live_report(
+    rig: &RealReaderRig,
+    node: NodeId,
+    assignment: Assignment,
+) -> Option<crate::control::types::StoredReport> {
+    let bytes = root_live_bytes(rig, node).await?;
+    let live = crate::control::decode_live(&bytes, &CID_BYTES, rig.cluster.native())
+        .expect("canonical live record");
+    live.reports.into_iter().find(|stored| {
+        stored.index_id == assignment.shard().index()
+            && stored.shard == assignment.shard().shard()
+            && stored.assignment_rev == assignment.assignment_revision()
+    })
+}
+
+/// Independently recompute the D05-B physical charges from the raw desired rows
+/// and root-observed live reports. This is an observation oracle, not a product
+/// charge path.
+async fn d2_physical_charges(
+    rig: &RealReaderRig,
+) -> Vec<quervant_distributed::capacity::PhysicalCharge> {
+    use quervant_distributed::capacity::{ChargePhase, PhysicalCharge, PhysicalRole};
+    let (bytes, _) = root_desired_pair(rig).await;
+    let state = crate::control::decode_state(&bytes, &CID_BYTES, rig.cluster.native())
+        .expect("canonical desired state");
+    let mut live = BTreeMap::new();
+    for node in [
+        NodeId::new(1).unwrap(),
+        NodeId::new(2).unwrap(),
+        NodeId::new(3).unwrap(),
+    ] {
+        if let Some(bytes) = root_live_bytes(rig, node).await {
+            live.insert(
+                node,
+                crate::control::decode_live(&bytes, &CID_BYTES, rig.cluster.native())
+                    .unwrap_or_else(|error| panic!("node {node:?} live record: {error:?}")),
+            );
+        }
+    }
+    let mut charges = Vec::new();
+    for managed in &state.managed {
+        for shard in &managed.shards {
+            if let Some(writer) = &shard.writer {
+                charges.push(
+                    PhysicalCharge::new(
+                        writer.node_id,
+                        PhysicalRole::Writer,
+                        managed.policy,
+                        ChargePhase::Active,
+                        false,
+                        false,
+                    )
+                    .expect("writer charge"),
+                );
+            }
+            for reader in &shard.readers {
+                let received = live.get(&reader.node_id).is_some_and(|record| {
+                    record.reports.iter().any(|stored| {
+                        stored.index_id == managed.index_id
+                            && stored.shard == shard.shard_number
+                            && stored.assignment_rev == reader.assignment_rev
+                            && matches!(
+                                stored.report,
+                                ReaderReport::ReportedEmpty | ReaderReport::ReportedReady { .. }
+                            )
+                    })
+                });
+                let phase = if reader.mode == ReaderMode::Drain {
+                    ChargePhase::Retiring
+                } else {
+                    ChargePhase::Active
+                };
+                charges.push(
+                    PhysicalCharge::new(
+                        reader.node_id,
+                        PhysicalRole::Reader,
+                        managed.policy,
+                        phase,
+                        reader.mode == ReaderMode::Assign && !received,
+                        false,
+                    )
+                    .expect("reader charge"),
+                );
+            }
+        }
+    }
+    charges
+}
+
+async fn d2_guarded_with(
+    rig: &RealReaderRig,
+    id: u64,
+    probe: Arc<dyn crate::control::placement::ReaderSlotProbe>,
+) -> Coordinator {
+    let mut guarded = Coordinator::with_guarded_placement(
+        rig.cluster.endpoints(&rig.cluster.pki.coord_b),
+        CoordinatorId::new(id).unwrap(),
+        rig.roster.clone(),
+        rig.capacity.clone(),
+        d2_pointer(rig),
+        probe,
+    )
+    .expect("guarded coordinator");
+    acquire(&mut guarded).await;
+    guarded
+}
+
+async fn d2_guarded(rig: &RealReaderRig, id: u64) -> Coordinator {
+    d2_guarded_with(rig, id, d2_local_probe(rig)).await
+}
+
+/// Finish all initial D04 placement before a guarded decision. The rig has two
+/// shards; driving the ordinary coordinator to a stable view keeps an unrelated
+/// shard placement from competing with the D2 transition under test.
+async fn d2_settle_placement(rig: &mut RealReaderRig) {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        match rig.coord.tick().await {
+            Ok(CoordinatorTick::Stable { .. }) => return,
+            Ok(_)
+            | Err(
+                ControlError::Conflict
+                | ControlError::Unavailable
+                | ControlError::Deadline
+                | ControlError::AmbiguousWrite,
+            ) => {}
+            Err(error) => panic!("unexpected placement tick: {error:?}"),
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "initial placement did not settle"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}
+
+async fn root_desired(rig: &RealReaderRig) -> Vec<u8> {
+    let mut raw = rig.cluster.raw_client(&rig.cluster.pki.root).await;
+    raw.try_exact(&quervant_distributed::control::state_key())
+        .await
+        .expect("root desired read")
+        .expect("desired record")
+        .value
+}
+
+async fn root_live_bytes(rig: &RealReaderRig, node: NodeId) -> Option<Vec<u8>> {
+    let mut raw = rig.cluster.raw_client(&rig.cluster.pki.root).await;
+    raw.try_exact(&quervant_distributed::control::live_key(node))
+        .await
+        .expect("root live read")
+        .map(|record| record.value)
+}
+
+fn d2_reader_rows(view: &ControlView) -> Vec<(NodeId, ReaderMode)> {
+    view.managed()
+        .iter()
+        .find(|index| index.index_id() == index_id())
+        .expect("managed index")
+        .shards()
+        .iter()
+        .find(|shard| shard.shard() == logical_shard(0))
+        .expect("managed shard")
+        .readers()
+        .iter()
+        .map(|reader| (reader.assignment().node_id(), reader.desired_mode()))
+        .collect()
+}
+
+async fn d2_view(rig: &RealReaderRig) -> ControlView {
+    let mut reader = ControlReader::new(rig.cluster.endpoints(&rig.cluster.pki.observer));
+    reader.view().await.expect("independent control view")
+}
+
+async fn d2_tick_until_mode(
+    rig: &RealReaderRig,
+    coord: &mut Coordinator,
+    target: NodeId,
+    mode: ReaderMode,
+) -> ControlView {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        let _ = coord.tick().await;
+        let view = d2_view(rig).await;
+        if d2_reader_rows(&view)
+            .iter()
+            .any(|(node, current)| *node == target && *current == mode)
+        {
+            return view;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "reader {target:?} did not reach {mode:?}: {:?}",
+            d2_reader_rows(&view)
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+}
+
+/// Fixture-only: bind every shard writer to one node so a later draining-mode
+/// change on a comparison reader cannot also trigger an unrelated writer
+/// replacement. The guarded Coordinator still makes every placement decision.
+async fn d2_force_writer(rig: &RealReaderRig, writer: NodeId) {
+    use crate::control::types::WriterRecord;
+    let key = quervant_distributed::control::state_key();
+    let mut raw = rig.cluster.raw_client(&rig.cluster.pki.root).await;
+    let pair = raw
+        .try_exact(&key)
+        .await
+        .expect("read state")
+        .expect("state");
+    let mut state =
+        crate::control::decode_state(&pair.value, &CID_BYTES, rig.cluster.native()).expect("state");
+    let revision = state.state_rev + 1;
+    let mut changed = false;
+    for managed in &mut state.managed {
+        for shard in &mut managed.shards {
+            if shard.writer.as_ref().map(|current| current.node_id) != Some(writer) {
+                shard.writer = Some(WriterRecord {
+                    node_id: writer,
+                    incarnation: incarnation(),
+                    assignment_rev: AssignmentRevision::new(revision).unwrap(),
+                });
+                changed = true;
+            }
+        }
+    }
+    if changed {
+        state.state_rev = revision;
+        state.last_writing_term = state.last_writing_term.max(1);
+        let bytes = crate::control::encode_state(&CID_BYTES, rig.cluster.native(), &state);
+        raw.try_put(&key, &bytes).await.expect("force writer");
+    }
+}
+
+/// Publish one prepared generation through the explicit coordinator that holds
+/// leadership. Production path; only the coordinator instance differs.
+async fn d2_publish_with(
+    rig: &RealReaderRig,
+    coord: &mut Coordinator,
+    prepared: &PreparedGeneration,
+    byte: u8,
+) -> u64 {
+    let pointer = rig.pointer();
+    let base = match pointer.committed() {
+        Some(committed) => RemoteBaseGeneration::Committed(
+            RemoteGeneration::new(committed.generation().get(), committed.manifest()).unwrap(),
+        ),
+        None => RemoteBaseGeneration::Empty,
+    };
+    let attempt = PublishAttempt::new(
+        rig.shard(),
+        recovery(1),
+        GrantId::from_parts(recovery(1), epoch(1)),
+        pointer.revision(),
+        base,
+        prepared.candidate().clone(),
+        publication(byte),
+    )
+    .expect("publish attempt");
+    let verifier = rig.verifier.clone();
+    let outcome = coord
+        .publish_generation(
+            &rig.caller(),
+            attempt,
+            &verifier,
+            Arc::new(rig.fixture.authority_store(0)),
+        )
+        .await
+        .expect("publish generation");
+    assert_eq!(outcome, ReconcileOutcome::CommittedCurrent);
+    rig.keepalive().await;
+    rig.pointer().revision().get()
+}
+
+/// Write the canonical revocation denial through root etcd. This is a deliberate
+/// fault injection at the exact pre-CAS instant, never a product write path.
+async fn d2_write_root_denial(rig: &RealReaderRig) {
+    let entry = &rig.enrollment;
+    let record = crate::enrollment::BindingRecord {
+        principal: entry.principal_bytes().to_vec(),
+        fingerprint: *entry.fingerprint(),
+        node: entry.node(),
+        incarnation: entry.incarnation(),
+        role: ServiceRole::SearchNode,
+    };
+    let value = crate::enrollment::encode_denial(&CID_BYTES, rig.cluster.native(), &record)
+        .expect("canonical denial");
+    let key = crate::enrollment::denial_key(&CID_BYTES, entry.node(), entry.incarnation());
+    let mut raw = rig.cluster.raw_client(&rig.cluster.pki.root).await;
+    raw.try_put(&key, &value).await.expect("root denial write");
+}
+
+/// D05-D2 real boundary: the real etcd guard, root QPUB bytes and the actual
+/// local owner jointly authorize exactly one guarded MarkDrain.
+#[tokio::test]
+#[ignore = "requires owned three-member etcd and pinned RustFS; run tests/distributed/run-publication.sh"]
+async fn placement_real_d2_guarded_drain_uses_real_owner_and_authority() {
+    let mut rig =
+        RealReaderRig::start_staged_target("d05-d2-placement", 2, 2, 2, false, true, 1).await;
+    d2_settle_placement(&mut rig).await;
+    let local = rig.reader_assignment;
+
+    assert_eq!(
+        rig.coord.resign().await.expect("D04 resign"),
+        quervant_distributed::control::ChangeOutcome::Changed
+    );
+    // Prepare the target+1 excess: the local exact owner is the only configured
+    // comparison target while the foreign row is elective. Both node sessions
+    // stay renewed so membership invalidity cannot mask the placement decision.
+    let foreign = seed_real_second_reader(&rig, NodeId::new(2).unwrap()).await;
+    seed_real_live_report(
+        &rig,
+        foreign.node_id(),
+        foreign,
+        ReaderReport::ReportedEmpty,
+    )
+    .await;
+    // The target's canonical report is exact, while its local lifecycle has no
+    // installed handle. The negative therefore isolates physical ownership.
+    seed_real_live_report(&rig, node(), local, ReaderReport::ReportedEmpty).await;
+
+    let local_report = d2_live_report(&rig, node(), local)
+        .await
+        .expect("exact target report");
+    assert_eq!(local_report.report, ReaderReport::ReportedEmpty);
+    assert_eq!(local_report.assignment_rev, local.assignment_revision());
+    let foreign_report = d2_live_report(&rig, foreign.node_id(), foreign)
+        .await
+        .expect("foreign report");
+    assert_eq!(foreign_report.report, ReaderReport::ReportedEmpty);
+
+    rig.keepalive().await;
+    let pointer_before = rig.fixture.root_get(&rig.pointer_path()).body;
+    assert!(pointer_before.len() <= 512);
+    let etag_before = rig.fixture.root_etag(&rig.pointer_path());
+    let desired_before = root_desired_pair(&rig).await;
+    let charges_before = d2_physical_charges(&rig).await;
+    let owner_before = rig.lifecycle.owner().snapshot();
+    assert_eq!(owner_before.records, 0, "no local handle is installed");
+    assert_eq!(owner_before.pins, 0);
+    assert_eq!(owner_before.held, Default::default());
+    let workspaces_before = workspace_entries(&rig.workspace);
+    let currents_before = rig.reader.current_gets.load(Ordering::SeqCst);
+    let inner: Arc<dyn crate::control::placement::ReaderSlotProbe> = d2_local_probe(&rig);
+    let (mut guarded, probe) = d2_recording_guarded(&rig, 4, inner).await;
+    rig.keepalive().await;
+
+    // Negative: the exact report matches Empty authority, but the target has no
+    // installed physical owner. Nothing may drain and no authority may move.
+    for _ in 0..2 {
+        let outcome = guarded.tick().await.expect("guarded tick");
+        let rows = d2_reader_rows(&d2_view(&rig).await);
+        assert!(
+            matches!(
+                outcome,
+                CoordinatorTick::Stable { .. } | CoordinatorTick::Acquired { .. }
+            ),
+            "unexpected negative outcome {outcome:?} with rows {rows:?}"
+        );
+    }
+    assert_eq!(
+        root_desired_pair(&rig).await,
+        desired_before,
+        "no desired bytes or mod revision changed"
+    );
+    assert_eq!(
+        d2_physical_charges(&rig).await,
+        charges_before,
+        "no proposed or active physical charge changed"
+    );
+    assert_eq!(
+        rig.fixture.root_get(&rig.pointer_path()).body,
+        pointer_before,
+        "no QPUB write"
+    );
+    assert_eq!(
+        rig.fixture.root_etag(&rig.pointer_path()),
+        etag_before,
+        "the raw authority object identity is unchanged"
+    );
+    assert_eq!(
+        d2_reader_rows(&d2_view(&rig).await),
+        vec![
+            (node(), ReaderMode::Assign),
+            (foreign.node_id(), ReaderMode::Assign),
+        ]
+    );
+    assert_eq!(
+        rig.lifecycle.owner().snapshot().records,
+        0,
+        "owner records and reservations are unchanged"
+    );
+    assert_eq!(rig.lifecycle.owner().snapshot().held, owner_before.held);
+    assert_eq!(workspace_entries(&rig.workspace), workspaces_before);
+    assert_eq!(
+        rig.lifecycle.status(local).observation,
+        ReaderObservation::Unavailable,
+        "the actual local lifecycle has no installed handle"
+    );
+    assert!(
+        rig.lifecycle.status(local).operation.is_none(),
+        "no local operation was created by the negative"
+    );
+    let requests = probe.requests();
+    assert_eq!(
+        requests.len(),
+        2,
+        "each negative tick forwarded one exact target request"
+    );
+    for request in &requests {
+        assert_eq!(request.assignment, local, "the exact target was probed");
+        assert_eq!(request.cluster, cid());
+    }
+    assert!(
+        probe
+            .results()
+            .iter()
+            .all(|result| *result == crate::control::placement::SlotProbeResult::Unavailable),
+        "the real owner probe returned unavailable for every negative tick"
+    );
+    assert_eq!(
+        rig.reader.current_gets.load(Ordering::SeqCst) - currents_before,
+        2,
+        "each negative tick read CURRENT once and skipped the post-probe read"
+    );
+
+    // Positive control: install only the exact local owner. The seeded report is
+    // deliberately left unchanged; the actual probe is now the only change.
+    assert_eq!(
+        rig.reconcile(local).await.expect("local open"),
+        ReaderObservation::Empty
+    );
+    let live_after_open = root_live_bytes(&rig, node()).await;
+    let view = d2_tick_until_mode(&rig, &mut guarded, foreign.node_id(), ReaderMode::Drain).await;
+    assert_eq!(
+        view.managed()[0].shards()[0]
+            .readers()
+            .iter()
+            .find(|reader| reader.assignment().node_id() == foreign.node_id())
+            .expect("foreign row")
+            .desired_mode(),
+        ReaderMode::Drain
+    );
+    assert_eq!(
+        d2_reader_rows(&view)
+            .iter()
+            .filter(|(_, mode)| *mode == ReaderMode::Drain)
+            .count(),
+        1,
+        "exactly one MarkDrain was committed"
+    );
+    assert_eq!(
+        d2_reader_rows(&view),
+        vec![
+            (node(), ReaderMode::Assign),
+            (foreign.node_id(), ReaderMode::Drain),
+        ]
+    );
+    assert_eq!(
+        rig.lifecycle.status(local).observation,
+        ReaderObservation::Empty,
+        "the local exact owner remains physically installed"
+    );
+    assert_eq!(
+        root_live_bytes(&rig, node()).await,
+        live_after_open,
+        "the seeded report was not rewritten by the positive control"
+    );
+    assert_eq!(
+        d2_live_report(&rig, node(), local)
+            .await
+            .expect("seeded report remains")
+            .report,
+        ReaderReport::ReportedEmpty
+    );
+    assert_eq!(
+        rig.fixture.root_get(&rig.pointer_path()).body,
+        pointer_before,
+        "no QPUB bytes were written"
+    );
+    assert_eq!(
+        rig.fixture.root_etag(&rig.pointer_path()),
+        etag_before,
+        "the raw authority object identity is unchanged"
+    );
+    assert!(
+        probe
+            .results()
+            .iter()
+            .any(|result| matches!(result, crate::control::placement::SlotProbeResult::Empty(_))),
+        "the positive control used the actual installed Empty binding"
+    );
+    assert!(
+        d2_physical_charges(&rig).await.iter().any(|charge| {
+            charge.node() == foreign.node_id()
+                && charge.role() == quervant_distributed::capacity::PhysicalRole::Reader
+        }),
+        "the elective row retains its physical charge"
+    );
+    rig.finish().await;
+}
+
+/// Target-one P-3 committed replacement: a real Empty -> generation-one
+/// publication, exact document queries, stale authority rejection and a fresh
+/// report plus installed owner before the drain.
+#[tokio::test]
+#[ignore = "requires owned three-member etcd and pinned RustFS; run tests/distributed/run-publication.sh"]
+async fn placement_real_d2_p3_committed_replacement_uses_fresh_authority() {
+    let mut rig = RealReaderRig::start_staged_target("d05-d2-p3", 2, 2, 2, false, true, 1).await;
+    d2_settle_placement(&mut rig).await;
+    d2_force_writer(&rig, node()).await;
+    let local = rig.reader_assignment;
+    assert_eq!(
+        rig.coord
+            .set_node_mode(NodeId::new(2).unwrap(), NodeMode::Draining)
+            .await
+            .expect("drain node 2 mode"),
+        quervant_distributed::control::ChangeOutcome::Changed
+    );
+    let gen1 = rig.open_committed("p3-alpha", "alpha").await;
+    let gen1_committed = rig.pointer().committed().expect("generation one committed");
+    assert_eq!(gen1_committed.generation(), generation(1));
+    assert_eq!(
+        rig.reconcile(local).await.expect("generation one open"),
+        ReaderObservation::Ready
+    );
+    assert_eq!(
+        rig.authority
+            .report_status(&rig.lifecycle, local)
+            .await
+            .expect("generation one report"),
+        quervant_distributed::control::GuardedReportOutcome::Changed
+    );
+    let old_pin = rig.pin(local).await.expect("generation one pin");
+    assert_eq!(
+        query(old_pin.snapshot().unwrap(), "alpha"),
+        vec!["p3-alpha".to_owned()]
+    );
+    // The old node-2 reader row makes this the graceful P-3 replacement.
+    let _foreign = seed_real_second_reader(&rig, NodeId::new(2).unwrap()).await;
+    let qpub_one = rig.fixture.root_get(&rig.pointer_path()).body;
+    let etag_one = rig.fixture.root_get(&rig.pointer_path()).etag();
+    let state_before = root_desired(&rig).await;
+    assert_eq!(
+        rig.coord.resign().await.expect("D04 resign"),
+        quervant_distributed::control::ChangeOutcome::Changed
+    );
+    let mut guarded = d2_guarded(&rig, 5).await;
+
+    // Publish generation two through the current leader. The old generation-one
+    // report is now stale and cannot authorize the drain.
+    let prepared = rig
+        .prepare(
+            RemoteBaseGeneration::Committed(
+                RemoteGeneration::new(gen1.candidate().generation(), gen1.candidate().manifest())
+                    .unwrap(),
+            ),
+            "p3-beta",
+            "beta",
+        )
+        .await;
+    d2_publish_with(&rig, &mut guarded, &prepared, 0xb3).await;
+    let qpub_two = rig.fixture.root_get(&rig.pointer_path()).body;
+    assert_ne!(qpub_two, qpub_one, "the real CURRENT object advanced");
+    assert_ne!(
+        rig.fixture.root_get(&rig.pointer_path()).etag(),
+        etag_one,
+        "the root ETag advanced with the committed generation"
+    );
+    let decoded = PublicationPointer::decode(&qpub_two, rig.shard()).expect("canonical QPUB");
+    assert_eq!(
+        decoded
+            .committed()
+            .expect("generation two committed")
+            .generation(),
+        generation(2)
+    );
+    let stale_outcome = guarded.tick().await.expect("stale guarded tick");
+    let stale_rows = d2_reader_rows(&d2_view(&rig).await);
+    assert!(
+        matches!(stale_outcome, CoordinatorTick::Stable { .. }),
+        "unexpected stale outcome {stale_outcome:?} rows {stale_rows:?}"
+    );
+    assert_eq!(
+        root_desired(&rig).await,
+        state_before,
+        "the stale generation-one report cannot drain the old reader"
+    );
+    assert_eq!(
+        d2_reader_rows(&d2_view(&rig).await),
+        vec![
+            (node(), ReaderMode::Assign),
+            (NodeId::new(2).unwrap(), ReaderMode::Assign),
+        ]
+    );
+
+    // Fresh exact authority: reconcile to generation two and report it.
+    assert_eq!(
+        rig.reconcile(local).await.expect("generation two open"),
+        ReaderObservation::Ready
+    );
+    let pin = rig.pin(local).await.expect("generation two pin");
+    assert_eq!(
+        query(pin.snapshot().unwrap(), "beta"),
+        vec!["p3-beta".to_owned()]
+    );
+    assert_eq!(
+        rig.authority
+            .report_status(&rig.lifecycle, local)
+            .await
+            .expect("generation two report"),
+        quervant_distributed::control::GuardedReportOutcome::Changed
+    );
+    let view = d2_tick_until_mode(
+        &rig,
+        &mut guarded,
+        NodeId::new(2).unwrap(),
+        ReaderMode::Drain,
+    )
+    .await;
+    assert_eq!(
+        d2_reader_rows(&view),
+        vec![
+            (node(), ReaderMode::Assign),
+            (NodeId::new(2).unwrap(), ReaderMode::Drain),
+        ]
+    );
+    assert_eq!(rig.fixture.root_get(&rig.pointer_path()).body, qpub_two);
+    drop(pin);
+    drop(old_pin);
+    rig.finish().await;
+}
+
+/// A removable Drain row requires an actually settled local owner, not merely a
+/// root-seeded late report. The physical charge and its private parent are
+/// retained until the real cleanup completes.
+#[tokio::test]
+#[ignore = "requires owned three-member etcd and pinned RustFS; run tests/distributed/run-publication.sh"]
+async fn placement_real_d2_release_requires_settled_owner() {
+    let mut rig =
+        RealReaderRig::start_staged_target("d05-d2-release", 2, 2, 2, false, true, 1).await;
+    d2_settle_placement(&mut rig).await;
+    let local = rig.reader_assignment;
+    assert_eq!(
+        rig.reconcile(local).await.expect("empty open"),
+        ReaderObservation::Empty
+    );
+    assert_eq!(
+        rig.authority
+            .report_status(&rig.lifecycle, local)
+            .await
+            .expect("empty report"),
+        quervant_distributed::control::GuardedReportOutcome::Changed
+    );
+    let pin = rig.pin(local).await.expect("retained pin");
+    rig.lifecycle.begin_drain();
+    let _ = rig.lifecycle.cancel(local);
+    assert_eq!(
+        rig.lifecycle.status(local).observation,
+        ReaderObservation::Draining
+    );
+    reader_report_real::rewrite_reader_mode(&mut rig, local, ReaderMode::Drain).await;
+    // The second Assign row keeps the target satisfied so no placement step
+    // competes with the release decision.
+    let _spare = seed_real_second_reader(&rig, NodeId::new(2).unwrap()).await;
+    rig.keepalive().await;
+    seed_real_live_report(&rig, node(), local, ReaderReport::Released).await;
+    let pointer_before = rig.fixture.root_get(&rig.pointer_path()).body;
+    let desired_before = root_desired(&rig).await;
+    let owner_before = rig.lifecycle.owner().snapshot();
+    assert!(owner_before.held.reader_slots() >= 1);
+    assert!(owner_before.records >= 1);
+    let workspaces_before = workspace_entries(&rig.workspace);
+
+    assert_eq!(
+        rig.coord.resign().await.expect("D04 resign"),
+        quervant_distributed::control::ChangeOutcome::Changed
+    );
+    let mut guarded = d2_guarded(&rig, 6).await;
+    // Negative: a root-seeded Released report plus a retained pin cannot remove
+    // the row because the local owner has not settled.
+    for _ in 0..3 {
+        let _ = guarded.tick().await.expect("guarded tick");
+    }
+    assert_eq!(root_desired(&rig).await, desired_before, "row retained");
+    assert_eq!(
+        d2_reader_rows(&d2_view(&rig).await),
+        vec![
+            (node(), ReaderMode::Drain),
+            (NodeId::new(2).unwrap(), ReaderMode::Assign),
+        ]
+    );
+    assert_eq!(
+        rig.fixture.root_get(&rig.pointer_path()).body,
+        pointer_before
+    );
+    assert_eq!(workspace_entries(&rig.workspace), workspaces_before);
+    assert_eq!(
+        rig.lifecycle.owner().snapshot().held.reader_slots(),
+        owner_before.held.reader_slots()
+    );
+
+    // Actual settled release: drop the pin, finish verified cleanup and let the
+    // real owner produce exactly one Released status.
+    drop(pin);
+    wait_records_gone(&rig).await;
+    assert_eq!(
+        rig.lifecycle.status(local).observation,
+        ReaderObservation::Released
+    );
+    assert_eq!(
+        rig.lifecycle.owner().snapshot().held.reader_slots(),
+        0,
+        "the exact predecessor charge was refunded"
+    );
+    assert_eq!(workspace_entries(&rig.workspace), 0);
+    rig.keepalive().await;
+    let _ = rig
+        .authority
+        .report_status(&rig.lifecycle, local)
+        .await
+        .expect("settled release replay");
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        let _ = guarded.tick().await;
+        if !d2_reader_rows(&d2_view(&rig).await)
+            .iter()
+            .any(|(row, _)| *row == node())
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "settled release did not remove the Drain row"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert_eq!(
+        d2_reader_rows(&d2_view(&rig).await),
+        vec![(NodeId::new(2).unwrap(), ReaderMode::Assign)]
+    );
+    assert_eq!(
+        rig.fixture.root_get(&rig.pointer_path()).body,
+        pointer_before
+    );
+    assert_eq!(rig.lifecycle.owner().snapshot().records, 0);
+    rig.finish().await;
+}
+
+/// Revocation between the second authority observation and the fenced desired
+/// CAS. The canonical denial is written through root etcd while the real scoped
+/// QPUB GET is paused after its provider response; the CAS must conflict and no
+/// drain may be published.
+#[tokio::test]
+#[ignore = "requires owned three-member etcd and pinned RustFS; run tests/distributed/run-publication.sh"]
+async fn placement_real_d2_revocation_between_probe_and_cas_conflicts() {
+    let mut rig =
+        RealReaderRig::start_staged_target("d05-d2-revocation", 2, 2, 2, false, true, 1).await;
+    d2_settle_placement(&mut rig).await;
+    let local = rig.reader_assignment;
+    assert_eq!(
+        rig.reconcile(local).await.expect("empty open"),
+        ReaderObservation::Empty
+    );
+    assert_eq!(
+        rig.authority
+            .report_status(&rig.lifecycle, local)
+            .await
+            .expect("empty report"),
+        quervant_distributed::control::GuardedReportOutcome::Changed
+    );
+    let foreign = seed_real_second_reader(&rig, NodeId::new(2).unwrap()).await;
+    seed_real_live_report(
+        &rig,
+        foreign.node_id(),
+        foreign,
+        ReaderReport::ReportedEmpty,
+    )
+    .await;
+    let pointer_before = rig.fixture.root_get(&rig.pointer_path()).body;
+    let desired_before = root_desired(&rig).await;
+    assert_eq!(
+        rig.coord.resign().await.expect("D04 resign"),
+        quervant_distributed::control::ChangeOutcome::Changed
+    );
+    let mut guarded = d2_guarded(&rig, 7).await;
+
+    let (arrived, release) = rig.reader.arm_current_pause(2);
+    let denial = async {
+        arrived.await.expect("second CURRENT read reached");
+        d2_write_root_denial(&rig).await;
+        release.send(()).expect("release paused CURRENT read");
+    };
+    let (result, ()) = tokio::join!(guarded.tick(), denial);
+    assert_eq!(
+        result.expect_err("revocation must conflict"),
+        ControlError::Conflict,
+        "the fenced desired CAS observes the exact denial guard"
+    );
+    assert_eq!(
+        root_desired(&rig).await,
+        desired_before,
+        "the conflicting desired write was not published"
+    );
+    assert_eq!(
+        rig.fixture.root_get(&rig.pointer_path()).body,
+        pointer_before
+    );
+    assert_eq!(
+        d2_reader_rows(&d2_view(&rig).await),
+        vec![
+            (node(), ReaderMode::Assign),
+            (foreign.node_id(), ReaderMode::Assign),
+        ]
+    );
+
+    // A fresh explicit tick rebuilds evidence and refuses to drain the now
+    // revoked target, even though its report and owner are unchanged.
+    for _ in 0..3 {
+        let _ = guarded.tick().await.expect("post-revocation tick");
+    }
+    assert_eq!(root_desired(&rig).await, desired_before);
+    assert_eq!(
+        d2_reader_rows(&d2_view(&rig).await),
+        vec![
+            (node(), ReaderMode::Assign),
+            (foreign.node_id(), ReaderMode::Assign),
+        ]
+    );
+    assert_eq!(
+        rig.fixture.root_get(&rig.pointer_path()).body,
+        pointer_before
+    );
+    rig.finish().await;
+}
+
+/// Coordinator lease loss and failover. A revoked leader lease prevents the
+/// old coordinator from committing; a successor re-observes QPUB and the real
+/// owner before performing the single transition.
+#[tokio::test]
+#[ignore = "requires owned three-member etcd and pinned RustFS; run tests/distributed/run-publication.sh"]
+async fn placement_real_d2_leader_lease_loss_and_failover_recover() {
+    let mut rig =
+        RealReaderRig::start_staged_target("d05-d2-failover", 2, 2, 2, false, true, 1).await;
+    d2_settle_placement(&mut rig).await;
+    let local = rig.reader_assignment;
+    assert_eq!(
+        rig.reconcile(local).await.expect("empty open"),
+        ReaderObservation::Empty
+    );
+    assert_eq!(
+        rig.authority
+            .report_status(&rig.lifecycle, local)
+            .await
+            .expect("empty report"),
+        quervant_distributed::control::GuardedReportOutcome::Changed
+    );
+    let foreign = seed_real_second_reader(&rig, NodeId::new(2).unwrap()).await;
+    seed_real_live_report(
+        &rig,
+        foreign.node_id(),
+        foreign,
+        ReaderReport::ReportedEmpty,
+    )
+    .await;
+    let pointer_before = rig.fixture.root_get(&rig.pointer_path()).body;
+    let etag_before = rig.fixture.root_etag(&rig.pointer_path());
+    let desired_before = root_desired_pair(&rig).await;
+    assert_eq!(
+        rig.coord.resign().await.expect("D04 resign"),
+        quervant_distributed::control::ChangeOutcome::Changed
+    );
+    let inner: Arc<dyn crate::control::placement::ReaderSlotProbe> = d2_local_probe(&rig);
+    let (mut guarded, probe) = d2_recording_guarded(&rig, 8, inner).await;
+    let (arrived, release) = rig.reader.arm_current_pause(2);
+    let fault = async {
+        arrived.await.expect("second CURRENT read reached");
+        assert_eq!(
+            rig.reader.current_gets.load(Ordering::SeqCst),
+            2,
+            "both real CURRENT GETs completed before the fault"
+        );
+        let (key, bytes) = rig
+            .reader
+            .completed_provider_read()
+            .expect("post-provider CURRENT observation");
+        assert!(key.ends_with("/authority/CURRENT"));
+        assert!(bytes > 0 && bytes <= 512, "bounded CURRENT response bytes");
+        assert!(pointer_before.len() <= 512);
+        assert_eq!(
+            d2_live_report(&rig, node(), local)
+                .await
+                .expect("exact report")
+                .report,
+            ReaderReport::ReportedEmpty
+        );
+        let requests = probe.requests();
+        let results = probe.results();
+        assert_eq!(requests.len(), 1, "one exact owner probe completed");
+        assert_eq!(requests[0].assignment, local);
+        assert!(
+            matches!(
+                results[0],
+                crate::control::placement::SlotProbeResult::Empty(_)
+            ),
+            "the actual owner probe was positive before the fault: {:?}",
+            results[0]
+        );
+        assert_eq!(
+            root_desired_pair(&rig).await,
+            desired_before,
+            "no desired write preceded the fault"
+        );
+        let mut raw = rig.cluster.raw_client(&rig.cluster.pki.root).await;
+        let leader = raw
+            .try_exact(&quervant_distributed::control::leader_key())
+            .await
+            .expect("leader read")
+            .expect("leader record");
+        let leader = crate::control::decode_leader(&leader.value, &CID_BYTES, rig.cluster.native())
+            .expect("canonical leader");
+        raw.try_revoke_lease(leader.lease_id)
+            .await
+            .expect("revoke leader lease after observation");
+        release.send(()).expect("release paused CURRENT read");
+    };
+    let (result, ()) = tokio::join!(guarded.tick(), fault);
+    let error = result.expect_err("lease loss after observation must not commit");
+    assert_ne!(
+        error,
+        ControlError::Deadline,
+        "the fault was observed directly"
+    );
+    assert_eq!(
+        root_desired_pair(&rig).await,
+        desired_before,
+        "no stale desired write after lease loss"
+    );
+    assert_eq!(
+        rig.fixture.root_get(&rig.pointer_path()).body,
+        pointer_before
+    );
+    assert_eq!(rig.fixture.root_etag(&rig.pointer_path()), etag_before);
+    assert_eq!(
+        d2_reader_rows(&d2_view(&rig).await),
+        vec![
+            (node(), ReaderMode::Assign),
+            (foreign.node_id(), ReaderMode::Assign),
+        ]
+    );
+
+    // A successor rebuilds both observations and commits exactly one drain.
+    let mut successor = d2_guarded(&rig, 9).await;
+    let view = d2_tick_until_mode(&rig, &mut successor, foreign.node_id(), ReaderMode::Drain).await;
+    assert_eq!(
+        d2_reader_rows(&view),
+        vec![
+            (node(), ReaderMode::Assign),
+            (foreign.node_id(), ReaderMode::Drain),
+        ]
+    );
+    assert_eq!(
+        d2_reader_rows(&view)
+            .iter()
+            .filter(|(_, mode)| *mode == ReaderMode::Drain)
+            .count(),
+        1
+    );
+    assert_eq!(
+        rig.fixture.root_get(&rig.pointer_path()).body,
+        pointer_before,
+        "no QPUB write"
+    );
+    assert_eq!(rig.fixture.root_etag(&rig.pointer_path()), etag_before);
+    let after = root_desired(&rig).await;
+    assert_ne!(after, desired_before.0, "the successor committed one drain");
+    assert!(matches!(
+        guarded.tick().await.expect("old coordinator tick"),
+        CoordinatorTick::Standby
+    ));
+    assert_eq!(root_desired(&rig).await, after, "no stale replay");
+    rig.finish().await;
+}
+
+/// Target-two composed acceptance: three enrolled live nodes, two actual local
+/// owners in distinct failure domains, one prospective excess reader, and two
+/// separate probe results required before the drain.
+#[tokio::test]
+#[ignore = "requires owned three-member etcd and pinned RustFS; run tests/distributed/run-publication.sh"]
+async fn placement_real_d2_target_two_owners_and_probes() {
+    let mut rig = RealReaderRig::start_staged_three("d05-d2-target-two", 2, 2, 2, 2).await;
+    d2_settle_placement(&mut rig).await;
+    let local = rig.reader_assignment;
+    let second = Arc::clone(rig.second.as_ref().expect("second actual owner"));
+    let second_assignment = second.assignment;
+    assert_eq!(local.node_id(), node());
+    assert_eq!(second_assignment.node_id(), NodeId::new(2).unwrap());
+    assert_eq!(second_assignment.shard(), local.shard());
+    assert_ne!(
+        rig.roster
+            .find_node(node(), incarnation())
+            .expect("node 1")
+            .fingerprint(),
+        rig.roster
+            .find_node(NodeId::new(2).unwrap(), incarnation())
+            .expect("node 2")
+            .fingerprint()
+    );
+
+    let gen1 = rig.open_committed("tt-alpha", "alpha").await;
+    let gen1_committed = rig.pointer().committed().expect("generation one committed");
+    assert_eq!(
+        rig.reconcile(local).await.expect("node 1 generation one"),
+        ReaderObservation::Ready
+    );
+    assert_eq!(
+        rig.authority
+            .report_status(&rig.lifecycle, local)
+            .await
+            .expect("node 1 report"),
+        quervant_distributed::control::GuardedReportOutcome::Changed
+    );
+    assert_eq!(
+        second
+            .reconcile(second_assignment)
+            .await
+            .expect("node 2 generation one"),
+        ReaderObservation::Ready
+    );
+    assert_eq!(
+        second
+            .report(second_assignment)
+            .await
+            .expect("node 2 report"),
+        quervant_distributed::control::GuardedReportOutcome::Changed
+    );
+    // The third enrolled node joins only as the deterministic excess reader.
+    let excess = seed_real_second_reader(&rig, NodeId::new(3).unwrap()).await;
+    seed_real_live_report(&rig, excess.node_id(), excess, ReaderReport::ReportedEmpty).await;
+    // Keep the generation-one physical pin across the authority advance; a
+    // fresh pin after the QPUB moves must be refused as stale.
+    let old_second_pin = second
+        .pin(second_assignment)
+        .await
+        .expect("node 2 generation one pin");
+    let old_second_owner = second.lifecycle.owner().snapshot();
+    assert!(old_second_owner.records >= 1);
+    assert!(old_second_owner.pins >= 1);
+    assert!(old_second_owner.held.reader_slots() >= 1);
+
+    let pointer_before = rig.fixture.root_get(&rig.pointer_path()).body;
+    let state_before = root_desired(&rig).await;
+    assert_eq!(
+        rig.coord.resign().await.expect("D04 resign"),
+        quervant_distributed::control::ChangeOutcome::Changed
+    );
+    let inner_probe = Arc::new(MultiNodeProbe {
+        cluster: cid(),
+        native: rig.cluster.native(),
+        lifecycles: vec![
+            (node(), Arc::clone(&rig.lifecycle)),
+            (second_assignment.node_id(), Arc::clone(&second.lifecycle)),
+        ],
+    });
+    let inner: Arc<dyn crate::control::placement::ReaderSlotProbe> = inner_probe;
+    let (mut guarded, probe) = d2_recording_guarded(&rig, 11, inner).await;
+
+    // Publish generation two. Both replacement reports are still generation
+    // one, so no drain may occur and both physical owners are unchanged.
+    let prepared = rig
+        .prepare(
+            RemoteBaseGeneration::Committed(
+                RemoteGeneration::new(gen1.candidate().generation(), gen1.candidate().manifest())
+                    .unwrap(),
+            ),
+            "tt-beta",
+            "beta",
+        )
+        .await;
+    d2_publish_with(&rig, &mut guarded, &prepared, 0xc3).await;
+    let qpub_two = rig.fixture.root_get(&rig.pointer_path()).body;
+    assert_ne!(qpub_two, pointer_before, "the authority advanced");
+    assert!(qpub_two.len() <= 512);
+    let etag_two = rig.fixture.root_etag(&rig.pointer_path());
+    let gen2_committed = rig.pointer().committed().expect("generation two committed");
+    assert_eq!(gen2_committed.generation(), generation(2));
+    assert!(matches!(
+        guarded.tick().await.expect("stale target-two tick"),
+        CoordinatorTick::Stable { .. }
+    ));
+    assert_eq!(root_desired(&rig).await, state_before);
+    assert!(rig.fixture.root_get(&rig.pointer_path()).body.len() <= 512);
+
+    // Only node one advances and reports generation two. Node two's new exact
+    // report is root-seeded while its actual owner still holds generation one.
+    assert_eq!(
+        rig.reconcile(local).await.expect("node 1 generation two"),
+        ReaderObservation::Ready
+    );
+    assert_eq!(
+        rig.authority
+            .report_status(&rig.lifecycle, local)
+            .await
+            .expect("node 1 generation two report"),
+        quervant_distributed::control::GuardedReportOutcome::Changed
+    );
+    let pin = rig.pin(local).await.expect("node 1 generation two pin");
+    assert_eq!(
+        query(pin.snapshot().unwrap(), "beta"),
+        vec!["tt-beta".to_owned()]
+    );
+    seed_real_live_report(
+        &rig,
+        second_assignment.node_id(),
+        second_assignment,
+        ReaderReport::ReportedReady {
+            generation: gen2_committed.generation().get(),
+            manifest_digest: *gen2_committed.manifest().digest.as_bytes(),
+        },
+    )
+    .await;
+    assert_eq!(
+        second
+            .lifecycle
+            .status(second_assignment)
+            .target
+            .and_then(|target| target.generation()),
+        Some(gen1_committed.generation()),
+        "the physical owner still holds the predecessor generation"
+    );
+    let state_negative = root_desired_pair(&rig).await;
+    let charges_negative = d2_physical_charges(&rig).await;
+    let requests_before = probe.requests().len();
+    let results_before = probe.results().len();
+
+    // Both live reports now match generation two, but node two's exact request
+    // has no positive physical binding. No drain or authority rewrite may occur.
+    assert!(matches!(
+        guarded.tick().await.expect("stale-owner target-two tick"),
+        CoordinatorTick::Stable { .. }
+    ));
+    assert_eq!(root_desired_pair(&rig).await, state_negative);
+    assert_eq!(d2_physical_charges(&rig).await, charges_negative);
+    assert_eq!(rig.fixture.root_get(&rig.pointer_path()).body, qpub_two);
+    assert_eq!(
+        rig.fixture.root_etag(&rig.pointer_path()),
+        etag_two,
+        "the raw authority object identity is unchanged"
+    );
+    assert_eq!(
+        d2_reader_rows(&d2_view(&rig).await),
+        vec![
+            (node(), ReaderMode::Assign),
+            (second_assignment.node_id(), ReaderMode::Assign),
+            (excess.node_id(), ReaderMode::Assign),
+        ]
+    );
+    let requests = probe.requests();
+    let results = probe.results();
+    let second_index = requests[requests_before..]
+        .iter()
+        .position(|request| request.assignment == second_assignment)
+        .map(|index| results_before + index)
+        .expect("node two was forwarded its exact request");
+    assert!(
+        matches!(
+            &results[second_index],
+            crate::control::placement::SlotProbeResult::Ready(binding)
+                if binding.target
+                    == crate::control::placement::SlotTarget::Committed(gen1_committed)
+        ),
+        "node two returned its stale generation-one binding: {:?}",
+        results[second_index]
+    );
+    assert_eq!(
+        second
+            .lifecycle
+            .status(second_assignment)
+            .target
+            .and_then(|target| target.generation()),
+        Some(gen1_committed.generation()),
+        "the old owner, operation and charge were retained"
+    );
+    assert_eq!(
+        second.lifecycle.owner().snapshot().records,
+        old_second_owner.records
+    );
+    assert!(second.lifecycle.owner().snapshot().pins >= old_second_owner.pins);
+    assert_eq!(
+        second.lifecycle.owner().snapshot().held,
+        old_second_owner.held
+    );
+
+    // Positive control: reconcile only node two to the exact new descriptor and
+    // deliberately leave the seeded generation-two report unchanged.
+    assert_eq!(
+        second
+            .reconcile(second_assignment)
+            .await
+            .expect("node 2 generation two"),
+        ReaderObservation::Ready
+    );
+    assert_eq!(
+        second
+            .lifecycle
+            .status(second_assignment)
+            .target
+            .and_then(|target| target.generation()),
+        Some(gen2_committed.generation())
+    );
+    let second_pin = second
+        .pin(second_assignment)
+        .await
+        .expect("node 2 generation two pin");
+    assert_eq!(
+        query(second_pin.snapshot().unwrap(), "beta"),
+        vec!["tt-beta".to_owned()]
+    );
+    let live_second = root_live_bytes(&rig, second_assignment.node_id()).await;
+    let view = d2_tick_until_mode(&rig, &mut guarded, excess.node_id(), ReaderMode::Drain).await;
+    assert_eq!(
+        d2_reader_rows(&view),
+        vec![
+            (node(), ReaderMode::Assign),
+            (second_assignment.node_id(), ReaderMode::Assign),
+            (excess.node_id(), ReaderMode::Drain),
+        ]
+    );
+    assert_eq!(
+        root_live_bytes(&rig, second_assignment.node_id()).await,
+        live_second
+    );
+    assert_eq!(rig.fixture.root_get(&rig.pointer_path()).body, qpub_two);
+    assert_ne!(root_desired(&rig).await, state_before);
+    assert!(rig.fixture.root_get(&rig.pointer_path()).body.len() <= 512);
+    drop(pin);
+    drop(second_pin);
+    drop(old_second_pin);
+    rig.finish().await;
+}
+
+/// Fixture-only desired reader replacement at one new state revision. Physical
+/// owners and reports are untouched, so the guarded Coordinator must re-observe
+/// eligibility before any placement.
+async fn d2_seed_readers(rig: &RealReaderRig, rows: &[(NodeId, ReaderMode)]) -> u64 {
+    use crate::control::types::ReaderRecord;
+    let key = quervant_distributed::control::state_key();
+    let mut raw = rig.cluster.raw_client(&rig.cluster.pki.root).await;
+    let pair = raw
+        .try_exact(&key)
+        .await
+        .expect("read state")
+        .expect("state");
+    let mut state =
+        crate::control::decode_state(&pair.value, &CID_BYTES, rig.cluster.native()).expect("state");
+    let revision = state.state_rev + 1;
+    state.state_rev = revision;
+    state.last_writing_term = state.last_writing_term.max(1);
+    let managed = state
+        .managed
+        .iter_mut()
+        .find(|managed| managed.index_id == rig.shard().index())
+        .expect("managed index");
+    for shard in &mut managed.shards {
+        shard.readers = rows
+            .iter()
+            .map(|(node, mode)| ReaderRecord {
+                node_id: *node,
+                incarnation: incarnation(),
+                assignment_rev: AssignmentRevision::new(revision).unwrap(),
+                mode: *mode,
+            })
+            .collect();
+        shard.readers.sort_by_key(|reader| reader.node_id);
+    }
+    let bytes = crate::control::encode_state(&CID_BYTES, rig.cluster.native(), &state);
+    raw.try_put(&key, &bytes).await.expect("seed readers");
+    revision
+}
+
+/// Reassignment isolation: an advanced desired assignment revision is not a
+/// physical owner. The old owner remains charged, the new exact request has no
+/// positive binding, and only reconciling the new exact assignment admits the
+/// subordinate excess drain.
+#[tokio::test]
+#[ignore = "requires owned three-member etcd and pinned RustFS; run tests/distributed/run-publication.sh"]
+async fn placement_real_d2_assignment_revision_reassignment_requires_exact_owner() {
+    let mut rig = RealReaderRig::start_staged_three("d05-d2-reassign", 2, 2, 2, 2).await;
+    d2_settle_placement(&mut rig).await;
+    let local = rig.reader_assignment;
+    let second = Arc::clone(rig.second.as_ref().expect("second actual owner"));
+    let old_second = second.assignment;
+
+    assert_eq!(
+        rig.reconcile(local).await.expect("node 1 empty"),
+        ReaderObservation::Empty
+    );
+    assert_eq!(
+        rig.authority
+            .report_status(&rig.lifecycle, local)
+            .await
+            .expect("node 1 report"),
+        quervant_distributed::control::GuardedReportOutcome::Changed
+    );
+    assert_eq!(
+        second.reconcile(old_second).await.expect("node 2 empty"),
+        ReaderObservation::Empty
+    );
+    assert_eq!(
+        second.report(old_second).await.expect("node 2 report"),
+        quervant_distributed::control::GuardedReportOutcome::Changed
+    );
+    let excess = seed_real_second_reader(&rig, NodeId::new(3).unwrap()).await;
+    seed_real_live_report(&rig, excess.node_id(), excess, ReaderReport::ReportedEmpty).await;
+    let old_pin = second.pin(old_second).await.expect("old owner pin");
+    let old_owner = second.lifecycle.owner().snapshot();
+    assert!(old_owner.records >= 1);
+    assert!(old_owner.pins >= 1);
+    assert!(old_owner.held.reader_slots() >= 1);
+
+    // The desired row advances while the old physical owner is untouched.
+    let new_second = rewrite_reader_assignment_revision(&rig, old_second.node_id()).await;
+    assert_ne!(
+        new_second.assignment_revision(),
+        old_second.assignment_revision()
+    );
+    seed_real_live_report(
+        &rig,
+        new_second.node_id(),
+        new_second,
+        ReaderReport::ReportedEmpty,
+    )
+    .await;
+    assert_eq!(
+        second.lifecycle.status(old_second).observation,
+        ReaderObservation::Empty,
+        "the predecessor owner is still installed"
+    );
+    assert_eq!(
+        second.lifecycle.status(new_second).observation,
+        ReaderObservation::Unavailable,
+        "no physical owner exists for the new assignment revision"
+    );
+
+    let state_before = root_desired_pair(&rig).await;
+    let charges_before = d2_physical_charges(&rig).await;
+    let pointer_before = rig.fixture.root_get(&rig.pointer_path()).body;
+    let etag_before = rig.fixture.root_etag(&rig.pointer_path());
+    assert_eq!(
+        rig.coord.resign().await.expect("D04 resign"),
+        quervant_distributed::control::ChangeOutcome::Changed
+    );
+    let inner_probe = Arc::new(MultiNodeProbe {
+        cluster: cid(),
+        native: rig.cluster.native(),
+        lifecycles: vec![
+            (node(), Arc::clone(&rig.lifecycle)),
+            (new_second.node_id(), Arc::clone(&second.lifecycle)),
+        ],
+    });
+    let inner: Arc<dyn crate::control::placement::ReaderSlotProbe> = inner_probe;
+    let (mut guarded, probe) = d2_recording_guarded(&rig, 12, inner).await;
+    let requests_before = probe.requests().len();
+    let results_before = probe.results().len();
+
+    assert!(matches!(
+        guarded.tick().await.expect("reassignment negative tick"),
+        CoordinatorTick::Stable { .. }
+    ));
+    assert_eq!(
+        root_desired_pair(&rig).await,
+        state_before,
+        "no desired row or revision changed"
+    );
+    assert_eq!(
+        d2_physical_charges(&rig).await,
+        charges_before,
+        "the predecessor charge was not refunded or duplicated"
+    );
+    assert_eq!(
+        rig.fixture.root_get(&rig.pointer_path()).body,
+        pointer_before
+    );
+    assert_eq!(rig.fixture.root_etag(&rig.pointer_path()), etag_before);
+    assert_eq!(
+        d2_reader_rows(&d2_view(&rig).await),
+        vec![
+            (node(), ReaderMode::Assign),
+            (new_second.node_id(), ReaderMode::Assign),
+            (excess.node_id(), ReaderMode::Assign),
+        ]
+    );
+    assert_eq!(
+        second.lifecycle.status(old_second).observation,
+        ReaderObservation::Empty,
+        "the predecessor remains physically installed"
+    );
+    assert_eq!(
+        second.lifecycle.owner().snapshot().records,
+        old_owner.records
+    );
+    assert!(second.lifecycle.owner().snapshot().pins >= old_owner.pins);
+    assert_eq!(second.lifecycle.owner().snapshot().held, old_owner.held);
+    let requests = probe.requests();
+    let results = probe.results();
+    let new_index = requests[requests_before..]
+        .iter()
+        .position(|request| request.assignment == new_second)
+        .map(|index| results_before + index)
+        .expect("the new assignment revision was requested");
+    assert_eq!(
+        results[new_index],
+        crate::control::placement::SlotProbeResult::Unavailable,
+        "the new request received no positive physical binding"
+    );
+
+    // Positive control: reconcile only the exact new assignment; the seeded
+    // exact report is not rewritten.
+    assert_eq!(
+        second.reconcile(new_second).await.expect("new exact owner"),
+        ReaderObservation::Empty
+    );
+    assert_eq!(
+        second.lifecycle.status(new_second).observation,
+        ReaderObservation::Empty
+    );
+    let live_second = root_live_bytes(&rig, new_second.node_id()).await;
+    let view = d2_tick_until_mode(&rig, &mut guarded, excess.node_id(), ReaderMode::Drain).await;
+    assert_eq!(
+        d2_reader_rows(&view),
+        vec![
+            (node(), ReaderMode::Assign),
+            (new_second.node_id(), ReaderMode::Assign),
+            (excess.node_id(), ReaderMode::Drain),
+        ]
+    );
+    assert_eq!(
+        root_live_bytes(&rig, new_second.node_id()).await,
+        live_second
+    );
+    assert_eq!(
+        rig.fixture.root_get(&rig.pointer_path()).body,
+        pointer_before
+    );
+    assert_ne!(root_desired_pair(&rig).await, state_before);
+    drop(old_pin);
+    rig.finish().await;
+}
+
+/// Lost incarnation: after the real node-two live lease is revoked, its retained
+/// epoch cannot be newly selected even though the immutable enrolment remains.
+/// The already-enrolled live node three is the only legal new reader.
+#[tokio::test]
+#[ignore = "requires owned three-member etcd and pinned RustFS; run tests/distributed/run-publication.sh"]
+async fn placement_real_d2_lost_incarnation_is_not_selected() {
+    let mut rig = RealReaderRig::start_staged_three("d05-d2-incarnation", 2, 2, 2, 2).await;
+    d2_settle_placement(&mut rig).await;
+    let lost = NodeId::new(2).unwrap();
+    let replacement = NodeId::new(3).unwrap();
+
+    d2_force_writer(&rig, replacement).await;
+    assert_eq!(
+        rig.coord
+            .set_node_mode(node(), NodeMode::Draining)
+            .await
+            .expect("drain the incumbent"),
+        quervant_distributed::control::ChangeOutcome::Changed
+    );
+    let revision = d2_seed_readers(&rig, &[]).await;
+    rig.stop_second_renewal().await;
+    let (live, live_bytes) = {
+        let mut raw = rig.cluster.raw_client(&rig.cluster.pki.root).await;
+        let pair = raw
+            .try_exact(&quervant_distributed::control::live_key(lost))
+            .await
+            .expect("node 2 live read")
+            .expect("node 2 live record");
+        (pair.lease, pair.value)
+    };
+    assert!(!live_bytes.is_empty());
+    assert_ne!(live, 0);
+    rig.cluster
+        .root()
+        .try_revoke_lease(live)
+        .await
+        .expect("revoke node 2 live lease");
+    assert!(
+        root_live_bytes(&rig, lost).await.is_none(),
+        "the lost incarnation has no live observation"
+    );
+    assert!(
+        rig.roster.find_node(lost, incarnation()).is_some(),
+        "the immutable enrollment record remains"
+    );
+    let view = d2_view(&rig).await;
+    let lost_view = view
+        .nodes()
+        .iter()
+        .find(|node| node.profile().node_id() == lost)
+        .expect("configured lost node");
+    assert_eq!(lost_view.last_incarnation(), Some(incarnation()));
+    assert_eq!(lost_view.live_incarnation(), None);
+    assert_eq!(lost_view.status(), NodeStatus::NotObserved);
+    let replacement_view = view
+        .nodes()
+        .iter()
+        .find(|node| node.profile().node_id() == replacement)
+        .expect("configured replacement node");
+    assert_eq!(replacement_view.live_incarnation(), Some(incarnation()));
+    assert_eq!(replacement_view.status(), NodeStatus::Active);
+
+    let pointer_before = rig.fixture.root_get(&rig.pointer_path()).body;
+    assert_eq!(
+        rig.coord.resign().await.expect("D04 resign"),
+        quervant_distributed::control::ChangeOutcome::Changed
+    );
+    rig.keepalive().await;
+    let mut guarded = d2_guarded(&rig, 13).await;
+    rig.keepalive().await;
+    let outcome = guarded.tick().await.expect("guarded replacement tick");
+    assert!(
+        matches!(outcome, CoordinatorTick::Changed { .. }),
+        "outcome {outcome:?} view {:?}",
+        d2_view(&rig).await
+    );
+    let (state_bytes, _) = root_desired_pair(&rig).await;
+    let state = crate::control::decode_state(&state_bytes, &CID_BYTES, rig.cluster.native())
+        .expect("canonical desired state");
+    let shard = &state.managed[0].shards[0];
+    let writer = shard.writer.as_ref().map(|writer| writer.node_id);
+    let rows: Vec<_> = shard
+        .readers
+        .iter()
+        .map(|reader| (reader.node_id, reader.mode))
+        .collect();
+    assert_eq!(writer, Some(replacement));
+    assert_eq!(
+        rows,
+        vec![(replacement, ReaderMode::Assign)],
+        "the lost incarnation is never selected while the live alternative is: outcome {outcome:?} view {:?}",
+        d2_view(&rig).await
+    );
+    assert!(
+        rows.iter().all(|(row, _)| *row != lost),
+        "no new row may name the lost incarnation"
+    );
+    let replacement_row = state.managed[0].shards[0]
+        .readers
+        .iter()
+        .find(|reader| reader.node_id == replacement)
+        .expect("replacement row");
+    assert_eq!(
+        replacement_row.assignment_rev.get(),
+        state.state_rev,
+        "the AddReader row carries the exact commit revision"
+    );
+    assert!(
+        revision < state.state_rev,
+        "the guarded decision advanced the desired revision once"
+    );
+    assert_eq!(
+        rig.fixture.root_get(&rig.pointer_path()).body,
+        pointer_before
+    );
+    rig.finish().await;
+}
+
+struct WrongDomainRun {
+    third_domain: u32,
+    changed: bool,
+    desired_before: (Vec<u8>, i64),
+    desired_after: (Vec<u8>, i64),
+    charges_before: Vec<quervant_distributed::capacity::PhysicalCharge>,
+    charges_after: Vec<quervant_distributed::capacity::PhysicalCharge>,
+    rows_before: Vec<(NodeId, ReaderMode)>,
+    rows_after: Vec<(NodeId, ReaderMode)>,
+    writer: Option<NodeId>,
+    new_row: Option<(NodeId, u64)>,
+    state_rev_before: u64,
+    state_rev: u64,
+    qpub_before: Vec<u8>,
+    qpub_after: Vec<u8>,
+    third_live: bool,
+}
+
+async fn d2_wrong_domain_run(label: &str, third_domain: u32) -> WrongDomainRun {
+    let mut rig = RealReaderRig::start_staged_writer_domain(label, third_domain).await;
+    d2_settle_placement(&mut rig).await;
+    let initial = d2_view(&rig).await;
+    assert_eq!(
+        d2_reader_rows(&initial),
+        vec![(node(), ReaderMode::Assign)],
+        "the reader-only incumbent is the sole initial reader"
+    );
+    let initial_shard = initial.managed()[0].shards()[0].clone();
+    assert_eq!(
+        initial_shard.writer().map(|writer| writer.node_id()),
+        Some(NodeId::new(2).unwrap()),
+        "writer intent stays away from the draining reader"
+    );
+    let third = initial
+        .nodes()
+        .iter()
+        .find(|node| node.profile().node_id() == NodeId::new(3).unwrap())
+        .expect("third configured node");
+    assert_eq!(third.profile().domain().get(), third_domain);
+    assert_eq!(third.live_incarnation(), Some(incarnation()));
+    assert_eq!(third.status(), NodeStatus::Active);
+
+    assert_eq!(
+        rig.coord
+            .set_node_mode(node(), NodeMode::Draining)
+            .await
+            .expect("drain incumbent reader"),
+        quervant_distributed::control::ChangeOutcome::Changed
+    );
+    let desired_before = root_desired_pair(&rig).await;
+    let state_rev_before =
+        crate::control::decode_state(&desired_before.0, &CID_BYTES, rig.cluster.native())
+            .expect("canonical desired state")
+            .state_rev;
+    let charges_before = d2_physical_charges(&rig).await;
+    let rows_before = d2_reader_rows(&d2_view(&rig).await);
+    let qpub_before = rig.fixture.root_get(&rig.pointer_path()).body;
+    assert_eq!(
+        rig.coord.resign().await.expect("D04 resign"),
+        quervant_distributed::control::ChangeOutcome::Changed
+    );
+    rig.keepalive().await;
+    let mut guarded = d2_guarded(&rig, 14).await;
+    rig.keepalive().await;
+    let changed = matches!(
+        guarded.tick().await.expect("guarded P3 AddReader tick"),
+        CoordinatorTick::Changed { .. }
+    );
+    let desired_after = root_desired_pair(&rig).await;
+    let charges_after = d2_physical_charges(&rig).await;
+    let view_after = d2_view(&rig).await;
+    let rows_after = d2_reader_rows(&view_after);
+    let qpub_after = rig.fixture.root_get(&rig.pointer_path()).body;
+    let state = crate::control::decode_state(&desired_after.0, &CID_BYTES, rig.cluster.native())
+        .expect("canonical desired state");
+    let shard = &state.managed[0].shards[0];
+    let writer = shard.writer.as_ref().map(|writer| writer.node_id);
+    let new_row = shard
+        .readers
+        .iter()
+        .find(|reader| reader.node_id == NodeId::new(3).unwrap())
+        .map(|reader| (reader.node_id, reader.assignment_rev.get()));
+    let state_rev = state.state_rev;
+    let third_live = view_after
+        .nodes()
+        .iter()
+        .find(|node| node.profile().node_id() == NodeId::new(3).unwrap())
+        .is_some_and(|node| node.status() == NodeStatus::Active);
+    rig.finish().await;
+    WrongDomainRun {
+        third_domain,
+        changed,
+        desired_before,
+        desired_after,
+        charges_before,
+        charges_after,
+        rows_before,
+        rows_after,
+        writer,
+        new_row,
+        state_rev_before,
+        state_rev,
+        qpub_before,
+        qpub_after,
+        third_live,
+    }
+}
+
+/// Duplicate-domain admission: the third valid enrolled/live node shares the
+/// draining reader's immutable domain, so the guarded P3 AddReader decision
+/// leaves desired rows and proposed charges unchanged.
+#[tokio::test]
+#[ignore = "requires owned three-member etcd and pinned RustFS; run tests/distributed/run-publication.sh"]
+async fn placement_real_d2_duplicate_domain_rejects_new_placement() {
+    let run = d2_wrong_domain_run("d05-d2-duplicate-domain", 1).await;
+    assert_eq!(run.third_domain, 1);
+    assert!(run.third_live);
+    assert!(
+        !run.changed,
+        "a duplicate-domain candidate cannot be placed"
+    );
+    assert_eq!(
+        run.desired_after, run.desired_before,
+        "raw desired rows and mod revision are unchanged"
+    );
+    assert_eq!(
+        run.charges_after, run.charges_before,
+        "no proposed or active charge was added"
+    );
+    assert_eq!(run.rows_after, run.rows_before);
+    assert_eq!(run.rows_after, vec![(node(), ReaderMode::Assign)]);
+    assert_eq!(run.writer, Some(NodeId::new(2).unwrap()));
+    assert_eq!(run.new_row, None, "no third-node signature was written");
+    assert_eq!(run.qpub_after, run.qpub_before);
+}
+
+/// Distinct-domain admission: the otherwise equivalent third node is eligible,
+/// and the guarded P3 decision adds one exact Assign row and its capacity charge.
+#[tokio::test]
+#[ignore = "requires owned three-member etcd and pinned RustFS; run tests/distributed/run-publication.sh"]
+async fn placement_real_d2_distinct_domain_admits_new_placement() {
+    let run = d2_wrong_domain_run("d05-d2-distinct-domain", 3).await;
+    assert_eq!(run.third_domain, 3);
+    assert!(run.third_live);
+    assert!(run.changed, "a distinct-domain candidate is admitted");
+    assert_ne!(
+        run.desired_after, run.desired_before,
+        "the raw desired row set advanced"
+    );
+    assert_eq!(
+        run.state_rev,
+        run.state_rev_before + 1,
+        "exactly one desired transaction revision was committed"
+    );
+    assert_eq!(
+        run.rows_after,
+        vec![
+            (node(), ReaderMode::Assign),
+            (NodeId::new(3).unwrap(), ReaderMode::Assign),
+        ]
+    );
+    assert_eq!(run.writer, Some(NodeId::new(2).unwrap()));
+    let (node, revision) = run.new_row.expect("exact new Assign row");
+    assert_eq!(node, NodeId::new(3).unwrap());
+    assert_eq!(
+        revision, run.state_rev,
+        "the new row carries the exact commit revision"
+    );
+    assert!(
+        run.charges_after.iter().any(|charge| {
+            charge.node() == NodeId::new(3).unwrap()
+                && charge.role() == quervant_distributed::capacity::PhysicalRole::Reader
+                && charge.phase() == quervant_distributed::capacity::ChargePhase::Active
+                && charge.reader_bootstrapping()
+        }),
+        "the new pending reader owns its capacity charge"
+    );
+    assert_eq!(
+        run.charges_after.len(),
+        run.charges_before.len() + 1,
+        "only the new reader charge was added"
+    );
+    assert_eq!(run.qpub_after, run.qpub_before);
+}
+
+/// Majority-quorum loss at the desired-write boundary. No stale success is
+/// permitted; after the service is restored, only fresh observations may act,
+/// and they remove invalidated membership rather than publishing a stale drain.
+#[tokio::test]
+#[ignore = "requires owned three-member etcd and pinned RustFS; run tests/distributed/run-publication.sh"]
+async fn placement_real_d2_majority_quorum_loss_never_commits() {
+    let mut rig =
+        RealReaderRig::start_staged_target("d05-d2-quorum", 2, 2, 2, false, true, 1).await;
+    d2_settle_placement(&mut rig).await;
+    let local = rig.reader_assignment;
+    assert_eq!(
+        rig.reconcile(local).await.expect("empty open"),
+        ReaderObservation::Empty
+    );
+    assert_eq!(
+        rig.authority
+            .report_status(&rig.lifecycle, local)
+            .await
+            .expect("empty report"),
+        quervant_distributed::control::GuardedReportOutcome::Changed
+    );
+    let foreign = seed_real_second_reader(&rig, NodeId::new(2).unwrap()).await;
+    seed_real_live_report(
+        &rig,
+        foreign.node_id(),
+        foreign,
+        ReaderReport::ReportedEmpty,
+    )
+    .await;
+    let pointer_before = rig.fixture.root_get(&rig.pointer_path()).body;
+    let etag_before = rig.fixture.root_etag(&rig.pointer_path());
+    let desired_before = root_desired_pair(&rig).await;
+    assert_eq!(
+        rig.coord.resign().await.expect("D04 resign"),
+        quervant_distributed::control::ChangeOutcome::Changed
+    );
+    let inner: Arc<dyn crate::control::placement::ReaderSlotProbe> = d2_local_probe(&rig);
+    let (mut guarded, probe) = d2_recording_guarded(&rig, 10, inner).await;
+
+    let (arrived, release) = rig.reader.arm_current_pause(2);
+    let fault = async {
+        arrived.await.expect("second CURRENT read reached");
+        assert_eq!(rig.reader.current_gets.load(Ordering::SeqCst), 2);
+        let (key, bytes) = rig
+            .reader
+            .completed_provider_read()
+            .expect("post-provider CURRENT observation");
+        assert!(key.ends_with("/authority/CURRENT"));
+        assert!(bytes > 0 && bytes <= 512);
+        assert_eq!(
+            d2_live_report(&rig, node(), local)
+                .await
+                .expect("exact report")
+                .report,
+            ReaderReport::ReportedEmpty
+        );
+        let requests = probe.requests();
+        let results = probe.results();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].assignment, local);
+        assert!(matches!(
+            results[0],
+            crate::control::placement::SlotProbeResult::Empty(_)
+        ));
+        assert_eq!(root_desired_pair(&rig).await, desired_before);
+        rig.cluster.stop_member(1).await;
+        rig.cluster.stop_member(2).await;
+        release.send(()).expect("release paused CURRENT read");
+    };
+    let (result, ()) = tokio::join!(guarded.tick(), fault);
+    let error = result.expect_err("quorum loss after observation must not commit");
+    assert_ne!(
+        error,
+        ControlError::Deadline,
+        "the fault was observed directly"
+    );
+    rig.cluster.restart_member(1).await;
+    rig.cluster.restart_member(2).await;
+    assert_eq!(
+        root_desired_pair(&rig).await,
+        desired_before,
+        "no stale desired write during quorum loss"
+    );
+    assert_eq!(
+        rig.fixture.root_get(&rig.pointer_path()).body,
+        pointer_before
+    );
+    assert_eq!(rig.fixture.root_etag(&rig.pointer_path()), etag_before);
+    assert_eq!(
+        d2_reader_rows(&d2_view(&rig).await),
+        vec![
+            (node(), ReaderMode::Assign),
+            (foreign.node_id(), ReaderMode::Assign),
+        ]
+    );
+    // After the outage every node live lease has expired, so a new Coordinator
+    // may only perform fresh invalid-membership cleanup. No tick may publish a
+    // stale MarkDrain, and the authority object may not move.
+    let mut successor = d2_guarded(&rig, 15).await;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(120);
+    let mut stable = false;
+    while tokio::time::Instant::now() < deadline {
+        match successor.tick().await {
+            Ok(CoordinatorTick::Stable { .. }) => {
+                stable = true;
+                break;
+            }
+            Ok(_) => {}
+            Err(
+                ControlError::Conflict
+                | ControlError::Unavailable
+                | ControlError::Deadline
+                | ControlError::AmbiguousWrite
+                | ControlError::LeaseLost,
+            ) => {}
+            Err(error) => panic!("unexpected post-outage tick failure: {error:?}"),
+        }
+        let rows = d2_reader_rows(&d2_view(&rig).await);
+        assert!(
+            !rows
+                .iter()
+                .any(|(node, mode)| *node == foreign.node_id() && *mode == ReaderMode::Drain),
+            "no stale MarkDrain was published after quorum recovery: {rows:?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(stable, "the restored service did not reach a stable view");
+    let rows = d2_reader_rows(&d2_view(&rig).await);
+    assert!(
+        !rows.iter().any(|(_, mode)| *mode == ReaderMode::Drain),
+        "recovered placement never adopts a stale drain: {rows:?}"
+    );
+    assert_eq!(
+        rig.fixture.root_get(&rig.pointer_path()).body,
+        pointer_before,
+        "quorum loss and recovery never publish a stale QPUB"
+    );
+    assert_eq!(rig.fixture.root_etag(&rig.pointer_path()), etag_before);
+    assert_ne!(
+        root_desired_pair(&rig).await,
+        desired_before,
+        "fresh observations removed invalidated membership"
+    );
+    rig.finish_after_restarts(2).await;
 }

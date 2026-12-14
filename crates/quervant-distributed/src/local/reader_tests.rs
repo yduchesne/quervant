@@ -48,11 +48,12 @@ use crate::publication::{
 };
 
 use super::reader::{
-    GuardedReportAgent, ReaderAuthority, ReaderConfig, ReaderError, ReaderEvidence,
-    ReaderLifecycle, ReaderObservation, ReaderStatus, RecoveryDomain, TransitionProbes,
-    reader_report_from_status, report_reader_status,
+    GuardedReportAgent, InProcessReaderProbe, ReaderAuthority, ReaderConfig, ReaderError,
+    ReaderEvidence, ReaderLifecycle, ReaderObservation, ReaderStatus, RecoveryDomain,
+    TransitionProbes, reader_report_from_status, report_reader_status,
 };
 use super::{LocalLeaseProof, LocalOwner, LocalProofSource, ProofFailure, ProofSnapshot};
+use crate::control::placement::{ReaderSlotProbe, SlotProbeRequest, SlotProbeResult, SlotTarget};
 use crate::service::ServiceRole;
 
 const NATIVE: u64 = 0x0102_0304_0506_0708;
@@ -689,7 +690,7 @@ struct World {
     proof: Arc<NativeProof>,
     store: Arc<CountingStore>,
     fake: Arc<FakeObjectStore>,
-    lifecycle: ReaderLifecycle<CountingStore>,
+    lifecycle: Arc<ReaderLifecycle<CountingStore>>,
     workspace: std::path::PathBuf,
     prepared: PreparedGeneration,
 }
@@ -879,7 +880,7 @@ impl World {
             proof,
             store,
             fake,
-            lifecycle,
+            lifecycle: Arc::new(lifecycle),
             workspace,
             prepared,
         }
@@ -889,13 +890,13 @@ impl World {
     ///
     /// Recovery from unattributable residue requires a newly constructed
     /// lifecycle whose own startup scan proves the root clean.
-    fn rebuild_lifecycle(&self) -> ReaderLifecycle<CountingStore> {
-        ReaderLifecycle::new(
+    fn rebuild_lifecycle(&self) -> Arc<ReaderLifecycle<CountingStore>> {
+        Arc::new(ReaderLifecycle::new(
             Arc::clone(self.lifecycle.owner()),
             self.proof.clone(),
             Arc::clone(&self.store),
             ReaderConfig::new(&self.workspace),
-        )
+        ))
     }
 
     fn set_pointer(&self, pointer: &PublicationPointer) {
@@ -4126,4 +4127,95 @@ async fn reader_report_bridge_failed_open_emits_no_ready_claim() {
     );
     assert!(agent.lock().await.requests().is_empty());
     assert_eq!(agent.lock().await.writes(), 0);
+}
+
+#[tokio::test]
+async fn reader_probe_slot_reads_the_installed_owner_binding() {
+    let world = World::new("probe-slot", 0, false, 1).await;
+    let reader = assignment(0);
+    assert_eq!(
+        world.lifecycle.reconcile(reader).await.unwrap(),
+        ReaderObservation::Empty
+    );
+    let request = SlotProbeRequest::new(NATIVE, reader, None).unwrap();
+    match world.lifecycle.probe_slot(&request) {
+        SlotProbeResult::Empty(binding) => {
+            assert_eq!(binding.assignment, reader);
+            assert_eq!(binding.target, SlotTarget::Empty);
+            assert_eq!(binding.schema_version, SchemaVersion::INITIAL);
+        }
+        other => panic!("expected an installed Empty binding, got {other:?}"),
+    }
+
+    // The production in-process adapter binds the exact logical/native cluster.
+    let probe = InProcessReaderProbe::new(Arc::clone(&world.lifecycle), cid(), NATIVE);
+    assert!(matches!(
+        probe.probe(&request).await,
+        SlotProbeResult::Empty(binding) if binding.assignment == reader
+    ));
+    let wrong_native = SlotProbeRequest {
+        native: NATIVE + 1,
+        ..request
+    };
+    assert_eq!(
+        probe.probe(&wrong_native).await,
+        SlotProbeResult::Unavailable
+    );
+    let wrong_cluster = SlotProbeRequest {
+        cluster: ClusterId::from_bytes([0x22; 16]).unwrap(),
+        ..request
+    };
+    assert_eq!(
+        probe.probe(&wrong_cluster).await,
+        SlotProbeResult::Unavailable
+    );
+
+    // A never-reconciled assignment has no positive observation.
+    let idle = World::new("probe-slot-idle", 0, false, 1).await;
+    let idle_request = SlotProbeRequest::new(NATIVE, assignment(0), None).unwrap();
+    assert_eq!(
+        idle.lifecycle.probe_slot(&idle_request),
+        SlotProbeResult::Unavailable
+    );
+    // A non-reader role is refused before any status lookup.
+    let writer = Assignment::new(
+        reader.shard(),
+        crate::control::AssignmentRole::WriterIntent,
+        reader.node_id(),
+        reader.incarnation(),
+        reader.assignment_revision(),
+    )
+    .unwrap();
+    let writer_request = SlotProbeRequest::new(NATIVE, reader, None).unwrap();
+    assert_eq!(
+        world.lifecycle.probe_slot(&SlotProbeRequest {
+            assignment: writer,
+            ..writer_request
+        }),
+        SlotProbeResult::Unavailable
+    );
+
+    // Settled physical release is the only source of a Released probe.
+    world.lifecycle.shutdown();
+    if world.lifecycle.status(reader).observation != ReaderObservation::Released {
+        let _ = world.lifecycle.retry_cleanup(reader);
+    }
+    assert_eq!(
+        world.lifecycle.status(reader).observation,
+        ReaderObservation::Released
+    );
+    assert_eq!(
+        world.lifecycle.probe_slot(&request),
+        SlotProbeResult::Released { assignment: reader }
+    );
+    let expected_operation = SlotProbeRequest::new(
+        NATIVE,
+        reader,
+        Some(super::LocalOperationId::test_operation(reader, 1).unwrap()),
+    )
+    .unwrap();
+    assert_eq!(
+        world.lifecycle.probe_slot(&expected_operation),
+        SlotProbeResult::Unavailable
+    );
 }

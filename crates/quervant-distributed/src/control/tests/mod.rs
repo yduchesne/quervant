@@ -4,7 +4,8 @@
 //! model and independently built `QCAT` catalog fixtures. No product catalog
 //! write path and no alternate production backend is used.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -14,20 +15,27 @@ use quervant_core::contract::document::Cardinality;
 use quervant_core::contract::schema::{FieldDefinition, FieldOptions, Schema};
 use quervant_core::contract::value::FieldType;
 
+use crate::capacity::{CapacityEntry, CapacityRoster, NodeShare};
 use crate::catalog::kv::{Kv, KvFailure, KvPair, RangeReply, RangeSpec, TxnReply, TxnSpec};
 use crate::catalog::{
-    ClusterId, EntryVersion, IndexId, IndexLifecycle, IndexMetadata, IndexName, RoutingTopology,
-    SchemaDescriptor, SchemaVersion,
+    ClusterId, EntryVersion, IndexId, IndexLifecycle, IndexMetadata, IndexName, LogicalShardId,
+    RoutingTopology, SchemaDescriptor, SchemaVersion,
 };
+use crate::enrollment::EnrollmentRoster;
+use crate::local::LocalOperationId;
+use crate::publication::{CommittedGeneration, PublicationPointer};
 
 use super::backend::{
-    Connector, ControlBackend, ControlCompare, ControlTxn, ControlWrite, EnrollmentTxn, GrantTxn,
-    LeaseReply, MAX_CONTROL_COMPARES, ProvisioningTxn, RecoveryKind, RecoveryTxn,
+    Connector, ControlBackend, ControlCompare, ControlTxn, ControlWrite, DesiredTxn, EnrollmentTxn,
+    GrantTxn, LeaseReply, MAX_CONTROL_COMPARES, ProvisioningTxn, RecoveryKind, RecoveryTxn,
     checked_kv_header, epoch_key, leader_key, live_key, state_key, term_key, validate_lease_reply,
 };
 use super::codec;
 use super::driver::{
     CoordinatorDriver, GuardedReportOutcome, NodeDriver, ReportAction, report_action,
+};
+use super::placement::{
+    PointerReader, ReaderSlotProbe, SlotBinding, SlotProbeRequest, SlotProbeResult, SlotTarget,
 };
 use super::store::{NodeObs, Store};
 use super::types::*;
@@ -99,7 +107,7 @@ struct LeaseState {
 }
 
 #[derive(Clone, Default)]
-struct Model {
+pub(super) struct Model {
     data: BTreeMap<Vec<u8>, Vec<Version>>,
     revision: i64,
     leases: BTreeMap<i64, LeaseState>,
@@ -563,7 +571,7 @@ enum TxnRoute {
 type Image = (i64, BTreeMap<Vec<u8>, KvPair>);
 type RaceWitness = (ControlTxn, Image, Image, TxnReply);
 
-struct FakeBackend {
+pub(super) struct FakeBackend {
     model: Arc<Mutex<Model>>,
     calls: Arc<Mutex<Vec<Call>>>,
     faults: Arc<Mutex<Faults>>,
@@ -860,6 +868,28 @@ impl ControlBackend for FakeBackend {
         self.run_txn(wire, TxnRoute::Recovery(spec))
     }
 
+    fn desired_txn<'a>(
+        &'a mut self,
+        spec: DesiredTxn,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<TxnReply, KvFailure>> + Send + 'a>>
+    {
+        if spec.validate().is_err() {
+            return Box::pin(async { Err(KvFailure::InvalidResponse) });
+        }
+        self.invocations
+            .lock()
+            .unwrap()
+            .push(ScriptInvocation::Txn(ControlTxn {
+                compares: spec.compares.clone(),
+                writes: spec.writes.clone(),
+            }));
+        let wire = ControlTxn {
+            compares: spec.compares,
+            writes: spec.writes,
+        };
+        self.run_txn(wire, TxnRoute::Control)
+    }
+
     fn enrollment_txn<'a>(
         &'a mut self,
         spec: EnrollmentTxn,
@@ -960,7 +990,7 @@ impl ControlBackend for FakeBackend {
 }
 
 #[derive(Clone)]
-struct FakeConnector {
+pub(super) struct FakeConnector {
     model: Arc<Mutex<Model>>,
     calls: Arc<Mutex<Vec<Call>>>,
     faults: Arc<Mutex<Faults>>,
@@ -2737,3 +2767,376 @@ mod publication_i_model;
 
 mod enrollment;
 mod enrollment_real;
+
+// ---------------------------------------------------------------------------
+// D05-D2 guarded placement fixtures.
+// ---------------------------------------------------------------------------
+
+/// Build the matching static capacity roster for one exact profile set.
+pub(super) fn test_capacity_roster(profiles: &[NodeProfile]) -> CapacityRoster {
+    let entries = profiles
+        .iter()
+        .map(|profile| {
+            let roles = profile.roles();
+            let share = NodeShare::new(
+                if roles.has_reader() {
+                    u64::from(profile.capacity().reader_slots()).max(1)
+                } else {
+                    0
+                },
+                if roles.has_writer() {
+                    u64::from(profile.capacity().writer_slots()).max(1)
+                } else {
+                    0
+                },
+                2,
+                32,
+                32768,
+                49152,
+                8,
+                128,
+                64,
+            )
+            .unwrap();
+            CapacityEntry::new(
+                *profile,
+                share,
+                profile.node_id().get(),
+                format!("/var/lib/quervant/test-node-{}", profile.node_id()),
+            )
+            .unwrap()
+        })
+        .collect();
+    CapacityRoster::new(cid(), NATIVE, entries).unwrap()
+}
+
+/// Build one positive probe binding with the exact frozen binding.
+pub(super) fn slot_binding(
+    managed: &ManagedRecord,
+    assignment: Assignment,
+    target: SlotTarget,
+) -> SlotBinding {
+    SlotBinding {
+        assignment,
+        operation: LocalOperationId::test_operation(assignment, 1).unwrap(),
+        schema_version: managed.schema_version,
+        schema_sha: managed.schema_sha,
+        routing: managed.routing().unwrap(),
+        target,
+    }
+}
+
+/// One drop witness for a stalled guarded observation.
+///
+/// The counter increments exactly when the future that holds this guard is
+/// dropped, so a cancelled `await_before` is observable without sleeping or
+/// wall-clock assertions.
+#[derive(Clone)]
+pub(super) struct DropCounter(Arc<AtomicUsize>);
+
+impl DropCounter {
+    pub(super) fn new() -> Self {
+        Self(Arc::new(AtomicUsize::new(0)))
+    }
+
+    pub(super) fn count(&self) -> usize {
+        self.0.load(AtomicOrdering::SeqCst)
+    }
+}
+
+impl Drop for DropCounter {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, AtomicOrdering::SeqCst);
+    }
+}
+
+enum PointerStep {
+    Result(Box<Result<PublicationPointer, ControlError>>),
+    Pending(DropCounter),
+}
+
+/// One deterministic pointer/probe fixture. It owns no local handle and never
+/// performs I/O; the driver still uses only its scoped reads.
+pub(super) struct TestPlacement {
+    pointers: Mutex<BTreeMap<LogicalShardId, PublicationPointer>>,
+    missing: Mutex<BTreeSet<LogicalShardId>>,
+    probes: Mutex<BTreeMap<(NodeId, u64), SlotProbeResult>>,
+    pointer_sequence: Mutex<VecDeque<PointerStep>>,
+    probe_pending: Mutex<Option<DropCounter>>,
+    probe_pending_by_key: Mutex<BTreeMap<(NodeId, u64), DropCounter>>,
+    probe_requests: Mutex<Vec<(NodeId, u64)>>,
+    default_probe: Mutex<SlotProbeResult>,
+    pub(super) pointer_reads: AtomicUsize,
+    pub(super) probe_calls: AtomicUsize,
+}
+
+impl TestPlacement {
+    pub(super) fn new() -> Arc<Self> {
+        Arc::new(Self {
+            pointers: Mutex::new(BTreeMap::new()),
+            missing: Mutex::new(BTreeSet::new()),
+            probes: Mutex::new(BTreeMap::new()),
+            pointer_sequence: Mutex::new(VecDeque::new()),
+            probe_pending: Mutex::new(None),
+            probe_pending_by_key: Mutex::new(BTreeMap::new()),
+            probe_requests: Mutex::new(Vec::new()),
+            default_probe: Mutex::new(SlotProbeResult::Unavailable),
+            pointer_reads: AtomicUsize::new(0),
+            probe_calls: AtomicUsize::new(0),
+        })
+    }
+
+    pub(super) fn set_pointer(&self, shard: LogicalShardId, pointer: PublicationPointer) {
+        self.missing.lock().unwrap().remove(&shard);
+        self.pointers.lock().unwrap().insert(shard, pointer);
+    }
+
+    pub(super) fn remove_pointer(&self, shard: LogicalShardId) {
+        self.pointers.lock().unwrap().remove(&shard);
+        self.missing.lock().unwrap().insert(shard);
+    }
+
+    pub(super) fn push_pointer_result(&self, result: Result<PublicationPointer, ControlError>) {
+        self.pointer_sequence
+            .lock()
+            .unwrap()
+            .push_back(PointerStep::Result(Box::new(result)));
+    }
+
+    /// Queue one stalled pointer read and return its drop witness.
+    pub(super) fn push_pointer_pending(&self) -> DropCounter {
+        let witness = DropCounter::new();
+        self.pointer_sequence
+            .lock()
+            .unwrap()
+            .push_back(PointerStep::Pending(witness.clone()));
+        witness
+    }
+
+    /// Stall the next probe batch and return its drop witness.
+    pub(super) fn stall_probe(&self) -> DropCounter {
+        let witness = DropCounter::new();
+        *self.probe_pending.lock().unwrap() = Some(witness.clone());
+        witness
+    }
+
+    /// Stall only the probe for one exact assignment and return its drop
+    /// witness. This selects a result by request identity instead of poll order.
+    pub(super) fn stall_probe_for(&self, assignment: Assignment) -> DropCounter {
+        let witness = DropCounter::new();
+        self.probe_pending_by_key.lock().unwrap().insert(
+            (assignment.node_id(), assignment.assignment_revision().get()),
+            witness.clone(),
+        );
+        witness
+    }
+
+    /// Select one probe result by exact request identity. The returned binding
+    /// may deliberately name a different assignment so a test can prove the
+    /// driver rejects a mismatched physical observation.
+    pub(super) fn set_probe_result_for(&self, assignment: Assignment, result: SlotProbeResult) {
+        self.probes.lock().unwrap().insert(
+            (assignment.node_id(), assignment.assignment_revision().get()),
+            result,
+        );
+    }
+
+    /// The exact probe request identities observed by this fixture, in poll
+    /// order. A decisive negative must not invoke later siblings.
+    pub(super) fn probe_requests(&self) -> Vec<(NodeId, u64)> {
+        self.probe_requests.lock().unwrap().clone()
+    }
+
+    /// Remove one keyed stall so a later healthy tick can observe the exact
+    /// assignment. The returned witness counts the fixture-held guard when the
+    /// caller drops it, never a probe that already completed.
+    pub(super) fn clear_probe_stall_for(&self, assignment: Assignment) -> Option<DropCounter> {
+        self.probe_pending_by_key
+            .lock()
+            .unwrap()
+            .remove(&(assignment.node_id(), assignment.assignment_revision().get()))
+    }
+
+    pub(super) fn set_probe(&self, binding: SlotBinding) {
+        self.probes.lock().unwrap().insert(
+            (
+                binding.assignment.node_id(),
+                binding.assignment.assignment_revision().get(),
+            ),
+            if binding.target == SlotTarget::Empty {
+                SlotProbeResult::Empty(binding)
+            } else {
+                SlotProbeResult::Ready(binding)
+            },
+        );
+    }
+
+    pub(super) fn set_released(&self, assignment: Assignment) {
+        self.set_released_assignment(assignment, assignment);
+    }
+
+    pub(super) fn set_released_assignment(&self, assignment: Assignment, released: Assignment) {
+        self.probes.lock().unwrap().insert(
+            (assignment.node_id(), assignment.assignment_revision().get()),
+            SlotProbeResult::Released {
+                assignment: released,
+            },
+        );
+    }
+
+    pub(super) fn pointer_reads(&self) -> usize {
+        self.pointer_reads.load(AtomicOrdering::SeqCst)
+    }
+
+    pub(super) fn probe_calls(&self) -> usize {
+        self.probe_calls.load(AtomicOrdering::SeqCst)
+    }
+}
+
+impl PointerReader for TestPlacement {
+    fn read<'a>(
+        &'a self,
+        shard: LogicalShardId,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = ControlResult<PublicationPointer>> + Send + 'a>,
+    > {
+        Box::pin(async move {
+            self.pointer_reads.fetch_add(1, AtomicOrdering::SeqCst);
+            let step = self.pointer_sequence.lock().unwrap().pop_front();
+            if let Some(step) = step {
+                return match step {
+                    PointerStep::Result(result) => *result,
+                    PointerStep::Pending(witness) => {
+                        let _witness = witness;
+                        std::future::pending::<()>().await;
+                        unreachable!();
+                    }
+                };
+            }
+            if self.missing.lock().unwrap().contains(&shard) {
+                return Err(ControlError::MissingAuthority);
+            }
+            self.pointers
+                .lock()
+                .unwrap()
+                .get(&shard)
+                .copied()
+                .ok_or(ControlError::MissingAuthority)
+        })
+    }
+}
+
+impl ReaderSlotProbe for TestPlacement {
+    fn probe<'a>(
+        &'a self,
+        request: &'a SlotProbeRequest,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = SlotProbeResult> + Send + 'a>> {
+        Box::pin(async move {
+            self.probe_calls.fetch_add(1, AtomicOrdering::SeqCst);
+            let key = (
+                request.assignment.node_id(),
+                request.assignment.assignment_revision().get(),
+            );
+            self.probe_requests.lock().unwrap().push(key);
+            let pending = self
+                .probe_pending_by_key
+                .lock()
+                .unwrap()
+                .remove(&key)
+                .or_else(|| self.probe_pending.lock().unwrap().take());
+            if let Some(witness) = pending {
+                let _witness = witness;
+                std::future::pending::<()>().await;
+                unreachable!();
+            }
+            if request.cluster != cid() || request.native != NATIVE {
+                return SlotProbeResult::Unavailable;
+            }
+            self.probes
+                .lock()
+                .unwrap()
+                .get(&key)
+                .cloned()
+                .unwrap_or_else(|| self.default_probe.lock().unwrap().clone())
+        })
+    }
+}
+
+/// Build one complete guarded D05 Coordinator driver for the native fixture.
+pub(super) fn guarded_coord(
+    connector: FakeConnector,
+    roster: EnrollmentRoster,
+    profiles: &[NodeProfile],
+    placement: Arc<TestPlacement>,
+) -> CoordinatorDriver<FakeConnector> {
+    let capacity = test_capacity_roster(profiles);
+    let pointer: Arc<dyn PointerReader> = placement.clone();
+    let probe: Arc<dyn ReaderSlotProbe> = placement;
+    CoordinatorDriver::with_guarded_placement(
+        connector,
+        CoordinatorId::new(1).unwrap(),
+        roster,
+        capacity,
+        pointer,
+        probe,
+    )
+    .unwrap()
+}
+
+/// Seed one canonical NORMAL recovery gate for a shard in the model.
+pub(super) fn seed_normal_gate(model: &mut Model, shard: LogicalShardId) {
+    let bytes = crate::catalog::codec::RecoveryControl::initial(shard)
+        .encode()
+        .unwrap();
+    let at = model.revision + 1;
+    model.put_at(at, crate::catalog::store::recovery_key(shard), bytes, 0);
+}
+
+/// Rewrite the desired state directly for an independent native fixture.
+/// This is fixture setup, never a product write path.
+pub(super) fn rewrite_state(model: &Arc<Mutex<Model>>, edit: impl FnOnce(&mut StateRecord)) {
+    let mut model = model.lock().unwrap();
+    let pair = model.current(&state_key()).unwrap();
+    let mut state = codec::decode_state(&pair.value, &CID_BYTES, NATIVE).unwrap();
+    edit(&mut state);
+    state.state_rev += 1;
+    let bytes = codec::encode_state(&CID_BYTES, NATIVE, &state);
+    let at = model.revision + 1;
+    model.put_at(at, state_key(), bytes, 0);
+}
+
+/// The current raw desired-state bytes and mod revision.
+pub(super) fn raw_state(model: &Arc<Mutex<Model>>) -> (Vec<u8>, i64) {
+    let model = model.lock().unwrap();
+    let pair = model.current(&state_key()).expect("state");
+    (pair.value.clone(), pair.mod_revision)
+}
+
+/// The current desired-state record decoded independently of the product encoder.
+pub(super) fn current_state(model: &Arc<Mutex<Model>>) -> StateRecord {
+    let model = model.lock().unwrap();
+    let pair = model.current(&state_key()).expect("state");
+    codec::decode_state(&pair.value, &CID_BYTES, NATIVE).unwrap()
+}
+
+/// The exact current live bytes for one node.
+pub(super) fn raw_live(model: &Arc<Mutex<Model>>, node: NodeId) -> Option<Vec<u8>> {
+    let model = model.lock().unwrap();
+    model
+        .current(&live_key(node))
+        .map(|pair| pair.value.clone())
+}
+
+/// Build one validated committed descriptor for native placement fixtures.
+pub(super) fn committed_descriptor(generation: u64, digest_byte: u8) -> CommittedGeneration {
+    use quervant_objectstore::{ContentDescriptor, ContentDigest};
+    let descriptor =
+        ContentDescriptor::new(64, ContentDigest::from_sha256_v1_bytes([digest_byte; 32]));
+    CommittedGeneration::new(
+        crate::publication::CommittedGenerationId::new(generation).unwrap(),
+        descriptor,
+        crate::publication::PublicationId::from_bytes([digest_byte; 16]).unwrap(),
+        descriptor,
+    )
+    .unwrap()
+}

@@ -233,7 +233,7 @@ pub(crate) fn select_candidate(
     best.map(|(_, node, incarnation)| (node, incarnation))
 }
 
-fn membership_invalid(
+pub(crate) fn membership_invalid(
     snapshot: &Snapshot,
     node: NodeId,
     incarnation: Incarnation,
@@ -264,7 +264,7 @@ fn membership_invalid(
     }
 }
 
-fn profile_enabled(snapshot: &Snapshot, node: NodeId) -> bool {
+pub(crate) fn profile_enabled(snapshot: &Snapshot, node: NodeId) -> bool {
     snapshot
         .state
         .profile(node)
@@ -272,7 +272,7 @@ fn profile_enabled(snapshot: &Snapshot, node: NodeId) -> bool {
 }
 
 /// The observational activate-before-drain readiness predicate (plan §6 P3).
-fn drain_readiness(
+pub(crate) fn drain_readiness(
     snapshot: &Snapshot,
     managed: &ManagedRecord,
     shard: &ShardRecord,

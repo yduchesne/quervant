@@ -669,6 +669,41 @@ impl PublicationPointer {
         Ok(pointer)
     }
 
+    /// Build one structurally validated Normal pointer for crate fixtures only.
+    ///
+    /// The production construction paths remain the checked transitions and
+    /// `decode`; this helper exists so an independent native model can seed a
+    /// pointer without duplicating the on-wire framing.
+    #[cfg(test)]
+    pub(crate) fn test_normal(
+        shard: LogicalShardId,
+        revision: u64,
+        recovery_generation: u64,
+        committed: Option<CommittedGeneration>,
+    ) -> Self {
+        let owner = committed.map(|_| {
+            let epoch = OwnerEpoch::new(1).unwrap();
+            InstalledOwner::new(
+                NodeId::new(1).unwrap(),
+                Incarnation::new(1).unwrap(),
+                epoch,
+                GrantId::from_parts(RecoveryGeneration::new(1).unwrap(), epoch),
+                RecoveryGeneration::new(1).unwrap(),
+            )
+            .unwrap()
+        });
+        Self::from_parts(
+            shard,
+            PointerRevision::new(revision).unwrap(),
+            RecoveryGeneration::new(recovery_generation).unwrap(),
+            PointerState::Normal,
+            None,
+            owner,
+            committed,
+        )
+        .unwrap()
+    }
+
     /// Validate all structural invariants required before encoding or after
     /// decoding. These are necessary reachability checks, not proof of the
     /// historical sequence.
