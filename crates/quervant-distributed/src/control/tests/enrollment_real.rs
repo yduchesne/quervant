@@ -866,3 +866,123 @@ fn record<'a>(snapshot: &'a cluster_fixture::RawSnapshot, key: &[u8]) -> &'a Raw
         .get(key)
         .unwrap_or_else(|| panic!("missing raw record {}", String::from_utf8_lossy(key)))
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires the pinned authenticated three-member etcd fixture"]
+async fn enrollment_real_historical_issuer_survives_membership_loss() {
+    let mut fixture = start_fixture().await;
+    let entries = roster(&fixture, &[1, 2]);
+    let connector = EnrollmentFaultConnector::new(fixture.endpoints(&fixture.pki.coord_a));
+    let mut driver = super::CoordinatorDriver::with_enrollment(
+        connector.clone(),
+        CoordinatorId::new(1).unwrap(),
+        entries,
+    )
+    .expect("D05 driver");
+    acquire_driver(&mut driver).await.expect("acquire");
+    for id in 1..=2u64 {
+        assert_eq!(
+            driver.configure_node(profile(id)).await.expect("configure"),
+            ChangeOutcome::Changed
+        );
+    }
+    let mut agents = Vec::new();
+    for id in 1..=2u64 {
+        let mut agent = NodeAgent::new_guarded(
+            fixture.endpoints(&fixture.pki.nodes[(id - 1) as usize]),
+            node(id),
+            advert(),
+            Incarnation::new(1).unwrap(),
+        );
+        assert!(matches!(
+            agent.tick().await.expect("registration"),
+            NodeTick::Registered { incarnation } if incarnation == Incarnation::new(1).unwrap()
+        ));
+        agents.push(agent);
+    }
+    assert_eq!(
+        driver.bootstrap_enrollment().await.expect("bootstrap"),
+        ChangeOutcome::Changed
+    );
+    for id in 1..=2u64 {
+        assert_eq!(
+            driver
+                .enrol_node(node(id), Incarnation::new(1).unwrap())
+                .await
+                .expect("enrol"),
+            ChangeOutcome::Changed
+        );
+    }
+
+    let der = std::fs::read(&fixture.pki.nodes[0].der).expect("leaf DER");
+    let registry = crate::service::admission::AuthRegistry::new(
+        &[crate::service::PeerBinding::new(
+            fixture.pki.nodes[0].fingerprint,
+            principal_for(1),
+            ServiceRole::SearchNode,
+        )
+        .expect("binding")],
+        1,
+    )
+    .expect("registry");
+    let peer = registry.authenticate_leaf(&der).expect("authenticated");
+
+    // While current membership still holds, both issuers agree.
+    assert_eq!(
+        driver
+            .issue_node_caller(&peer)
+            .await
+            .expect("current caller")
+            .node_identity(),
+        Some((node(1), Incarnation::new(1).unwrap()))
+    );
+    let before = fixture
+        .snapshot_retry(&key_prefix(), Duration::from_secs(10))
+        .await;
+
+    // The node leaves. Current write eligibility is gone, but the durable
+    // unrevoked binding remains and the historical issuer still works.
+    assert_eq!(
+        agents[0].leave().await.expect("leave"),
+        ChangeOutcome::Changed
+    );
+    assert_eq!(
+        driver.issue_node_caller(&peer).await.err(),
+        Some(ControlError::PermissionDenied)
+    );
+    let historical = driver
+        .issue_historical_node_caller(&peer)
+        .await
+        .expect("historical caller");
+    assert_eq!(
+        historical.node_identity(),
+        Some((node(1), Incarnation::new(1).unwrap()))
+    );
+    assert!(!historical.is_recovery());
+    let after = fixture
+        .snapshot_retry(&key_prefix(), Duration::from_secs(10))
+        .await;
+    assert_eq!(
+        after.records, before.records,
+        "historical issuance is read-only"
+    );
+
+    // An append-only denial blocks both issuers.
+    assert_eq!(
+        driver
+            .revoke_node(node(1), Incarnation::new(1).unwrap())
+            .await
+            .expect("revoke"),
+        ChangeOutcome::Changed
+    );
+    assert_eq!(
+        driver.issue_historical_node_caller(&peer).await.err(),
+        Some(ControlError::Revoked)
+    );
+    assert_eq!(
+        driver.issue_node_caller(&peer).await.err(),
+        Some(ControlError::Revoked)
+    );
+    drop(agents);
+    fixture.finish().await;
+}

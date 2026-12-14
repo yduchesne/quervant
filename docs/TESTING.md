@@ -1213,3 +1213,98 @@ those checks; it is not a proof about arbitrary S3 providers, multi-node RustFS,
 out-of-band rollback, D05 activation or D14 retention/GC/restore. Those residual
 risks retain their existing owners and gates. D04 is not marked complete by this
 work.
+
+## D05-E publication-authority application admission
+
+D05-E adds the transport-independent application boundary between an
+authenticated D01 Search Node call and the existing D04 publication and
+read-only reconciliation operations. Nothing here is writer activation,
+recovery administration, grant issuance or a new wire endpoint; E2 still owns
+the mTLS transport.
+
+The native `publication_service_*` cases live in
+`crates/quervant-distributed/src/control/tests/publication_service_native.rs`.
+They use the real D01 leaf-fingerprint authenticator, the D05-A pinned MVCC
+connector, the real D04 Coordinator and a forwarding in-memory provider. N1
+covers verified leaf, SearchNode role, method capability/version, exact target
+scope, revocation and complete-binding failures with a paired positive control
+before the counted dispatch. N2 proves D04 still rejects a changed grant, a
+closed gate, an invalid candidate and stale live membership after outer
+acceptance, with zero CAS and an unchanged pointer. N3 proves the original
+unrevoked owner reconciles only its own exact intent after a takeover, with no
+`CURRENT`/history read before persisted-intent authorization and zero writes.
+N4 separates applied-but-lost, definite conflict, preapplication rejection,
+deadline and cancellation outcomes and binds the complete attempt or intent,
+correlation ID and capability. N5 asserts the exclusive turn, immediate
+overload, due-renewal priority, permit release and post-cancellation proof
+reacquisition. The bounded-issuer cases separately park the actual current and
+historical pinned connector read, cancel admission or expire the effective call
+budget, and require the precise redacted `Cancelled`/`DeadlineExceeded` refusal
+with zero D04 invocation, zero provider mutation, released Coordinator turn and
+permits, and a paired later success. The reconciliation pre-dispatch cases arm
+a test-only one-shot stop after the final liveness check and before the D04
+future is polled: service-token cancellation and advancing the paused clock to
+the effective deadline require the typed `Cancelled`/`DeadlineExceeded` refusal
+with zero provider GET/versioned-read/HEAD/PUT/create/CAS/delete, unchanged
+pointer and raw etcd image, released permit and Coordinator turn, incremented
+pre-dispatch rejection and unchanged started-invocation count. A paired exact
+intent confirms `CommittedCurrent`, counts one started reconciliation, observes
+the exact QINT and CURRENT reads and performs zero writes; missing QINT returns
+typed `OutcomeUnknown` with one started invocation, only the exact QINT read and
+no mutation; a wrong-owner refusal leaves the started count unchanged. The
+dropped-dispatch case aborts a
+publication at D04's pre-CAS barrier, requires immediate outer refusal without a
+second dispatch or CAS, verifies a failed renewal leaves admission closed, then
+renews and dispatches a new attempt once. The service-entry capacity case uses
+five distinct authenticated SearchNode bindings and durable enrolments at the
+configured four-per-principal and sixteen-global limits: it holds four calls for
+one principal, refuses its fifth while another principal enters, holds sixteen
+across four principals, refuses a fifth principal's call, requires zero
+Coordinator/provider work on refusal, and verifies permit release after task
+abort or barrier release with subsequent admission.
+
+The real `publication_service_real_*` cases live in
+`crates/quervant-distributed/src/control/tests/publication_service_real.rs` and
+run under the same owned three-member etcd and pinned RustFS services as the
+D04-G2 cases. R1 publishes generation one with the original leaf, then performs
+a real takeover: node 1/incarnation 2 is registered and durably enrolled, the
+fixture Coordinator scheduling path reassigns the writer, leadership is restored
+to the enrollment-enabled service, and the epoch-2 grant and owner are allocated
+and installed through the service's test-only Coordinator access. It asserts the
+installed owner, revision and preserved generation-one committed descriptor,
+publishes generation two through the sealed service with the second authenticated
+leaf and exact grant, and then historically confirms the original intent after
+live membership is gone. Root observations compare exact independently assembled
+QPUB and QINT/QHIS bytes and ETags before and after reconciliation, the raw etcd
+binding/denial image, one CAS per publication, zero reconciliation writes, and
+fresh old/new Core reader documents. R2 keeps the wrong-leaf, wrong-role,
+wrong-target, foreign-grant and revocation refusals with a paired old-leaf
+publish and a new-leaf publication after the same real takeover; the stale old
+leaf is refused `Forbidden` at the outer issuer with unchanged dispatch count,
+unchanged root QPUB/QINT/QHIS bytes and ETags, unchanged raw etcd image and zero
+provider access. R3 covers applied-but-lost acknowledgment, wrong intent bytes
+and a foreign persisted owner, then establishes intact historical confirmation
+before root-writing deliberately corrupt QHIS bytes, requires exact root-observed
+corrupt body/ETag and `Failed(Metadata(CorruptRecord))` with unchanged pointer,
+intent, corrupt history, raw etcd image and zero writes, and restores the intact
+QHIS to confirm again. R4 holds the real CAS at a deterministic barrier while a
+second call and renewal contend, requiring immediate overload, due-renewal
+priority, one dispatch and eventual permit cleanup.
+
+```sh
+cargo fetch --locked
+PROTOC="$(python3 tests/etcd/protoc-path.py)"; export PROTOC
+cargo test --locked -p quervant-distributed --all-features --lib publication_service_ -- --test-threads=1
+
+# Combined runner: inherited publication/recovery/reader plus D05-E R1-R4.
+bash tests/distributed/run-publication.sh
+
+# Optional incremental real-boundary feedback: only D05-E R1.
+bash tests/distributed/run-publication.sh --authority-smoke
+```
+
+The combined runner keeps the fail-closed named-case inventory for the D05-E
+real cases and treats a missing case, missing prerequisite or failed Cargo
+result as non-zero. D05-E does not claim E2's cross-process mTLS endpoint,
+writer activation, recovery/restore, GC or provider behaviour beyond the pinned
+RustFS fixture.

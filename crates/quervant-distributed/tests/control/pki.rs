@@ -18,6 +18,9 @@ use sha2::{Digest, Sha256};
 pub struct Leaf {
     pub cert: PathBuf,
     pub key: PathBuf,
+    /// DER leaf certificate, as presented by a real mTLS caller.
+    #[allow(dead_code)]
+    pub der: PathBuf,
     /// SHA-256 fingerprint of the DER leaf certificate (the D01 identity).
     pub fingerprint: [u8; 32],
 }
@@ -95,6 +98,8 @@ fn write_leaf(
     let cert = params.signed_by(key, issuer).expect("signed leaf");
     let cert_path = dir.join(format!("{name}.pem"));
     fs::write(&cert_path, cert.pem()).expect("write cert");
+    let der_path = dir.join(format!("{name}.der"));
+    fs::write(&der_path, cert.der()).expect("write der");
     let key_path = dir.join(format!("{name}.key"));
     fs::write(&key_path, key.serialize_pem()).expect("write key");
     #[cfg(unix)]
@@ -108,6 +113,7 @@ fn write_leaf(
     Leaf {
         cert: cert_path,
         key: key_path,
+        der: der_path,
         fingerprint,
     }
 }

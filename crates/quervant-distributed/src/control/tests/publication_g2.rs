@@ -174,6 +174,10 @@ enum CasMode {
     UnknownAfterApply,
     /// No compare-and-swap is forwarded and the outcome is unknown.
     UnknownNoApply,
+    /// The provider reports a definite compare conflict without forwarding.
+    Conflict,
+    /// The provider definitively rejects the write before application.
+    Rejected,
 }
 
 struct Pause {
@@ -420,6 +424,14 @@ impl ConditionalObjectStore for CountingStore {
             return Err(ConditionalWriteError::OutcomeUnknown(
                 ObjectStoreError::Timeout,
             ));
+        }
+        if mode == CasMode::Conflict {
+            return Err(ConditionalWriteError::Conflict);
+        }
+        if mode == CasMode::Rejected {
+            return Err(ConditionalWriteError::Rejected(ObjectStoreError::Backend {
+                detail: "injected preapplication rejection".to_owned(),
+            }));
         }
         let result = self
             .inner
@@ -4152,3 +4164,6 @@ async fn recovery_h21_successor_resume_and_competing_operations() {
     );
     let _ = shard;
 }
+
+#[path = "publication_service_native.rs"]
+mod publication_service_native;

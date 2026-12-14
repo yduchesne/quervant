@@ -91,13 +91,16 @@ mod store;
 
 pub mod types;
 
+pub(crate) use backend::Connector;
 #[cfg(test)]
 pub(crate) use backend::{leader_key, live_key, state_key};
 #[cfg(test)]
 pub(crate) use codec::{decode_leader, decode_live, decode_state, encode_live, encode_state};
-pub(crate) use driver::GuardedReportOutcome;
 pub use driver::{ControlReader, Coordinator, NodeAgent, bootstrap_control};
+pub(crate) use driver::{CoordinatorDriver, GuardedReportOutcome};
 pub use etcd::ControlEndpoints;
+#[cfg(test)]
+pub(crate) use etcd::EtcdFactory;
 #[cfg(test)]
 pub(crate) use etcd::{CONTROL_READ_CATEGORIES, ControlReadCategory, ControlReadProbe};
 pub use types::{

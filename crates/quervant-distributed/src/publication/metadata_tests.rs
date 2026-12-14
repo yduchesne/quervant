@@ -157,7 +157,7 @@ fn pointer_key_for(shard: LogicalShardId) -> ObjectKey {
 
 /// Independently assemble the canonical QINT v1 bytes from the documented
 /// field table. This is the test oracle for the production encoder.
-fn oracle_intent_bytes(intent: &PublicationIntent) -> Vec<u8> {
+pub(crate) fn oracle_intent_bytes(intent: &PublicationIntent) -> Vec<u8> {
     let attempt = intent.attempt();
     let mut body = b"QINT".to_vec();
     body.extend_from_slice(&1u16.to_be_bytes());
@@ -193,7 +193,7 @@ fn oracle_intent_bytes(intent: &PublicationIntent) -> Vec<u8> {
 
 /// Independently assemble the canonical QHIS v1 bytes from the documented
 /// field table.
-fn oracle_history_bytes(history: &PublicationHistory) -> Vec<u8> {
+pub(crate) fn oracle_history_bytes(history: &PublicationHistory) -> Vec<u8> {
     let mut body = b"QHIS".to_vec();
     body.extend_from_slice(&1u16.to_be_bytes());
     body.extend_from_slice(&0u16.to_be_bytes());

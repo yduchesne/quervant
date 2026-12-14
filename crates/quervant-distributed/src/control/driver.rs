@@ -4392,6 +4392,21 @@ impl<C: Connector> CoordinatorDriver<C> {
         self.roster.as_ref().ok_or(ControlError::NotInitialized)
     }
 
+    /// The immutable D05 enrolment roster, when this Coordinator was built with
+    /// the enrolment-enabled constructor.
+    pub(crate) fn enrollment_roster(&self) -> Option<&EnrollmentRoster> {
+        self.roster.as_ref()
+    }
+
+    /// Whether this Coordinator still retains a local leader proof that has not
+    /// expired. This is a narrow observation of the existing session state; it
+    /// does not refresh or revalidate leadership.
+    pub(crate) fn has_live_session(&self) -> bool {
+        self.session
+            .as_ref()
+            .is_some_and(|session| Instant::now() < session.valid_until)
+    }
+
     fn roster_entry(
         &self,
         node: NodeId,
@@ -4654,6 +4669,60 @@ impl<C: Connector> CoordinatorDriver<C> {
         }
         check_deadline(deadline)?;
         let enrollment = NodeEnrollment::new(entry.principal_id(), record.node, record.incarnation)
+            .map_err(|_| ControlError::PermissionDenied)?;
+        PublicationCaller::node(principal, &enrollment).map_err(|_| ControlError::PermissionDenied)
+    }
+
+    /// Issue one historical node publication caller for an already
+    /// authenticated D01 peer that owns an exact unrevoked durable binding.
+    ///
+    /// This is the read-only reconciliation issuer. It selects the roster entry
+    /// solely from the authenticated principal and its configured leaf
+    /// fingerprint, then proves the same complete pinned binding (count,
+    /// principal/leaf/node reverse indexes, both cluster identities, no lease
+    /// and absent denial). It deliberately does **not** require the current
+    /// enabled profile, exact epoch, live membership, a current grant or
+    /// leadership, so an original owner can still reconcile its own historical
+    /// intent after a takeover. It can only mint the node form for the original
+    /// bound incarnation; it never calls grant allocation, leadership election,
+    /// writer activation or `recover_publication`.
+    #[allow(dead_code)]
+    pub(crate) async fn issue_historical_node_caller(
+        &mut self,
+        peer: &AuthenticatedPeer,
+    ) -> ControlResult<PublicationCaller> {
+        let principal = peer.principal();
+        if principal.role() != crate::service::ServiceRole::SearchNode {
+            return Err(ControlError::PermissionDenied);
+        }
+        let entry = self
+            .roster()?
+            .find_principal(principal.principal_id())
+            .ok_or(ControlError::PermissionDenied)?;
+        if entry.fingerprint() != peer.fingerprint()
+            || entry.role() != crate::service::ServiceRole::SearchNode
+        {
+            return Err(ControlError::PermissionDenied);
+        }
+        // Copy only the bounded roster identity (at most 64 principal bytes)
+        // so the mutable pinned lookup does not retain a roster borrow.
+        let node = entry.node();
+        let incarnation = entry.incarnation();
+        let fingerprint = *entry.fingerprint();
+        let principal_id = entry.principal_id().to_owned();
+        let principal_bytes = entry.principal_bytes().to_vec();
+        // One fresh pinned observation of the five enrollment point reads.
+        // `lookup_enrollment` validates the complete binding, count, reverse
+        // indexes, cluster identity and absence of a denial.
+        let record = self.lookup_enrollment(node, incarnation).await?;
+        if record.node != node
+            || record.incarnation != incarnation
+            || record.fingerprint != fingerprint
+            || record.principal != principal_bytes
+        {
+            return Err(ControlError::PermissionDenied);
+        }
+        let enrollment = NodeEnrollment::new(&principal_id, record.node, record.incarnation)
             .map_err(|_| ControlError::PermissionDenied)?;
         PublicationCaller::node(principal, &enrollment).map_err(|_| ControlError::PermissionDenied)
     }

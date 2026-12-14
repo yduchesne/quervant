@@ -11,25 +11,28 @@
 # Usage:
 #   tests/distributed/run-publication.sh
 #   tests/distributed/run-publication.sh --integration-smoke
+#   tests/distributed/run-publication.sh --authority-smoke
 #   tests/distributed/run-publication.sh --reader-smoke
 #
 # The no-argument form is the mandatory combined runner. The optional
 # `--integration-smoke` form uses the same owned-service and toolchain setup but
-# selects only the D04-I R2 real-boundary case. `--reader-smoke` selects
-# the D05-C R01, R05b and R07-R09 reader cases for incremental feedback.
+# selects only the D04-I R2 real-boundary case. `--authority-smoke` selects only
+# the D05-E R1 publication-service case. `--reader-smoke` selects the D05-C R01,
+# R05b and R07-R11 reader cases for incremental feedback.
 set -euo pipefail
 
 if [ "$#" -gt 1 ]; then
-  printf 'usage: run-publication.sh [--integration-smoke|--reader-smoke]\n' >&2
+  printf 'usage: run-publication.sh [--integration-smoke|--authority-smoke|--reader-smoke]\n' >&2
   exit 2
 fi
 mode="full"
 if [ "$#" -eq 1 ]; then
   case "$1" in
     --integration-smoke) mode="integration-smoke" ;;
+    --authority-smoke) mode="authority-smoke" ;;
     --reader-smoke) mode="reader-smoke" ;;
     *)
-      printf 'usage: run-publication.sh [--integration-smoke|--reader-smoke]\n' >&2
+      printf 'usage: run-publication.sh [--integration-smoke|--authority-smoke|--reader-smoke]\n' >&2
       exit 2
       ;;
   esac
@@ -108,10 +111,13 @@ echo "== D04-P2/D04-I publication initialization (owned etcd + RustFS) =="
 if [ "$mode" = "integration-smoke" ]; then
   bash tests/rustfs/run-d04.sh --publication-smoke
   echo "D04-I integration smoke passed"
+elif [ "$mode" = "authority-smoke" ]; then
+  bash tests/rustfs/run-d04.sh --authority-smoke
+  echo "D05-E authority smoke passed"
 elif [ "$mode" = "reader-smoke" ]; then
   bash tests/rustfs/run-d04.sh --reader-smoke
   echo "D05-C reader smoke passed"
 else
   bash tests/rustfs/run-d04.sh --publication
-  echo "D04-P2/D04-I/D05-C combined publication and reader acceptance passed"
+  echo "D04-P2/D04-I/D05-C/D05-E combined publication and reader acceptance passed"
 fi

@@ -18,9 +18,9 @@ use super::ServiceStats;
 use super::error::{ErrorCode, ServiceError};
 use super::negotiation::{self, ValidatedHeader};
 use super::types::{
-    HARD_MAX_TIMEOUT_MS, MAX_INTERVAL_MS, MAX_MESSAGE_BYTES, MAX_PROBE_PAYLOAD_BYTES,
-    MAX_PROBE_SAMPLES, MAX_SAMPLE_BYTES, Method, Principal, ProbeInput, ProbeSpec, RequestContext,
-    ServiceRole, TransportLimits,
+    ApplicationMethod, HARD_MAX_TIMEOUT_MS, MAX_INTERVAL_MS, MAX_MESSAGE_BYTES,
+    MAX_PROBE_PAYLOAD_BYTES, MAX_PROBE_SAMPLES, MAX_SAMPLE_BYTES, Method, Negotiated, Principal,
+    ProbeInput, ProbeSpec, RequestContext, RequestId, ServiceRole, TransportLimits,
 };
 
 /// Maximum number of configured peer bindings.
@@ -371,7 +371,6 @@ struct AuthEntry {
 /// A verified caller principal plus its per-principal admission handle.
 pub(crate) struct AuthenticatedPeer {
     principal: Principal,
-    #[allow(dead_code)]
     fingerprint: [u8; 32],
     permits: Arc<Semaphore>,
 }
@@ -382,9 +381,90 @@ impl AuthenticatedPeer {
     }
 
     /// The exact SHA-256 leaf fingerprint that authenticated this peer.
-    #[allow(dead_code)]
     pub(crate) const fn fingerprint(&self) -> &[u8; 32] {
         &self.fingerprint
+    }
+}
+
+/// An admitted publication-authority application call and everything it owns.
+///
+/// The verified [`AuthenticatedPeer`] is retained so the D05-A issuer can
+/// consume the exact authenticated leaf fingerprint; the principal is never
+/// reconstructed from a request field or certificate subject. The context owns
+/// the per-call cancellation token, monotonic deadline and the global and
+/// per-principal work permits, which are released only when the context is
+/// dropped after the application call actually exits.
+#[allow(dead_code)]
+pub(crate) struct ApplicationContext {
+    peer: AuthenticatedPeer,
+    request_id: RequestId,
+    method: ApplicationMethod,
+    negotiated: Negotiated,
+    deadline: Instant,
+    cancel: CancellationToken,
+    _permits: WorkPermits,
+}
+
+#[allow(dead_code)]
+impl ApplicationContext {
+    /// Returns the verified peer for the sealed D05-A issuer.
+    pub(crate) fn peer(&self) -> &AuthenticatedPeer {
+        &self.peer
+    }
+
+    /// Returns the validated correlation identifier.
+    pub(crate) const fn request_id(&self) -> RequestId {
+        self.request_id
+    }
+
+    /// Returns the invoked application method.
+    pub(crate) const fn method(&self) -> ApplicationMethod {
+        self.method
+    }
+
+    /// Returns the method capability the caller was required to present.
+    pub(crate) const fn capability(&self) -> u32 {
+        self.method.required_capability()
+    }
+
+    /// Returns the negotiated version and enabled capabilities.
+    pub(crate) fn negotiated(&self) -> &Negotiated {
+        &self.negotiated
+    }
+
+    /// Returns the monotonic application deadline.
+    pub(crate) const fn deadline(&self) -> Instant {
+        self.deadline
+    }
+
+    /// Returns true when the per-call cancellation token is cancelled.
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.cancel.is_cancelled()
+    }
+
+    /// Returns a clone of the per-call cancellation token.
+    pub(crate) fn cancellation_token(&self) -> CancellationToken {
+        self.cancel.clone()
+    }
+
+    /// Checks that the call may still make progress.
+    ///
+    /// The deadline is checked before cancellation, exactly as the D01 context
+    /// does, so an expired call is never reported as an ordinary cancellation.
+    pub(crate) fn check_live(&self) -> Result<(), ServiceError> {
+        if Instant::now() >= self.deadline {
+            return Err(ServiceError::new(
+                ErrorCode::DeadlineExceeded,
+                Some(self.request_id),
+            ));
+        }
+        if self.cancel.is_cancelled() {
+            return Err(ServiceError::new(
+                ErrorCode::Cancelled,
+                Some(self.request_id),
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -456,7 +536,23 @@ impl AuthRegistry {
     }
 }
 
-/// Returns whether the method-role policy allows `role` to invoke `method`.
+/// Returns whether the publication-authority role policy allows `role` to
+/// invoke one application method.
+///
+/// The publication-authority application surface is exclusively for the
+/// authenticated Search Node that owns the writer incarnation. No coordination,
+/// aggregator or publication-authority principal may invoke it, and the D01
+/// node-control role table below is unaffected.
+#[must_use]
+pub(crate) fn application_role_allows(role: ServiceRole, method: ApplicationMethod) -> bool {
+    match method {
+        ApplicationMethod::PublishGeneration | ApplicationMethod::ReconcilePublication => {
+            matches!(role, ServiceRole::SearchNode)
+        }
+    }
+}
+
+/// Returns whether the D01 method-role policy allows `role` to invoke `method`.
 ///
 /// D01 registers only the internal node-control endpoint, which is designated as
 /// a Search Node *transport* endpoint. Coordination roles may negotiate and run
@@ -684,6 +780,11 @@ impl Admission {
         &self.limits
     }
 
+    /// Returns the number of currently held global work permits.
+    pub(crate) fn active_work(&self) -> u64 {
+        self.stats.snapshot().active_work()
+    }
+
     #[cfg(test)]
     pub(crate) fn registry(&self) -> &AuthRegistry {
         &self.registry
@@ -722,6 +823,73 @@ impl Admission {
         } else {
             Err(ServiceError::early(ErrorCode::Forbidden))
         }
+    }
+
+    /// Applies the publication-authority application role policy.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorCode::Forbidden`] when the authenticated role is not a
+    /// Search Node.
+    pub(crate) fn authorize_application(
+        &self,
+        peer: &AuthenticatedPeer,
+        method: ApplicationMethod,
+    ) -> Result<(), ServiceError> {
+        if application_role_allows(peer.principal().role(), method) {
+            Ok(())
+        } else {
+            Err(ServiceError::early(ErrorCode::Forbidden))
+        }
+    }
+
+    /// Admits one publication-authority application call.
+    ///
+    /// The order matches the D01 envelope path: header negotiation for the
+    /// exact application method, effective deadline, shutdown and nonblocking
+    /// permits. The verified peer is returned with the context so the D05-A
+    /// issuer receives the authenticated fingerprint rather than a
+    /// request-supplied identity.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed error for version/capability, deadline, shutdown or
+    /// overload rejection. No permit is consumed and no work is dispatched on
+    /// failure.
+    pub(crate) fn admit_application(
+        &self,
+        peer: AuthenticatedPeer,
+        method: ApplicationMethod,
+        header: &ValidatedHeader,
+        grpc_timeout: Option<&str>,
+    ) -> Result<ApplicationContext, ServiceError> {
+        let request_id = header.request_id;
+        let negotiated = negotiation::negotiate_application(header, method)?;
+        let deadline = deadline_from(Instant::now(), request_id, header.timeout_ms, grpc_timeout)?;
+
+        if Instant::now() >= deadline {
+            return Err(ServiceError::new(
+                ErrorCode::DeadlineExceeded,
+                Some(request_id),
+            ));
+        }
+        if self.shutdown.is_cancelled() {
+            return Err(ServiceError::new(ErrorCode::Unavailable, Some(request_id)));
+        }
+
+        let permits =
+            WorkPermits::try_acquire(&self.global, &peer.permits, Arc::clone(&self.stats))
+                .ok_or_else(|| ServiceError::new(ErrorCode::ResourceExhausted, Some(request_id)))?;
+
+        Ok(ApplicationContext {
+            peer,
+            request_id,
+            method,
+            negotiated,
+            deadline,
+            cancel: self.shutdown.child_token(),
+            _permits: permits,
+        })
     }
 
     /// Admits a `Negotiate` call.

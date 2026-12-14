@@ -461,6 +461,10 @@ enum ScriptAction {
     GrantThenTtl(i64),
     Pending,
     Delay(tokio::time::Instant, Box<ScriptAction>),
+    Pause {
+        arrived: tokio::sync::oneshot::Sender<()>,
+        release: tokio::sync::oneshot::Receiver<()>,
+    },
     BeforeTxn(Box<dyn Fn(&mut Model) + Send + 'static>),
 }
 
@@ -509,6 +513,19 @@ impl Script {
             .push_back(ScriptedCall { expected, action });
     }
 
+    fn pause(
+        &self,
+        expected: ScriptInvocation,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (arrived, arrived_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release) = tokio::sync::oneshot::channel();
+        self.push(expected, ScriptAction::Pause { arrived, release });
+        (arrived_rx, release_tx)
+    }
+
     fn take(&self, invocation: &ScriptInvocation) -> Option<ScriptAction> {
         let strict = *self.strict.lock().unwrap();
         let mut queue = self.queue.lock().unwrap();
@@ -541,6 +558,12 @@ async fn resolve_action(action: ScriptAction, drops: Arc<Mutex<usize>>) -> Scrip
                 let _witness = DropWitness(drops.clone());
                 tokio::time::sleep_until(at).await;
                 action = *inner;
+            }
+            ScriptAction::Pause { arrived, release } => {
+                let _witness = DropWitness(drops.clone());
+                let _ = arrived.send(());
+                let _ = release.await;
+                action = ScriptAction::Delegate;
             }
             other => return other,
         }

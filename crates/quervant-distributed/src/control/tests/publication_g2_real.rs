@@ -4684,3 +4684,6 @@ async fn publication_i_real_r06_barrier_fences_both_orders_and_reopens_exactly()
     rig.coord = successor;
     rig.finish().await;
 }
+
+#[path = "publication_service_real.rs"]
+mod publication_service_real;

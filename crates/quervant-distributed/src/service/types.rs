@@ -23,8 +23,22 @@ pub const CAP_NEGOTIATION_V1: u32 = 1;
 /// Capability: bounded transport diagnostic streaming is implemented.
 pub const CAP_TRANSPORT_PROBE_V1: u32 = 2;
 
-/// Capabilities advertised by this build, sorted ascending.
+/// Capability: authorized generation publication is implemented.
+///
+/// This is an application capability on the separate publication-authority
+/// surface. It is deliberately **not** part of the D01 node-control
+/// [`SUPPORTED_CAPABILITIES`] advertisement.
+pub const CAP_PUBLISH_GENERATION_V1: u32 = 3;
+
+/// Capability: authorized historical publication reconciliation is implemented.
+pub const CAP_RECONCILE_PUBLICATION_V1: u32 = 4;
+
+/// Capabilities advertised by the D01 node-control surface, sorted ascending.
 pub const SUPPORTED_CAPABILITIES: [u32; 2] = [CAP_NEGOTIATION_V1, CAP_TRANSPORT_PROBE_V1];
+
+/// Capabilities supported by the separate publication-authority surface.
+pub const SUPPORTED_APPLICATION_CAPABILITIES: [u32; 2] =
+    [CAP_PUBLISH_GENERATION_V1, CAP_RECONCILE_PUBLICATION_V1];
 
 /// Protocol versions implemented by this build, ascending.
 pub(crate) const SUPPORTED_VERSIONS: [u32; 1] = [PROTOCOL_V1];
@@ -117,6 +131,46 @@ impl Method {
         match self {
             Self::Negotiate => "Negotiate",
             Self::ProbeTransport => "ProbeTransport",
+        }
+    }
+}
+
+/// A method on the separate publication-authority application surface.
+///
+/// These methods are not part of the D01 node-control endpoint and do not
+/// change its `[1, 2]` capability advertisement. Each call is independently
+/// authenticated, version-checked and capability-checked; no negotiation
+/// result is cached between calls.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ApplicationMethod {
+    /// Authorized publication of one prepared shard generation.
+    PublishGeneration,
+    /// Read-only reconciliation of one complete original publication intent.
+    ReconcilePublication,
+}
+
+impl ApplicationMethod {
+    /// Returns the stable method identifier.
+    #[must_use]
+    pub const fn id(self) -> u32 {
+        match self {
+            Self::PublishGeneration => CAP_PUBLISH_GENERATION_V1,
+            Self::ReconcilePublication => CAP_RECONCILE_PUBLICATION_V1,
+        }
+    }
+
+    /// Returns the capability a caller must require for this method.
+    #[must_use]
+    pub const fn required_capability(self) -> u32 {
+        self.id()
+    }
+
+    /// Returns the stable method name used in diagnostics.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::PublishGeneration => "PublishGeneration",
+            Self::ReconcilePublication => "ReconcilePublication",
         }
     }
 }
@@ -661,7 +715,16 @@ mod tests {
         assert_eq!(PROTOCOL_V1, 1);
         assert_eq!(CAP_NEGOTIATION_V1, 1);
         assert_eq!(CAP_TRANSPORT_PROBE_V1, 2);
+        assert_eq!(CAP_PUBLISH_GENERATION_V1, 3);
+        assert_eq!(CAP_RECONCILE_PUBLICATION_V1, 4);
         assert_eq!(SUPPORTED_CAPABILITIES, [1, 2]);
+        assert_eq!(SUPPORTED_APPLICATION_CAPABILITIES, [3, 4]);
+        assert_eq!(ApplicationMethod::PublishGeneration.id(), 3);
+        assert_eq!(ApplicationMethod::ReconcilePublication.id(), 4);
+        assert_eq!(
+            ApplicationMethod::PublishGeneration.required_capability(),
+            CAP_PUBLISH_GENERATION_V1
+        );
         assert_eq!(SUPPORTED_VERSIONS, [1]);
         assert_eq!(MAX_MESSAGE_BYTES, 16_384);
         assert_eq!(MAX_PROBE_SAMPLES, 128);
