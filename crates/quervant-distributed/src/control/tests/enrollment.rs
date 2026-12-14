@@ -1251,17 +1251,50 @@ async fn t9_grant_route_admits_only_denial_absence_in_d05_mode() {
     }
 }
 
+/// One canonical successor state with exactly the node-1 participant.
+fn canonical_one_participant_state() -> (Vec<u8>, Vec<u8>) {
+    let state = StateRecord {
+        state_rev: 1,
+        last_writing_term: 1,
+        profiles: vec![ProfileRecord {
+            profile: profile(1, 1, RoleMask::WRITER, 0, 1, 0),
+            mode: NodeMode::Enabled,
+        }],
+        managed: vec![ManagedRecord {
+            index_id: id1(),
+            schema_version: SchemaVersion::new(1).unwrap(),
+            schema_sha: [1; 32],
+            shard_count: 1,
+            routing_hash: 1,
+            routing_version: 1,
+            policy: policy_one(),
+            shards: vec![ShardRecord {
+                shard_number: 0,
+                writer: Some(WriterRecord {
+                    node_id: NodeId::new(1).unwrap(),
+                    incarnation: Incarnation::new(1).unwrap(),
+                    assignment_rev: AssignmentRevision::new(1).unwrap(),
+                }),
+                readers: Vec::new(),
+            }],
+        }],
+    };
+    let key = b"/quervant/v1/control/state".to_vec();
+    let value = crate::control::codec::encode_state(&CID_BYTES, NATIVE, &state);
+    (key, value)
+}
+
 #[tokio::test]
 async fn t9_legacy_control_and_desired_validators_keep_enrolment_keys_out() {
     let denial = key_denial(1, 1);
-    let state = b"/quervant/v1/control/state".to_vec();
+    let (state, value) = canonical_one_participant_state();
     let compares = vec![
         ControlCompare::VersionEq(denial.clone(), 0),
         ControlCompare::ModRevisionEq(state.clone(), 1),
     ];
     let writes = vec![ControlWrite::Put {
         key: state.clone(),
-        value: vec![1],
+        value,
         lease: None,
     }];
     assert!(
@@ -1275,7 +1308,7 @@ async fn t9_legacy_control_and_desired_validators_keep_enrolment_keys_out() {
     assert!(
         DesiredTxn {
             cluster: CID_BYTES,
-            participants: vec![(NodeId::new(1).unwrap(), Incarnation::new(1).unwrap())],
+            native: NATIVE,
             compares: compares.clone(),
             writes: writes.clone(),
         }
@@ -1291,7 +1324,7 @@ async fn t9_legacy_control_and_desired_validators_keep_enrolment_keys_out() {
     assert!(
         DesiredTxn {
             cluster: CID_BYTES,
-            participants: vec![(NodeId::new(1).unwrap(), Incarnation::new(1).unwrap())],
+            native: NATIVE,
             compares: bad,
             writes,
         }

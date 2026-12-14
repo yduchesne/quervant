@@ -500,8 +500,8 @@ class StandardWorkflowContractTests(unittest.TestCase):
             ROOT
             / "crates"
             / "quervant-distributed"
-            / "src"
-            / "local"
+            / "tests"
+            / "support"
             / "reader_real.rs"
         ).read_text(encoding="utf-8")
         for name in (
@@ -517,6 +517,13 @@ class StandardWorkflowContractTests(unittest.TestCase):
             "reader_real_r09_foreign_desire_cannot_fence_local_reader",
             "reader_real_r10_reopened_recovery_gate_reuses_reader_and_document",
             "reader_real_r11_valid_stale_gate_cannot_approve_generation_two_qpub",
+            "placement_real_d2_guarded_drain_uses_real_owner_and_authority",
+            "placement_real_d2_p3_committed_replacement_uses_fresh_authority",
+            "placement_real_d2_release_requires_settled_owner",
+            "placement_real_d2_target_two_owners_and_probes",
+            "placement_real_d2_revocation_between_probe_and_cas_conflicts",
+            "placement_real_d2_leader_lease_loss_and_failover_recover",
+            "placement_real_d2_majority_quorum_loss_never_commits",
         ):
             self.assertIn(name, rustfs_runner)
             self.assertIn(name, reader_source)
@@ -1608,6 +1615,12 @@ chmod +x "$dir/etcd" "$dir/etcdctl"
             "reader_report_real_t8_stale_identity_and_divergent_pointer",
             "reader_report_real_t9_drain_cleanup_and_lease_loss",
             "placement_real_d2_guarded_drain_uses_real_owner_and_authority",
+            "placement_real_d2_p3_committed_replacement_uses_fresh_authority",
+            "placement_real_d2_release_requires_settled_owner",
+            "placement_real_d2_target_two_owners_and_probes",
+            "placement_real_d2_revocation_between_probe_and_cas_conflicts",
+            "placement_real_d2_leader_lease_loss_and_failover_recover",
+            "placement_real_d2_majority_quorum_loss_never_commits",
         )
         with tempfile.TemporaryDirectory() as scratch:
             root = Path(scratch)

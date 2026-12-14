@@ -630,6 +630,42 @@ fn decode_managed(reader: &mut Reader<'_>) -> ControlResult<ManagedRecord> {
     })
 }
 
+/// Sorted unique `(node, incarnation)` pairs that one desired state assigns.
+///
+/// A node appears at most once with one incarnation; a disagreement between two
+/// assignments is corruption rather than two candidate bindings. The result is
+/// bounded by [`MAX_NODES`] so every participant derivation shares one limit.
+pub(crate) fn participant_incarnations(
+    state: &StateRecord,
+) -> ControlResult<Vec<(NodeId, Incarnation)>> {
+    let mut participants: Vec<(NodeId, Incarnation)> = Vec::new();
+    let mut record = |node: NodeId, incarnation: Incarnation| -> ControlResult<()> {
+        match participants.binary_search_by_key(&node, |(id, _)| *id) {
+            Ok(index) => {
+                if participants[index].1 != incarnation {
+                    return Err(ControlError::CorruptMetadata);
+                }
+            }
+            Err(index) => participants.insert(index, (node, incarnation)),
+        }
+        Ok(())
+    };
+    for managed in &state.managed {
+        for shard in &managed.shards {
+            if let Some(writer) = &shard.writer {
+                record(writer.node_id, writer.incarnation)?;
+            }
+            for reader in &shard.readers {
+                record(reader.node_id, reader.incarnation)?;
+            }
+        }
+    }
+    if participants.len() > MAX_NODES {
+        return Err(ControlError::LimitExceeded);
+    }
+    Ok(participants)
+}
+
 pub(crate) fn decode_state(
     bytes: &[u8],
     cluster: &[u8; 16],

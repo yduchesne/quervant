@@ -370,36 +370,6 @@ fn shard_logical(
         .map_err(|_| ControlError::CorruptMetadata)
 }
 
-/// Sorted unique `(node, incarnation)` pairs that one desired state assigns.
-///
-/// A node appears at most once with one incarnation; a disagreement between two
-/// assignments is corruption rather than two candidate bindings.
-fn participant_incarnations(state: &StateRecord) -> ControlResult<Vec<(NodeId, Incarnation)>> {
-    let mut participants: Vec<(NodeId, Incarnation)> = Vec::new();
-    let mut record = |node: NodeId, incarnation: Incarnation| -> ControlResult<()> {
-        match participants.binary_search_by_key(&node, |(id, _)| *id) {
-            Ok(index) => {
-                if participants[index].1 != incarnation {
-                    return Err(ControlError::CorruptMetadata);
-                }
-            }
-            Err(index) => participants.insert(index, (node, incarnation)),
-        }
-        Ok(())
-    };
-    for managed in &state.managed {
-        for shard in &managed.shards {
-            if let Some(writer) = &shard.writer {
-                record(writer.node_id, writer.incarnation)?;
-            }
-            for reader in &shard.readers {
-                record(reader.node_id, reader.incarnation)?;
-            }
-        }
-    }
-    Ok(participants)
-}
-
 /// Allocation failures that leave the local leader proof intact.
 ///
 /// `CorruptMetadata` is included because a malformed persisted authority record
@@ -1392,7 +1362,7 @@ impl<C: Connector> CoordinatorDriver<C> {
         let Some(recovery) = recovery else {
             return Ok(None);
         };
-        let pointer = match guarded.pointer.read(shard).await {
+        let pointer = match await_before(deadline, guarded.pointer.read(shard)).await? {
             Ok(pointer) => pointer,
             Err(
                 ControlError::MissingAuthority
@@ -1490,9 +1460,15 @@ impl<C: Connector> CoordinatorDriver<C> {
         }
         let mut results = Vec::with_capacity(requests.len());
         for chunk in requests.chunks(4) {
-            let chunk_results =
-                futures::future::join_all(chunk.iter().map(|request| guarded.probe.probe(request)))
-                    .await;
+            // The complete bounded probe batch shares the active operation/lease
+            // deadline. `await_before` cancels every pending child future by
+            // dropping the `join_all` when the deadline elapses; no background
+            // task or cross-tick result survives the abandoned observation.
+            let chunk_results = await_before(
+                deadline,
+                futures::future::join_all(chunk.iter().map(|request| guarded.probe.probe(request))),
+            )
+            .await?;
             results.extend(chunk_results);
         }
         check_deadline(deadline)?;
@@ -1548,7 +1524,7 @@ impl<C: Connector> CoordinatorDriver<C> {
             reader.assignment_rev,
         )?;
         let request = SlotProbeRequest::new(self.connector.native(), assignment, None)?;
-        match guarded.probe.probe(&request).await {
+        match await_before(deadline, guarded.probe.probe(&request)).await? {
             SlotProbeResult::Released {
                 assignment: released,
             } if released == assignment => {
@@ -2106,10 +2082,7 @@ impl<C: Connector> CoordinatorDriver<C> {
             // immutable binding, and its denial must be absent at commit. A
             // binding already verified at this snapshot anchor is reused for
             // this invocation only; the CAS compare is still the real guard.
-            let participants = participant_incarnations(&state)?;
-            if participants.len() > MAX_NODES {
-                return Err(ControlError::LimitExceeded);
-            }
+            let participants = codec::participant_incarnations(&state)?;
             for (node, incarnation) in &participants {
                 if let Some(denial) =
                     checked_denials.and_then(|checked| checked.get(&(*node, *incarnation)))
@@ -2127,7 +2100,7 @@ impl<C: Connector> CoordinatorDriver<C> {
             }
             let spec = DesiredTxn {
                 cluster: *self.connector.cluster_id().as_bytes(),
-                participants,
+                native: self.connector.native(),
                 compares,
                 writes,
             };

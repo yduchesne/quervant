@@ -2826,13 +2826,43 @@ pub(super) fn slot_binding(
     }
 }
 
+/// One drop witness for a stalled guarded observation.
+///
+/// The counter increments exactly when the future that holds this guard is
+/// dropped, so a cancelled `await_before` is observable without sleeping or
+/// wall-clock assertions.
+#[derive(Clone)]
+pub(super) struct DropCounter(Arc<AtomicUsize>);
+
+impl DropCounter {
+    pub(super) fn new() -> Self {
+        Self(Arc::new(AtomicUsize::new(0)))
+    }
+
+    pub(super) fn count(&self) -> usize {
+        self.0.load(AtomicOrdering::SeqCst)
+    }
+}
+
+impl Drop for DropCounter {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, AtomicOrdering::SeqCst);
+    }
+}
+
+enum PointerStep {
+    Result(Box<Result<PublicationPointer, ControlError>>),
+    Pending(DropCounter),
+}
+
 /// One deterministic pointer/probe fixture. It owns no local handle and never
 /// performs I/O; the driver still uses only its scoped reads.
 pub(super) struct TestPlacement {
     pointers: Mutex<BTreeMap<LogicalShardId, PublicationPointer>>,
     missing: Mutex<BTreeSet<LogicalShardId>>,
     probes: Mutex<BTreeMap<(NodeId, u64), SlotProbeResult>>,
-    pointer_sequence: Mutex<VecDeque<Result<PublicationPointer, ControlError>>>,
+    pointer_sequence: Mutex<VecDeque<PointerStep>>,
+    probe_pending: Mutex<Option<DropCounter>>,
     default_probe: Mutex<SlotProbeResult>,
     pub(super) pointer_reads: AtomicUsize,
     pub(super) probe_calls: AtomicUsize,
@@ -2845,6 +2875,7 @@ impl TestPlacement {
             missing: Mutex::new(BTreeSet::new()),
             probes: Mutex::new(BTreeMap::new()),
             pointer_sequence: Mutex::new(VecDeque::new()),
+            probe_pending: Mutex::new(None),
             default_probe: Mutex::new(SlotProbeResult::Unavailable),
             pointer_reads: AtomicUsize::new(0),
             probe_calls: AtomicUsize::new(0),
@@ -2862,7 +2893,27 @@ impl TestPlacement {
     }
 
     pub(super) fn push_pointer_result(&self, result: Result<PublicationPointer, ControlError>) {
-        self.pointer_sequence.lock().unwrap().push_back(result);
+        self.pointer_sequence
+            .lock()
+            .unwrap()
+            .push_back(PointerStep::Result(Box::new(result)));
+    }
+
+    /// Queue one stalled pointer read and return its drop witness.
+    pub(super) fn push_pointer_pending(&self) -> DropCounter {
+        let witness = DropCounter::new();
+        self.pointer_sequence
+            .lock()
+            .unwrap()
+            .push_back(PointerStep::Pending(witness.clone()));
+        witness
+    }
+
+    /// Stall the next probe batch and return its drop witness.
+    pub(super) fn stall_probe(&self) -> DropCounter {
+        let witness = DropCounter::new();
+        *self.probe_pending.lock().unwrap() = Some(witness.clone());
+        witness
     }
 
     pub(super) fn set_probe(&self, binding: SlotBinding) {
@@ -2910,8 +2961,16 @@ impl PointerReader for TestPlacement {
     > {
         Box::pin(async move {
             self.pointer_reads.fetch_add(1, AtomicOrdering::SeqCst);
-            if let Some(result) = self.pointer_sequence.lock().unwrap().pop_front() {
-                return result;
+            let step = self.pointer_sequence.lock().unwrap().pop_front();
+            if let Some(step) = step {
+                return match step {
+                    PointerStep::Result(result) => *result,
+                    PointerStep::Pending(witness) => {
+                        let _witness = witness;
+                        std::future::pending::<()>().await;
+                        unreachable!();
+                    }
+                };
             }
             if self.missing.lock().unwrap().contains(&shard) {
                 return Err(ControlError::MissingAuthority);
@@ -2933,6 +2992,12 @@ impl ReaderSlotProbe for TestPlacement {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = SlotProbeResult> + Send + 'a>> {
         Box::pin(async move {
             self.probe_calls.fetch_add(1, AtomicOrdering::SeqCst);
+            let pending = self.probe_pending.lock().unwrap().take();
+            if let Some(witness) = pending {
+                let _witness = witness;
+                std::future::pending::<()>().await;
+                unreachable!();
+            }
             if request.cluster != cid() || request.native != NATIVE {
                 return SlotProbeResult::Unavailable;
             }

@@ -1293,6 +1293,27 @@ impl D2Rig {
         revision
     }
 
+    /// Append one deterministic reader row at a new state revision without
+    /// touching any existing assignment revision or report.
+    fn append_reader(&self, node: u64, incarnation: u64, mode: ReaderMode) -> u64 {
+        let revision = self.next_revision();
+        rewrite_state(&self.model, |state| {
+            state.last_writing_term = state.last_writing_term.max(1);
+            let shard = &mut state.managed[0].shards[0];
+            shard.readers.push(ReaderRecord {
+                node_id: NodeId::new(node).unwrap(),
+                incarnation: Incarnation::new(incarnation).unwrap(),
+                assignment_rev: AssignmentRevision::new(revision).unwrap(),
+                mode,
+            });
+            shard.readers.sort_by_key(|reader| reader.node_id);
+        });
+        let state = current_state(&self.model);
+        super::super::codec::validate_state_structure(&state)
+            .unwrap_or_else(|error| panic!("appended state invalid: {error:?} {state:?}"));
+        revision
+    }
+
     fn managed(&self) -> ManagedRecord {
         current_state(&self.model).managed[0].clone()
     }
@@ -1379,6 +1400,16 @@ impl D2Rig {
 
     fn state_image(&self) -> (Vec<u8>, i64) {
         raw_state(&self.model)
+    }
+
+    /// Expire the observed leader lease so the next tick may re-elect. This is
+    /// the same test-only lease action a real server applies at TTL expiry; it
+    /// lets a deadline-interrupted tick be distinguished from a stale success.
+    fn expire_leader_lease(&self) {
+        let mut model = self.model.lock().unwrap();
+        let pair = model.current(&leader_key()).expect("leader record");
+        let leader = codec::decode_leader(&pair.value, &CID_BYTES, NATIVE).expect("leader decode");
+        model.expire(leader.lease_id);
     }
 }
 
@@ -1974,39 +2005,52 @@ async fn placement_d2_t8_failover_rebuilds_authority_and_old_leader_cannot_write
 }
 
 #[tokio::test]
-async fn placement_d2_t9_validator_rejects_missing_extra_duplicate_and_unrelated_denials() {
+async fn placement_d2_t9_validator_decodes_successor_and_matches_denials() {
     use crate::control::backend::DesiredTxn;
+    // One canonical successor with two encoded participants. The validator must
+    // derive exactly these participants from the state write it would commit.
+    let seed = D2Rig::start(&[1, 2], 2, 1).await;
+    let _ = seed.seed_rows(Some(1), &[(1, ReaderMode::Assign), (2, ReaderMode::Assign)]);
+    let state = current_state(&seed.model);
+    let value = crate::control::codec::encode_state(&CID_BYTES, NATIVE, &state);
     let participants = vec![
         (NodeId::new(1).unwrap(), Incarnation::new(1).unwrap()),
         (NodeId::new(2).unwrap(), Incarnation::new(1).unwrap()),
     ];
+    assert_eq!(
+        crate::control::codec::participant_incarnations(&state).unwrap(),
+        participants,
+        "the canonical successor actually encodes both participants"
+    );
     let denials: Vec<Vec<u8>> = participants
         .iter()
         .map(|(node, incarnation)| crate::enrollment::denial_key(&CID_BYTES, *node, *incarnation))
         .collect();
-    let state = state_key();
+    let state_key_value = state_key();
     let write = vec![ControlWrite::Put {
-        key: state.clone(),
-        value: vec![1],
+        key: state_key_value.clone(),
+        value: value.clone(),
         lease: None,
     }];
-    let valid = DesiredTxn {
+    let base = |compares| DesiredTxn {
         cluster: CID_BYTES,
-        participants: participants.clone(),
-        compares: vec![
-            ControlCompare::VersionEq(denials[0].clone(), 0),
-            ControlCompare::VersionEq(denials[1].clone(), 0),
-            ControlCompare::ModRevisionEq(state.clone(), 1),
-        ],
+        native: NATIVE,
+        compares,
         writes: write.clone(),
     };
-    assert!(valid.validate().is_ok());
+    let exact = base(vec![
+        ControlCompare::VersionEq(denials[0].clone(), 0),
+        ControlCompare::VersionEq(denials[1].clone(), 0),
+        ControlCompare::ModRevisionEq(state_key_value.clone(), 1),
+    ]);
+    assert!(exact.validate().is_ok());
 
     for compares in [
-        // missing one participant denial
+        // The pre-fix negative control: a canonical two-participant successor
+        // paired with a claimed guard list that omits one encoded participant.
         vec![
             ControlCompare::VersionEq(denials[0].clone(), 0),
-            ControlCompare::ModRevisionEq(state.clone(), 1),
+            ControlCompare::ModRevisionEq(state_key_value.clone(), 1),
         ],
         // extra denial for a non-participant
         vec![
@@ -2020,7 +2064,7 @@ async fn placement_d2_t9_validator_rejects_missing_extra_duplicate_and_unrelated
                 ),
                 0,
             ),
-            ControlCompare::ModRevisionEq(state.clone(), 1),
+            ControlCompare::ModRevisionEq(state_key_value.clone(), 1),
         ],
         // unrelated enrollment key
         vec![
@@ -2030,40 +2074,105 @@ async fn placement_d2_t9_validator_rejects_missing_extra_duplicate_and_unrelated
                 crate::enrollment::principal_key(&CID_BYTES, b"d2-node-1").unwrap(),
                 0,
             ),
-            ControlCompare::ModRevisionEq(state.clone(), 1),
+            ControlCompare::ModRevisionEq(state_key_value.clone(), 1),
         ],
         // malformed denial compare (non-absence)
         vec![
             ControlCompare::VersionEq(denials[0].clone(), 0),
             ControlCompare::ValueEq(denials[1].clone(), vec![1]),
-            ControlCompare::ModRevisionEq(state.clone(), 1),
+            ControlCompare::ModRevisionEq(state_key_value.clone(), 1),
+        ],
+        // wrong incarnation for an encoded participant
+        vec![
+            ControlCompare::VersionEq(denials[0].clone(), 0),
+            ControlCompare::VersionEq(
+                crate::enrollment::denial_key(
+                    &CID_BYTES,
+                    NodeId::new(2).unwrap(),
+                    Incarnation::new(2).unwrap(),
+                ),
+                0,
+            ),
+            ControlCompare::ModRevisionEq(state_key_value.clone(), 1),
         ],
     ] {
         assert!(
-            DesiredTxn {
-                cluster: CID_BYTES,
-                participants: participants.clone(),
-                compares,
-                writes: write.clone(),
-            }
-            .validate()
-            .is_err()
+            base(compares).validate().is_err(),
+            "a mismatched denial guard set is rejected before any backend call"
         );
     }
-    // Duplicate participant identities are refused before any backend call.
-    assert!(
+
+    // Placeholder/non-state values, foreign identity, extra or leased writes and
+    // malformed frames are rejected by the same validator.
+    for bad in [
         DesiredTxn {
             cluster: CID_BYTES,
-            participants: vec![participants[0], participants[0]],
-            compares: vec![
-                ControlCompare::VersionEq(denials[0].clone(), 0),
-                ControlCompare::ModRevisionEq(state.clone(), 1),
+            native: NATIVE,
+            compares: exact.compares.clone(),
+            writes: vec![ControlWrite::Put {
+                key: state_key_value.clone(),
+                value: vec![1],
+                lease: None,
+            }],
+        },
+        DesiredTxn {
+            cluster: [0x99; 16],
+            native: NATIVE,
+            ..exact.clone()
+        },
+        DesiredTxn {
+            cluster: CID_BYTES,
+            native: NATIVE + 1,
+            ..exact.clone()
+        },
+        DesiredTxn {
+            cluster: CID_BYTES,
+            native: NATIVE,
+            compares: exact.compares.clone(),
+            writes: vec![
+                write[0].clone(),
+                ControlWrite::Put {
+                    key: leader_key(),
+                    value: vec![7],
+                    lease: Some(1),
+                },
             ],
-            writes: write.clone(),
-        }
-        .validate()
-        .is_err()
-    );
+        },
+        DesiredTxn {
+            cluster: CID_BYTES,
+            native: NATIVE,
+            compares: exact.compares.clone(),
+            writes: vec![ControlWrite::Put {
+                key: state_key_value.clone(),
+                value: value.clone(),
+                lease: Some(1),
+            }],
+        },
+        DesiredTxn {
+            cluster: CID_BYTES,
+            native: NATIVE,
+            compares: exact.compares.clone(),
+            writes: vec![ControlWrite::DeleteExact(state_key_value.clone())],
+        },
+        {
+            let mut malformed = value.clone();
+            let last = malformed.len() - 1;
+            malformed[last] ^= 0x01;
+            DesiredTxn {
+                cluster: CID_BYTES,
+                native: NATIVE,
+                compares: exact.compares.clone(),
+                writes: vec![ControlWrite::Put {
+                    key: state_key_value.clone(),
+                    value: malformed,
+                    lease: None,
+                }],
+            }
+        },
+    ] {
+        assert!(bad.validate().is_err());
+    }
+
     // A valid D05 write commits one state CAS and never writes enrollment/QPUB.
     let mut rig = D2Rig::start(&[1, 2], 2, 1).await;
     let _revision = rig.seed_rows(None, &[]);
@@ -2081,24 +2190,87 @@ async fn placement_d2_t9_validator_rejects_missing_extra_duplicate_and_unrelated
 
 #[tokio::test]
 async fn placement_d2_t10_stable_replay_work_counts_and_fresh_authority() {
-    let mut rig = D2Rig::start(&[1], 2, 1).await;
+    use super::super::scheduler::{Step, choose_step};
+    use super::Call;
+
+    let mut rig = D2Rig::start(&[1, 2], 2, 1).await;
     let committed = d2_committed(1, 0x71);
     rig.set_committed_pointer(committed);
     let revision = rig.seed_rows(Some(1), &[(1, ReaderMode::Assign)]);
     rig.report_ready(1, revision, 1, 0x71).await;
     rig.probe_committed(1, revision, committed);
+
+    // Count the actual fake-backend work of one stable tick, then require the
+    // next hundred quiet ticks to repeat exactly that bounded work.
+    let work = || {
+        let calls = rig.connector.calls();
+        let count =
+            |predicate: fn(&Call) -> bool| calls.iter().filter(|call| predicate(call)).count();
+        (
+            rig.connector.connects().len(),
+            count(|call| matches!(call, Call::Range)),
+            count(|call| matches!(call, Call::Renew(_))),
+            count(|call| matches!(call, Call::Txn(_))),
+        )
+    };
+    let baseline_before = work();
+    assert!(matches!(
+        rig.coord.tick().await.unwrap(),
+        CoordinatorTick::Stable { .. }
+    ));
+    let baseline_after = work();
+    let per_tick = (
+        baseline_after.0 - baseline_before.0,
+        baseline_after.1 - baseline_before.1,
+        baseline_after.2 - baseline_before.2,
+        baseline_after.3 - baseline_before.3,
+    );
+    assert_eq!(
+        per_tick.0, 1,
+        "one fresh snapshot admission per stable tick"
+    );
+    assert_eq!(per_tick.2, 1, "one leadership renewal per stable tick");
+    assert_eq!(per_tick.3, 0, "no desired write on a stable tick");
+    assert!(
+        per_tick.1 as i64 <= crate::catalog::kv::MAX_RANGE_PAIRS,
+        "pinned/paged snapshot reads stay within the fixture bound: {per_tick:?}"
+    );
+
     let txn_calls = rig.connector.txn_calls();
     let live_before = raw_live(&rig.model, NodeId::new(1).unwrap());
     let state_before = rig.state_image();
+    let qpub_before = rig.placement.pointer_reads();
+    let probes_before = rig.placement.probe_calls();
+    let hundred_before = work();
     for _ in 0..100 {
         assert!(matches!(
             rig.coord.tick().await.unwrap(),
             CoordinatorTick::Stable { .. }
         ));
     }
+    let hundred_after = work();
+    assert_eq!(
+        (
+            hundred_after.0 - hundred_before.0,
+            hundred_after.1 - hundred_before.1,
+            hundred_after.2 - hundred_before.2,
+            hundred_after.3 - hundred_before.3,
+        ),
+        (
+            per_tick.0 * 100,
+            per_tick.1 * 100,
+            per_tick.2 * 100,
+            per_tick.3 * 100,
+        ),
+        "100 stable ticks repeat the single-tick control work exactly"
+    );
     assert_eq!(rig.connector.txn_calls(), txn_calls, "zero desired writes");
-    assert_eq!(rig.placement.pointer_reads(), 0, "zero QPUB GETs");
-    assert_eq!(rig.placement.probe_calls(), 0, "zero local probes");
+    assert_eq!(rig.placement.pointer_reads(), qpub_before, "zero QPUB GETs");
+    assert_eq!(
+        rig.placement.probe_calls(),
+        probes_before,
+        "zero local probes/physical opens"
+    );
     assert_eq!(rig.state_image(), state_before, "zero placement churn");
     assert_eq!(
         raw_live(&rig.model, NodeId::new(1).unwrap()),
@@ -2106,24 +2278,129 @@ async fn placement_d2_t10_stable_replay_work_counts_and_fresh_authority() {
         "zero report rewrites"
     );
 
-    // Advancing authority does not churn a healthy stable placement but does
-    // invalidate the same unchanged report for a later retirement attempt.
+    // Preserve node 1's exact assignment revision, report and installed probe.
+    // Node 2 joins only as the deterministic excess candidate at a new revision.
+    let excess_rev = rig.append_reader(2, 1, ReaderMode::Assign);
+    rig.report_empty(2, excess_rev).await;
+    let actionable_before = rig.state_image();
+    let snapshot = rig.snapshot().await;
+    assert_eq!(
+        choose_step(&snapshot).unwrap(),
+        Some(Step::MarkDrain {
+            index: id1(),
+            shard: 0,
+            node: NodeId::new(2).unwrap(),
+            rev: AssignmentRevision::new(excess_rev).unwrap(),
+        }),
+        "the retained D03 report-only scheduler would drain the excess candidate"
+    );
+
+    // Advance CURRENT while the old report and owner remain. The attempt must
+    // read fresh authority, refuse MarkDrain and leave desired/live bytes alone.
     let advanced = d2_committed(2, 0x72);
     rig.set_committed_pointer(advanced);
-    for _ in 0..3 {
-        assert!(matches!(
-            rig.coord.tick().await.unwrap(),
-            CoordinatorTick::Stable { .. }
-        ));
-    }
-    assert_eq!(rig.placement.pointer_reads(), 0);
-    let _ = rig.seed_rows(Some(1), &[(1, ReaderMode::Assign)]);
-    // The report is keyed to the old assignment revision, so a fresh report is
-    // required before any drain decision can observe it.
+    let reads_before = rig.placement.pointer_reads();
+    let probes_before = rig.placement.probe_calls();
     assert!(matches!(
         rig.coord.tick().await.unwrap(),
         CoordinatorTick::Stable { .. }
     ));
+    assert_eq!(
+        rig.placement.pointer_reads() - reads_before,
+        1,
+        "the stale report is compared with one fresh CURRENT read"
+    );
+    assert_eq!(
+        rig.placement.probe_calls() - probes_before,
+        0,
+        "no physical probe runs for a stale authority report"
+    );
+    assert_eq!(rig.state_image(), actionable_before, "no stale drain write");
+    assert_eq!(
+        raw_live(&rig.model, NodeId::new(1).unwrap()),
+        live_before,
+        "the actionable old report is retained"
+    );
+
+    // Only the exact new report and physical probe unlock one drain. A ready ->
+    // ready replacement advances the generation without a Bootstrapping opener.
+    rig.report(
+        1,
+        revision,
+        ReaderReport::ReportedReady {
+            generation: 2,
+            manifest_digest: [0x72; 32],
+        },
+    )
+    .await;
+    rig.probe_committed(1, revision, advanced);
+    let reads_before = rig.placement.pointer_reads();
+    let probes_before = rig.placement.probe_calls();
+    assert!(matches!(
+        rig.coord.tick().await.unwrap(),
+        CoordinatorTick::Changed { .. }
+    ));
+    assert_eq!(
+        rig.placement.pointer_reads() - reads_before,
+        2,
+        "the successful decision performs the pre/post CURRENT comparison"
+    );
+    assert_eq!(
+        rig.placement.probe_calls() - probes_before,
+        1,
+        "exactly the configured replacement target is probed"
+    );
+    let (_, rows) = d2_rows(&current_state(&rig.model));
+    assert!(
+        rows.iter()
+            .any(|(node, mode)| *node == NodeId::new(2).unwrap() && *mode == ReaderMode::Drain),
+        "the fresh exact evidence authorizes one MarkDrain"
+    );
+
+    // A separate membership-denial branch keeps the same still-actionable old
+    // report but revokes node 1's enrolment. The report remains sufficient for
+    // the D03 report-only scheduler, yet the guarded path refuses to drain and
+    // never assigns the revoked incarnation.
+    let mut denied = D2Rig::start(&[1, 2], 2, 1).await;
+    denied.set_committed_pointer(committed);
+    let revision = denied.seed_rows(Some(1), &[(1, ReaderMode::Assign)]);
+    denied.report_ready(1, revision, 1, 0x71).await;
+    denied.probe_committed(1, revision, committed);
+    let excess_rev = denied.append_reader(2, 1, ReaderMode::Assign);
+    denied.report_empty(2, excess_rev).await;
+    assert!(matches!(
+        choose_step(&denied.snapshot().await).unwrap(),
+        Some(Step::MarkDrain { node, .. }) if node == NodeId::new(2).unwrap()
+    ));
+    assert_eq!(
+        denied
+            .coord
+            .revoke_node(NodeId::new(1).unwrap(), Incarnation::new(1).unwrap())
+            .await
+            .unwrap(),
+        ChangeOutcome::Changed
+    );
+    let denied_before = denied.state_image();
+    let denied_reads = denied.placement.pointer_reads();
+    assert!(matches!(
+        denied.coord.tick().await.unwrap(),
+        CoordinatorTick::Stable { .. }
+    ));
+    assert_eq!(denied.state_image(), denied_before, "no drain write");
+    assert_eq!(
+        denied.placement.pointer_reads(),
+        denied_reads,
+        "a denied participant is refused before any QPUB read"
+    );
+    let (_, rows) = d2_rows(&current_state(&denied.model));
+    assert_eq!(
+        rows,
+        vec![
+            (NodeId::new(1).unwrap(), ReaderMode::Assign),
+            (NodeId::new(2).unwrap(), ReaderMode::Assign),
+        ],
+        "no revoked incarnation is assigned and no excess is drained"
+    );
 }
 
 #[tokio::test]
@@ -2518,4 +2795,283 @@ async fn placement_d2_t2b_authority_errors_and_changes_defer_without_probes() {
     ));
     assert_eq!(rig.placement.probe_calls(), 1);
     assert_eq!(rig.state_image(), before);
+}
+
+// ===========================================================================
+// D05-D2 F1 — every guarded pointer/probe observation is deadline-bounded.
+// ===========================================================================
+
+/// Count only transactions that write the canonical desired state key.
+fn d2_state_cas_calls(rig: &D2Rig) -> usize {
+    use super::ControlWrite as Write;
+    rig.connector
+        .calls()
+        .iter()
+        .filter(|call| match call {
+            super::Call::Txn(spec) => spec.writes.iter().any(|write| match write {
+                Write::Put { key, .. } | Write::DeleteExact(key) => {
+                    key.as_slice() == state_key().as_slice()
+                }
+            }),
+            _ => false,
+        })
+        .count()
+}
+
+/// Build the P-1 excess fixture: node 1 is the exact target, node 2 is excess.
+async fn d2_f1_excess_rig() -> D2Rig {
+    let mut rig = D2Rig::start(&[1, 2], 2, 1).await;
+    let committed = d2_committed(1, 0x71);
+    rig.set_committed_pointer(committed);
+    let revision = rig.seed_rows(Some(1), &[(1, ReaderMode::Assign)]);
+    rig.report_ready(1, revision, 1, 0x71).await;
+    rig.probe_committed(1, revision, committed);
+    let excess = rig.append_reader(2, 1, ReaderMode::Assign);
+    rig.report_empty(2, excess).await;
+    rig
+}
+
+async fn d2_f1_drive_changed(rig: &mut D2Rig) {
+    // A deadline consumes the tick's local session. Expire the observed leader
+    // lease exactly as the server would, then re-elect from fresh state.
+    rig.expire_leader_lease();
+    for _ in 0..4 {
+        match rig.coord.tick().await.unwrap() {
+            CoordinatorTick::Changed { .. } => return,
+            CoordinatorTick::Acquired { .. } | CoordinatorTick::Stable { .. } => {}
+            other => panic!("unexpected recovery tick: {other:?}"),
+        }
+    }
+    panic!("the healthy retry never completed its single transition");
+}
+
+#[tokio::test(start_paused = true)]
+async fn placement_d2_f1_stalled_first_pointer_read_expires_and_drops() {
+    let mut rig = d2_f1_excess_rig().await;
+    let state_before = rig.state_image();
+    let live_before = raw_live(&rig.model, NodeId::new(1).unwrap());
+    let txns_before = rig.connector.txn_calls();
+    let cas_before = d2_state_cas_calls(&rig);
+    let witness = rig.placement.push_pointer_pending();
+
+    assert_eq!(
+        rig.coord.tick().await.unwrap_err(),
+        ControlError::Deadline,
+        "a stalled first CURRENT read expires at the active deadline"
+    );
+    assert_eq!(witness.count(), 1, "the stalled observation was dropped");
+    assert_eq!(rig.state_image(), state_before, "no desired write");
+    assert_eq!(
+        raw_live(&rig.model, NodeId::new(1).unwrap()),
+        live_before,
+        "no report rewrite"
+    );
+    assert_eq!(rig.connector.txn_calls(), txns_before, "no desired CAS");
+    let held = rig.placement.probe_calls();
+    assert_eq!(held, 0, "the stalled authority read never probed");
+
+    // The healthy retry completes exactly the one intended transition.
+    d2_f1_drive_changed(&mut rig).await;
+    assert_eq!(d2_state_cas_calls(&rig), cas_before + 1, "one state CAS");
+    assert_eq!(
+        rig.connector.txn_calls(),
+        txns_before + 2,
+        "election plus one state CAS"
+    );
+    let (_, rows) = d2_rows(&current_state(&rig.model));
+    assert!(
+        rows.iter()
+            .any(|(node, mode)| *node == NodeId::new(2).unwrap() && *mode == ReaderMode::Drain)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn placement_d2_f1_stalled_second_pointer_read_expires_after_probe() {
+    let mut rig = d2_f1_excess_rig().await;
+    let committed = d2_committed(1, 0x71);
+    let pointer = PublicationPointer::test_normal(rig.shard, 3, 1, Some(committed));
+    rig.placement.push_pointer_result(Ok(pointer));
+    let witness = rig.placement.push_pointer_pending();
+    let state_before = rig.state_image();
+    let live_before = raw_live(&rig.model, NodeId::new(1).unwrap());
+    let txns_before = rig.connector.txn_calls();
+    let cas_before = d2_state_cas_calls(&rig);
+    let reads_before = rig.placement.pointer_reads();
+    let probes_before = rig.placement.probe_calls();
+
+    assert_eq!(
+        rig.coord.tick().await.unwrap_err(),
+        ControlError::Deadline,
+        "the first read and probe succeeded, then the second read stalled"
+    );
+    assert_eq!(witness.count(), 1, "the second observation was dropped");
+    assert_eq!(
+        rig.placement.pointer_reads() - reads_before,
+        2,
+        "both CURRENT reads were attempted"
+    );
+    assert_eq!(
+        rig.placement.probe_calls() - probes_before,
+        1,
+        "the probe actually succeeded before the second read stalled"
+    );
+    assert_eq!(rig.state_image(), state_before);
+    assert_eq!(raw_live(&rig.model, NodeId::new(1).unwrap()), live_before);
+    assert_eq!(rig.connector.txn_calls(), txns_before);
+
+    d2_f1_drive_changed(&mut rig).await;
+    assert_eq!(d2_state_cas_calls(&rig), cas_before + 1, "one state CAS");
+}
+
+#[tokio::test(start_paused = true)]
+async fn placement_d2_f1_stalled_p1_replacement_probe_expires_and_retains_rows() {
+    let mut rig = d2_f1_excess_rig().await;
+    let witness = rig.placement.stall_probe();
+    let state_before = rig.state_image();
+    let txns_before = rig.connector.txn_calls();
+    let cas_before = d2_state_cas_calls(&rig);
+    let reads_before = rig.placement.pointer_reads();
+
+    assert_eq!(
+        rig.coord.tick().await.unwrap_err(),
+        ControlError::Deadline,
+        "a stalled P-1 replacement probe expires at the active deadline"
+    );
+    assert_eq!(witness.count(), 1, "every child probe future was dropped");
+    assert_eq!(
+        rig.placement.pointer_reads() - reads_before,
+        1,
+        "the pre-probe CURRENT read completed before the probe stalled"
+    );
+    assert_eq!(rig.state_image(), state_before, "both rows were retained");
+    assert_eq!(rig.connector.txn_calls(), txns_before, "no desired CAS");
+    let (_, rows) = d2_rows(&current_state(&rig.model));
+    assert_eq!(
+        rows,
+        vec![
+            (NodeId::new(1).unwrap(), ReaderMode::Assign),
+            (NodeId::new(2).unwrap(), ReaderMode::Assign),
+        ]
+    );
+
+    d2_f1_drive_changed(&mut rig).await;
+    assert_eq!(d2_state_cas_calls(&rig), cas_before + 1, "one state CAS");
+}
+
+#[tokio::test(start_paused = true)]
+async fn placement_d2_f1_stalled_p3_replacement_probe_expires_and_retains_rows() {
+    let mut rig = D2Rig::start(&[1, 2], 2, 1).await;
+    assert_eq!(
+        rig.coord
+            .set_node_mode(NodeId::new(1).unwrap(), NodeMode::Draining)
+            .await
+            .unwrap(),
+        ChangeOutcome::Changed
+    );
+    let committed = d2_committed(1, 0x71);
+    rig.set_committed_pointer(committed);
+    let revision = rig.seed_rows(Some(2), &[(1, ReaderMode::Assign), (2, ReaderMode::Assign)]);
+    rig.report_ready(2, revision, 1, 0x71).await;
+    rig.probe_committed(2, revision, committed);
+    let witness = rig.placement.stall_probe();
+    let state_before = rig.state_image();
+    let txns_before = rig.connector.txn_calls();
+    let cas_before = d2_state_cas_calls(&rig);
+
+    assert_eq!(
+        rig.coord.tick().await.unwrap_err(),
+        ControlError::Deadline,
+        "the P-3 target probe is bounded by the active deadline"
+    );
+    assert_eq!(
+        witness.count(),
+        1,
+        "the stalled P-3 probe future was dropped"
+    );
+    assert_eq!(rig.state_image(), state_before);
+    assert_eq!(rig.connector.txn_calls(), txns_before);
+    let (_, rows) = d2_rows(&current_state(&rig.model));
+    assert_eq!(
+        rows,
+        vec![
+            (NodeId::new(1).unwrap(), ReaderMode::Assign),
+            (NodeId::new(2).unwrap(), ReaderMode::Assign),
+        ],
+        "the draining reader and its replacement were both retained"
+    );
+
+    d2_f1_drive_changed(&mut rig).await;
+    assert_eq!(d2_state_cas_calls(&rig), cas_before + 1, "one state CAS");
+    let (_, rows) = d2_rows(&current_state(&rig.model));
+    assert!(
+        rows.iter()
+            .any(|(node, mode)| *node == NodeId::new(1).unwrap() && *mode == ReaderMode::Drain)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn placement_d2_f1_stalled_release_probe_expires_and_retains_charge() {
+    let mut rig = D2Rig::start(&[1, 2], 2, 1).await;
+    let revision = rig.seed_rows(Some(1), &[(1, ReaderMode::Drain)]);
+    rig.report_released(1, revision).await;
+    let witness = rig.placement.stall_probe();
+    let state_before = rig.state_image();
+    let live_before = raw_live(&rig.model, NodeId::new(1).unwrap());
+    let txns_before = rig.connector.txn_calls();
+    let cas_before = d2_state_cas_calls(&rig);
+
+    assert_eq!(
+        rig.coord.tick().await.unwrap_err(),
+        ControlError::Deadline,
+        "the exact release probe is bounded by the active deadline"
+    );
+    assert_eq!(witness.count(), 1, "the stalled release probe was dropped");
+    assert_eq!(
+        rig.state_image(),
+        state_before,
+        "the Drain row was retained"
+    );
+    assert_eq!(raw_live(&rig.model, NodeId::new(1).unwrap()), live_before);
+    assert_eq!(rig.connector.txn_calls(), txns_before, "no desired CAS");
+
+    let exact = Assignment::new(
+        rig.shard,
+        AssignmentRole::Reader,
+        NodeId::new(1).unwrap(),
+        Incarnation::new(1).unwrap(),
+        AssignmentRevision::new(revision).unwrap(),
+    )
+    .unwrap();
+    rig.placement.set_released(exact);
+    d2_f1_drive_changed(&mut rig).await;
+    assert_eq!(d2_state_cas_calls(&rig), cas_before + 1, "one state CAS");
+    assert!(
+        d2_rows(&current_state(&rig.model)).1.is_empty(),
+        "only the exact settled release removed the row"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn placement_d2_f1_expired_and_ready_at_deadline_results_are_rejected() {
+    use crate::control::backend::await_before;
+
+    let witness = DropCounter::new();
+    let held = witness.clone();
+    let pending = async move {
+        let _held = held;
+        std::future::pending::<()>().await;
+    };
+    assert_eq!(
+        await_before(tokio::time::Instant::now(), pending).await,
+        Err(ControlError::Deadline),
+        "an already-expired deadline is rejected before polling"
+    );
+    assert_eq!(witness.count(), 1, "the never-polled future was dropped");
+
+    // A result that becomes ready exactly at the deadline is not accepted.
+    let deadline = tokio::time::Instant::now();
+    assert_eq!(
+        await_before(deadline, async { 7 }).await,
+        Err(ControlError::Deadline)
+    );
 }

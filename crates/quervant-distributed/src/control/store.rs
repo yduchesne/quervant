@@ -1281,6 +1281,9 @@ impl<B: ControlBackend> Store<B> {
         spec: DesiredTxn,
         read_r: i64,
     ) -> ControlResult<CommitOutcome> {
+        if spec.cluster != *self.cluster_id.as_bytes() || spec.native != self.native {
+            return Err(ControlError::InvalidInput);
+        }
         spec.validate()?;
         crate::control::backend::check_deadline(deadline)?;
         let future = self.backend.desired_txn(spec);

@@ -74,6 +74,7 @@ mod reader;
 mod store;
 
 #[cfg(test)]
+#[path = "../../tests/support/reader_real.rs"]
 mod reader_real;
 #[cfg(test)]
 mod reader_tests;

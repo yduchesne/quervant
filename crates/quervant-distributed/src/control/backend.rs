@@ -24,7 +24,7 @@ use crate::enrollment::{
 };
 use crate::publication::RecoveryOperationId;
 
-use super::types::{ControlError, ControlResult, Incarnation, MAX_NODES, NodeId};
+use super::types::{ControlError, ControlResult, Incarnation, NodeId};
 
 /// The absolute per-operation budget.
 pub(crate) const OPERATION_BUDGET: Duration = Duration::from_secs(10);
@@ -196,40 +196,50 @@ impl ControlTxn {
     }
 }
 
-/// One D05-mode desired-state transaction: the ordinary control transaction
-/// shape plus one absence compare per participating node's enrolment denial.
+/// One D05-mode desired-state transaction: exactly one canonical successor
+/// state write plus one absence compare per participating node's enrolment
+/// denial.
 ///
 /// The denial compares are the only enrolment keys this route admits; they can
-/// never write or replace enrolment state.
+/// never write or replace enrolment state. The participant set is never supplied
+/// independently: it is decoded from the successor value this transaction would
+/// write, so a mismatched guard set cannot be smuggled past validation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct DesiredTxn {
     pub(crate) cluster: [u8; 16],
-    /// The exact sorted-unique successor desired participants. Exactly one
-    /// absent-denial compare must exist for each pair and for no other node.
-    pub(crate) participants: Vec<(NodeId, Incarnation)>,
+    pub(crate) native: u64,
     pub(crate) compares: Vec<ControlCompare>,
     pub(crate) writes: Vec<ControlWrite>,
 }
 
 impl DesiredTxn {
     pub(crate) fn validate(&self) -> ControlResult<()> {
-        self.validate_participants()?;
-        validate_control_parts(&self.compares, &self.writes, Some(&self.cluster))
+        // Bounds, key grammar and the denial-only enrolment surface first.
+        validate_control_parts(&self.compares, &self.writes, Some(&self.cluster))?;
+        // Exactly one unleased whole replacement of the canonical desired state
+        // key and no other desired-route write.
+        let [write] = self.writes.as_slice() else {
+            return Err(ControlError::CorruptMetadata);
+        };
+        let ControlWrite::Put { key, value, lease } = write else {
+            return Err(ControlError::CorruptMetadata);
+        };
+        if key.as_slice() != state_key().as_slice() || lease.is_some() {
+            return Err(ControlError::CorruptMetadata);
+        }
+        // Decode the bounded successor against the exact logical/native identity
+        // so framing, checksum, structure and canonical re-encoding are checked.
+        let state = super::codec::decode_state(value, &self.cluster, self.native)?;
+        let participants = super::codec::participant_incarnations(&state)?;
+        self.validate_participants(&participants)
     }
 
     /// Reject missing, extra, duplicate or malformed participant denial guards
-    /// relative to the exact successor participant set. The ordinary control
-    /// route has no enrollment compares at all; this route admits only one
-    /// canonical absence compare per participant.
-    fn validate_participants(&self) -> ControlResult<()> {
-        if self.participants.len() > MAX_NODES {
-            return Err(ControlError::LimitExceeded);
-        }
-        let mut sorted = self.participants.clone();
-        sorted.sort_unstable_by_key(|(node, _)| *node);
-        if sorted.windows(2).any(|pair| pair[0].0 == pair[1].0) {
-            return Err(ControlError::CorruptMetadata);
-        }
+    /// relative to the exact decoded successor participant set. The ordinary
+    /// control route has no enrollment compares at all; this route admits only
+    /// one canonical absence compare per participant.
+    fn validate_participants(&self, participants: &[(NodeId, Incarnation)]) -> ControlResult<()> {
+        let mut matched = vec![false; participants.len()];
         let mut seen = 0usize;
         for compare in &self.compares {
             let key = compare.key();
@@ -241,18 +251,22 @@ impl DesiredTxn {
             else {
                 return Err(ControlError::CorruptMetadata);
             };
-            let position = sorted
+            let position = participants
                 .binary_search_by_key(&node, |(candidate, _)| *candidate)
                 .map_err(|_| ControlError::CorruptMetadata)?;
-            if sorted[position].1 != incarnation {
+            if participants[position].1 != incarnation {
                 return Err(ControlError::CorruptMetadata);
             }
             if !matches!(compare, ControlCompare::VersionEq(_, 0)) {
                 return Err(ControlError::CorruptMetadata);
             }
+            if matched[position] {
+                return Err(ControlError::CorruptMetadata);
+            }
+            matched[position] = true;
             seen = seen.checked_add(1).ok_or(ControlError::CorruptMetadata)?;
         }
-        if seen != sorted.len() {
+        if seen != participants.len() {
             return Err(ControlError::CorruptMetadata);
         }
         Ok(())
