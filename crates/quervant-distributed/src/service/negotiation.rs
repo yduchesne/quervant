@@ -6,9 +6,9 @@
 
 use super::error::{ErrorCode, ServiceError};
 use super::types::{
-    HeaderInput, MAX_CAPABILITY_ENTRIES, MAX_OPTIONAL_CAPABILITIES, MAX_REQUIRED_CAPABILITIES,
-    MAX_SUPPORTED_VERSIONS, Method, Negotiated, PROTOCOL_V1, RequestId, SUPPORTED_CAPABILITIES,
-    SUPPORTED_VERSIONS,
+    ApplicationMethod, HeaderInput, MAX_CAPABILITY_ENTRIES, MAX_OPTIONAL_CAPABILITIES,
+    MAX_REQUIRED_CAPABILITIES, MAX_SUPPORTED_VERSIONS, Method, Negotiated, PROTOCOL_V1, RequestId,
+    SUPPORTED_APPLICATION_CAPABILITIES, SUPPORTED_CAPABILITIES, SUPPORTED_VERSIONS,
 };
 
 /// A structurally validated call envelope.
@@ -153,6 +153,65 @@ pub(crate) fn negotiate(
     enabled.sort_unstable();
     enabled.dedup();
 
+    Ok(Negotiated::new(version, enabled))
+}
+
+/// Negotiates one publication-authority application call.
+///
+/// The rules are deliberately separate from the D01 endpoint: only protocol
+/// version 1 and the two application capabilities are accepted, a required
+/// capability outside that set is rejected, and the method's own capability
+/// must be explicitly required. There is no session and no cached result.
+///
+/// # Errors
+///
+/// Returns [`ErrorCode::IncompatibleProtocol`] when version 1 was not offered
+/// and [`ErrorCode::UnsupportedRequiredCapability`] for an unknown required
+/// capability or a missing method capability.
+#[allow(dead_code)]
+pub(crate) fn negotiate_application(
+    header: &ValidatedHeader,
+    method: ApplicationMethod,
+) -> Result<Negotiated, ServiceError> {
+    let request_id = header.request_id;
+
+    let version = header
+        .supported_versions
+        .iter()
+        .copied()
+        .filter(|offered| SUPPORTED_VERSIONS.contains(offered))
+        .max()
+        .ok_or_else(|| structural(request_id, ErrorCode::IncompatibleProtocol))?;
+    debug_assert_eq!(version, PROTOCOL_V1);
+
+    for required in &header.required_capabilities {
+        if !SUPPORTED_APPLICATION_CAPABILITIES.contains(required) {
+            return Err(structural(
+                request_id,
+                ErrorCode::UnsupportedRequiredCapability,
+            ));
+        }
+    }
+    if !header
+        .required_capabilities
+        .contains(&method.required_capability())
+    {
+        return Err(structural(
+            request_id,
+            ErrorCode::UnsupportedRequiredCapability,
+        ));
+    }
+
+    let mut enabled: Vec<u32> = SUPPORTED_APPLICATION_CAPABILITIES
+        .iter()
+        .copied()
+        .filter(|supported| {
+            header.required_capabilities.contains(supported)
+                || header.optional_capabilities.contains(supported)
+        })
+        .collect();
+    enabled.sort_unstable();
+    enabled.dedup();
     Ok(Negotiated::new(version, enabled))
 }
 
@@ -543,5 +602,85 @@ mod tests {
         input.timeout_ms = 501;
         assert!(validate_header(&input, 500).is_err());
         assert!(validate_header(&input, 501).is_ok());
+    }
+
+    #[test]
+    fn application_capabilities_are_independent_of_the_d01_endpoint() {
+        use crate::service::types::{CAP_PUBLISH_GENERATION_V1, CAP_RECONCILE_PUBLICATION_V1};
+
+        let mut publish = header(8);
+        publish.required_capabilities = vec![CAP_PUBLISH_GENERATION_V1];
+        let validated = validate_header(&publish, MAX_TIMEOUT).expect("structural");
+        assert_eq!(
+            negotiate_application(&validated, ApplicationMethod::PublishGeneration)
+                .expect("publish")
+                .enabled(),
+            &[CAP_PUBLISH_GENERATION_V1]
+        );
+        // The D01 negotiation never advertises or accepts capability 3.
+        assert_eq!(
+            negotiate(&validated, Method::Negotiate)
+                .err()
+                .map(|e| e.code()),
+            Some(ErrorCode::UnsupportedRequiredCapability)
+        );
+
+        // The method capability is required, not merely optional.
+        let mut optional_only = header(8);
+        optional_only.optional_capabilities = vec![CAP_RECONCILE_PUBLICATION_V1];
+        let validated = validate_header(&optional_only, MAX_TIMEOUT).expect("structural");
+        assert_eq!(
+            negotiate_application(&validated, ApplicationMethod::ReconcilePublication)
+                .err()
+                .map(|e| e.code()),
+            Some(ErrorCode::UnsupportedRequiredCapability)
+        );
+
+        // The wrong method capability does not authorize this method.
+        let mut wrong = header(8);
+        wrong.required_capabilities = vec![CAP_RECONCILE_PUBLICATION_V1];
+        let validated = validate_header(&wrong, MAX_TIMEOUT).expect("structural");
+        assert_eq!(
+            negotiate_application(&validated, ApplicationMethod::PublishGeneration)
+                .err()
+                .map(|e| e.code()),
+            Some(ErrorCode::UnsupportedRequiredCapability)
+        );
+
+        // An unknown required capability is refused before any dispatch.
+        for unknown in [1u32, 2, 99, u32::MAX] {
+            let mut input = header(8);
+            input.required_capabilities = vec![CAP_PUBLISH_GENERATION_V1, unknown];
+            let validated = validate_header(&input, MAX_TIMEOUT).expect("structural");
+            assert_eq!(
+                negotiate_application(&validated, ApplicationMethod::PublishGeneration)
+                    .err()
+                    .map(|e| e.code()),
+                Some(ErrorCode::UnsupportedRequiredCapability),
+                "{unknown}"
+            );
+        }
+
+        // Version 2 only is incompatible; version 1 plus 2 selects 1.
+        let mut version_two = header(8);
+        version_two.supported_versions = vec![2];
+        version_two.required_capabilities = vec![CAP_PUBLISH_GENERATION_V1];
+        let validated = validate_header(&version_two, MAX_TIMEOUT).expect("structural");
+        assert_eq!(
+            negotiate_application(&validated, ApplicationMethod::PublishGeneration)
+                .err()
+                .map(|e| e.code()),
+            Some(ErrorCode::IncompatibleProtocol)
+        );
+        let mut versions = header(8);
+        versions.supported_versions = vec![1, 2];
+        versions.required_capabilities = vec![CAP_PUBLISH_GENERATION_V1];
+        let validated = validate_header(&versions, MAX_TIMEOUT).expect("structural");
+        assert_eq!(
+            negotiate_application(&validated, ApplicationMethod::PublishGeneration)
+                .expect("version")
+                .version(),
+            1
+        );
     }
 }

@@ -387,9 +387,14 @@ class StandardWorkflowContractTests(unittest.TestCase):
         self.assertIn("set -euo pipefail", runner)
         self.assertIn('"rustc 1.98.1 "*', runner)
         self.assertIn('"cargo 1.98.1 "*', runner)
-        self.assertIn("usage: run-publication.sh [--integration-smoke|--reader-smoke]", runner)
+        self.assertIn(
+            "usage: run-publication.sh [--integration-smoke|--authority-smoke|--reader-smoke]",
+            runner,
+        )
         self.assertIn("--integration-smoke)", runner)
+        self.assertIn("--authority-smoke)", runner)
         self.assertIn("--reader-smoke)", runner)
+        self.assertIn("bash tests/rustfs/run-d04.sh --authority-smoke", runner)
         self.assertIn("bash tests/rustfs/run-d04.sh --reader-smoke", runner)
         self.assertIn("tests/etcd/install-fixture.sh", runner)
         self.assertIn("export QUERVANT_D02_REAL_ETCD=1", runner)
@@ -488,7 +493,34 @@ class StandardWorkflowContractTests(unittest.TestCase):
             self.assertIn(name, rustfs_runner)
             self.assertIn(name, g2_source)
         self.assertIn(
-            "D04-P2/D04-D/D04-E/D04-G2/D04-I/D05-C publication and reader acceptance passed",
+            "D04-P2/D04-D/D04-E/D04-G2/D04-I/D05-C/D05-E publication and reader acceptance passed",
+            rustfs_runner,
+        )
+        # D05-E real cases are a fail-closed named-case inventory and all run
+        # from the crate-internal lib target under the same owned services.
+        self.assertIn('readonly -a PUBLICATION_SERVICE_REAL_LIB_TESTS=(', rustfs_runner)
+        service_source = (
+            ROOT
+            / "crates"
+            / "quervant-distributed"
+            / "src"
+            / "control"
+            / "tests"
+            / "publication_service_real.rs"
+        ).read_text(encoding="utf-8")
+        service_tests = (
+            "publication_service_real_r1_publishes_and_historically_reconciles",
+            "publication_service_real_r2_refuses_before_any_dispatch_or_cas",
+            "publication_service_real_r3_uncertainty_conflict_and_corrupt_history",
+            "publication_service_real_r4_exclusive_turn_and_due_renewal",
+        )
+        for name in service_tests:
+            self.assertIn(name, rustfs_runner)
+            self.assertIn(name, service_source)
+        self.assertIn("--authority-smoke)", rustfs_runner)
+        self.assertIn(
+            "control::tests::publication_g2_real::publication_service_real::"
+            "publication_service_real_r1_publishes_and_historically_reconciles",
             rustfs_runner,
         )
         self.assertIn('readonly -a READER_REAL_LIB_TESTS=(', rustfs_runner)
@@ -565,6 +597,7 @@ class StandardWorkflowContractTests(unittest.TestCase):
             )
             cargo.chmod(0o755)
             env = os.environ.copy()
+            env.pop("PROTOC", None)
             env.update({
                 "PATH": f"{bin_dir}{os.pathsep}{env.get('PATH', '')}",
                 "QUERVANT_RUSTFS_ENDPOINT": "http://127.0.0.1:9000",
@@ -658,6 +691,7 @@ class StandardWorkflowContractTests(unittest.TestCase):
             )
             cargo.chmod(0o755)
             base_env = os.environ.copy()
+            base_env.pop("PROTOC", None)
             base_env.update({
                 "PATH": f"{bin_dir}{os.pathsep}{base_env.get('PATH', '')}",
                 "QUERVANT_RUSTFS_ENDPOINT": "http://127.0.0.1:9000",
@@ -757,12 +791,20 @@ class StandardWorkflowContractTests(unittest.TestCase):
             "      'control::tests::publication_g2_real::publication_i_real_r03_single_winner_per_base_in_both_legal_orders: test' \\\n"
             "      'control::tests::publication_g2_real::publication_i_real_r04_ambiguous_submission_reconciles_exact_history: test' \\\n"
             "      'control::tests::publication_g2_real::publication_i_real_r05_failover_resumes_exact_recovery_operation: test' \\\n"
-            "      'control::tests::publication_g2_real::publication_i_real_r06_barrier_fences_both_orders_and_reopens_exactly: test'\n"
+            "      'control::tests::publication_g2_real::publication_i_real_r06_barrier_fences_both_orders_and_reopens_exactly: test' \\\n"
+            "      'control::tests::publication_g2_real::publication_service_real::publication_service_real_r1_publishes_and_historically_reconciles: test' \\\n"
+            "      'control::tests::publication_g2_real::publication_service_real::publication_service_real_r2_refuses_before_any_dispatch_or_cas: test' \\\n"
+            "      'control::tests::publication_g2_real::publication_service_real::publication_service_real_r3_uncertainty_conflict_and_corrupt_history: test' \\\n"
+            "      'control::tests::publication_g2_real::publication_service_real::publication_service_real_r4_exclusive_turn_and_due_renewal: test'\n"
             "  fi\n"
             "  exit 0\n"
             "fi\n"
             'if [[ "${QA_FAIL_RUN:-0}" == "1" && "$*" == *"publication_metadata_rustfs"* ]]; then exit 42; fi\n'
             'if [[ "${QA_FAIL_I:-0}" == "1" && "$*" == *"publication_i_real"* ]]; then exit 42; fi\n'
+            'if [[ "${QA_FAIL_AUTHORITY:-0}" == "1" && "$*" == *"publication_service_real"* ]]; then exit 42; fi\n'
+            'if [[ "$*" == *"publication_service_real"* && "$*" != *"--list"* ]]; then\n'
+            "  printf '%s\\n' 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s'\n"
+            "fi\n"
             "exit 0\n",
             encoding="utf-8",
         )
@@ -845,6 +887,51 @@ class StandardWorkflowContractTests(unittest.TestCase):
             )
             self.assertEqual(rejected.returncode, 2)
             self.assertIn("usage:", rejected.stderr)
+
+    def test_d05_e_authority_smoke_routes_exact_case_and_propagates_failure(self) -> None:
+        runner = ROOT / "tests" / "rustfs" / "run-d04.sh"
+        list_call = (
+            "test --locked -p quervant-distributed --all-features --lib -- --list --ignored"
+        )
+        smoke_call = (
+            "test --locked -p quervant-distributed --all-features --lib -- "
+            "--ignored --test-threads=1 --exact "
+            "control::tests::publication_g2_real::publication_service_real::"
+            "publication_service_real_r1_publishes_and_historically_reconciles"
+        )
+        with tempfile.TemporaryDirectory() as raw_scratch:
+            scratch = Path(raw_scratch)
+            env = self._metadata_runner_env(scratch, os.environ.copy())
+            log = scratch / "cargo-authority-smoke.log"
+            env["QA_CARGO_LOG"] = str(log)
+            result = subprocess.run(
+                ["bash", str(runner), "--authority-smoke"],
+                cwd=ROOT, env=env, capture_output=True, text=True, timeout=120,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(
+                log.read_text(encoding="utf-8").splitlines(),
+                ["fetch --locked", list_call, smoke_call],
+            )
+            self.assertIn("D05-E authority smoke passed", result.stdout)
+
+            # A failed exact case is a failure, never a passing smoke.
+            log = scratch / "cargo-authority-fail.log"
+            env["QA_CARGO_LOG"] = str(log)
+            env["QA_FAIL_AUTHORITY"] = "1"
+            result = subprocess.run(
+                ["bash", str(runner), "--authority-smoke"],
+                cwd=ROOT, env=env, capture_output=True, text=True, timeout=120,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertNotIn("D05-E authority smoke passed", result.stdout)
+
+        # The combined runner exposes the same mode.
+        runner_publication = (
+            ROOT / "tests" / "distributed" / "run-publication.sh"
+        ).read_text(encoding="utf-8")
+        self.assertIn("--authority-smoke)", runner_publication)
+        self.assertIn("bash tests/rustfs/run-d04.sh --authority-smoke", runner_publication)
 
     def test_d04_metadata_runner_discovers_and_smokes_exact_cases(self) -> None:
         runner = ROOT / "tests" / "rustfs" / "run-d04.sh"
@@ -1024,6 +1111,7 @@ class StandardWorkflowContractTests(unittest.TestCase):
             )
             cargo.chmod(0o755)
             base_env = os.environ.copy()
+            base_env.pop("PROTOC", None)
             base_env.update({
                 "PATH": f"{bin_dir}{os.pathsep}{base_env.get('PATH', '')}",
                 "QUERVANT_RUSTFS_ENDPOINT": "http://127.0.0.1:9000",
@@ -1097,6 +1185,7 @@ class StandardWorkflowContractTests(unittest.TestCase):
             )
             stub.chmod(0o755)
             env = os.environ.copy()
+            env.pop("PROTOC", None)
             for name in (
                 "QUERVANT_RUSTFS_ENDPOINT",
                 "QUERVANT_RUSTFS_REGION",
@@ -1602,6 +1691,12 @@ chmod +x "$dir/etcd" "$dir/etcdctl"
             "publication_i_real_r05_failover_resumes_exact_recovery_operation",
             "publication_i_real_r06_barrier_fences_both_orders_and_reopens_exactly",
         )
+        service_tests = (
+            "publication_service_real_r1_publishes_and_historically_reconciles",
+            "publication_service_real_r2_refuses_before_any_dispatch_or_cas",
+            "publication_service_real_r3_uncertainty_conflict_and_corrupt_history",
+            "publication_service_real_r4_exclusive_turn_and_due_renewal",
+        )
         reader_tests = (
             "reader_real_r01_empty_first_commit_actual_docs",
             "reader_real_r02_exact_cold_wrong_manifest_generation",
@@ -1672,6 +1767,10 @@ chmod +x "$dir/etcd" "$dir/etcdctl"
                 + "  else\n"
                 + "".join(f"    echo 'control::tests::publication_g2_real::{name}: test'\n" for name in g2_tests)
                 + "".join(f"    echo 'control::tests::publication_g2_real::{name}: test'\n" for name in i_tests)
+                + "".join(
+                    f"    echo 'control::tests::publication_g2_real::publication_service_real::{name}: test'\n"
+                    for name in service_tests
+                )
                 + "    if [[ \"${QA_ZERO_READERS:-0}\" != \"1\" && \"${QA_ORDINARY_ONLY_READERS:-0}\" != \"1\" ]]; then\n"
                 + "".join(
                     f'      if [[ "${{QA_OMIT_READER_CASE:-}}" != "{name}" ]]; then '
@@ -1685,6 +1784,10 @@ chmod +x "$dir/etcd" "$dir/etcdctl"
                 "  exit 0\n"
                 "fi\n"
                 'if [[ "${QA_FAIL_READER:-0}" == "1" && "$*" == *"reader_real_"* ]]; then exit 42; fi\n'
+                'if [[ "$*" == *" --exact control::tests::publication_g2_real::publication_service_real::"* && "$*" != *" --list "* ]]; then\n'
+                "  printf '%s\\n' 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s'\n"
+                "  exit 0\n"
+                "fi\n"
                 'if [[ "$*" == *" --exact local::reader_real::"* ]]; then\n'
                 '  if [[ "${QA_ZERO_READER_RUN:-0}" == "1" ]]; then\n'
                 "    printf '%s\\n' 'test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s'\n"
@@ -1697,6 +1800,7 @@ chmod +x "$dir/etcd" "$dir/etcdctl"
             )
             cargo.chmod(0o755)
             env = os.environ.copy()
+            env.pop("PROTOC", None)
             env.update({
                 "PATH": f"{bin_dir}{os.pathsep}{env.get('PATH', '')}",
                 "QA_PROTOC_PATH": str(protoc),
@@ -1723,7 +1827,7 @@ chmod +x "$dir/etcd" "$dir/etcdctl"
             for name, call in zip(reader_tests, reader_runs):
                 self.assertIn(f"--exact local::reader_real::{name}", call)
             self.assertIn(
-                "D04-P2/D04-D/D04-E/D04-G2/D04-I/D05-C publication and reader acceptance passed",
+                "D04-P2/D04-D/D04-E/D04-G2/D04-I/D05-C/D05-E publication and reader acceptance passed",
                 result.stdout,
             )
 

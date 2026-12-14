@@ -1149,3 +1149,42 @@ class LockProofTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+D05_E_PATHS = (
+    "crates/quervant-distributed/src/service/application.rs",
+    "crates/quervant-distributed/src/service/admission.rs",
+    "crates/quervant-distributed/src/service/negotiation.rs",
+    "crates/quervant-distributed/src/service/types.rs",
+    "crates/quervant-distributed/src/control/driver.rs",
+    "crates/quervant-distributed/src/control/tests/publication_service_native.rs",
+    "crates/quervant-distributed/src/control/tests/publication_service_real.rs",
+    "tests/distributed/run-publication.sh",
+    "tests/rustfs/run-d04.sh",
+    "tests/qa/test_workflow.py",
+    "tests/qa/test_classifier.py",
+)
+
+
+class D05EApplicationAdmissionTests(unittest.TestCase):
+    """D05-E application-admission changes are executable inputs -> FULL."""
+
+    def test_d05_e_delta_selects_full(self) -> None:
+        for path in D05_E_PATHS:
+            with self.subTest(path=path):
+                self.assertEqual(classify.path_kind(path), classify.KIND_OTHER)
+                self.assertEqual(
+                    classify.reduce_scope([change(path)]),
+                    (classify.SCOPE_FULL, "OTHER_PATHS"),
+                )
+
+    def test_d05_e_mixed_with_docs_is_still_full(self) -> None:
+        self.assertEqual(
+            classify.reduce_scope(
+                [
+                    change("crates/quervant-distributed/src/service/application.rs"),
+                    change("docs/TESTING.md"),
+                ]
+            ),
+            (classify.SCOPE_FULL, "OTHER_PATHS"),
+        )

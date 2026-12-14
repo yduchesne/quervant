@@ -1,0 +1,854 @@
+//! Authorized publication-authority application admission (D05-E).
+//!
+//! This module is the single, transport-independent authority boundary between
+//! an already authenticated D01 Search Node call and the existing D04
+//! Coordinator publication/reconciliation operations. It deliberately exposes
+//! only two application methods:
+//!
+//! * [`ApplicationMethod::PublishGeneration`] enters
+//!   `Coordinator::publish_generation`; and
+//! * [`ApplicationMethod::ReconcilePublication`] enters the read-only
+//!   `Coordinator::reconcile_publication` path.
+//!
+//! The D01 node-control endpoint and its `[1, 2]` capability advertisement are
+//! untouched. Each application call is independently authenticated from a
+//! verified TLS leaf fingerprint, authorized for the exact Search Node role,
+//! structurally validated, checked against its method capability and exact
+//! target scope, admitted against nonblocking global/per-principal permits,
+//! bound to a fresh pinned D05-A enrollment observation and only then allowed
+//! to hold the single exclusive Coordinator turn.
+//!
+//! There is no listener, transport type, cached admission proof, queue, retry,
+//! second pointer writer, read repair or arbitrary-history API here. A possibly
+//! submitted publication is never reported as a confirmed commit or a
+//! confirmed abort; cancellation and deadline uncertainty remain typed.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+use tokio::sync::{Mutex, MutexGuard};
+use tokio::time::Instant;
+
+use quervant_objectstore::ConditionalObjectStore;
+
+use crate::catalog::{ClusterId, LogicalShardId};
+use crate::control::{Connector, ControlError, CoordinatorDriver, CoordinatorTick};
+use crate::publication::{
+    AdmissionFailure, PublicationCaller, PublicationIntent, PublicationVerifier, PublishAttempt,
+    PublishError, ReconcileOutcome,
+};
+
+use super::admission::{
+    Admission, ApplicationContext, AuthRegistry, ConfigError, PeerBinding, RpcLimits,
+};
+use super::error::{ErrorCode, ServiceError};
+use super::negotiation::{ValidatedHeader, validate_header};
+use super::types::{ApplicationMethod, HeaderInput, RequestId};
+
+/// The exact logical/native cluster and shard scope one service may touch.
+///
+/// The scope is operator configuration. A request can never widen it: a
+/// publication attempt or reconciliation intent naming another cluster, index
+/// or shard ordinal is refused before the Coordinator is invoked.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct AuthorityScope {
+    cluster: ClusterId,
+    native: u64,
+    shard: LogicalShardId,
+}
+
+impl AuthorityScope {
+    /// Builds one exact scope.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ApplicationConfigError::InvalidScope`] when the shard belongs
+    /// to another logical cluster or the native identity is zero.
+    pub(crate) fn new(
+        cluster: ClusterId,
+        native: u64,
+        shard: LogicalShardId,
+    ) -> Result<Self, ApplicationConfigError> {
+        if native == 0 || shard.cluster() != cluster {
+            return Err(ApplicationConfigError::InvalidScope);
+        }
+        Ok(Self {
+            cluster,
+            native,
+            shard,
+        })
+    }
+
+    /// The exact logical cluster identity.
+    #[must_use]
+    pub(crate) const fn cluster(&self) -> ClusterId {
+        self.cluster
+    }
+
+    /// The exact native cluster identity.
+    #[must_use]
+    pub(crate) const fn native(&self) -> u64 {
+        self.native
+    }
+
+    /// The exact logical shard identity.
+    #[must_use]
+    pub(crate) const fn shard(&self) -> LogicalShardId {
+        self.shard
+    }
+}
+
+/// A publication-authority configuration failure detected before serving.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ApplicationConfigError {
+    /// The constructor's peer bindings or limits are invalid.
+    Admission(ConfigError),
+    /// The exact logical/native scope is inconsistent.
+    InvalidScope,
+    /// The supplied Coordinator was built without the D05 enrollment roster.
+    EnrollmentRequired,
+    /// The Coordinator roster does not describe the configured scope.
+    ScopeMismatch,
+}
+
+impl std::fmt::Display for ApplicationConfigError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Admission(error) => write!(formatter, "invalid admission configuration: {error}"),
+            Self::InvalidScope => formatter.write_str("invalid authority scope"),
+            Self::EnrollmentRequired => {
+                formatter.write_str("publication authority requires D05 enrollment")
+            }
+            Self::ScopeMismatch => {
+                formatter.write_str("publication authority scope does not match the roster")
+            }
+        }
+    }
+}
+
+impl std::error::Error for ApplicationConfigError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Admission(error) => Some(error),
+            Self::InvalidScope | Self::EnrollmentRequired | Self::ScopeMismatch => None,
+        }
+    }
+}
+
+impl From<ConfigError> for ApplicationConfigError {
+    fn from(error: ConfigError) -> Self {
+        Self::Admission(error)
+    }
+}
+
+/// Bounded diagnostic counters for the application admission boundary.
+///
+/// These are operational diagnostics, not durable accounting. They are
+/// individual atomics, so a snapshot is not a linearizable multi-counter read.
+#[derive(Debug, Default)]
+pub(crate) struct ApplicationStats {
+    publish_dispatched: AtomicU64,
+    reconcile_dispatched: AtomicU64,
+    gate_busy: AtomicU64,
+    renewal_refusals: AtomicU64,
+    renewals: AtomicU64,
+    pre_dispatch_rejections: AtomicU64,
+}
+
+impl ApplicationStats {
+    /// Returns a point-in-time snapshot of every counter.
+    pub(crate) fn snapshot(&self) -> ApplicationStatsSnapshot {
+        ApplicationStatsSnapshot {
+            publish_dispatched: self.publish_dispatched.load(Ordering::Relaxed),
+            reconcile_dispatched: self.reconcile_dispatched.load(Ordering::Relaxed),
+            gate_busy: self.gate_busy.load(Ordering::Relaxed),
+            renewal_refusals: self.renewal_refusals.load(Ordering::Relaxed),
+            renewals: self.renewals.load(Ordering::Relaxed),
+            pre_dispatch_rejections: self.pre_dispatch_rejections.load(Ordering::Relaxed),
+        }
+    }
+
+    fn reject(&self) {
+        self.pre_dispatch_rejections.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// A snapshot of the bounded application counters.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct ApplicationStatsSnapshot {
+    publish_dispatched: u64,
+    reconcile_dispatched: u64,
+    gate_busy: u64,
+    renewal_refusals: u64,
+    renewals: u64,
+    pre_dispatch_rejections: u64,
+}
+
+impl ApplicationStatsSnapshot {
+    /// Successful D04 `publish_generation` invocations.
+    #[must_use]
+    pub(crate) const fn publish_dispatched(&self) -> u64 {
+        self.publish_dispatched
+    }
+
+    /// Successful D04 `reconcile_publication` invocations.
+    #[must_use]
+    pub(crate) const fn reconcile_dispatched(&self) -> u64 {
+        self.reconcile_dispatched
+    }
+
+    /// Calls refused because the exclusive Coordinator turn was busy.
+    #[must_use]
+    pub(crate) const fn gate_busy(&self) -> u64 {
+        self.gate_busy
+    }
+
+    /// Calls refused because a renewal was due.
+    #[must_use]
+    pub(crate) const fn renewal_refusals(&self) -> u64 {
+        self.renewal_refusals
+    }
+
+    /// Renewal turns that established a valid proof.
+    #[must_use]
+    pub(crate) const fn renewals(&self) -> u64 {
+        self.renewals
+    }
+
+    /// Rejections that happened before any D04 invocation.
+    #[must_use]
+    pub(crate) const fn pre_dispatch_rejections(&self) -> u64 {
+        self.pre_dispatch_rejections
+    }
+}
+
+/// One typed publication-authority result.
+///
+/// The complete attempt or canonical intent, the validated correlation ID and
+/// the method's required capability are bound to the result, so a caller can
+/// never attribute an outcome to a different request. `Cancelled` is a
+/// non-claim: it asserts neither application nor nonapplication.
+#[derive(Debug)]
+pub(crate) enum PublicationCallResult {
+    /// The D04 operation returned its own typed result.
+    Completed(ReconcileOutcome),
+    /// The D04 operation returned a typed failure.
+    Failed(PublishError),
+    /// A dispatched read-only reconciliation was cancelled; nothing was
+    /// applied and no success/nonapplication claim is made.
+    Cancelled,
+}
+
+/// The complete identity and typed outcome of one application call.
+#[derive(Debug)]
+pub(crate) enum ApplicationOutcome {
+    /// One `PublishGeneration` call and its exact attempt identity.
+    Publish {
+        /// The validated correlation identifier.
+        request_id: RequestId,
+        /// The method's required capability.
+        capability: u32,
+        /// The complete supplied attempt.
+        attempt: PublishAttempt,
+        /// The typed outcome.
+        result: PublicationCallResult,
+    },
+    /// One `ReconcilePublication` call and its exact canonical intent identity.
+    Reconcile {
+        /// The validated correlation identifier.
+        request_id: RequestId,
+        /// The method's required capability.
+        capability: u32,
+        /// The complete supplied canonical intent.
+        intent: PublicationIntent,
+        /// The typed outcome.
+        result: PublicationCallResult,
+    },
+}
+
+impl ApplicationOutcome {
+    /// Returns the validated correlation identifier.
+    #[must_use]
+    pub(crate) const fn request_id(&self) -> RequestId {
+        match self {
+            Self::Publish { request_id, .. } | Self::Reconcile { request_id, .. } => *request_id,
+        }
+    }
+
+    /// Returns the method's required capability.
+    #[must_use]
+    pub(crate) const fn capability(&self) -> u32 {
+        match self {
+            Self::Publish { capability, .. } | Self::Reconcile { capability, .. } => *capability,
+        }
+    }
+
+    /// Returns the typed outcome.
+    #[must_use]
+    pub(crate) const fn result(&self) -> &PublicationCallResult {
+        match self {
+            Self::Publish { result, .. } | Self::Reconcile { result, .. } => result,
+        }
+    }
+}
+
+/// The result of one host renewal contention attempt.
+#[derive(Debug)]
+pub(crate) enum RenewalOutcome {
+    /// A valid leader/lease proof was re-established and the due flag cleared.
+    Renewed(CoordinatorTick),
+    /// Another application call holds the exclusive Coordinator turn. The due
+    /// flag remains set, so new application dispatches are refused until a
+    /// later free turn runs the renewal.
+    Deferred,
+    /// The renewal turn ran but did not establish a valid proof.
+    Failed(ControlError),
+}
+
+/// One bounded operation result that distinguishes pre- and post-dispatch
+/// cancellation/deadline.
+enum DispatchResult<T> {
+    Done(T),
+    CancelledBefore,
+    DeadlineBefore,
+    CancelledAfter,
+    DeadlineAfter,
+}
+
+/// The publication-authority application service.
+///
+/// The Coordinator is owned behind one nonblocking exclusive gate. Application
+/// calls use `try_lock` and fail promptly; the host renewal path marks itself
+/// due before contending so the next free turn is reserved for `Coordinator::tick`.
+pub(crate) struct PublicationService<C: Connector, S: ConditionalObjectStore + 'static> {
+    admission: Admission,
+    scope: AuthorityScope,
+    coordinator: Mutex<CoordinatorDriver<C>>,
+    objects: Arc<S>,
+    verifier: PublicationVerifier,
+    renewal_due: AtomicBool,
+    publication_proof_uncertain: AtomicBool,
+    stats: ApplicationStats,
+    #[cfg(test)]
+    pre_dispatch_pause: std::sync::Mutex<Option<PreDispatchPause>>,
+}
+
+#[cfg(test)]
+struct PreDispatchPause {
+    arrived: tokio::sync::oneshot::Sender<()>,
+    release: tokio::sync::oneshot::Receiver<()>,
+}
+
+impl<C: Connector, S: ConditionalObjectStore + 'static> PublicationService<C, S> {
+    /// Builds the crate-internal publication-authority application.
+    ///
+    /// This is not a public constructor. The Coordinator must already have
+    /// been built with the immutable D05 enrollment roster, and that roster
+    /// must describe exactly the configured logical/native cluster scope.
+    ///
+    /// # Errors
+    ///
+    /// Returns an [`ApplicationConfigError`] when the peer bindings/limits are
+    /// invalid, the scope is inconsistent, or the Coordinator lacks a matching
+    /// D05 enrollment roster.
+    pub(crate) fn new(
+        bindings: Vec<PeerBinding>,
+        coordinator: CoordinatorDriver<C>,
+        scope: AuthorityScope,
+        objects: Arc<S>,
+        verifier: PublicationVerifier,
+    ) -> Result<Self, ApplicationConfigError> {
+        let limits = RpcLimits::default();
+        limits.validate()?;
+        let roster = coordinator
+            .enrollment_roster()
+            .ok_or(ApplicationConfigError::EnrollmentRequired)?;
+        if roster.cluster_id() != scope.cluster() || roster.native() != scope.native() {
+            return Err(ApplicationConfigError::ScopeMismatch);
+        }
+        let registry = Arc::new(AuthRegistry::new(
+            &bindings,
+            limits.max_active_work_per_principal(),
+        )?);
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let shared_stats = Arc::new(super::ServiceStats::new());
+        let admission = Admission::new(limits, registry, shutdown, shared_stats);
+        Ok(Self {
+            admission,
+            scope,
+            coordinator: Mutex::new(coordinator),
+            objects,
+            verifier,
+            renewal_due: AtomicBool::new(false),
+            publication_proof_uncertain: AtomicBool::new(false),
+            stats: ApplicationStats::default(),
+            #[cfg(test)]
+            pre_dispatch_pause: std::sync::Mutex::new(None),
+        })
+    }
+
+    /// Returns the configured exact authority scope.
+    #[must_use]
+    pub(crate) const fn scope(&self) -> AuthorityScope {
+        self.scope
+    }
+
+    /// Returns a snapshot of the bounded application counters.
+    #[must_use]
+    pub(crate) fn stats(&self) -> ApplicationStatsSnapshot {
+        self.stats.snapshot()
+    }
+
+    /// Returns the number of currently held global admission permits.
+    #[must_use]
+    pub(crate) fn active_work(&self) -> u64 {
+        self.admission.active_work()
+    }
+
+    /// Cancels admission. Admitted work retains its permits until it exits.
+    pub(crate) fn close(&self) {
+        self.admission.shutdown_token().cancel();
+    }
+
+    /// Runs one host renewal turn without waiting for the exclusive gate.
+    ///
+    /// The due flag is set *before* contending. While it is set, new
+    /// application dispatches are refused. The flag is cleared only when this
+    /// turn actually runs `Coordinator::tick` and establishes a valid local
+    /// proof.
+    pub(crate) async fn renew(&self) -> RenewalOutcome {
+        self.renewal_due.store(true, Ordering::SeqCst);
+        let mut coordinator = match self.coordinator.try_lock() {
+            Ok(guard) => guard,
+            Err(_) => return RenewalOutcome::Deferred,
+        };
+        let result = coordinator.tick().await;
+        match result {
+            Ok(
+                tick @ (CoordinatorTick::Acquired { .. }
+                | CoordinatorTick::Stable { .. }
+                | CoordinatorTick::Changed { .. }),
+            ) => {
+                self.publication_proof_uncertain
+                    .store(false, Ordering::SeqCst);
+                self.renewal_due.store(false, Ordering::SeqCst);
+                self.stats.renewals.fetch_add(1, Ordering::Relaxed);
+                RenewalOutcome::Renewed(tick)
+            }
+            Ok(CoordinatorTick::Standby) => RenewalOutcome::Failed(ControlError::NotLeader),
+            Err(error) => RenewalOutcome::Failed(error),
+        }
+    }
+
+    /// Admits and dispatches exactly one authorized publication generation.
+    ///
+    /// The target scope, fresh pinned D05-A enrollment and sealed node caller
+    /// are established before dispatch. The D04 operation is invoked at most
+    /// once and is never retried. Cancellation/deadline after invocation starts
+    /// is reported as an unknown outcome, never as a confirmed abort.
+    ///
+    /// # Errors
+    ///
+    /// Returns a fixed, redacted [`ServiceError`] for every refusal that occurs
+    /// before the D04 invocation. A failure after invocation is retained inside
+    /// the returned [`ApplicationOutcome`].
+    pub(crate) async fn publish_generation(
+        &self,
+        leaf_der: Option<&[u8]>,
+        header: &HeaderInput,
+        grpc_timeout: Option<&str>,
+        attempt: PublishAttempt,
+    ) -> Result<ApplicationOutcome, ServiceError> {
+        let method = ApplicationMethod::PublishGeneration;
+        let context = self.admit(leaf_der, method, header, grpc_timeout, attempt.shard())?;
+        let request_id = context.request_id();
+
+        // An in-flight publication cancelled by the host may have discarded the
+        // Coordinator's local proof. Require a renewal before another
+        // publication can be attempted.
+        if self.publication_proof_uncertain.load(Ordering::SeqCst) {
+            self.stats.reject();
+            return Err(ServiceError::new(ErrorCode::Unavailable, Some(request_id)));
+        }
+
+        let mut coordinator = self.exclusive_turn(&context)?;
+        self.refuse_if_renewal_due(&context)?;
+        if self.publication_proof_uncertain.load(Ordering::SeqCst) {
+            self.stats.reject();
+            return Err(ServiceError::new(ErrorCode::Unavailable, Some(request_id)));
+        }
+        context.check_live()?;
+        let caller = self
+            .issue_current_caller(&mut coordinator, &context)
+            .await?;
+        #[cfg(test)]
+        self.pause_before_dispatch().await;
+        context.check_live()?;
+
+        self.stats
+            .publish_dispatched
+            .fetch_add(1, Ordering::Relaxed);
+        let capability = context.capability();
+        let result = self
+            .dispatch_publish(&context, coordinator, caller, attempt.clone())
+            .await;
+        match result {
+            DispatchResult::Done(result) => {
+                if matches!(
+                    &result,
+                    Err(PublishError::OutcomeUnknown
+                        | PublishError::Deadline
+                        | PublishError::Unavailable
+                        | PublishError::NotAdmitted(AdmissionFailure::NotLeader))
+                ) {
+                    // D04 abandons its local leader proof for these outcomes.
+                    // Require the next renewal to reacquire one before another
+                    // publication is attempted.
+                    self.publication_proof_uncertain
+                        .store(true, Ordering::SeqCst);
+                }
+                Ok(ApplicationOutcome::Publish {
+                    request_id,
+                    capability,
+                    attempt,
+                    result: PublicationCallResult::from(result),
+                })
+            }
+            DispatchResult::CancelledBefore | DispatchResult::DeadlineBefore => {
+                // The D04 future was never polled: no mutating dispatch happened.
+                self.stats.reject();
+                Err(pre_dispatch_stop(&context))
+            }
+            DispatchResult::CancelledAfter | DispatchResult::DeadlineAfter => {
+                self.publication_proof_uncertain
+                    .store(true, Ordering::SeqCst);
+                Ok(ApplicationOutcome::Publish {
+                    request_id,
+                    capability,
+                    attempt,
+                    result: PublicationCallResult::Failed(PublishError::OutcomeUnknown),
+                })
+            }
+        }
+    }
+
+    /// Admits and dispatches exactly one authorized read-only reconciliation of
+    /// one complete original intent.
+    ///
+    /// The caller must be the intent's original sealed node/incarnation. The
+    /// D04 path rechecks the exact persisted QINT and its actual owner before
+    /// any `CURRENT` or history access. Nothing is written on any outcome.
+    ///
+    /// # Errors
+    ///
+    /// Returns a fixed, redacted [`ServiceError`] for every refusal that occurs
+    /// before the D04 invocation.
+    pub(crate) async fn reconcile_publication(
+        &self,
+        leaf_der: Option<&[u8]>,
+        header: &HeaderInput,
+        grpc_timeout: Option<&str>,
+        intent: PublicationIntent,
+    ) -> Result<ApplicationOutcome, ServiceError> {
+        let method = ApplicationMethod::ReconcilePublication;
+        let context = self.admit(leaf_der, method, header, grpc_timeout, intent.shard())?;
+        let request_id = context.request_id();
+
+        let mut coordinator = self.exclusive_turn(&context)?;
+        self.refuse_if_renewal_due(&context)?;
+        context.check_live()?;
+        // The historical issuer proves the same exact unrevoked binding but
+        // deliberately does not require current epoch, live membership, grant
+        // or leadership. It may only mint the node form for the original bound
+        // incarnation.
+        let caller = self
+            .issue_historical_caller(&mut coordinator, &context)
+            .await?;
+        if caller.node_identity() != Some((intent.owner().node_id(), intent.owner().incarnation()))
+        {
+            self.stats.reject();
+            return Err(ServiceError::new(ErrorCode::Forbidden, Some(request_id)));
+        }
+        context.check_live()?;
+
+        self.stats
+            .reconcile_dispatched
+            .fetch_add(1, Ordering::Relaxed);
+        let capability = context.capability();
+        let result = self
+            .dispatch_reconcile(&context, &coordinator, caller, &intent)
+            .await;
+        match result {
+            DispatchResult::Done(result) => Ok(ApplicationOutcome::Reconcile {
+                request_id,
+                capability,
+                intent,
+                result: PublicationCallResult::from(result),
+            }),
+            DispatchResult::CancelledBefore | DispatchResult::DeadlineBefore => {
+                self.stats.reject();
+                Err(pre_dispatch_stop(&context))
+            }
+            DispatchResult::CancelledAfter => Ok(ApplicationOutcome::Reconcile {
+                request_id,
+                capability,
+                intent,
+                result: PublicationCallResult::Cancelled,
+            }),
+            DispatchResult::DeadlineAfter => Ok(ApplicationOutcome::Reconcile {
+                request_id,
+                capability,
+                intent,
+                result: PublicationCallResult::Failed(PublishError::Deadline),
+            }),
+        }
+    }
+
+    /// Validates the envelope, authenticates and authorizes the exact call and
+    /// checks the exact target scope.
+    fn admit(
+        &self,
+        leaf_der: Option<&[u8]>,
+        method: ApplicationMethod,
+        header: &HeaderInput,
+        grpc_timeout: Option<&str>,
+        shard: LogicalShardId,
+    ) -> Result<ApplicationContext, ServiceError> {
+        let peer = self.admission.authenticate(leaf_der)?;
+        self.admission.authorize_application(&peer, method)?;
+        let validated: ValidatedHeader =
+            validate_header(header, self.admission.limits().max_timeout_ms())?;
+        let context = self
+            .admission
+            .admit_application(peer, method, &validated, grpc_timeout)?;
+        if shard != self.scope.shard() {
+            self.stats.reject();
+            return Err(ServiceError::new(
+                ErrorCode::Forbidden,
+                Some(context.request_id()),
+            ));
+        }
+        self.refuse_if_renewal_due(&context)?;
+        Ok(context)
+    }
+
+    /// Refuses application dispatch while a host renewal is due.
+    fn refuse_if_renewal_due(&self, context: &ApplicationContext) -> Result<(), ServiceError> {
+        if self.renewal_due.load(Ordering::SeqCst) {
+            self.stats.reject();
+            self.stats.renewal_refusals.fetch_add(1, Ordering::Relaxed);
+            return Err(ServiceError::new(
+                ErrorCode::Unavailable,
+                Some(context.request_id()),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Takes the single exclusive Coordinator turn without waiting.
+    fn exclusive_turn<'a>(
+        &'a self,
+        context: &ApplicationContext,
+    ) -> Result<MutexGuard<'a, CoordinatorDriver<C>>, ServiceError> {
+        match self.coordinator.try_lock() {
+            Ok(guard) => Ok(guard),
+            Err(_) => {
+                self.stats.reject();
+                self.stats.gate_busy.fetch_add(1, Ordering::Relaxed);
+                Err(ServiceError::new(
+                    ErrorCode::ResourceExhausted,
+                    Some(context.request_id()),
+                ))
+            }
+        }
+    }
+
+    async fn issue_current_caller(
+        &self,
+        coordinator: &mut CoordinatorDriver<C>,
+        context: &ApplicationContext,
+    ) -> Result<PublicationCaller, ServiceError> {
+        coordinator
+            .issue_node_caller(context.peer())
+            .await
+            .map_err(|error| map_issuer_error(error, context.request_id()))
+    }
+
+    async fn issue_historical_caller(
+        &self,
+        coordinator: &mut CoordinatorDriver<C>,
+        context: &ApplicationContext,
+    ) -> Result<PublicationCaller, ServiceError> {
+        coordinator
+            .issue_historical_node_caller(context.peer())
+            .await
+            .map_err(|error| map_issuer_error(error, context.request_id()))
+    }
+
+    async fn dispatch_publish(
+        &self,
+        context: &ApplicationContext,
+        coordinator: MutexGuard<'_, CoordinatorDriver<C>>,
+        caller: PublicationCaller,
+        attempt: PublishAttempt,
+    ) -> DispatchResult<Result<ReconcileOutcome, PublishError>> {
+        let started = AtomicBool::new(false);
+        let cancel = context.cancellation_token();
+        let deadline = context.deadline();
+        let verifier = &self.verifier;
+        let objects = Arc::clone(&self.objects);
+        let dispatch = async {
+            started.store(true, Ordering::SeqCst);
+            let mut coordinator = coordinator;
+            coordinator
+                .publish_generation(&caller, attempt, verifier, objects)
+                .await
+        };
+        tokio::pin!(dispatch);
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                if started.load(Ordering::SeqCst) {
+                    DispatchResult::CancelledAfter
+                } else {
+                    DispatchResult::CancelledBefore
+                }
+            }
+            _ = tokio::time::sleep_until(deadline) => {
+                if started.load(Ordering::SeqCst) {
+                    DispatchResult::DeadlineAfter
+                } else {
+                    DispatchResult::DeadlineBefore
+                }
+            }
+            result = &mut dispatch => DispatchResult::Done(result),
+        }
+    }
+
+    async fn dispatch_reconcile(
+        &self,
+        context: &ApplicationContext,
+        coordinator: &MutexGuard<'_, CoordinatorDriver<C>>,
+        caller: PublicationCaller,
+        intent: &PublicationIntent,
+    ) -> DispatchResult<Result<ReconcileOutcome, PublishError>> {
+        let started = AtomicBool::new(false);
+        let cancel = context.cancellation_token();
+        let deadline = context.deadline();
+        let objects = self.objects.as_ref();
+        let dispatch = async {
+            started.store(true, Ordering::SeqCst);
+            coordinator
+                .reconcile_publication(&caller, intent, objects)
+                .await
+        };
+        tokio::pin!(dispatch);
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                if started.load(Ordering::SeqCst) {
+                    DispatchResult::CancelledAfter
+                } else {
+                    DispatchResult::CancelledBefore
+                }
+            }
+            _ = tokio::time::sleep_until(deadline) => {
+                if started.load(Ordering::SeqCst) {
+                    DispatchResult::DeadlineAfter
+                } else {
+                    DispatchResult::DeadlineBefore
+                }
+            }
+            result = &mut dispatch => DispatchResult::Done(result),
+        }
+    }
+}
+
+impl From<Result<ReconcileOutcome, PublishError>> for PublicationCallResult {
+    fn from(result: Result<ReconcileOutcome, PublishError>) -> Self {
+        match result {
+            Ok(outcome) => Self::Completed(outcome),
+            Err(error) => Self::Failed(error),
+        }
+    }
+}
+
+fn pre_dispatch_stop(context: &ApplicationContext) -> ServiceError {
+    let code = if Instant::now() >= context.deadline() {
+        ErrorCode::DeadlineExceeded
+    } else {
+        ErrorCode::Cancelled
+    };
+    ServiceError::new(code, Some(context.request_id()))
+}
+
+/// Maps a D05-A/Coordinator issuance failure to a fixed redacted service code.
+///
+/// A definite binding mismatch is `Forbidden`; an unavailable or ambiguous
+/// proof is `Unavailable`; an expired operation is `DeadlineExceeded`. No
+/// error text, principal, fingerprint or durable record is exposed.
+fn map_issuer_error(error: ControlError, request_id: RequestId) -> ServiceError {
+    let code = match error {
+        ControlError::Deadline => ErrorCode::DeadlineExceeded,
+        ControlError::Unavailable
+        | ControlError::AmbiguousWrite
+        | ControlError::LeaseUncertain
+        | ControlError::LeaseLost
+        | ControlError::NotLeader
+        | ControlError::SnapshotExpired => ErrorCode::Unavailable,
+        ControlError::InvalidInput | ControlError::LimitExceeded => ErrorCode::InvalidRequest,
+        ControlError::PermissionDenied
+        | ControlError::Revoked
+        | ControlError::NotFound
+        | ControlError::WrongCluster
+        | ControlError::UnsupportedFormat
+        | ControlError::CorruptMetadata
+        | ControlError::Conflict
+        | ControlError::NodeBusy
+        | ControlError::InvalidLifecycle
+        | ControlError::StaleAssignment
+        | ControlError::InvalidTransition
+        | ControlError::StaleEntry
+        | ControlError::OperationConflict
+        | ControlError::MissingAuthority
+        | ControlError::InvalidAuthority
+        | ControlError::NotInitialized
+        | ControlError::AlreadyInitialized => ErrorCode::Forbidden,
+    };
+    ServiceError::new(code, Some(request_id))
+}
+
+/// Test-only access to the shared Coordinator turn.
+///
+/// Production hosts use [`PublicationService::renew`] for the tick path and the
+/// two application methods for all publication work. Tests additionally need
+/// to drive the same real Coordinator for their provisioning/takeover setup
+/// around the service boundary; that access is compiled out of production
+/// builds.
+#[cfg(test)]
+impl<C: Connector, S: ConditionalObjectStore + 'static> PublicationService<C, S> {
+    pub(crate) fn coordinator_for_test(&self) -> &Mutex<CoordinatorDriver<C>> {
+        &self.coordinator
+    }
+
+    /// Arms one deterministic post-issuance/pre-dispatch barrier.
+    pub(crate) fn arm_pre_dispatch(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (arrived, arrived_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release) = tokio::sync::oneshot::channel();
+        *self.pre_dispatch_pause.lock().unwrap() = Some(PreDispatchPause { arrived, release });
+        (arrived_rx, release_tx)
+    }
+
+    async fn pause_before_dispatch(&self) {
+        let pause = self.pre_dispatch_pause.lock().unwrap().take();
+        if let Some(pause) = pause {
+            let _ = pause.arrived.send(());
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(10), pause.release).await;
+        }
+    }
+}

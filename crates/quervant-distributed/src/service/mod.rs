@@ -9,6 +9,10 @@
 //! global tracing subscriber and never creates a Tokio runtime.
 
 pub mod admission;
+// The E2 transport composes this seam; until then it is exercised by the
+// in-crate application acceptance tests only.
+#[allow(dead_code)]
+pub(crate) mod application;
 pub mod error;
 mod negotiation;
 mod probe;
@@ -24,12 +28,14 @@ pub use admission::{ConfigError, MAX_PEER_BINDINGS, PeerBinding, RpcLimits};
 pub use error::{ErrorCode, ServiceError};
 pub(crate) use negotiation::{ValidatedHeader, validate_header};
 pub use types::{
-    CAP_NEGOTIATION_V1, CAP_TRANSPORT_PROBE_V1, HARD_MAX_TIMEOUT_MS, HeaderInput,
-    InternalControlService, MAX_CAPABILITY_ENTRIES, MAX_INTERVAL_MS, MAX_MESSAGE_BYTES,
-    MAX_OPTIONAL_CAPABILITIES, MAX_PROBE_PAYLOAD_BYTES, MAX_PROBE_SAMPLES,
-    MAX_REQUIRED_CAPABILITIES, MAX_SAMPLE_BYTES, MAX_SUPPORTED_VERSIONS, Method, Negotiated,
-    NegotiationResult, PROTOCOL_V1, Principal, ProbeEvent, ProbeInput, ProbeSpec, RequestContext,
-    RequestId, ResultStream, SUPPORTED_CAPABILITIES, ServiceResult, ServiceRole, TransportLimits,
+    ApplicationMethod, CAP_NEGOTIATION_V1, CAP_PUBLISH_GENERATION_V1, CAP_RECONCILE_PUBLICATION_V1,
+    CAP_TRANSPORT_PROBE_V1, HARD_MAX_TIMEOUT_MS, HeaderInput, InternalControlService,
+    MAX_CAPABILITY_ENTRIES, MAX_INTERVAL_MS, MAX_MESSAGE_BYTES, MAX_OPTIONAL_CAPABILITIES,
+    MAX_PROBE_PAYLOAD_BYTES, MAX_PROBE_SAMPLES, MAX_REQUIRED_CAPABILITIES, MAX_SAMPLE_BYTES,
+    MAX_SUPPORTED_VERSIONS, Method, Negotiated, NegotiationResult, PROTOCOL_V1, Principal,
+    ProbeEvent, ProbeInput, ProbeSpec, RequestContext, RequestId, ResultStream,
+    SUPPORTED_APPLICATION_CAPABILITIES, SUPPORTED_CAPABILITIES, ServiceResult, ServiceRole,
+    TransportLimits,
 };
 
 use admission::{Admission, AuthRegistry, ENDPOINT_ROLE};
