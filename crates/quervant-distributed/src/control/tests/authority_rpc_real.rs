@@ -29,7 +29,9 @@ use crate::control::{
 };
 use crate::enrollment::{EnrollmentEntry, EnrollmentRoster};
 use crate::publication::metadata_tests::{oracle_history_bytes, oracle_intent_bytes};
-use crate::publication::{MetadataError, PublicationHistory, PublicationIntent, PublishError};
+use crate::publication::{
+    AdmissionFailure, MetadataError, PublicationHistory, PublicationIntent, PublishError,
+};
 use crate::rpc::authority::{
     AuthorityCallResult, AuthorityClient, AuthorityClientConfig, AuthorityServer,
 };
@@ -1361,7 +1363,7 @@ async fn authority_rpc_real_t7_cross_process_publish_takeover_and_reconcile() {
     );
     assert_eq!(pointer_after_takeover.revision().get(), 4);
 
-    // Historical exact reconcile of generation one by original owner.
+    // Post-takeover current reconcile of generation one by original owner.
     let before_hist = (
         root_object(&rig, &rig.pointer_path()),
         root_object(&rig, &rig.intent_path(&intent_one)),
@@ -1378,12 +1380,13 @@ async fn authority_rpc_real_t7_cross_process_publish_takeover_and_reconcile() {
             )
             .await,
     );
-    assert!(matches!(
-        historical.result(),
-        PublicationCallResult::Completed(
-            ReconcileOutcome::CommittedCurrent | ReconcileOutcome::CommittedHistorical
-        )
-    ));
+    assert!(
+        matches!(
+            historical.result(),
+            PublicationCallResult::Completed(ReconcileOutcome::CommittedCurrent)
+        ),
+        "post-takeover generation one must remain CURRENT, got {historical:?}"
+    );
     let stats_after_hist = child.stats().await;
     assert_eq!(stats_after_hist["publish"], stats_before_hist["publish"]);
     assert_eq!(
@@ -1685,10 +1688,6 @@ async fn authority_rpc_real_t7_cross_process_publish_takeover_and_reconcile() {
             )
             .await,
     );
-    assert!(matches!(
-        wrong_grant_outcome.result(),
-        PublicationCallResult::Failed(_)
-    ));
     let stats_after_wrong_grant = child.stats().await;
     assert_eq!(
         stats_after_wrong_grant["publish"],
@@ -1697,6 +1696,10 @@ async fn authority_rpc_real_t7_cross_process_publish_takeover_and_reconcile() {
     assert_eq!(
         stats_after_wrong_grant["reconcile"],
         stats_before_wrong_grant["reconcile"]
+    );
+    assert_eq!(
+        stats_after_wrong_grant["active_work"], 0,
+        "wrong-grant publish releases its admission permit"
     );
     assert_child_nonmutation(
         &stats_before_wrong_grant,
@@ -1709,6 +1712,13 @@ async fn authority_rpc_real_t7_cross_process_publish_takeover_and_reconcile() {
         "wrong-grant publish leaves authority images unchanged"
     );
     assert_eq!(rig.etcd_image().await, wrong_grant_etcd);
+    assert!(
+        matches!(
+            wrong_grant_outcome.result(),
+            PublicationCallResult::Failed(PublishError::NotAdmitted(AdmissionFailure::Assignment))
+        ),
+        "wrong-grant publish must be Failed(NotAdmitted(Assignment)), got {wrong_grant_outcome:?}"
+    );
 
     let wrong_intent = PublicationIntent::new(
         PublishAttempt::new(
@@ -1724,9 +1734,15 @@ async fn authority_rpc_real_t7_cross_process_publish_takeover_and_reconcile() {
         super::owner_at(1, 2, 2),
     )
     .unwrap();
+    let wrong_intent_path = rig.intent_path(&wrong_intent);
     let wrong_intent_objects = authority_objects(&rig, &intent_one, &intent_two);
     let wrong_intent_etcd = rig.etcd_image().await;
     let stats_before_wrong_intent = child.stats().await;
+    assert_eq!(
+        root_object(&rig, &wrong_intent_path).0,
+        404,
+        "absent QINT is root-observed 404 before the reconcile call"
+    );
     let wrong_intent_outcome = completed(
         client_two
             .reconcile_publication(
@@ -1737,13 +1753,10 @@ async fn authority_rpc_real_t7_cross_process_publish_takeover_and_reconcile() {
             )
             .await,
     );
-    assert!(
-        matches!(
-            wrong_intent_outcome.result(),
-            PublicationCallResult::Failed(_)
-                | PublicationCallResult::Completed(ReconcileOutcome::OutcomeUnknown)
-        ),
-        "wrong intent must stay non-positive, got {wrong_intent_outcome:?}"
+    assert_eq!(
+        root_object(&rig, &wrong_intent_path).0,
+        404,
+        "absent QINT is root-observed 404 after the reconcile call"
     );
     let stats_after_wrong_intent = child.stats().await;
     assert_eq!(
@@ -1753,6 +1766,10 @@ async fn authority_rpc_real_t7_cross_process_publish_takeover_and_reconcile() {
     assert_eq!(
         stats_after_wrong_intent["reconcile"],
         stats_before_wrong_intent["reconcile"] + 1
+    );
+    assert_eq!(
+        stats_after_wrong_intent["active_work"], 0,
+        "absent-intent reconcile releases its admission permit"
     );
     assert_child_nonmutation(
         &stats_before_wrong_intent,
@@ -1765,6 +1782,13 @@ async fn authority_rpc_real_t7_cross_process_publish_takeover_and_reconcile() {
         "wrong-intent reconcile leaves authority images unchanged"
     );
     assert_eq!(rig.etcd_image().await, wrong_intent_etcd);
+    assert!(
+        matches!(
+            wrong_intent_outcome.result(),
+            PublicationCallResult::Completed(ReconcileOutcome::OutcomeUnknown)
+        ),
+        "absent-intent reconcile must be Completed(OutcomeUnknown), got {wrong_intent_outcome:?}"
+    );
 
     let stopped = child.stop().await;
     assert_eq!(stopped["active_work"], 0);

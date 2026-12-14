@@ -26,7 +26,8 @@ use super::publication_service_native::NativeRig;
 use super::*;
 use crate::control::Connector;
 use crate::publication::{
-    CommittedGenerationId, PublicationId, PublicationIntent, PublishAttempt, ReconcileOutcome,
+    CommittedGenerationId, MetadataError, PublicationId, PublicationIntent, PublishAttempt,
+    PublishError, ReconcileOutcome,
 };
 use crate::rpc::authority::{
     AuthorityAdapter, AuthorityCallResult, AuthorityClient, AuthorityClientConfig, AuthorityServer,
@@ -1230,12 +1231,13 @@ async fn authority_rpc_native_t2_version_capability_and_header_validation() {
             .await
             .expect("valid reconcile"),
     );
-    assert!(matches!(
-        reconcile.result(),
-        PublicationCallResult::Completed(
-            ReconcileOutcome::CommittedCurrent | ReconcileOutcome::CommittedHistorical
-        )
-    ));
+    assert!(
+        matches!(
+            reconcile.result(),
+            PublicationCallResult::Completed(ReconcileOutcome::CommittedCurrent)
+        ),
+        "reconcile immediately after the sole publish must be CURRENT, got {reconcile:?}"
+    );
     let after = child.stats().await;
     assert_eq!(after["publish"], 1);
     assert_eq!(after["reconcile"], 1);
@@ -1469,8 +1471,10 @@ async fn authority_rpc_native_t3_roundtrip_reply_validation_and_message_limit() 
     ));
     child.command("FAULT 0").await;
 
-    // Exact 16,384-byte wire request reaches the semantic handler; one-over is
-    // rejected by the transport ceiling before any dispatch.
+    // Exact 16,384-byte wire requests reach the semantic handlers; one-over is
+    // rejected by the transport ceiling before any dispatch. Independently
+    // decode both padded bodies to prove the unknown field is semantically
+    // ignored, so malformed Protobuf cannot satisfy the size refusal.
     let reconcile_request = awire::ReconcilePublicationRequest {
         header: Some(authority_codec::header_to_wire(&header(
             CAP_RECONCILE_PUBLICATION_V1,
@@ -1481,24 +1485,30 @@ async fn authority_rpc_native_t3_roundtrip_reply_validation_and_message_limit() 
     };
     let encoded = reconcile_request.encode_to_vec();
     let exact = pad_to(encoded.clone(), 16_384);
-    let channel = raw_authority_channel(&fixture, child.port, "search-node").await;
-    let path = tonic::codegen::http::uri::PathAndQuery::from_static(
-        "/quervant.internal.authority.v1.PublicationAuthority/ReconcilePublication",
+    let one_over = pad_to(encoded, 16_385);
+    assert_eq!(exact.len(), 16_384);
+    assert_eq!(one_over.len(), 16_385);
+    assert_eq!(
+        awire::ReconcilePublicationRequest::decode(exact.as_slice()).expect("exact decodes"),
+        reconcile_request,
+        "exact padded reconcile decodes to the original semantic request"
     );
-    let mut grpc = tonic::client::Grpc::new(channel.clone());
-    grpc.ready().await.expect("raw grpc ready");
+    assert_eq!(
+        awire::ReconcilePublicationRequest::decode(one_over.as_slice()).expect("one-over decodes"),
+        reconcile_request,
+        "one-over padded reconcile decodes to the original semantic request"
+    );
+    let channel = raw_authority_channel(&fixture, child.port, "search-node").await;
+    let reconcile_path =
+        "/quervant.internal.authority.v1.PublicationAuthority/ReconcilePublication";
+    let publish_path = "/quervant.internal.authority.v1.PublicationAuthority/PublishGeneration";
+
     let before_exact = child.stats().await;
-    let response: tonic::Response<awire::PublicationReply> = grpc
-        .unary(
-            tonic::Request::new(RawRequest { bytes: exact }),
-            path.clone(),
-            tonic_prost::ProstCodec::<RawRequest, awire::PublicationReply>::new(),
-        )
+    let response = raw_authority_unary(&channel, reconcile_path, exact, &[])
         .await
-        .expect("exact 16384 accepted");
-    let reply = response.into_inner();
+        .expect("exact 16384 reconcile accepted");
     let outcome = authority_codec::outcome_from_reply(
-        reply,
+        response.into_inner(),
         crate::service::ApplicationMethod::ReconcilePublication,
         RequestId::new(&[0x71; 16]).unwrap(),
         CAP_RECONCILE_PUBLICATION_V1,
@@ -1512,24 +1522,214 @@ async fn authority_rpc_native_t3_roundtrip_reply_validation_and_message_limit() 
     ));
     let after_exact = child.stats().await;
     assert_eq!(after_exact["reconcile"], before_exact["reconcile"] + 1);
+    assert_eq!(after_exact["publish"], before_exact["publish"]);
+    assert_eq!(after_exact["swaps"], before_exact["swaps"]);
+    assert_eq!(after_exact["active_work"], 0);
 
-    let one_over = pad_to(encoded, 16_385);
     let before_over = child.stats().await;
-    grpc.ready().await.expect("raw grpc ready again");
-    let error = grpc
-        .unary(
-            tonic::Request::new(RawRequest { bytes: one_over }),
-            path,
-            tonic_prost::ProstCodec::<RawRequest, awire::PublicationReply>::new(),
-        )
-        .await
-        .expect_err("one-over rejected");
-    assert!(!error.message().contains("SUCCESS"), "rejected status");
+    let one_over_result = raw_authority_unary(&channel, reconcile_path, one_over, &[]).await;
     let after_over = child.stats().await;
     assert_eq!(
         after_over["reconcile"], before_over["reconcile"],
-        "one-over must never dispatch"
+        "one-over reconcile must never dispatch"
     );
+    assert_eq!(
+        after_over["publish"], before_over["publish"],
+        "one-over reconcile must not dispatch publish"
+    );
+    assert_eq!(after_over["swaps"], before_over["swaps"]);
+    assert_eq!(after_over["active_work"], 0);
+    let error = one_over_result.expect_err("one-over reconcile rejected");
+    assert_eq!(
+        error.code(),
+        tonic::Code::OutOfRange,
+        "one-over reconcile status: {}",
+        error.message()
+    );
+    assert!(
+        error.details().is_empty(),
+        "one-over reconcile must be a bare transport status, got {:?}",
+        error.details()
+    );
+
+    // The same healthy channel still serves a canonical valid Reconcile after
+    // the transport refusal, with one new dispatch and no pointer write.
+    let valid_reconcile_request = awire::ReconcilePublicationRequest {
+        header: Some(authority_codec::header_to_wire(&header(
+            CAP_RECONCILE_PUBLICATION_V1,
+            0x73,
+        ))),
+        shard: Some(authority_codec::shard_to_wire_public(intent2.shard())),
+        canonical_intent: intent2.encode().unwrap(),
+    };
+    let before_valid_reconcile = child.stats().await;
+    let response = raw_authority_unary(
+        &channel,
+        reconcile_path,
+        valid_reconcile_request.encode_to_vec(),
+        &[],
+    )
+    .await
+    .expect("valid reconcile after refusal");
+    let valid_reconcile = authority_codec::outcome_from_reply(
+        response.into_inner(),
+        crate::service::ApplicationMethod::ReconcilePublication,
+        RequestId::new(&[0x73; 16]).unwrap(),
+        CAP_RECONCILE_PUBLICATION_V1,
+        None,
+        Some(&intent2),
+    )
+    .expect("valid reconcile reply validates");
+    assert!(matches!(
+        valid_reconcile.result(),
+        PublicationCallResult::Completed(ReconcileOutcome::CommittedCurrent)
+    ));
+    let after_valid_reconcile = child.stats().await;
+    assert_eq!(
+        after_valid_reconcile["reconcile"],
+        before_valid_reconcile["reconcile"] + 1
+    );
+    assert_eq!(
+        after_valid_reconcile["publish"],
+        before_valid_reconcile["publish"]
+    );
+    assert_eq!(
+        after_valid_reconcile["swaps"], before_valid_reconcile["swaps"],
+        "valid reconcile writes no pointer"
+    );
+    assert_eq!(after_valid_reconcile["active_work"], 0);
+
+    // The sibling PublishGeneration method enforces the same ceiling over an
+    // already committed valid attempt.
+    let publish_request = awire::PublishGenerationRequest {
+        header: Some(authority_codec::header_to_wire(&header(
+            CAP_PUBLISH_GENERATION_V1,
+            0x72,
+        ))),
+        attempt: Some(authority_codec::attempt_to_wire(&attempt2)),
+    };
+    let publish_encoded = publish_request.encode_to_vec();
+    let publish_exact = pad_to(publish_encoded.clone(), 16_384);
+    let publish_one_over = pad_to(publish_encoded, 16_385);
+    assert_eq!(publish_exact.len(), 16_384);
+    assert_eq!(publish_one_over.len(), 16_385);
+    assert_eq!(
+        awire::PublishGenerationRequest::decode(publish_exact.as_slice())
+            .expect("padded publish decodes"),
+        publish_request,
+        "exact padded publish decodes to the original semantic request"
+    );
+    assert_eq!(
+        awire::PublishGenerationRequest::decode(publish_one_over.as_slice())
+            .expect("one-over publish decodes"),
+        publish_request,
+        "one-over padded publish decodes to the original semantic request"
+    );
+
+    let before_publish_exact = child.stats().await;
+    let response = raw_authority_unary(&channel, publish_path, publish_exact, &[])
+        .await
+        .expect("exact 16384 publish accepted");
+    let publish_outcome = authority_codec::outcome_from_reply(
+        response.into_inner(),
+        crate::service::ApplicationMethod::PublishGeneration,
+        RequestId::new(&[0x72; 16]).unwrap(),
+        CAP_PUBLISH_GENERATION_V1,
+        Some(&attempt2),
+        None,
+    )
+    .expect("exact limit publish reply validates");
+    assert!(matches!(
+        publish_outcome.result(),
+        PublicationCallResult::Completed(ReconcileOutcome::CommittedCurrent)
+    ));
+    let after_publish_exact = child.stats().await;
+    assert_eq!(
+        after_publish_exact["publish"],
+        before_publish_exact["publish"] + 1,
+        "exact-limit publish reaches D04 once"
+    );
+    assert_eq!(
+        after_publish_exact["reconcile"],
+        before_publish_exact["reconcile"]
+    );
+    assert_eq!(
+        after_publish_exact["swaps"], before_publish_exact["swaps"],
+        "already committed publish writes no second pointer swap"
+    );
+    assert_eq!(after_publish_exact["active_work"], 0);
+
+    let before_publish_over = child.stats().await;
+    let publish_one_over_result =
+        raw_authority_unary(&channel, publish_path, publish_one_over, &[]).await;
+    let after_publish_over = child.stats().await;
+    assert_eq!(
+        after_publish_over["publish"], before_publish_over["publish"],
+        "one-over publish must never dispatch"
+    );
+    assert_eq!(
+        after_publish_over["reconcile"],
+        before_publish_over["reconcile"]
+    );
+    assert_eq!(after_publish_over["swaps"], before_publish_over["swaps"]);
+    assert_eq!(after_publish_over["active_work"], 0);
+    let error = publish_one_over_result.expect_err("one-over publish rejected");
+    assert_eq!(
+        error.code(),
+        tonic::Code::OutOfRange,
+        "one-over publish status: {}",
+        error.message()
+    );
+    assert!(
+        error.details().is_empty(),
+        "one-over publish must be a bare transport status, got {:?}",
+        error.details()
+    );
+
+    let valid_publish_request = awire::PublishGenerationRequest {
+        header: Some(authority_codec::header_to_wire(&header(
+            CAP_PUBLISH_GENERATION_V1,
+            0x74,
+        ))),
+        attempt: Some(authority_codec::attempt_to_wire(&attempt2)),
+    };
+    let before_valid_publish = child.stats().await;
+    let response = raw_authority_unary(
+        &channel,
+        publish_path,
+        valid_publish_request.encode_to_vec(),
+        &[],
+    )
+    .await
+    .expect("valid publish after refusal");
+    let valid_publish = authority_codec::outcome_from_reply(
+        response.into_inner(),
+        crate::service::ApplicationMethod::PublishGeneration,
+        RequestId::new(&[0x74; 16]).unwrap(),
+        CAP_PUBLISH_GENERATION_V1,
+        Some(&attempt2),
+        None,
+    )
+    .expect("valid publish reply validates");
+    assert!(matches!(
+        valid_publish.result(),
+        PublicationCallResult::Completed(ReconcileOutcome::CommittedCurrent)
+    ));
+    let after_valid_publish = child.stats().await;
+    assert_eq!(
+        after_valid_publish["publish"],
+        before_valid_publish["publish"] + 1
+    );
+    assert_eq!(
+        after_valid_publish["reconcile"],
+        before_valid_publish["reconcile"]
+    );
+    assert_eq!(
+        after_valid_publish["swaps"], before_valid_publish["swaps"],
+        "valid committed publish writes no pointer"
+    );
+    assert_eq!(after_valid_publish["active_work"], 0);
+
     let stopped = child.stop().await;
     assert_eq!(stopped["active_work"], 0);
 }
@@ -1814,8 +2014,8 @@ async fn authority_rpc_native_t5_revocation_takeover_and_historical_boundary() {
         "publish plus takeover owner installation"
     );
 
-    // Historical reconciliation remains allowed for the exact still
-    // authenticated, unrevoked original owner under E's rules.
+    // Post-takeover reconciliation of the still-current generation remains
+    // allowed for the exact still authenticated, unrevoked original owner.
     let historical = completed_result(
         old_client
             .reconcile_publication(
@@ -1825,14 +2025,15 @@ async fn authority_rpc_native_t5_revocation_takeover_and_historical_boundary() {
                 &cancel,
             )
             .await
-            .expect("historical owner reconcile"),
+            .expect("current owner reconcile after takeover"),
     );
-    assert!(matches!(
-        historical.result(),
-        PublicationCallResult::Completed(
-            ReconcileOutcome::CommittedCurrent | ReconcileOutcome::CommittedHistorical
-        )
-    ));
+    assert!(
+        matches!(
+            historical.result(),
+            PublicationCallResult::Completed(ReconcileOutcome::CommittedCurrent)
+        ),
+        "takeover leaves generation one CURRENT, got {historical:?}"
+    );
     let after_hist = child.stats().await;
     assert_eq!(after_hist["swaps"], 2, "reconcile writes no pointer");
     assert_eq!(after_hist["reconcile"], 1);
@@ -2035,13 +2236,12 @@ async fn authority_rpc_native_t6_deadline_cancellation_uncertainty_and_cleanup()
             .expect("corrupt intent typed failure"),
     );
     assert!(
-        matches!(corrupt.result(), PublicationCallResult::Failed(_)),
-        "corrupt QINT must be failed, got {corrupt:?}"
+        matches!(
+            corrupt.result(),
+            PublicationCallResult::Failed(PublishError::Metadata(MetadataError::CorruptRecord))
+        ),
+        "corrupt QINT must be Failed(Metadata(CorruptRecord)), got {corrupt:?}"
     );
-    assert!(!matches!(
-        corrupt.result(),
-        PublicationCallResult::Completed(ReconcileOutcome::CommittedCurrent)
-    ));
     let final_stats = child.stats().await;
     assert_eq!(final_stats["swaps"], 1, "reconcile never writes pointer");
     assert_eq!(final_stats["active_work"], 0);
