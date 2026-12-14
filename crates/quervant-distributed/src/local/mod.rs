@@ -72,6 +72,7 @@
 
 mod reader;
 mod store;
+mod writer;
 
 #[cfg(test)]
 #[path = "../../tests/support/reader_real.rs"]
@@ -80,6 +81,11 @@ mod reader_real;
 mod reader_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+#[path = "../../tests/support/writer_real.rs"]
+mod writer_real;
+#[cfg(test)]
+mod writer_tests;
 
 use std::collections::VecDeque;
 use std::fmt;

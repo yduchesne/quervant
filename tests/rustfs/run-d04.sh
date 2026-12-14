@@ -28,6 +28,7 @@
 #   tests/rustfs/run-d04.sh --authority-smoke   D05-E R1 publication-service smoke only
 #   tests/rustfs/run-d04.sh --authority-rpc-smoke D05-E2 T7 Authority RPC smoke only
 #   tests/rustfs/run-d04.sh --reader-smoke      D05-C R01, R05b, R07-R11 and D05-D T7-T8
+#   tests/rustfs/run-d04.sh --writer-smoke      D05-F R01 writer acceptance only
 set -euo pipefail
 
 readonly SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -110,6 +111,18 @@ readonly -a READER_SMOKE_TESTS=(
   local::reader_real::reader_report_real_t7_empty_first_commit_and_stable_replay
   local::reader_real::reader_report_real_t8_stale_identity_and_divergent_pointer
 )
+readonly -a WRITER_REAL_LIB_TESTS=(
+  writer_real_r01_empty_install_cold_open_and_healthy_reconcile
+  writer_real_r02_committed_open_restores_documents_and_mutation_state
+  writer_real_r03_denied_allocation_install_and_single_evidence_refusals
+  writer_real_r04_parked_get_gate_change_discards_and_cleans
+)
+readonly -a WRITER_SMOKE_TESTS=(
+  local::writer_real::writer_real_r01_empty_install_cold_open_and_healthy_reconcile
+  local::writer_real::writer_real_r02_committed_open_restores_documents_and_mutation_state
+  local::writer_real::writer_real_r03_denied_allocation_install_and_single_evidence_refusals
+  local::writer_real::writer_real_r04_parked_get_gate_change_discards_and_cleans
+)
 readonly -a PUBLICATION_TESTS=(
   publication_initialization_creates_exact_authority_on_real_services
   publication_initialization_never_overwrites_invalid_authority
@@ -155,7 +168,7 @@ fail() {
 }
 
 if [[ "$#" -gt 1 ]]; then
-  fail "usage: $0 [--credential-smoke|--credential-boundary-smoke|--core-preparation-smoke|--metadata-smoke|--standalone-counter-regression|--publication|--publication-smoke|--authority-smoke|--authority-rpc-smoke|--reader-smoke]"
+  fail "usage: $0 [--credential-smoke|--credential-boundary-smoke|--core-preparation-smoke|--metadata-smoke|--standalone-counter-regression|--publication|--publication-smoke|--authority-smoke|--authority-rpc-smoke|--reader-smoke|--writer-smoke]"
 fi
 case "${1:-}" in
   "")
@@ -191,8 +204,11 @@ case "${1:-}" in
   --reader-smoke)
     mode="reader-smoke"
     ;;
+  --writer-smoke)
+    mode="writer-smoke"
+    ;;
   *)
-    fail "usage: $0 [--credential-smoke|--credential-boundary-smoke|--core-preparation-smoke|--metadata-smoke|--standalone-counter-regression|--publication|--publication-smoke|--authority-smoke|--authority-rpc-smoke|--reader-smoke]"
+    fail "usage: $0 [--credential-smoke|--credential-boundary-smoke|--core-preparation-smoke|--metadata-smoke|--standalone-counter-regression|--publication|--publication-smoke|--authority-smoke|--authority-rpc-smoke|--reader-smoke|--writer-smoke]"
     ;;
 esac
 
@@ -412,7 +428,7 @@ run_distributed_lib_exact() {
   fi
 }
 
-if [[ "$mode" == "publication" || "$mode" == "publication-smoke" || "$mode" == "authority-smoke" || "$mode" == "authority-rpc-smoke" || "$mode" == "reader-smoke" ]]; then
+if [[ "$mode" == "publication" || "$mode" == "publication-smoke" || "$mode" == "authority-smoke" || "$mode" == "authority-rpc-smoke" || "$mode" == "reader-smoke" || "$mode" == "writer-smoke" ]]; then
   # The combined owned-etcd + real-provider target polls a large orchestration
   # future; keep a bounded, explicit test-thread stack rather than relying on
   # the harness default.
@@ -467,6 +483,22 @@ if [[ "$mode" == "publication" || "$mode" == "publication-smoke" || "$mode" == "
     log "D05-C reader smoke passed"
     exit 0
   fi
+  if [[ "$mode" == "writer-smoke" ]]; then
+    if [[ "$(printf '%s\n' "${WRITER_SMOKE_TESTS[@]}" | sort | uniq -d)" != "" ]]; then
+      fail "D05-F writer smoke selection contains duplicate case names"
+    fi
+    if [[ "${#WRITER_SMOKE_TESTS[@]}" -eq 0 ]]; then
+      fail "D05-F writer smoke selection is empty"
+    fi
+    for name in "${WRITER_SMOKE_TESTS[@]}"; do
+      if [[ "$(grep -Fxc "${name}: test" <<< "$g2_list")" != "1" ]]; then
+        fail "D05-F lib target is missing or duplicating writer smoke case ${name}"
+      fi
+      run_distributed_lib_exact "D05-F writer smoke" "$name"
+    done
+    log "D05-F writer smoke passed"
+    exit 0
+  fi
   if [[ "$mode" == "publication-smoke" ]]; then
     log "running the D04-I R2 integration smoke case serially"
     if ! cargo test --locked -p quervant-distributed --all-features --lib -- \
@@ -517,6 +549,17 @@ if [[ "$mode" == "publication" || "$mode" == "publication-smoke" || "$mode" == "
       fail "D05-C lib target is missing or duplicating executable test ${name}"
     fi
   done
+  if [[ "$(printf '%s\n' "${WRITER_REAL_LIB_TESTS[@]}" | sort | uniq -d)" != "" ]]; then
+    fail "D05-F writer selection contains duplicate case names"
+  fi
+  if [[ "${#WRITER_REAL_LIB_TESTS[@]}" -eq 0 ]]; then
+    fail "D05-F writer selection is empty"
+  fi
+  for name in "${WRITER_REAL_LIB_TESTS[@]}"; do
+    if [[ "$(grep -Fxc "local::writer_real::${name}: test" <<< "$g2_list")" != "1" ]]; then
+      fail "D05-F lib target is missing or duplicating executable test ${name}"
+    fi
+  done
   log "running ${PUBLICATION_TARGET} serially against ${QUERVANT_RUSTFS_ENDPOINT}"
   if ! cargo test --locked -p quervant-distributed --all-features --test "$PUBLICATION_TARGET" -- \
     --ignored --test-threads=1; then
@@ -555,7 +598,11 @@ if [[ "$mode" == "publication" || "$mode" == "publication-smoke" || "$mode" == "
   for name in "${READER_REAL_LIB_TESTS[@]}"; do
     run_distributed_lib_exact "D05-C reader" "local::reader_real::${name}"
   done
-  log "D04-P2/D04-D/D04-E/D04-G2/D04-I/D05-C/D05-E publication and reader acceptance passed"
+  log "running the D05-F writer cases serially against ${QUERVANT_RUSTFS_ENDPOINT}"
+  for name in "${WRITER_REAL_LIB_TESTS[@]}"; do
+    run_distributed_lib_exact "D05-F writer" "local::writer_real::${name}"
+  done
+  log "D04-P2/D04-D/D04-E/D04-G2/D04-I/D05-C/D05-E/D05-F publication and writer acceptance passed"
   exit 0
 fi
 

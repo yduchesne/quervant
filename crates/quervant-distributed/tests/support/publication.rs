@@ -620,6 +620,12 @@ impl PublicationFixture {
         .expect("valid scoped reader configuration")
     }
 
+    /// Independent root listing of every object key in this owned bucket.
+    #[must_use]
+    pub fn list_keys(&self) -> Vec<String> {
+        list_keys(&self.http, &self.root, &self.bucket)
+    }
+
     /// Root observation of one exact full bucket key.
     #[must_use]
     pub fn root_get(&self, key: &str) -> RawResponse {

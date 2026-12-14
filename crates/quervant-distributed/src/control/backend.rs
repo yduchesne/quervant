@@ -810,6 +810,29 @@ impl GrantTxn {
         if self.writes.len() != MAX_GRANT_WRITES {
             return Err(ControlError::CorruptMetadata);
         }
+        // The D05 denial guard is bound to the exact participant decoded from
+        // the canonical grant write, never to a caller-supplied node set.
+        let expected_denial = match self.d05_cluster {
+            Some(cluster) => {
+                let ControlWrite::Put { value, .. } = &self.writes[0] else {
+                    return Err(ControlError::CorruptMetadata);
+                };
+                let allocation =
+                    GrantAllocation::decode(value).map_err(|_| ControlError::CorruptMetadata)?;
+                if allocation.cluster_id != self.shard.cluster()
+                    || allocation.index_id != self.shard.index()
+                    || allocation.shard != self.shard.shard()
+                {
+                    return Err(ControlError::CorruptMetadata);
+                }
+                let grant = allocation.grant.ok_or(ControlError::CorruptMetadata)?;
+                let node = NodeId::new(grant.node).map_err(|_| ControlError::CorruptMetadata)?;
+                let incarnation = Incarnation::decode(grant.incarnation)?;
+                Some(denial_key(&cluster, node, incarnation))
+            }
+            None => None,
+        };
+        let mut denial_compares = 0usize;
         let mut total = 0usize;
         let mut seen_compares: Vec<(u8, Vec<u8>)> = Vec::with_capacity(self.compares.len());
         for compare in &self.compares {
@@ -828,6 +851,10 @@ impl GrantTxn {
                         if !matches!(compare, ControlCompare::VersionEq(_, 0)) {
                             return Err(ControlError::CorruptMetadata);
                         }
+                        if expected_denial.as_deref() != Some(key) {
+                            return Err(ControlError::CorruptMetadata);
+                        }
+                        denial_compares += 1;
                     }
                     _ => return Err(ControlError::CorruptMetadata),
                 }
@@ -899,6 +926,9 @@ impl GrantTxn {
             }
         }
         if total > MAX_TXN_BYTES {
+            return Err(ControlError::CorruptMetadata);
+        }
+        if self.d05_cluster.is_some() && denial_compares != 1 {
             return Err(ControlError::CorruptMetadata);
         }
         Ok(())

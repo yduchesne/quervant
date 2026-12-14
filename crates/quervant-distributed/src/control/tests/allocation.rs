@@ -3059,3 +3059,183 @@ async fn installation_t8_adapter_and_shard_qualification_is_fail_closed() {
     assert_eq!(store.swaps(), 0);
     assert_eq!(store.mutation_counts(), (0, 0, 0));
 }
+
+// ---------------------------------------------------------------------------
+// N3 — D05 installation admission requires current complete enrolment.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn installation_n3_requires_current_enrollment_on_install_and_unchanged_replay() {
+    // Positive control: install once and exact unchanged replay uses zero CAS.
+    let mut fixture = Fixture::d05_ready(1, vec![super::enrollment::entry(1, 1)]).await;
+    let grant = fixture.allocate(0).await.unwrap();
+    let shard = fixture.shard(0);
+    let store = fixture.guarded();
+    let installed = fixture
+        .coord
+        .install_owner(shard, grant.grant_id(), &store)
+        .await
+        .expect("enrolled current installation");
+    assert_eq!(store.swaps(), 1);
+    let pointer_after = fixture.pointer_object(0);
+    let etcd_after = fixture.etcd_image();
+    let replay_store = fixture.guarded();
+    let replayed = fixture
+        .coord
+        .install_owner(shard, grant.grant_id(), &replay_store)
+        .await
+        .expect("unchanged replay");
+    assert_eq!(replayed, installed);
+    assert_eq!(
+        replay_store.swaps(),
+        0,
+        "unchanged replay has no second CAS"
+    );
+    assert_eq!(fixture.pointer_object(0), pointer_after);
+    assert_eq!(fixture.etcd_image(), etcd_after);
+
+    // Revoke before first install: all earlier gates pass (grant, desired
+    // writer, live incarnation, NORMAL gate, current pointer) but installation
+    // must refuse with no CAS or mutation.
+    let mut revoked = Fixture::d05_ready(1, vec![super::enrollment::entry(1, 1)]).await;
+    let grant = revoked.allocate(0).await.unwrap();
+    let before_pointer = revoked.pointer_object(0);
+    assert_eq!(
+        revoked
+            .coord
+            .revoke_node(NodeId::new(1).unwrap(), Incarnation::new(1).unwrap())
+            .await
+            .unwrap(),
+        ChangeOutcome::Changed
+    );
+    let before_install = revoked.etcd_image();
+    let store = revoked.guarded();
+    assert_eq!(
+        revoked
+            .coord
+            .install_owner(revoked.shard(0), grant.grant_id(), &store)
+            .await
+            .unwrap_err(),
+        ControlError::Revoked
+    );
+    assert_eq!(store.swaps(), 0);
+    assert_eq!(store.mutation_counts(), (0, 0, 0));
+    assert_eq!(revoked.pointer_object(0), before_pointer);
+    assert_eq!(revoked.etcd_image(), before_install);
+
+    // Revoke before unchanged-owner replay: the pointer already holds the
+    // exact owner but fresh admission must still refuse and never CAS.
+    let mut replay_revoked = Fixture::d05_ready(1, vec![super::enrollment::entry(1, 1)]).await;
+    let grant = replay_revoked.allocate(0).await.unwrap();
+    let shard = replay_revoked.shard(0);
+    let first_store = replay_revoked.guarded();
+    replay_revoked
+        .coord
+        .install_owner(shard, grant.grant_id(), &first_store)
+        .await
+        .expect("initial install");
+    assert_eq!(first_store.swaps(), 1);
+    let before_pointer = replay_revoked.pointer_object(0);
+    assert_eq!(
+        replay_revoked
+            .coord
+            .revoke_node(NodeId::new(1).unwrap(), Incarnation::new(1).unwrap())
+            .await
+            .unwrap(),
+        ChangeOutcome::Changed
+    );
+    let before_replay = replay_revoked.etcd_image();
+    let replay_store = replay_revoked.guarded();
+    assert_eq!(
+        replay_revoked
+            .coord
+            .install_owner(shard, grant.grant_id(), &replay_store)
+            .await
+            .unwrap_err(),
+        ControlError::Revoked
+    );
+    assert_eq!(replay_store.swaps(), 0);
+    assert_eq!(replay_store.mutation_counts(), (0, 0, 0));
+    assert_eq!(replay_revoked.pointer_object(0), before_pointer);
+    assert_eq!(replay_revoked.etcd_image(), before_replay);
+}
+
+// ---------------------------------------------------------------------------
+// D05-F writer observation: guarded typed evidence and closed refusals.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn writer_observation_returns_typed_grant_binding_and_refuses_missing_or_revoked() {
+    let mut fixture = Fixture::d05_ready(1, vec![super::enrollment::entry(1, 1)]).await;
+    let shard = fixture.shard(0);
+    let enrollment = super::enrollment::entry(1, 1);
+    // Before allocation there is no populated latest grant.
+    assert_eq!(
+        fixture
+            .node
+            .writer_observation(shard, &enrollment)
+            .await
+            .unwrap_err(),
+        ControlError::MissingAuthority
+    );
+    let grant = fixture.allocate(0).await.unwrap();
+    let (node, incarnation, assignment_rev) = fixture.writer().await;
+    let before_ids = fixture.etcd_image();
+    let observation = fixture
+        .node
+        .writer_observation(shard, &enrollment)
+        .await
+        .expect("exact guarded writer observation");
+    assert_eq!(observation.assignment.shard(), shard);
+    assert_eq!(
+        observation.assignment.role(),
+        crate::control::AssignmentRole::WriterIntent
+    );
+    assert_eq!(observation.assignment.node_id(), node);
+    assert_eq!(observation.assignment.incarnation(), incarnation);
+    assert_eq!(observation.assignment.assignment_revision(), assignment_rev);
+    assert_eq!(observation.grant, grant);
+    assert!(observation.recovery.is_some());
+    assert_eq!(fixture.etcd_image(), before_ids, "observation is read-only");
+
+    // A misbound enrolment is refused before any control read.
+    let misbound = super::enrollment::entry(2, 1);
+    assert_eq!(
+        fixture
+            .node
+            .writer_observation(shard, &misbound)
+            .await
+            .unwrap_err(),
+        ControlError::LeaseLost
+    );
+
+    // Revocation is a typed closed observation, not stale positive evidence.
+    assert_eq!(
+        fixture.coord.revoke_node(node, incarnation).await.unwrap(),
+        ChangeOutcome::Changed
+    );
+    assert_eq!(
+        fixture
+            .node
+            .writer_observation(shard, &enrollment)
+            .await
+            .unwrap_err(),
+        ControlError::Revoked
+    );
+    assert_eq!(
+        fixture
+            .node
+            .writer_observation(shard, &enrollment)
+            .await
+            .unwrap_err(),
+        ControlError::Revoked
+    );
+    assert_eq!(
+        fixture
+            .coord
+            .allocate_writer_grant(shard, &fixture.objects)
+            .await
+            .unwrap_err(),
+        ControlError::Revoked
+    );
+}
