@@ -26,6 +26,7 @@
 #   tests/rustfs/run-d04.sh --publication      D04-P2/D04-I etcd+RustFS authority initialization
 #   tests/rustfs/run-d04.sh --publication-smoke D04-I R2 integration smoke only
 #   tests/rustfs/run-d04.sh --authority-smoke   D05-E R1 publication-service smoke only
+#   tests/rustfs/run-d04.sh --authority-rpc-smoke D05-E2 T7 Authority RPC smoke only
 #   tests/rustfs/run-d04.sh --reader-smoke      D05-C R01, R05b, R07-R11 and D05-D T7-T8
 set -euo pipefail
 
@@ -67,6 +68,9 @@ readonly -a PUBLICATION_SERVICE_REAL_LIB_TESTS=(
   control::tests::publication_g2_real::publication_service_real::publication_service_real_r4_exclusive_turn_and_due_renewal
 )
 readonly PUBLICATION_SERVICE_SMOKE_TEST="control::tests::publication_g2_real::publication_service_real::publication_service_real_r1_publishes_and_historically_reconciles"
+readonly -a AUTHORITY_RPC_REAL_LIB_TESTS=(
+  control::tests::publication_g2::authority_rpc_real::authority_rpc_real_t7_cross_process_publish_takeover_and_reconcile
+)
 readonly -a READER_REAL_LIB_TESTS=(
   reader_real_r01_empty_first_commit_actual_docs
   reader_real_r02_exact_cold_wrong_manifest_generation
@@ -151,7 +155,7 @@ fail() {
 }
 
 if [[ "$#" -gt 1 ]]; then
-  fail "usage: $0 [--credential-smoke|--credential-boundary-smoke|--core-preparation-smoke|--metadata-smoke|--standalone-counter-regression|--publication|--publication-smoke|--reader-smoke]"
+  fail "usage: $0 [--credential-smoke|--credential-boundary-smoke|--core-preparation-smoke|--metadata-smoke|--standalone-counter-regression|--publication|--publication-smoke|--authority-smoke|--authority-rpc-smoke|--reader-smoke]"
 fi
 case "${1:-}" in
   "")
@@ -181,11 +185,14 @@ case "${1:-}" in
   --authority-smoke)
     mode="authority-smoke"
     ;;
+  --authority-rpc-smoke)
+    mode="authority-rpc-smoke"
+    ;;
   --reader-smoke)
     mode="reader-smoke"
     ;;
   *)
-    fail "usage: $0 [--credential-smoke|--credential-boundary-smoke|--core-preparation-smoke|--metadata-smoke|--standalone-counter-regression|--publication|--publication-smoke|--authority-smoke|--reader-smoke]"
+    fail "usage: $0 [--credential-smoke|--credential-boundary-smoke|--core-preparation-smoke|--metadata-smoke|--standalone-counter-regression|--publication|--publication-smoke|--authority-smoke|--authority-rpc-smoke|--reader-smoke]"
     ;;
 esac
 
@@ -405,7 +412,7 @@ run_distributed_lib_exact() {
   fi
 }
 
-if [[ "$mode" == "publication" || "$mode" == "publication-smoke" || "$mode" == "authority-smoke" || "$mode" == "reader-smoke" ]]; then
+if [[ "$mode" == "publication" || "$mode" == "publication-smoke" || "$mode" == "authority-smoke" || "$mode" == "authority-rpc-smoke" || "$mode" == "reader-smoke" ]]; then
   # The combined owned-etcd + real-provider target polls a large orchestration
   # future; keep a bounded, explicit test-thread stack rather than relying on
   # the harness default.
@@ -477,6 +484,26 @@ if [[ "$mode" == "publication" || "$mode" == "publication-smoke" || "$mode" == "
     log "D05-E authority smoke passed"
     exit 0
   fi
+  if [[ "$mode" == "authority-rpc-smoke" || "$mode" == "publication" ]]; then
+    if [[ "$(printf '%s\n' "${AUTHORITY_RPC_REAL_LIB_TESTS[@]}" | sort | uniq -d)" != "" ]]; then
+      fail "D05-E2 Authority RPC selection contains duplicate case names"
+    fi
+    if [[ "${#AUTHORITY_RPC_REAL_LIB_TESTS[@]}" -eq 0 ]]; then
+      fail "D05-E2 Authority RPC selection is empty"
+    fi
+    for name in "${AUTHORITY_RPC_REAL_LIB_TESTS[@]}"; do
+      if [[ "$(grep -Fxc "${name}: test" <<< "$g2_list")" != "1" ]]; then
+        fail "D05-E2 lib target is missing or duplicating executable test ${name}"
+      fi
+    done
+  fi
+  if [[ "$mode" == "authority-rpc-smoke" ]]; then
+    for name in "${AUTHORITY_RPC_REAL_LIB_TESTS[@]}"; do
+      run_distributed_lib_exact "D05-E2 Authority RPC smoke" "$name" || exit $?
+    done
+    log "D05-E2 Authority RPC smoke passed"
+    exit 0
+  fi
   # D05-C reader cases are discovered from the same crate-internal lib binary.
   # An empty, missing or duplicated selection is a failure, never a skip.
   if [[ "$(printf '%s\n' "${READER_REAL_LIB_TESTS[@]}" | sort | uniq -d)" != "" ]]; then
@@ -519,6 +546,10 @@ if [[ "$mode" == "publication" || "$mode" == "publication-smoke" || "$mode" == "
   log "running the D05-E publication-service cases serially against ${QUERVANT_RUSTFS_ENDPOINT}"
   for name in "${PUBLICATION_SERVICE_REAL_LIB_TESTS[@]}"; do
     run_distributed_lib_exact "D05-E publication service" "$name" || exit $?
+  done
+  log "running the D05-E2 Authority RPC cases serially against ${QUERVANT_RUSTFS_ENDPOINT}"
+  for name in "${AUTHORITY_RPC_REAL_LIB_TESTS[@]}"; do
+    run_distributed_lib_exact "D05-E2 Authority RPC" "$name" || exit $?
   done
   log "running the D05-C reader cases serially against ${QUERVANT_RUSTFS_ENDPOINT}"
   for name in "${READER_REAL_LIB_TESTS[@]}"; do

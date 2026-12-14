@@ -5,6 +5,12 @@
 //! connection bounds and framed-status mapping. Domain contracts live in
 //! [`crate::service`] and contain no transport types.
 
+#[allow(dead_code)]
+pub(crate) mod authority;
+#[allow(dead_code)]
+pub(crate) mod authority_codec;
+#[allow(dead_code)]
+pub(crate) mod authority_wire;
 pub mod client;
 mod codec;
 mod incoming;

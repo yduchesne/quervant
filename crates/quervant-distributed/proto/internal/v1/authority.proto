@@ -1,0 +1,182 @@
+syntax = "proto3";
+
+package quervant.internal.authority.v1;
+
+// Separate authenticated publication-authority transport surface (D05-E2).
+//
+// This surface is distinct from the D01 InternalNodeControl service (which
+// advertises only capabilities [1, 2]). It exposes exactly two unary
+// application methods:
+//   * PublishGeneration      - authorized generation publication;
+//   * ReconcilePublication   - read-only reconciliation of one exact intent.
+//
+// No arbitrary-history, pointer-image, provider-token, credential, grant,
+// enrollment or recovery RPC exists here.
+
+service PublicationAuthority {
+  rpc PublishGeneration(PublishGenerationRequest) returns (PublicationReply);
+  rpc ReconcilePublication(ReconcilePublicationRequest) returns (PublicationReply);
+}
+
+message CallHeader {
+  bytes request_id = 1;
+  repeated uint32 supported_versions = 2;
+  repeated uint32 required_capabilities = 3;
+  repeated uint32 optional_capabilities = 4;
+  uint32 timeout_ms = 5;
+}
+
+// SHA-256 v1 content descriptor. Algorithm tag 1 is the only supported value.
+message Descriptor {
+  uint32 algorithm = 1;
+  uint64 length = 2;
+  bytes digest = 3;
+}
+
+message RemoteGeneration {
+  uint64 generation = 1;
+  Descriptor manifest = 2;
+}
+
+message EmptyBase {}
+
+message BaseGeneration {
+  oneof kind {
+    EmptyBase empty = 1;
+    RemoteGeneration committed = 2;
+  }
+}
+
+message ShardIdentity {
+  bytes cluster = 1;
+  uint64 index = 2;
+  uint32 shard = 3;
+}
+
+message PublishAttempt {
+  ShardIdentity shard = 1;
+  uint64 recovery_generation = 2;
+  bytes grant_id = 3;
+  uint64 expected_revision = 4;
+  BaseGeneration base = 5;
+  RemoteGeneration candidate = 6;
+  bytes publication_id = 7;
+}
+
+message PublishGenerationRequest {
+  CallHeader header = 1;
+  PublishAttempt attempt = 2;
+}
+
+message ReconcilePublicationRequest {
+  CallHeader header = 1;
+  ShardIdentity shard = 2;
+  bytes canonical_intent = 3;
+}
+
+enum AuthorityMethod {
+  AUTHORITY_METHOD_UNSPECIFIED = 0;
+  AUTHORITY_METHOD_PUBLISH_GENERATION = 1;
+  AUTHORITY_METHOD_RECONCILE_PUBLICATION = 2;
+}
+
+message CommittedGeneration {
+  uint64 generation = 1;
+  Descriptor manifest = 2;
+  bytes publication_id = 3;
+  Descriptor intent = 4;
+}
+
+message OutcomeCommittedCurrent {}
+message OutcomeCommittedHistorical {}
+message OutcomeConflict { CommittedGeneration winner = 1; }
+message OutcomeRejected {}
+message OutcomeUnknown {}
+message OutcomeCancelled {}
+
+message ReconcileOutcome {
+  oneof outcome {
+    OutcomeCommittedCurrent committed_current = 1;
+    OutcomeCommittedHistorical committed_historical = 2;
+    OutcomeConflict conflict = 3;
+    OutcomeRejected rejected = 4;
+    OutcomeUnknown outcome_unknown = 5;
+  }
+}
+
+enum CallerErrorCategory {
+  CALLER_ERROR_UNSPECIFIED = 0;
+  CALLER_ERROR_INVALID_ENROLLMENT = 1;
+  CALLER_ERROR_WRONG_ROLE = 2;
+  CALLER_ERROR_NOT_ENROLLED = 3;
+  CALLER_ERROR_NOT_A_NODE = 4;
+}
+
+enum AdmissionFailureCategory {
+  ADMISSION_FAILURE_UNSPECIFIED = 0;
+  ADMISSION_FAILURE_NOT_LEADER = 1;
+  ADMISSION_FAILURE_NOT_PROVISIONED = 2;
+  ADMISSION_FAILURE_ASSIGNMENT = 3;
+  ADMISSION_FAILURE_GRANT = 4;
+  ADMISSION_FAILURE_INCARNATION = 5;
+  ADMISSION_FAILURE_GATE = 6;
+  ADMISSION_FAILURE_AUTHORITY = 7;
+}
+
+enum MetadataFailureCategory {
+  METADATA_FAILURE_UNSPECIFIED = 0;
+  METADATA_FAILURE_INVALID_INPUT = 1;
+  METADATA_FAILURE_UNSUPPORTED_FORMAT = 2;
+  METADATA_FAILURE_RECORD_TOO_LARGE = 3;
+  METADATA_FAILURE_CORRUPT_RECORD = 4;
+  METADATA_FAILURE_WRONG_SHARD = 5;
+  METADATA_FAILURE_IDENTITY_CONFLICT = 6;
+  METADATA_FAILURE_MISSING_AUTHORITY = 7;
+  METADATA_FAILURE_MISSING_METADATA = 8;
+  METADATA_FAILURE_INCONSISTENT_AUTHORITY = 9;
+  METADATA_FAILURE_UNSUPPORTED_STORE = 10;
+  METADATA_FAILURE_REJECTED = 11;
+  METADATA_FAILURE_UNAVAILABLE = 12;
+  METADATA_FAILURE_DEADLINE = 13;
+  METADATA_FAILURE_OUTCOME_UNKNOWN = 14;
+}
+
+message CallerFailure { CallerErrorCategory category = 1; }
+message AdmissionFailure { AdmissionFailureCategory category = 1; }
+message CandidateFailure {}
+message MetadataFailure { MetadataFailureCategory category = 1; }
+message FailureDeadline {}
+message FailureUnavailable {}
+message FailureOutcomeUnknown {}
+
+message PublishFailure {
+  oneof failure {
+    CallerFailure not_authorized = 1;
+    AdmissionFailure not_admitted = 2;
+    CandidateFailure candidate = 3;
+    MetadataFailure metadata = 4;
+    FailureDeadline deadline = 5;
+    FailureUnavailable unavailable = 6;
+    FailureOutcomeUnknown outcome_unknown = 7;
+  }
+}
+
+message PublicationResult {
+  oneof kind {
+    ReconcileOutcome completed = 1;
+    PublishFailure failed = 2;
+    OutcomeCancelled cancelled = 3;
+  }
+}
+
+message PublicationReply {
+  bytes request_id = 1;
+  uint32 selected_version = 2;
+  AuthorityMethod method = 3;
+  uint32 capability = 4;
+  oneof echo {
+    PublishAttempt attempt = 5;
+    bytes canonical_intent = 6;
+  }
+  PublicationResult result = 7;
+}

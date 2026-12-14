@@ -12,6 +12,7 @@
 #   tests/distributed/run-publication.sh
 #   tests/distributed/run-publication.sh --integration-smoke
 #   tests/distributed/run-publication.sh --authority-smoke
+#   tests/distributed/run-publication.sh --authority-rpc-smoke
 #   tests/distributed/run-publication.sh --reader-smoke
 #
 # The no-argument form is the mandatory combined runner. The optional
@@ -22,7 +23,7 @@
 set -euo pipefail
 
 if [ "$#" -gt 1 ]; then
-  printf 'usage: run-publication.sh [--integration-smoke|--authority-smoke|--reader-smoke]\n' >&2
+  printf 'usage: run-publication.sh [--integration-smoke|--authority-smoke|--authority-rpc-smoke|--reader-smoke]\n' >&2
   exit 2
 fi
 mode="full"
@@ -30,9 +31,10 @@ if [ "$#" -eq 1 ]; then
   case "$1" in
     --integration-smoke) mode="integration-smoke" ;;
     --authority-smoke) mode="authority-smoke" ;;
+    --authority-rpc-smoke) mode="authority-rpc-smoke" ;;
     --reader-smoke) mode="reader-smoke" ;;
     *)
-      printf 'usage: run-publication.sh [--integration-smoke|--authority-smoke|--reader-smoke]\n' >&2
+      printf 'usage: run-publication.sh [--integration-smoke|--authority-smoke|--authority-rpc-smoke|--reader-smoke]\n' >&2
       exit 2
       ;;
   esac
@@ -114,6 +116,9 @@ if [ "$mode" = "integration-smoke" ]; then
 elif [ "$mode" = "authority-smoke" ]; then
   bash tests/rustfs/run-d04.sh --authority-smoke
   echo "D05-E authority smoke passed"
+elif [ "$mode" = "authority-rpc-smoke" ]; then
+  bash tests/rustfs/run-d04.sh --authority-rpc-smoke
+  echo "D05-E2 Authority RPC smoke passed"
 elif [ "$mode" = "reader-smoke" ]; then
   bash tests/rustfs/run-d04.sh --reader-smoke
   echo "D05-C reader smoke passed"

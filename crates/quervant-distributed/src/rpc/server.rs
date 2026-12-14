@@ -361,7 +361,7 @@ async fn await_drain_before<F: Future>(
 /// `DrainTimeout`; unprovable lifecycle before expiry -> `Lifecycle`; otherwise an
 /// unexpected exit or failed transport -> `Transport`; only a requested shutdown
 /// with both proven drains before the deadline is `Ok`.
-async fn finish_drain<T, Tr>(
+pub(crate) async fn finish_drain<T, Tr>(
     deadline: Instant,
     transport: T,
     tracker: Tr,
@@ -437,7 +437,7 @@ fn unauthenticated_status() -> Status {
 ///
 /// The certificate chain comes from the TLS session itself; no request metadata
 /// or body field can influence it.
-fn peer_leaf(request: &Request<impl Sized>) -> Result<Option<Vec<u8>>, Status> {
+pub(crate) fn peer_leaf(request: &Request<impl Sized>) -> Result<Option<Vec<u8>>, Status> {
     let Some(chain) = request.peer_certs() else {
         return Ok(None);
     };
@@ -451,7 +451,9 @@ fn peer_leaf(request: &Request<impl Sized>) -> Result<Option<Vec<u8>>, Status> {
     Ok(Some(leaf.to_vec()))
 }
 
-fn grpc_timeout(metadata: &tonic::metadata::MetadataMap) -> Result<Option<String>, Status> {
+pub(crate) fn grpc_timeout(
+    metadata: &tonic::metadata::MetadataMap,
+) -> Result<Option<String>, Status> {
     let mut values = metadata.get_all("grpc-timeout").iter();
     let Some(value) = values.next() else {
         return Ok(None);

@@ -76,11 +76,11 @@ fn unchanged_header(capability: u32, id: u8) -> HeaderInput {
     header(capability, id)
 }
 
-struct NativeRig {
+pub(super) struct NativeRig {
     model: Arc<Mutex<Model>>,
     connector: FakeConnector,
     node: NodeDriver<FakeConnector>,
-    service: PublicationService<FakeConnector, CountingStore>,
+    pub(super) service: Arc<PublicationService<FakeConnector, CountingStore>>,
     raw: Arc<FakeObjectStore>,
     objects: Arc<CountingStore>,
     roster: EnrollmentRoster,
@@ -91,11 +91,14 @@ struct NativeRig {
 
 impl NativeRig {
     async fn ready(name: &str) -> Self {
+        Self::ready_with_leaves(name, [leaf_for(1), leaf_for(2), leaf_for(3)]).await
+    }
+
+    pub(super) async fn ready_with_leaves(name: &str, leaves: [Vec<u8>; 3]) -> Self {
         let (model, _seed) = model_with_catalog(1);
         let connector = FakeConnector::new(Arc::clone(&model));
         bootstrap(&connector).await;
 
-        let leaves = [leaf_for(1), leaf_for(2), leaf_for(3)];
         let fingerprints = [
             fingerprint_of(&leaves[0]),
             fingerprint_of(&leaves[1]),
@@ -240,14 +243,16 @@ impl NativeRig {
             )
             .unwrap(),
         ];
-        let service = PublicationService::new(
-            bindings,
-            coord,
-            scope,
-            Arc::clone(&objects),
-            PublicationVerifier::new(temp_workspace(name)),
-        )
-        .unwrap();
+        let service = Arc::new(
+            PublicationService::new(
+                bindings,
+                coord,
+                scope,
+                Arc::clone(&objects),
+                PublicationVerifier::new(temp_workspace(name)),
+            )
+            .unwrap(),
+        );
         objects.reset();
         Self {
             model,
@@ -263,7 +268,7 @@ impl NativeRig {
         }
     }
 
-    fn etcd_image(
+    pub(super) fn etcd_image(
         &self,
     ) -> (
         i64,
@@ -272,17 +277,37 @@ impl NativeRig {
         model_image(&self.model.lock().unwrap())
     }
 
-    fn pointer_bytes(&self) -> Vec<u8> {
+    pub(super) fn seed_raw_bytes(&self, key: &quervant_objectstore::ObjectKey, bytes: &[u8]) {
+        self.raw.insert_raw(key, bytes);
+    }
+
+    pub(super) fn object_counts(&self) -> (u64, u64, u64) {
+        self.objects.counts()
+    }
+
+    pub(super) fn object_mutations(&self) -> (u64, u64, u64) {
+        self.objects.mutations()
+    }
+
+    pub(super) fn stats(&self) -> crate::service::application::ApplicationStatsSnapshot {
+        self.service.stats()
+    }
+
+    pub(super) fn active_work(&self) -> u64 {
+        self.service.active_work()
+    }
+
+    pub(super) fn pointer_bytes(&self) -> Vec<u8> {
         self.raw
             .object(&crate::publication::pointer_key(shard()).unwrap())
             .expect("canonical pointer")
     }
 
-    fn pointer(&self) -> PublicationPointer {
+    pub(super) fn pointer(&self) -> PublicationPointer {
         PublicationPointer::decode(&self.pointer_bytes(), shard()).unwrap()
     }
 
-    async fn prepare(
+    pub(super) async fn prepare(
         &mut self,
         base: RemoteBaseGeneration,
         key: &str,
@@ -311,7 +336,7 @@ impl NativeRig {
         prepared
     }
 
-    fn attempt(
+    pub(super) fn attempt(
         &self,
         expected_revision: u64,
         base: RemoteBaseGeneration,
@@ -330,11 +355,11 @@ impl NativeRig {
         .unwrap()
     }
 
-    fn current_committed(&self) -> crate::publication::CommittedGeneration {
+    pub(super) fn current_committed(&self) -> crate::publication::CommittedGeneration {
         self.pointer().committed().expect("committed generation")
     }
 
-    async fn publish(
+    pub(super) async fn publish(
         &self,
         leaf: &[u8],
         header: &HeaderInput,
@@ -345,7 +370,7 @@ impl NativeRig {
             .await
     }
 
-    async fn reconcile(
+    pub(super) async fn reconcile(
         &self,
         leaf: &[u8],
         header: &HeaderInput,
@@ -356,7 +381,7 @@ impl NativeRig {
             .await
     }
 
-    fn model_value(&self, key: &[u8]) -> Option<Vec<u8>> {
+    pub(super) fn model_value(&self, key: &[u8]) -> Option<Vec<u8>> {
         self.model
             .lock()
             .unwrap()
@@ -364,7 +389,7 @@ impl NativeRig {
             .map(|version| version.value.clone())
     }
 
-    fn seed_model(&self, key: &[u8], bytes: &[u8]) {
+    pub(super) fn seed_model(&self, key: &[u8], bytes: &[u8]) {
         let at = self.model.lock().unwrap().revision + 1;
         self.model
             .lock()
@@ -374,14 +399,14 @@ impl NativeRig {
 
     /// Replace the current value in place without changing its MVCC metadata.
     /// This is disposable test-fixture setup for a corrupt reverse index.
-    fn overwrite_model_value(&self, key: &[u8], bytes: &[u8]) {
+    pub(super) fn overwrite_model_value(&self, key: &[u8], bytes: &[u8]) {
         let mut model = self.model.lock().unwrap();
         let versions = model.data.get_mut(key).expect("model key");
         let last = versions.last_mut().expect("model version");
         last.value = bytes.to_vec();
     }
 
-    fn allocation(&self) -> GrantAllocation {
+    pub(super) fn allocation(&self) -> GrantAllocation {
         GrantAllocation::decode(
             &self
                 .model_value(&crate::catalog::store::grant_key(shard()))
@@ -390,21 +415,21 @@ impl NativeRig {
         .unwrap()
     }
 
-    fn seed_allocation(&self, allocation: &GrantAllocation) {
+    pub(super) fn seed_allocation(&self, allocation: &GrantAllocation) {
         self.seed_model(
             &crate::catalog::store::grant_key(shard()),
             &allocation.encode().unwrap(),
         );
     }
 
-    fn seed_gate(&self, gate: &RecoveryControl) {
+    pub(super) fn seed_gate(&self, gate: &RecoveryControl) {
         self.seed_model(
             &crate::catalog::store::recovery_key(shard()),
             &gate.encode().unwrap(),
         );
     }
 
-    fn expire_node_lease(&self) {
+    pub(super) fn expire_node_lease(&self) {
         let key = live_key(NodeId::new(1).unwrap());
         let model = self.model.lock().unwrap();
         let lease = model.current(&key).map(|version| version.lease);
@@ -414,7 +439,7 @@ impl NativeRig {
         }
     }
 
-    fn expire_leader_lease(&self) {
+    pub(super) fn expire_leader_lease(&self) {
         let key = leader_key();
         let model = self.model.lock().unwrap();
         let lease = model.current(&key).map(|version| version.lease);
@@ -424,7 +449,7 @@ impl NativeRig {
         }
     }
 
-    async fn takeover_to_incarnation_two(&mut self) {
+    pub(super) async fn takeover_to_incarnation_two(&mut self) {
         let mut coordinator = self.service.coordinator_for_test().lock().await;
         self.node.leave().await.unwrap();
         assert!(matches!(
@@ -472,7 +497,7 @@ impl NativeRig {
         );
     }
 
-    async fn revoke_incarnation_one(&mut self) {
+    pub(super) async fn revoke_incarnation_one(&mut self) {
         let mut coordinator = self.service.coordinator_for_test().lock().await;
         assert_eq!(
             coordinator
@@ -483,7 +508,7 @@ impl NativeRig {
         );
     }
 
-    async fn gen2_publish(&mut self) -> crate::publication::CommittedGeneration {
+    pub(super) async fn gen2_publish(&mut self) -> crate::publication::CommittedGeneration {
         let committed = self.current_committed();
         let base_generation =
             RemoteGeneration::new(committed.generation().get(), committed.manifest()).unwrap();

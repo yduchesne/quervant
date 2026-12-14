@@ -388,13 +388,15 @@ class StandardWorkflowContractTests(unittest.TestCase):
         self.assertIn('"rustc 1.98.1 "*', runner)
         self.assertIn('"cargo 1.98.1 "*', runner)
         self.assertIn(
-            "usage: run-publication.sh [--integration-smoke|--authority-smoke|--reader-smoke]",
+            "usage: run-publication.sh [--integration-smoke|--authority-smoke|--authority-rpc-smoke|--reader-smoke]",
             runner,
         )
         self.assertIn("--integration-smoke)", runner)
         self.assertIn("--authority-smoke)", runner)
+        self.assertIn("--authority-rpc-smoke)", runner)
         self.assertIn("--reader-smoke)", runner)
         self.assertIn("bash tests/rustfs/run-d04.sh --authority-smoke", runner)
+        self.assertIn("bash tests/rustfs/run-d04.sh --authority-rpc-smoke", runner)
         self.assertIn("bash tests/rustfs/run-d04.sh --reader-smoke", runner)
         self.assertIn("tests/etcd/install-fixture.sh", runner)
         self.assertIn("export QUERVANT_D02_REAL_ETCD=1", runner)
@@ -518,6 +520,18 @@ class StandardWorkflowContractTests(unittest.TestCase):
             self.assertIn(name, rustfs_runner)
             self.assertIn(name, service_source)
         self.assertIn("--authority-smoke)", rustfs_runner)
+        self.assertIn('readonly -a AUTHORITY_RPC_REAL_LIB_TESTS=(', rustfs_runner)
+        self.assertIn(
+            "control::tests::publication_g2::authority_rpc_real::"
+            "authority_rpc_real_t7_cross_process_publish_takeover_and_reconcile",
+            rustfs_runner,
+        )
+        self.assertIn("D05-E2 Authority RPC selection is empty", rustfs_runner)
+        self.assertIn("D05-E2 Authority RPC selection contains duplicate case names", rustfs_runner)
+        self.assertIn(
+            "D05-E2 lib target is missing or duplicating executable test", rustfs_runner
+        )
+        self.assertIn("--authority-rpc-smoke)", rustfs_runner)
         self.assertIn(
             "control::tests::publication_g2_real::publication_service_real::"
             "publication_service_real_r1_publishes_and_historically_reconciles",
@@ -796,13 +810,18 @@ class StandardWorkflowContractTests(unittest.TestCase):
             "      'control::tests::publication_g2_real::publication_service_real::publication_service_real_r2_refuses_before_any_dispatch_or_cas: test' \\\n"
             "      'control::tests::publication_g2_real::publication_service_real::publication_service_real_r3_uncertainty_conflict_and_corrupt_history: test' \\\n"
             "      'control::tests::publication_g2_real::publication_service_real::publication_service_real_r4_exclusive_turn_and_due_renewal: test'\n"
+            "    if [[ \"${QA_OMIT_AUTHORITY_RPC:-0}\" != \"1\" ]]; then\n"
+            "      echo 'control::tests::publication_g2::authority_rpc_real::authority_rpc_real_t7_cross_process_publish_takeover_and_reconcile: test'\n"
+            "    fi\n"
+            "    if [[ \"${QA_DUPLICATE_AUTHORITY_RPC:-0}\" == \"1\" ]]; then echo 'control::tests::publication_g2::authority_rpc_real::authority_rpc_real_t7_cross_process_publish_takeover_and_reconcile: test'; fi\n"
             "  fi\n"
             "  exit 0\n"
             "fi\n"
             'if [[ "${QA_FAIL_RUN:-0}" == "1" && "$*" == *"publication_metadata_rustfs"* ]]; then exit 42; fi\n'
             'if [[ "${QA_FAIL_I:-0}" == "1" && "$*" == *"publication_i_real"* ]]; then exit 42; fi\n'
             'if [[ "${QA_FAIL_AUTHORITY:-0}" == "1" && "$*" == *"publication_service_real"* ]]; then exit 42; fi\n'
-            'if [[ "$*" == *"publication_service_real"* && "$*" != *"--list"* ]]; then\n'
+            'if [[ "${QA_FAIL_AUTHORITY_RPC:-0}" == "1" && "$*" == *"authority_rpc_real"* && "$*" != *"--list"* ]]; then exit 42; fi\n'
+            'if [[ ( "$*" == *"publication_service_real"* || "$*" == *"authority_rpc_real"* ) && "$*" != *"--list"* ]]; then\n'
             "  printf '%s\\n' 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s'\n"
             "fi\n"
             "exit 0\n",
@@ -932,6 +951,88 @@ class StandardWorkflowContractTests(unittest.TestCase):
         ).read_text(encoding="utf-8")
         self.assertIn("--authority-smoke)", runner_publication)
         self.assertIn("bash tests/rustfs/run-d04.sh --authority-smoke", runner_publication)
+
+    def test_d05_e2_authority_rpc_smoke_routes_exact_case_and_propagates_failure(self) -> None:
+        runner = ROOT / "tests" / "rustfs" / "run-d04.sh"
+        list_call = (
+            "test --locked -p quervant-distributed --all-features --lib -- --list --ignored"
+        )
+        smoke_call = (
+            "test --locked -p quervant-distributed --all-features --lib -- "
+            "--ignored --test-threads=1 --exact "
+            "control::tests::publication_g2::authority_rpc_real::"
+            "authority_rpc_real_t7_cross_process_publish_takeover_and_reconcile"
+        )
+        with tempfile.TemporaryDirectory() as raw_scratch:
+            scratch = Path(raw_scratch)
+            env = self._metadata_runner_env(scratch, os.environ.copy())
+            log = scratch / "cargo-e2-smoke.log"
+            env["QA_CARGO_LOG"] = str(log)
+            result = subprocess.run(
+                ["bash", str(runner), "--authority-rpc-smoke"],
+                cwd=ROOT, env=env, capture_output=True, text=True, timeout=120,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(
+                log.read_text(encoding="utf-8").splitlines(),
+                ["fetch --locked", list_call, smoke_call],
+            )
+            self.assertIn("D05-E2 Authority RPC smoke passed", result.stdout)
+
+            # Missing discovered case is a hard failure and never executes.
+            env["QA_OMIT_AUTHORITY_RPC"] = "1"
+            log = scratch / "cargo-e2-missing.log"
+            env["QA_CARGO_LOG"] = str(log)
+            result = subprocess.run(
+                ["bash", str(runner), "--authority-rpc-smoke"],
+                cwd=ROOT, env=env, capture_output=True, text=True, timeout=120,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(
+                "D05-E2 lib target is missing or duplicating executable test",
+                result.stderr,
+            )
+            self.assertNotIn("D05-E2 Authority RPC smoke passed", result.stdout)
+            self.assertEqual(
+                log.read_text(encoding="utf-8").splitlines(),
+                ["fetch --locked", list_call],
+            )
+            env.pop("QA_OMIT_AUTHORITY_RPC", None)
+
+            # Duplicate discovered case is also rejected before execution.
+            env["QA_DUPLICATE_AUTHORITY_RPC"] = "1"
+            log = scratch / "cargo-e2-duplicate.log"
+            env["QA_CARGO_LOG"] = str(log)
+            result = subprocess.run(
+                ["bash", str(runner), "--authority-rpc-smoke"],
+                cwd=ROOT, env=env, capture_output=True, text=True, timeout=120,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(
+                "D05-E2 lib target is missing or duplicating executable test",
+                result.stderr,
+            )
+            self.assertNotIn("D05-E2 Authority RPC smoke passed", result.stdout)
+            env.pop("QA_DUPLICATE_AUTHORITY_RPC", None)
+
+            # Cargo failure propagates and is never a passing smoke.
+            env["QA_FAIL_AUTHORITY_RPC"] = "1"
+            log = scratch / "cargo-e2-fail.log"
+            env["QA_CARGO_LOG"] = str(log)
+            result = subprocess.run(
+                ["bash", str(runner), "--authority-rpc-smoke"],
+                cwd=ROOT, env=env, capture_output=True, text=True, timeout=120,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertNotIn("D05-E2 Authority RPC smoke passed", result.stdout)
+
+        runner_publication = (
+            ROOT / "tests" / "distributed" / "run-publication.sh"
+        ).read_text(encoding="utf-8")
+        self.assertIn("--authority-rpc-smoke)", runner_publication)
+        self.assertIn(
+            "bash tests/rustfs/run-d04.sh --authority-rpc-smoke", runner_publication
+        )
 
     def test_d04_metadata_runner_discovers_and_smokes_exact_cases(self) -> None:
         runner = ROOT / "tests" / "rustfs" / "run-d04.sh"
@@ -1771,6 +1872,7 @@ chmod +x "$dir/etcd" "$dir/etcdctl"
                     f"    echo 'control::tests::publication_g2_real::publication_service_real::{name}: test'\n"
                     for name in service_tests
                 )
+                + "    echo 'control::tests::publication_g2::authority_rpc_real::authority_rpc_real_t7_cross_process_publish_takeover_and_reconcile: test'\n"
                 + "    if [[ \"${QA_ZERO_READERS:-0}\" != \"1\" && \"${QA_ORDINARY_ONLY_READERS:-0}\" != \"1\" ]]; then\n"
                 + "".join(
                     f'      if [[ "${{QA_OMIT_READER_CASE:-}}" != "{name}" ]]; then '
@@ -1785,6 +1887,10 @@ chmod +x "$dir/etcd" "$dir/etcdctl"
                 "fi\n"
                 'if [[ "${QA_FAIL_READER:-0}" == "1" && "$*" == *"reader_real_"* ]]; then exit 42; fi\n'
                 'if [[ "$*" == *" --exact control::tests::publication_g2_real::publication_service_real::"* && "$*" != *" --list "* ]]; then\n'
+                "  printf '%s\\n' 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s'\n"
+                "  exit 0\n"
+                "fi\n"
+                'if [[ "$*" == *" --exact control::tests::publication_g2::authority_rpc_real::"* && "$*" != *" --list "* ]]; then\n'
                 "  printf '%s\\n' 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s'\n"
                 "  exit 0\n"
                 "fi\n"

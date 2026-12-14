@@ -369,6 +369,7 @@ struct AuthEntry {
 }
 
 /// A verified caller principal plus its per-principal admission handle.
+#[derive(Clone)]
 pub(crate) struct AuthenticatedPeer {
     principal: Principal,
     fingerprint: [u8; 32],
@@ -792,6 +793,11 @@ impl Admission {
 
     pub(crate) fn shutdown_token(&self) -> &CancellationToken {
         &self.shutdown
+    }
+
+    /// Returns a clonable handle to the shared bounded service statistics.
+    pub(crate) fn shared_stats(&self) -> Arc<ServiceStats> {
+        Arc::clone(&self.stats)
     }
 
     /// Resolves a presented leaf certificate, or reports an authentication failure.

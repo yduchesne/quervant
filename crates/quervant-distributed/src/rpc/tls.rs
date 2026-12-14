@@ -6,8 +6,15 @@
 //! hostname) is performed entirely by the TLS library.
 
 use std::fmt;
+use std::sync::Arc;
 use std::time::Duration;
 
+use rustls::client::WebPkiServerVerifier;
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::{DigitallySignedStruct, Error as RustlsError, RootCertStore, SignatureScheme};
+use sha2::{Digest, Sha256};
 use tonic::transport::{Certificate, ClientTlsConfig, Identity, ServerTlsConfig};
 
 use crate::service::ConfigError;
@@ -170,6 +177,50 @@ impl ClientTlsMaterial {
             .identity(Identity::from_pem(&self.cert_chain_pem, &self.key_pem))
             .domain_name(self.expected_dns_name.clone())
     }
+
+    /// Builds the Authority client TLS configuration with identity and SNI
+    /// only. The trust root is enforced by the custom pinned verifier, so the
+    /// default CA field must not be set alongside it.
+    pub(crate) fn authority_client_tls_config(&self) -> ClientTlsConfig {
+        ClientTlsConfig::new()
+            .identity(Identity::from_pem(&self.cert_chain_pem, &self.key_pem))
+            .domain_name(self.expected_dns_name.clone())
+    }
+
+    /// Builds the pinned Authority server-leaf verifier from this material's
+    /// configured CA.
+    ///
+    /// The library `WebPkiServerVerifier` performs the complete chain, DNS,
+    /// validity, usage and signature verification. This wrapper delegates every
+    /// verifier method to it and only adds an exact end-entity leaf digest
+    /// check after library verification succeeds.
+    pub(crate) fn pinned_server_verifier(
+        &self,
+        pinned_leaf_sha256: [u8; 32],
+    ) -> Result<Arc<dyn ServerCertVerifier>, ConfigError> {
+        if pinned_leaf_sha256 == [0u8; 32] {
+            return Err(ConfigError::ZeroFingerprint);
+        }
+        let mut roots = RootCertStore::empty();
+        let mut parsed = 0usize;
+        for cert in CertificateDer::pem_slice_iter(&self.server_ca_pem) {
+            let cert = cert.map_err(|_| ConfigError::EmptyTlsMaterial)?;
+            roots.add(cert).map_err(|_| ConfigError::EmptyTlsMaterial)?;
+            parsed += 1;
+        }
+        if parsed == 0 || roots.is_empty() {
+            return Err(ConfigError::EmptyTlsMaterial);
+        }
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let inner = WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider)
+            .build()
+            .map_err(|_| ConfigError::EmptyTlsMaterial)?;
+        Ok(Arc::new(PinnedServerVerifier {
+            inner,
+            pinned_leaf_sha256,
+        }))
+    }
 }
 
 impl fmt::Debug for ClientTlsMaterial {
@@ -181,6 +232,79 @@ impl fmt::Debug for ClientTlsMaterial {
             .field("server_ca_pem", &"<redacted>")
             .field("expected_dns_name", &self.expected_dns_name)
             .finish()
+    }
+}
+
+/// A verifying wrapper around the library `WebPkiServerVerifier` that also
+/// requires the verified end-entity leaf certificate to match one configured
+/// SHA-256 digest (computed with the vetted `sha2` crate).
+struct PinnedServerVerifier {
+    inner: Arc<WebPkiServerVerifier>,
+    pinned_leaf_sha256: [u8; 32],
+}
+
+impl fmt::Debug for PinnedServerVerifier {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("PinnedServerVerifier")
+            .field("pinned_leaf_sha256", &"<configured>")
+            .finish_non_exhaustive()
+    }
+}
+
+impl ServerCertVerifier for PinnedServerVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        server_name: &ServerName<'_>,
+        ocsp_response: &[u8],
+        now: UnixTime,
+    ) -> Result<ServerCertVerified, RustlsError> {
+        let verified = self.inner.verify_server_cert(
+            end_entity,
+            intermediates,
+            server_name,
+            ocsp_response,
+            now,
+        )?;
+        let digest = Sha256::digest(end_entity.as_ref());
+        if digest.as_slice() != self.pinned_leaf_sha256 {
+            return Err(RustlsError::General(
+                "server certificate does not match the configured pin".to_owned(),
+            ));
+        }
+        Ok(verified)
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, RustlsError> {
+        self.inner.verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, RustlsError> {
+        self.inner.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.inner.supported_verify_schemes()
+    }
+
+    fn requires_raw_public_keys(&self) -> bool {
+        self.inner.requires_raw_public_keys()
+    }
+
+    fn root_hint_subjects(&self) -> Option<&[rustls::DistinguishedName]> {
+        self.inner.root_hint_subjects()
     }
 }
 

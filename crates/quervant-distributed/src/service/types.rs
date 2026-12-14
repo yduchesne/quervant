@@ -296,6 +296,7 @@ impl Negotiated {
 /// A principal is derived from a verified TLS leaf certificate fingerprint bound
 /// to a static operator configuration entry. It is not a tenant, index, shard or
 /// document identity.
+#[derive(Clone)]
 pub struct Principal {
     principal_id: String,
     role: ServiceRole,
