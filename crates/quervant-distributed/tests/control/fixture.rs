@@ -2123,6 +2123,48 @@ impl ClusterFixture {
             .await;
     }
 
+    /// Grant one provisioned writer node role read access to its exact
+    /// assigned grant and recovery control records.
+    ///
+    /// The caller supplies canonical production key bytes; this grants only
+    /// point reads, never a prefix scan, write, or authority-object access.
+    #[allow(dead_code)]
+    pub async fn grant_exact_writer_control_read(
+        &self,
+        node: NodeId,
+        grant_key: &[u8],
+        recovery_key: &[u8],
+    ) {
+        const GRANT_PREFIX: &[u8] = b"/quervant/v1/publication/grants/";
+        const RECOVERY_PREFIX: &[u8] = b"/quervant/v1/publication/recovery/";
+        let id = node.get();
+        assert!(
+            (1..=4).contains(&id),
+            "fixture node {id} has no provisioned node role"
+        );
+        let grant = std::str::from_utf8(grant_key).expect("canonical grant key must be UTF-8");
+        let recovery =
+            std::str::from_utf8(recovery_key).expect("canonical recovery key must be UTF-8");
+        assert!(
+            grant.as_bytes().starts_with(GRANT_PREFIX) && grant.len() > GRANT_PREFIX.len(),
+            "exact grant read must name one grant key: {grant:?}"
+        );
+        assert!(
+            recovery.as_bytes().starts_with(RECOVERY_PREFIX)
+                && recovery.len() > RECOVERY_PREFIX.len(),
+            "exact recovery read must name one recovery key: {recovery:?}"
+        );
+        assert!(
+            !grant.contains('\0') && !recovery.contains('\0'),
+            "writer control keys must not embed NUL"
+        );
+        let role = format!("d03-node-{id:016x}-role");
+        for key in [grant, recovery] {
+            self.etcdctl(&["role", "grant-permission", &role, "read", key])
+                .await;
+        }
+    }
+
     /// Assert the real authorization scope of one recovery gate.
     ///
     /// D05-C reader credentials may point-read only the recovery record of a

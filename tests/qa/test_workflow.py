@@ -388,16 +388,18 @@ class StandardWorkflowContractTests(unittest.TestCase):
         self.assertIn('"rustc 1.98.1 "*', runner)
         self.assertIn('"cargo 1.98.1 "*', runner)
         self.assertIn(
-            "usage: run-publication.sh [--integration-smoke|--authority-smoke|--authority-rpc-smoke|--reader-smoke]",
+            "usage: run-publication.sh [--integration-smoke|--authority-smoke|--authority-rpc-smoke|--reader-smoke|--writer-smoke]",
             runner,
         )
         self.assertIn("--integration-smoke)", runner)
         self.assertIn("--authority-smoke)", runner)
         self.assertIn("--authority-rpc-smoke)", runner)
         self.assertIn("--reader-smoke)", runner)
+        self.assertIn("--writer-smoke)", runner)
         self.assertIn("bash tests/rustfs/run-d04.sh --authority-smoke", runner)
         self.assertIn("bash tests/rustfs/run-d04.sh --authority-rpc-smoke", runner)
         self.assertIn("bash tests/rustfs/run-d04.sh --reader-smoke", runner)
+        self.assertIn("bash tests/rustfs/run-d04.sh --writer-smoke", runner)
         self.assertIn("tests/etcd/install-fixture.sh", runner)
         self.assertIn("export QUERVANT_D02_REAL_ETCD=1", runner)
         self.assertIn("export QUERVANT_D03_REAL_ETCD=1", runner)
@@ -495,7 +497,7 @@ class StandardWorkflowContractTests(unittest.TestCase):
             self.assertIn(name, rustfs_runner)
             self.assertIn(name, g2_source)
         self.assertIn(
-            "D04-P2/D04-D/D04-E/D04-G2/D04-I/D05-C/D05-E publication and reader acceptance passed",
+            "D04-P2/D04-D/D04-E/D04-G2/D04-I/D05-C/D05-E/D05-F publication and writer acceptance passed",
             rustfs_runner,
         )
         # D05-E real cases are a fail-closed named-case inventory and all run
@@ -542,6 +544,30 @@ class StandardWorkflowContractTests(unittest.TestCase):
         self.assertIn('--reader-smoke)', rustfs_runner)
         self.assertIn('readonly -a READER_SMOKE_TESTS=(', rustfs_runner)
         self.assertIn("D05-C reader selection contains duplicate case names", rustfs_runner)
+        self.assertIn('readonly -a WRITER_REAL_LIB_TESTS=(', rustfs_runner)
+        self.assertIn('run_distributed_lib_exact "D05-F writer" "local::writer_real::${name}"', rustfs_runner)
+        self.assertIn('--writer-smoke)', rustfs_runner)
+        self.assertIn('readonly -a WRITER_SMOKE_TESTS=(', rustfs_runner)
+        self.assertIn("D05-F writer selection contains duplicate case names", rustfs_runner)
+        writer_source = (
+            ROOT
+            / "crates"
+            / "quervant-distributed"
+            / "tests"
+            / "support"
+            / "writer_real.rs"
+        ).read_text(encoding="utf-8")
+        for name in (
+            "writer_real_r01_empty_install_cold_open_and_healthy_reconcile",
+            "writer_real_r02_committed_open_restores_documents_and_mutation_state",
+            "writer_real_r03_denied_allocation_install_and_single_evidence_refusals",
+            "writer_real_r04_parked_get_gate_change_discards_and_cleans",
+            "writer_real_r05_response_boundary_cancel_retains_charge_until_cleanup",
+            "writer_real_r06_post_open_stale_grant_recovery_rejects_and_cleans",
+            "writer_real_r07_valid_recovery_rollover_preserves_empty_and_committed_base",
+        ):
+            self.assertIn(name, rustfs_runner)
+            self.assertIn(name, writer_source)
         reader_source = (
             ROOT
             / "crates"
@@ -1826,6 +1852,15 @@ chmod +x "$dir/etcd" "$dir/etcdctl"
             "placement_real_d2_leader_lease_loss_and_failover_recover",
             "placement_real_d2_majority_quorum_loss_never_commits",
         )
+        writer_tests = (
+            "writer_real_r01_empty_install_cold_open_and_healthy_reconcile",
+            "writer_real_r02_committed_open_restores_documents_and_mutation_state",
+            "writer_real_r03_denied_allocation_install_and_single_evidence_refusals",
+            "writer_real_r04_parked_get_gate_change_discards_and_cleans",
+            "writer_real_r05_response_boundary_cancel_retains_charge_until_cleanup",
+            "writer_real_r06_post_open_stale_grant_recovery_rejects_and_cleans",
+            "writer_real_r07_valid_recovery_rollover_preserves_empty_and_committed_base",
+        )
         with tempfile.TemporaryDirectory() as scratch:
             root = Path(scratch)
             bin_dir = root / "bin"
@@ -1882,10 +1917,16 @@ chmod +x "$dir/etcd" "$dir/etcdctl"
                 + "    fi\n"
                 + "    if [[ \"${QA_DUPLICATE_READER_CASE:-0}\" == \"1\" ]]; then "
                 "echo 'local::reader_real::reader_real_r08_completed_proof_survives_agent_lock_but_not_lease_loss: test'; fi\n"
+                + "".join(
+                    f'    if [[ "${{QA_OMIT_WRITER_CASE:-}}" != "{name}" ]]; then '
+                    f"echo 'local::writer_real::{name}: test'; fi\n"
+                    for name in writer_tests
+                )
                 + "  fi\n"
                 "  exit 0\n"
                 "fi\n"
                 'if [[ "${QA_FAIL_READER:-0}" == "1" && "$*" == *"reader_real_"* ]]; then exit 42; fi\n'
+                'if [[ "${QA_FAIL_WRITER:-0}" == "1" && "$*" == *"writer_real_"* ]]; then exit 42; fi\n'
                 'if [[ "$*" == *" --exact control::tests::publication_g2_real::publication_service_real::"* && "$*" != *" --list "* ]]; then\n'
                 "  printf '%s\\n' 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s'\n"
                 "  exit 0\n"
@@ -1899,6 +1940,9 @@ chmod +x "$dir/etcd" "$dir/etcdctl"
                 "    printf '%s\\n' 'test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s'\n"
                 "    exit 0\n"
                 "  fi\n"
+                "  printf '%s\\n' 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s'\n"
+                "fi\n"
+                'if [[ "$*" == *" --exact local::writer_real::"* ]]; then\n'
                 "  printf '%s\\n' 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s'\n"
                 "fi\n"
                 "exit 0\n",
@@ -1932,8 +1976,12 @@ chmod +x "$dir/etcd" "$dir/etcdctl"
             self.assertEqual(len(reader_runs), len(reader_tests), calls)
             for name, call in zip(reader_tests, reader_runs):
                 self.assertIn(f"--exact local::reader_real::{name}", call)
+            writer_runs = [call for call in calls if "local::writer_real::" in call and "--list" not in call]
+            self.assertEqual(len(writer_runs), len(writer_tests), calls)
+            for name, call in zip(writer_tests, writer_runs):
+                self.assertIn(f"--exact local::writer_real::{name}", call)
             self.assertIn(
-                "D04-P2/D04-D/D04-E/D04-G2/D04-I/D05-C/D05-E publication and reader acceptance passed",
+                "D04-P2/D04-D/D04-E/D04-G2/D04-I/D05-C/D05-E/D05-F publication and writer acceptance passed",
                 result.stdout,
             )
 
@@ -2038,6 +2086,32 @@ chmod +x "$dir/etcd" "$dir/etcdctl"
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("missing or duplicating reader smoke case", result.stderr)
             env.pop("QA_OMIT_READER_CASE", None)
+
+            # D05-F writer smoke executes the exact R01 case and fails closed.
+            log = root / "cargo-writer-smoke.log"
+            env["QA_CARGO_LOG"] = str(log)
+            result = subprocess.run(
+                ["bash", str(runner), "--writer-smoke"], cwd=ROOT, env=env,
+                capture_output=True, text=True, timeout=120,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            writer_smoke_runs = [
+                call for call in log.read_text(encoding="utf-8").splitlines()
+                if "local::writer_real::" in call and "--list" not in call
+            ]
+            self.assertEqual(len(writer_smoke_runs), len(writer_tests))
+            for name, call in zip(writer_tests, writer_smoke_runs):
+                self.assertIn(f"--exact local::writer_real::{name}", call)
+            env["QA_OMIT_WRITER_CASE"] = writer_tests[0]
+            log = root / "cargo-writer-smoke-missing.log"
+            env["QA_CARGO_LOG"] = str(log)
+            result = subprocess.run(
+                ["bash", str(runner), "--writer-smoke"], cwd=ROOT, env=env,
+                capture_output=True, text=True, timeout=120,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("missing or duplicating writer smoke case", result.stderr)
+            env.pop("QA_OMIT_WRITER_CASE", None)
 
             # A successful Cargo exit that executes zero selected cases is a
             # failure, never a passing smoke.

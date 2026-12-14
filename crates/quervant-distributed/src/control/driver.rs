@@ -394,6 +394,7 @@ fn keep_allocation(error: ControlError) -> bool {
             | ControlError::OperationConflict
             | ControlError::MissingAuthority
             | ControlError::InvalidAuthority
+            | ControlError::Revoked
     )
 }
 
@@ -3305,15 +3306,27 @@ impl<C: Connector> CoordinatorDriver<C> {
             .prepare_admin(session, deadline, Some(shard.index()), None)
             .await?;
         let context = store.allocation_context(deadline, &snapshot, shard).await?;
-        installation_owner(
+        let (owner, _) = installation_owner(
             &snapshot,
             &context,
             shard,
             grant_id,
             generation,
             pointer_operation,
-        )
-        .map(|(owner, _)| owner)
+        )?;
+        // D05 admission requires the exact participating writer's complete
+        // current binding and absent denial at this same pinned anchor. An
+        // installed reply or pointer owner is never a lasting activation token.
+        if let Some(roster) = self.roster.as_ref() {
+            let entry = roster
+                .find_node(owner.node_id(), owner.incarnation())
+                .ok_or(ControlError::StaleAssignment)?;
+            snapshot.enrollment_current(entry)?;
+            store
+                .participant_denial_key(deadline, &snapshot, entry)
+                .await?;
+        }
+        Ok(owner)
     }
 
     /// One bounded read-only reconciliation after a submitted replacement.
@@ -4873,6 +4886,27 @@ pub(crate) struct NodeReaderObservation {
     pub(crate) incarnation: Incarnation,
 }
 
+/// One guarded, read-only writer activation observation.
+///
+/// It is produced only from the held `NodeSession` and one pinned control/
+/// catalog snapshot. Every field is an independently validated typed value
+/// decoded from durable records: the exact desired writer assignment, latest
+/// grant, frozen schema/routing binding and recovery record. It carries no
+/// provider payload, credential or caller-supplied boolean.
+#[derive(Debug)]
+pub(crate) struct NodeWriterObservation {
+    pub(crate) view: ControlView,
+    pub(crate) recovery: Option<RecoveryControl>,
+    pub(crate) schema: crate::catalog::SchemaDescriptor,
+    pub(crate) schema_version: SchemaVersion,
+    pub(crate) schema_sha: [u8; 32],
+    pub(crate) routing: RoutingTopology,
+    pub(crate) assignment: Assignment,
+    pub(crate) grant: WriterGrant,
+    pub(crate) valid_until: Instant,
+    pub(crate) incarnation: Incarnation,
+}
+
 pub(crate) struct NodeDriver<C: Connector> {
     connector: C,
     selector: usize,
@@ -5238,6 +5272,132 @@ impl<C: Connector> NodeDriver<C> {
             schema,
             schema_version,
             enrollment_current,
+            valid_until: session.valid_until,
+            incarnation: session.incarnation,
+        })
+    }
+
+    /// Observe the exact writer-activation evidence from the held guarded
+    /// session and one pinned control/catalog snapshot.
+    ///
+    /// The method performs only read-only etcd requests: a control snapshot,
+    /// the complete participating enrolment binding/denial check, the pinned
+    /// allocation context (latest grant and recovery record) and the pinned
+    /// schema descriptor. It never writes, watches, retries, registers a second
+    /// session or fabricates a grant. Any missing, malformed, stale, foreign or
+    /// revoked evidence is a typed refusal.
+    pub(crate) async fn writer_observation(
+        &self,
+        shard: LogicalShardId,
+        enrollment: &EnrollmentEntry,
+    ) -> ControlResult<NodeWriterObservation> {
+        let Some(session) = self.session.as_ref() else {
+            return Err(ControlError::LeaseLost);
+        };
+        if enrollment.node() != self.node || enrollment.incarnation() != session.incarnation {
+            return Err(ControlError::LeaseLost);
+        }
+        let deadline = operation_deadline()?;
+        if Instant::now() >= session.valid_until {
+            return Err(ControlError::LeaseLost);
+        }
+        let deadline = bounded(deadline, session.valid_until);
+        check_deadline(deadline)?;
+        #[cfg(test)]
+        let _read_probe = self.connector.read_probe().map(|probe| {
+            let guard = probe.activate();
+            probe.set_enabled(crate::control::ControlReadCategory::CatalogSchema, false);
+            guard
+        });
+        let mut store = connect_store(&self.connector, self.selector, deadline).await?;
+        let snapshot = store.snapshot(deadline, None, None).await?;
+        self.validate_own(&snapshot, session)?;
+        let managed = snapshot
+            .state
+            .managed(shard.index())
+            .ok_or(ControlError::StaleAssignment)?;
+        let metadata = snapshot
+            .matched_catalog_entry(managed)
+            .ok_or(ControlError::StaleAssignment)?;
+        if metadata.lifecycle() != IndexLifecycle::Provisioned {
+            return Err(ControlError::InvalidLifecycle);
+        }
+        let shard_record = managed
+            .shards
+            .iter()
+            .find(|record| record.shard_number == shard.shard())
+            .ok_or(ControlError::StaleAssignment)?;
+        let writer = shard_record
+            .writer
+            .as_ref()
+            .ok_or(ControlError::StaleAssignment)?;
+        if writer.node_id != self.node || writer.incarnation != session.incarnation {
+            return Err(ControlError::StaleAssignment);
+        }
+        if !snapshot.eligible(writer.node_id, true)
+            || snapshot.epoch(writer.node_id) != Some(writer.incarnation)
+            || snapshot
+                .live(writer.node_id)
+                .is_none_or(|live| live.incarnation != writer.incarnation)
+        {
+            return Err(ControlError::StaleAssignment);
+        }
+        let assignment = Assignment::new(
+            shard,
+            AssignmentRole::WriterIntent,
+            writer.node_id,
+            writer.incarnation,
+            writer.assignment_rev,
+        )?;
+        let schema_version = managed.schema_version;
+        let schema_sha = managed.schema_sha;
+        let routing = managed.routing()?;
+        let cluster = self.connector.cluster_id().as_bytes().to_owned();
+        let native = self.connector.native();
+        let observed = store
+            .observe_enrollment(deadline, snapshot.revision, enrollment)
+            .await?;
+        observed.complete_binding(&cluster, native, enrollment)?;
+        let context = store.allocation_context(deadline, &snapshot, shard).await?;
+        if context.recovery_pair.lease != 0 {
+            return Err(ControlError::CorruptMetadata);
+        }
+        let generation = RecoveryGeneration::new(context.allocation.recovery_generation)
+            .map_err(|_| ControlError::CorruptMetadata)?;
+        let high = allocation_high_epoch(&context.allocation)?;
+        let grant = match (high, context.allocation.grant.as_ref()) {
+            (Some(high), Some(record)) => stored_writer_grant(shard, generation, high, record)?,
+            (None, None) => return Err(ControlError::MissingAuthority),
+            _ => return Err(ControlError::CorruptMetadata),
+        };
+        if grant.shard() != shard
+            || grant.node_id() != writer.node_id
+            || grant.incarnation() != writer.incarnation
+            || grant.assignment_revision() != writer.assignment_rev
+            || grant.schema_version() != schema_version
+            || grant.schema_sha() != &schema_sha
+            || grant.routing() != routing
+        {
+            return Err(ControlError::StaleAssignment);
+        }
+        #[cfg(test)]
+        if let Some(probe) = self.connector.read_probe() {
+            probe.set_enabled(crate::control::ControlReadCategory::CatalogSchema, true);
+        }
+        let schema = store
+            .pinned_schema(deadline, &snapshot, shard.index(), schema_version)
+            .await?;
+        let view = snapshot.to_view()?;
+        check_deadline(deadline)?;
+        Ok(NodeWriterObservation {
+            view,
+            recovery: Some(context.recovery),
+            schema,
+            schema_version,
+            schema_sha,
+            routing,
+            assignment,
+            grant,
             valid_until: session.valid_until,
             incarnation: session.incarnation,
         })
@@ -6226,6 +6386,16 @@ impl NodeAgent {
         enrollment: &EnrollmentEntry,
     ) -> ControlResult<NodeReaderObservation> {
         self.driver.reader_observation(shard, enrollment).await
+    }
+
+    /// Read-only D05-F writer-activation evidence from the held guarded
+    /// session.
+    pub(crate) async fn writer_observation(
+        &mut self,
+        shard: LogicalShardId,
+        enrollment: &EnrollmentEntry,
+    ) -> ControlResult<NodeWriterObservation> {
+        self.driver.writer_observation(shard, enrollment).await
     }
 
     /// Withdraw this node's live membership.

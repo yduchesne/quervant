@@ -31,7 +31,7 @@ fn fingerprint() -> [u8; 32] {
     out
 }
 
-fn entry(node_id: u64, incarnation_value: u64) -> EnrollmentEntry {
+pub(super) fn entry(node_id: u64, incarnation_value: u64) -> EnrollmentEntry {
     EnrollmentEntry::new(
         principal(),
         fingerprint(),
@@ -1212,19 +1212,41 @@ async fn t9_grant_route_admits_only_denial_absence_in_d05_mode() {
         .unwrap()
         .shard(cid(), id1(), 0)
         .unwrap();
-    let grant = format!("/quervant/v1/publication/grants/{}/{:08x}", id1(), 0u32).into_bytes();
+    let grant = crate::catalog::store::grant_key(shard);
+    let routing = crate::catalog::RoutingTopology::new(2).unwrap();
+    let mut grant_id = [0u8; 16];
+    grant_id[..8].copy_from_slice(&1u64.to_be_bytes());
+    grant_id[8..].copy_from_slice(&1u64.to_be_bytes());
+    let value = crate::catalog::codec::GrantAllocation::allocated(
+        shard,
+        1,
+        1,
+        crate::catalog::codec::GrantRecord {
+            grant_id,
+            node: 1,
+            incarnation: 1,
+            assignment_revision: 1,
+            schema_version: 1,
+            schema_sha: [1; 32],
+            routing_shard_count: routing.shard_count(),
+            routing_hash_tag: routing.hash_tag(),
+            routing_version: routing.routing_version(),
+        },
+    )
+    .encode()
+    .unwrap();
     let denial = key_denial(1, 1);
     let base = GrantTxn {
         shard,
         compares: vec![ControlCompare::VersionEq(grant.clone(), 0)],
         writes: vec![ControlWrite::Put {
             key: grant,
-            value: vec![1],
+            value,
             lease: None,
         }],
         d05_cluster: None,
     };
-    assert!(base.validate().is_ok());
+    assert!(base.validate().is_ok(), "D04-only route stays valid");
     let with_denial = GrantTxn {
         d05_cluster: Some(CID_BYTES),
         ..base.clone()
@@ -1239,16 +1261,270 @@ async fn t9_grant_route_admits_only_denial_absence_in_d05_mode() {
     for bad in [
         ControlCompare::VersionEq(denial.clone(), 1),
         ControlCompare::ValueEq(denial.clone(), vec![1]),
+        ControlCompare::ModRevisionEq(denial.clone(), 0),
     ] {
         let mut compares = base.compares.clone();
-        compares.push(bad);
+        compares.push(bad.clone());
         let spec = GrantTxn {
             compares,
             d05_cluster: Some(CID_BYTES),
             ..base.clone()
         };
-        assert!(spec.validate().is_err(), "non-absence denial compare");
+        assert!(
+            spec.validate().is_err(),
+            "non-absence denial compare {bad:?}"
+        );
     }
+}
+
+#[tokio::test]
+async fn n1_grant_txn_requires_exactly_the_written_participants_absence_guard() {
+    let shard = crate::catalog::RoutingTopology::new(2)
+        .unwrap()
+        .shard(cid(), id1(), 0)
+        .unwrap();
+    let grant = crate::catalog::store::grant_key(shard);
+    let routing = crate::catalog::RoutingTopology::new(2).unwrap();
+    let mut grant_id = [0u8; 16];
+    grant_id[..8].copy_from_slice(&1u64.to_be_bytes());
+    grant_id[8..].copy_from_slice(&1u64.to_be_bytes());
+    let value = crate::catalog::codec::GrantAllocation::allocated(
+        shard,
+        1,
+        1,
+        crate::catalog::codec::GrantRecord {
+            grant_id,
+            node: 1,
+            incarnation: 1,
+            assignment_revision: 1,
+            schema_version: 1,
+            schema_sha: [1; 32],
+            routing_shard_count: routing.shard_count(),
+            routing_hash_tag: routing.hash_tag(),
+            routing_version: routing.routing_version(),
+        },
+    )
+    .encode()
+    .unwrap();
+    let expected = key_denial(1, 1);
+    let foreign = key_denial(1, 2);
+    let writes = vec![ControlWrite::Put {
+        key: grant.clone(),
+        value,
+        lease: None,
+    }];
+    let canonical = ControlCompare::VersionEq(expected.clone(), 0);
+    let base = vec![ControlCompare::VersionEq(grant, 0)];
+
+    // Exact decoded participant (node 1, incarnation 1) and one write.
+    let mut compares = base.clone();
+    compares.push(canonical.clone());
+    assert!(
+        GrantTxn {
+            shard,
+            compares,
+            writes: writes.clone(),
+            d05_cluster: Some(CID_BYTES),
+        }
+        .validate()
+        .is_ok()
+    );
+    assert!(
+        GrantTxn {
+            shard,
+            compares: base.clone(),
+            writes: writes.clone(),
+            d05_cluster: None,
+        }
+        .validate()
+        .is_ok(),
+        "D04 route keeps no denial guard"
+    );
+
+    // Absent guard.
+    assert!(
+        GrantTxn {
+            shard,
+            compares: base.clone(),
+            writes: writes.clone(),
+            d05_cluster: Some(CID_BYTES),
+        }
+        .validate()
+        .is_err()
+    );
+    // Foreign participant guard only, using otherwise valid D05 state.
+    let mut foreign_compares = base.clone();
+    foreign_compares.push(ControlCompare::VersionEq(foreign.clone(), 0));
+    assert!(
+        GrantTxn {
+            shard,
+            compares: foreign_compares,
+            writes: writes.clone(),
+            d05_cluster: Some(CID_BYTES),
+        }
+        .validate()
+        .is_err()
+    );
+    // Foreign guard alongside the exact expected guard is still rejected.
+    let mut both = base.clone();
+    both.push(canonical.clone());
+    both.push(ControlCompare::VersionEq(foreign, 0));
+    assert!(
+        GrantTxn {
+            shard,
+            compares: both,
+            writes: writes.clone(),
+            d05_cluster: Some(CID_BYTES),
+        }
+        .validate()
+        .is_err()
+    );
+    // Duplicate exact guard.
+    let mut duplicate = base.clone();
+    duplicate.push(canonical.clone());
+    duplicate.push(canonical.clone());
+    assert!(
+        GrantTxn {
+            shard,
+            compares: duplicate,
+            writes: writes.clone(),
+            d05_cluster: Some(CID_BYTES),
+        }
+        .validate()
+        .is_err()
+    );
+    // Wrong shape for the written participant.
+    for bad in [
+        ControlCompare::VersionEq(expected.clone(), 1),
+        ControlCompare::ModRevisionEq(expected.clone(), 1),
+        ControlCompare::ValueEq(expected.clone(), vec![1]),
+        ControlCompare::LeaseEq(expected.clone(), 1),
+    ] {
+        let mut compares = base.clone();
+        compares.push(bad);
+        assert!(
+            GrantTxn {
+                shard,
+                compares,
+                writes: writes.clone(),
+                d05_cluster: Some(CID_BYTES),
+            }
+            .validate()
+            .is_err()
+        );
+    }
+    // More than one write or an over-budget compare set is rejected.
+    let mut compares = base.clone();
+    compares.push(canonical.clone());
+    assert!(
+        GrantTxn {
+            shard,
+            compares: compares.clone(),
+            writes: vec![writes[0].clone(), writes[0].clone()],
+            d05_cluster: Some(CID_BYTES),
+        }
+        .validate()
+        .is_err()
+    );
+    while compares.len() <= crate::control::backend::MAX_GRANT_COMPARES {
+        compares.push(ControlCompare::VersionEq(
+            crate::control::backend::term_key(),
+            0,
+        ));
+    }
+    assert!(
+        GrantTxn {
+            shard,
+            compares,
+            writes,
+            d05_cluster: Some(CID_BYTES),
+        }
+        .validate()
+        .is_err()
+    );
+}
+
+#[tokio::test]
+async fn n2_denied_grant_replay_and_commit_race_refuse_without_effects() {
+    let mut fixture = super::allocation::Fixture::d05_ready(1, vec![entry(1, 1)]).await;
+    let shard = fixture.shard(0);
+    let key = crate::catalog::store::grant_key(shard);
+    let grant = fixture.allocate(0).await.expect("initial allocation");
+    let grant_before = pair(&fixture.model.lock().unwrap(), &key).expect("grant");
+    let count_before = pair(&fixture.model.lock().unwrap(), &key_count()).expect("count");
+    let txns = fixture.connector.grant_txn_calls();
+    let state_before = pair(
+        &fixture.model.lock().unwrap(),
+        b"/quervant/v1/control/state",
+    );
+
+    // Exact current binding replay: identical bytes/version and zero transaction.
+    let replayed = fixture.allocate(0).await.expect("exact replay");
+    assert_eq!(replayed, grant);
+    assert_eq!(fixture.connector.grant_txn_calls(), txns);
+    assert_eq!(
+        pair(&fixture.model.lock().unwrap(), &key),
+        Some(grant_before.clone())
+    );
+
+    // Append only the canonical denial; live/desired state stays unchanged.
+    let denial = key_denial(1, 1);
+    let denial_bytes = denial_record(principal().as_bytes(), &fingerprint(), 1, 1);
+    {
+        let mut model = fixture.model.lock().unwrap();
+        let at = model.revision + 1;
+        model.put_at(at, denial.clone(), denial_bytes.clone(), 0);
+    }
+    assert_eq!(
+        pair(
+            &fixture.model.lock().unwrap(),
+            b"/quervant/v1/control/state"
+        ),
+        state_before
+    );
+    assert_eq!(
+        fixture.allocate(0).await.unwrap_err(),
+        ControlError::Revoked
+    );
+    assert_eq!(
+        fixture.connector.grant_txn_calls(),
+        txns,
+        "denied replay submits no transaction"
+    );
+    {
+        let model = fixture.model.lock().unwrap();
+        assert_eq!(pair(&model, &key), Some(grant_before));
+        assert_eq!(pair(&model, &key_count()), Some(count_before));
+        assert_eq!(pair(&model, &denial).unwrap().value, denial_bytes);
+    }
+
+    // A fresh fixture whose denial is inserted at the exact commit boundary
+    // rejects the new grant transaction with conflict and no blind retry.
+    let mut racing = super::allocation::Fixture::d05_ready(1, vec![entry(1, 1)]).await;
+    let shard = racing.shard(0);
+    let grant = crate::catalog::store::grant_key(shard);
+    let denial = key_denial(1, 1);
+    let denial_bytes = denial_record(principal().as_bytes(), &fingerprint(), 1, 1);
+    let grant_before = pair(&racing.model.lock().unwrap(), &grant).expect("grant");
+    let txns = racing.connector.grant_txn_calls();
+    let script = racing.connector.script();
+    let injected = denial.clone();
+    let injected_bytes = denial_bytes.clone();
+    script.push(
+        super::ScriptInvocation::AnyGrantTxn,
+        super::ScriptAction::BeforeTxn(Box::new(move |model| {
+            let at = model.revision + 1;
+            model.put_at(at, injected.clone(), injected_bytes.clone(), 0);
+        })),
+    );
+    assert_eq!(
+        racing.allocate(0).await.unwrap_err(),
+        ControlError::Conflict
+    );
+    assert_eq!(racing.connector.grant_txn_calls(), txns + 1);
+    let model = racing.model.lock().unwrap();
+    assert_eq!(pair(&model, &grant), Some(grant_before));
+    assert_eq!(pair(&model, &denial).unwrap().value, denial_bytes);
 }
 
 /// One canonical successor state with exactly the node-1 participant.

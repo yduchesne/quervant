@@ -72,6 +72,7 @@
 
 mod reader;
 mod store;
+mod writer;
 
 #[cfg(test)]
 #[path = "../../tests/support/reader_real.rs"]
@@ -80,6 +81,11 @@ mod reader_real;
 mod reader_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+#[path = "../../tests/support/writer_real.rs"]
+mod writer_real;
+#[cfg(test)]
+mod writer_tests;
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -101,7 +107,7 @@ use crate::capacity::{
     CapacityDenial, CapacityEntry, CapacityRoster, ChargePhase, EffectiveCapacity, NodeShare,
     NodeUsage, PhysicalCharge, PhysicalRole, charge_usage,
 };
-use crate::catalog::ClusterId;
+use crate::catalog::{ClusterId, LogicalShardId};
 use crate::control::types::{CORE_FORMAT_MAJOR, CORE_FORMAT_MINOR};
 use crate::control::{
     Assignment, AssignmentRole, ControlError, ControlView, Incarnation, NodeId, NodeMode,
@@ -2286,6 +2292,18 @@ impl LocalOwner {
             .any(|record| record.id.assignment == assignment)
     }
 
+    /// Whether any retained writer operation still belongs to one shard.
+    ///
+    /// The bounded writer floor guard uses this to retain its last validated
+    /// comparison binding until local ownership of the shard is actually
+    /// released, without conflating a different shard or reader record.
+    pub(crate) fn shard_operation_retained(&self, shard: LogicalShardId) -> bool {
+        let state = self.inner.lock();
+        state.records.iter().any(|record| {
+            record.role == PhysicalRole::Writer && record.id.assignment.shard() == shard
+        })
+    }
+
     /// The exact retiring operation of one assignment whose owned cleanup is
     /// still quarantined, if any.
     ///
@@ -3058,6 +3076,39 @@ impl LocalOwner {
         })
     }
 
+    /// Mark one owned operation cancelled without driving physical cleanup.
+    ///
+    /// Returns `Ok(true)` when the retained record now requires the caller to
+    /// drive release with [`Self::drive_release_after_cancel`], `Ok(false)` when
+    /// a queued attempt was discarded before reservation, and
+    /// [`LocalError::UnknownOperation`] for an unowned identity. This state-only
+    /// phase lets a caller order exact cancellation under its own transition
+    /// lock and run Core close and workspace removal after releasing that lock.
+    pub(crate) fn request_cancel(&self, id: LocalOperationId) -> Result<bool, LocalError> {
+        let mut state = self.inner.lock();
+        let Some(record) = state.record(id) else {
+            return Err(LocalError::UnknownOperation);
+        };
+        if record.phase == Phase::Queued {
+            state.discard_queued(id);
+            return Ok(false);
+        }
+        if let Some(record) = state.record_mut(id) {
+            record.retire_with(OperationOutcome::Cancelled);
+        }
+        Ok(true)
+    }
+
+    /// Drive release for an operation whose cancellation was requested with
+    /// [`Self::request_cancel`]. Callers must not hold unrelated transition
+    /// locks across this call because owned cleanup may perform synchronous I/O.
+    pub(crate) fn drive_release_after_cancel(
+        &self,
+        id: LocalOperationId,
+    ) -> Result<(), LocalError> {
+        self.inner.drive_release(id)
+    }
+
     /// Cancel one owned operation (or discard it before reservation).
     ///
     /// # Errors
@@ -3065,20 +3116,11 @@ impl LocalOwner {
     /// Returns [`LocalError::UnknownOperation`] for an unowned identity and
     /// [`LocalError::CleanupPending`] when the owned cleanup fails.
     pub(crate) fn cancel(&self, id: LocalOperationId) -> Result<(), LocalError> {
-        {
-            let mut state = self.inner.lock();
-            let Some(record) = state.record(id) else {
-                return Err(LocalError::UnknownOperation);
-            };
-            if record.phase == Phase::Queued {
-                state.discard_queued(id);
-                return Ok(());
-            }
-            if let Some(record) = state.record_mut(id) {
-                record.retire_with(OperationOutcome::Cancelled);
-            }
+        if self.request_cancel(id)? {
+            self.inner.drive_release(id)
+        } else {
+            Ok(())
         }
-        self.inner.drive_release(id)
     }
 
     /// Retire one owned operation. Semantically identical to [`Self::cancel`]
