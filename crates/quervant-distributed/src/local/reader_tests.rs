@@ -35,10 +35,12 @@ use tokio::sync::oneshot;
 use crate::capacity::{CapacityEntry, CapacityRoster, NodeShare};
 use crate::catalog::{CatalogVersion, ClusterId, IndexId, RoutingTopology, SchemaVersion};
 use crate::control::{
-    Advertisement, Assignment, AssignmentRevision, ControlView, FailureDomain, Incarnation,
-    ManagedIndexView, NodeCapacity, NodeId, NodeMode, NodeProfile, NodeStatus, NodeView,
-    ObservedReader, PlacementPolicy, ReaderMode, ReaderPlacementView, RoleMask, ShardPlacementView,
+    Advertisement, Assignment, AssignmentRevision, ControlError, ControlView, FailureDomain,
+    GuardedReportOutcome, Incarnation, ManagedIndexView, NodeCapacity, NodeId, NodeMode,
+    NodeProfile, NodeStatus, NodeView, ObservedReader, PlacementPolicy, ReaderMode,
+    ReaderPlacementView, ReaderReport, ReportRequest, RoleMask, ShardPlacementView,
 };
+use crate::enrollment::EnrollmentEntry;
 use crate::publication::{
     CommittedGeneration, CommittedGenerationId, GrantId, InstalledOwner, OwnerEpoch,
     PointerRevision, PublicationId, PublicationPointer, RecoveryGeneration, RecoveryOperationId,
@@ -46,10 +48,12 @@ use crate::publication::{
 };
 
 use super::reader::{
-    ReaderAuthority, ReaderConfig, ReaderError, ReaderEvidence, ReaderLifecycle, ReaderObservation,
-    RecoveryDomain, TransitionProbes,
+    GuardedReportAgent, ReaderAuthority, ReaderConfig, ReaderError, ReaderEvidence,
+    ReaderLifecycle, ReaderObservation, ReaderStatus, RecoveryDomain, TransitionProbes,
+    reader_report_from_status, report_reader_status,
 };
 use super::{LocalLeaseProof, LocalOwner, LocalProofSource, ProofFailure, ProofSnapshot};
+use crate::service::ServiceRole;
 
 const NATIVE: u64 = 0x0102_0304_0506_0708;
 
@@ -3609,4 +3613,517 @@ async fn reader_n8_startup_workspace_scan_is_checked_and_fails_closed() {
         ReaderObservation::Ready
     );
     assert_eq!(fresh.core_opens(), 1);
+}
+
+// ---------------------------------------------------------------------------
+// D05-D — guarded reporting bridge.
+// ---------------------------------------------------------------------------
+
+/// One scripted guarded report agent.
+///
+/// It records every request and returns the scripted outcome, counting only
+/// outcomes that represent an actual write. It never performs I/O, so bridge
+/// transitions and write counts are asserted deterministically.
+struct ScriptedReportAgent {
+    cluster: ClusterId,
+    requests: Mutex<Vec<ReportRequest>>,
+    outcomes: Mutex<std::collections::VecDeque<Result<GuardedReportOutcome, ControlError>>>,
+    writes: AtomicU64,
+}
+
+impl ScriptedReportAgent {
+    fn new(
+        cluster: ClusterId,
+        outcomes: impl IntoIterator<Item = Result<GuardedReportOutcome, ControlError>>,
+    ) -> Self {
+        Self {
+            cluster,
+            requests: Mutex::new(Vec::new()),
+            outcomes: Mutex::new(outcomes.into_iter().collect()),
+            writes: AtomicU64::new(0),
+        }
+    }
+
+    fn requests(&self) -> Vec<ReportRequest> {
+        self.requests.lock().unwrap().clone()
+    }
+
+    fn writes(&self) -> u64 {
+        self.writes.load(Ordering::SeqCst)
+    }
+}
+
+impl GuardedReportAgent for ScriptedReportAgent {
+    fn cluster_id(&self) -> ClusterId {
+        self.cluster
+    }
+
+    fn report<'a>(
+        &'a mut self,
+        request: ReportRequest,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = Result<GuardedReportOutcome, ControlError>>
+                + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(async move {
+            self.requests.lock().unwrap().push(request);
+            let outcome = self
+                .outcomes
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or(Ok(GuardedReportOutcome::Unchanged));
+            if matches!(
+                outcome,
+                Ok(GuardedReportOutcome::Changed | GuardedReportOutcome::Bootstrapped)
+            ) {
+                self.writes.fetch_add(1, Ordering::SeqCst);
+            }
+            outcome
+        })
+    }
+}
+
+fn report_enrollment() -> EnrollmentEntry {
+    EnrollmentEntry::new(
+        "d05-report-node",
+        [0x44; 32],
+        nid(1),
+        inc(1),
+        ServiceRole::SearchNode,
+    )
+    .unwrap()
+}
+
+#[test]
+fn reader_report_status_identity_and_target_refusals() {
+    let enrollment = report_enrollment();
+    let exact = assignment(0);
+    let empty = ReaderStatus {
+        observation: ReaderObservation::Empty,
+        operation: None,
+        target: Some(super::reader::LocalReaderTarget::Empty),
+    };
+    // The exact empty target maps to the payload-free tag.
+    assert_eq!(
+        reader_report_from_status(exact, nid(1), &enrollment, cid(), empty).unwrap(),
+        ReaderReport::ReportedEmpty
+    );
+    // Wrong role.
+    let writer = Assignment::new(
+        exact.shard(),
+        crate::control::AssignmentRole::WriterIntent,
+        nid(1),
+        inc(1),
+        rev(1),
+    )
+    .unwrap();
+    assert_eq!(
+        reader_report_from_status(writer, nid(1), &enrollment, cid(), empty).unwrap_err(),
+        ReaderError::NotReader
+    );
+    // Wrong node, both in the assignment and in the immutable enrolment.
+    let other_node = Assignment::new(
+        exact.shard(),
+        crate::control::AssignmentRole::Reader,
+        nid(2),
+        inc(1),
+        rev(1),
+    )
+    .unwrap();
+    assert_eq!(
+        reader_report_from_status(other_node, nid(1), &enrollment, cid(), empty).unwrap_err(),
+        ReaderError::Proof(ProofFailure::WrongNode)
+    );
+    assert_eq!(
+        reader_report_from_status(exact, nid(2), &enrollment, cid(), empty).unwrap_err(),
+        ReaderError::Proof(ProofFailure::WrongNode)
+    );
+    // Wrong incarnation and cluster.
+    let other_inc = Assignment::new(
+        exact.shard(),
+        crate::control::AssignmentRole::Reader,
+        nid(1),
+        inc(2),
+        rev(1),
+    )
+    .unwrap();
+    assert_eq!(
+        reader_report_from_status(other_inc, nid(1), &enrollment, cid(), empty).unwrap_err(),
+        ReaderError::EnrollmentUnavailable
+    );
+    assert_eq!(
+        reader_report_from_status(
+            exact,
+            nid(1),
+            &enrollment,
+            ClusterId::from_bytes([0x22; 16]).unwrap(),
+            empty
+        )
+        .unwrap_err(),
+        ReaderError::Proof(ProofFailure::WrongCluster)
+    );
+    // Absent or mismatched targets never become Empty/Ready.
+    let missing = ReaderStatus {
+        observation: ReaderObservation::Empty,
+        operation: None,
+        target: None,
+    };
+    assert_eq!(
+        reader_report_from_status(exact, nid(1), &enrollment, cid(), missing).unwrap_err(),
+        ReaderError::NotReady
+    );
+    let committed = ReaderStatus {
+        observation: ReaderObservation::Ready,
+        operation: None,
+        target: Some(super::reader::LocalReaderTarget::Empty),
+    };
+    assert_eq!(
+        reader_report_from_status(exact, nid(1), &enrollment, cid(), committed).unwrap_err(),
+        ReaderError::NotReady
+    );
+    // Draining/Unavailable emit nothing and return the existing refusal.
+    for observation in [ReaderObservation::Draining, ReaderObservation::Unavailable] {
+        assert_eq!(
+            reader_report_from_status(
+                exact,
+                nid(1),
+                &enrollment,
+                cid(),
+                ReaderStatus {
+                    observation,
+                    operation: None,
+                    target: None,
+                }
+            )
+            .unwrap_err(),
+            ReaderError::Unavailable
+        );
+    }
+    // A retained opening operation maps to the Bootstrapping opener.
+    assert_eq!(
+        reader_report_from_status(
+            exact,
+            nid(1),
+            &enrollment,
+            cid(),
+            ReaderStatus {
+                observation: ReaderObservation::Opening,
+                operation: None,
+                target: None,
+            }
+        )
+        .unwrap_err(),
+        ReaderError::Unavailable,
+        "Opening without a retained operation is not a claim"
+    );
+}
+
+#[tokio::test]
+async fn reader_report_bridge_empty_ready_identity_and_no_side_effects() {
+    let world = World::new("d05d-bridge-empty", 0, false, 1).await;
+    let assignment = assignment(0);
+    let enrollment = report_enrollment();
+    assert_eq!(
+        world.lifecycle.reconcile(assignment).await.unwrap(),
+        ReaderObservation::Empty
+    );
+    let records = world.lifecycle.owner().snapshot().records;
+    let opens = world.lifecycle.core_opens();
+
+    // First report: the bridge must submit Bootstrapping, then the exact Empty.
+    let agent = tokio::sync::Mutex::new(ScriptedReportAgent::new(
+        cid(),
+        [
+            Ok(GuardedReportOutcome::Bootstrapped),
+            Ok(GuardedReportOutcome::Changed),
+        ],
+    ));
+    assert_eq!(
+        report_reader_status(&agent, &enrollment, &world.lifecycle, assignment)
+            .await
+            .unwrap(),
+        GuardedReportOutcome::Changed
+    );
+    let requests = agent.lock().await.requests();
+    // The scripted agent models the driver: its first `Bootstrapped` outcome
+    // is a conversion of the first actual request into the required opener, so
+    // the bridge resubmits the same actual Empty status after re-observing.
+    assert_eq!(
+        requests
+            .iter()
+            .map(|request| request.report())
+            .collect::<Vec<_>>(),
+        vec![ReaderReport::ReportedEmpty, ReaderReport::ReportedEmpty]
+    );
+    assert!(requests.iter().all(|request| {
+        request.assignment_revision() == assignment.assignment_revision()
+            && request.incarnation() == assignment.incarnation()
+            && request.index_id() == assignment.shard().index()
+            && request.shard() == assignment.shard().shard()
+    }));
+    assert_eq!(agent.lock().await.writes(), 2);
+    assert_eq!(
+        (
+            world.lifecycle.owner().snapshot().records,
+            world.lifecycle.core_opens()
+        ),
+        (records, opens),
+        "reporting changes no owner operation or Core open"
+    );
+
+    // Stable replay: one guarded read, zero writes.
+    let agent = tokio::sync::Mutex::new(ScriptedReportAgent::new(
+        cid(),
+        [Ok(GuardedReportOutcome::Unchanged)],
+    ));
+    assert_eq!(
+        report_reader_status(&agent, &enrollment, &world.lifecycle, assignment)
+            .await
+            .unwrap(),
+        GuardedReportOutcome::Unchanged
+    );
+    assert_eq!(agent.lock().await.writes(), 0);
+    assert_eq!(agent.lock().await.requests().len(), 1);
+
+    // A wrong revision has no exact local status, so no request is submitted.
+    let stale = reader_revision(0, 2);
+    let agent = tokio::sync::Mutex::new(ScriptedReportAgent::new(
+        cid(),
+        [Ok(GuardedReportOutcome::Changed)],
+    ));
+    assert_eq!(
+        report_reader_status(&agent, &enrollment, &world.lifecycle, stale)
+            .await
+            .unwrap_err(),
+        ReaderError::Unavailable
+    );
+    assert!(agent.lock().await.requests().is_empty());
+
+    // A closed recovery domain refuses the local Ready/Empty status before any
+    // control request and leaves the previous exact operation untouched.
+    world.proof.set_recovery(closed_recovery(shard(0)));
+    assert_eq!(
+        world.lifecycle.reconcile(assignment).await.unwrap_err(),
+        ReaderError::Recovering
+    );
+    let agent = tokio::sync::Mutex::new(ScriptedReportAgent::new(
+        cid(),
+        [Ok(GuardedReportOutcome::Changed)],
+    ));
+    assert_eq!(
+        report_reader_status(&agent, &enrollment, &world.lifecycle, assignment)
+            .await
+            .unwrap_err(),
+        ReaderError::Unavailable
+    );
+    assert!(agent.lock().await.requests().is_empty());
+}
+
+#[tokio::test]
+async fn reader_report_bridge_ready_binds_actual_manifest_and_documents() {
+    let world = World::new("d05d-bridge-ready", 0, true, 1).await;
+    let assignment = assignment(0);
+    let enrollment = report_enrollment();
+    assert_eq!(
+        world.lifecycle.reconcile(assignment).await.unwrap(),
+        ReaderObservation::Ready
+    );
+    let committed = world.pointer(0).committed().unwrap();
+    let expected = ReaderReport::ReportedReady {
+        generation: committed.generation().get(),
+        manifest_digest: *committed.manifest().digest.as_bytes(),
+    };
+    let report = reader_report_from_status(
+        assignment,
+        nid(1),
+        &enrollment,
+        cid(),
+        world.lifecycle.status(assignment),
+    )
+    .unwrap();
+    assert_eq!(report, expected);
+
+    let agent = tokio::sync::Mutex::new(ScriptedReportAgent::new(
+        cid(),
+        [
+            Ok(GuardedReportOutcome::Bootstrapped),
+            Ok(GuardedReportOutcome::Changed),
+        ],
+    ));
+    assert_eq!(
+        report_reader_status(&agent, &enrollment, &world.lifecycle, assignment)
+            .await
+            .unwrap(),
+        GuardedReportOutcome::Changed
+    );
+    let requests = agent.lock().await.requests();
+    // The driver converts the first actual Ready request into the opener; the
+    // bridge re-observes and resubmits the same exact committed claim.
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].report(), expected);
+    assert_eq!(requests[1].report(), expected);
+    let pin = world.lifecycle.pin(assignment).await.unwrap();
+    assert_eq!(
+        query(pin.snapshot().unwrap(), "alpha"),
+        vec!["a".to_owned()]
+    );
+}
+
+#[tokio::test]
+async fn reader_report_bridge_drain_requires_actual_release() {
+    let world = World::new("d05d-bridge-drain", 0, true, 1).await;
+    let assignment = assignment(0);
+    let enrollment = report_enrollment();
+    assert_eq!(
+        world.lifecycle.reconcile(assignment).await.unwrap(),
+        ReaderObservation::Ready
+    );
+    let pin = world.lifecycle.pin(assignment).await.unwrap();
+    let _ = world.lifecycle.begin_drain();
+    let _ = world.lifecycle.cancel(assignment);
+    assert_eq!(
+        world.lifecycle.status(assignment).observation,
+        ReaderObservation::Draining
+    );
+    let agent = tokio::sync::Mutex::new(ScriptedReportAgent::new(
+        cid(),
+        [Ok(GuardedReportOutcome::Changed)],
+    ));
+    assert_eq!(
+        report_reader_status(&agent, &enrollment, &world.lifecycle, assignment)
+            .await
+            .unwrap_err(),
+        ReaderError::Unavailable
+    );
+    assert!(agent.lock().await.requests().is_empty());
+    assert!(
+        world.lifecycle.owner().snapshot().held.reader_slots() == 1,
+        "the pin still holds the exact reservation"
+    );
+
+    // A refused cleanup is retained and still is not a release proof.
+    world.lifecycle.fail_next_cleanup();
+    drop(pin);
+    for _ in 0..128 {
+        if world
+            .lifecycle
+            .owner()
+            .pending_cleanup(assignment)
+            .is_some()
+        {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        world
+            .lifecycle
+            .owner()
+            .pending_cleanup(assignment)
+            .is_some(),
+        "the injected cleanup refusal is retained as a real quarantine"
+    );
+    assert_ne!(
+        world.lifecycle.status(assignment).observation,
+        ReaderObservation::Released
+    );
+    let agent = tokio::sync::Mutex::new(ScriptedReportAgent::new(
+        cid(),
+        [Ok(GuardedReportOutcome::Changed)],
+    ));
+    assert_eq!(
+        report_reader_status(&agent, &enrollment, &world.lifecycle, assignment)
+            .await
+            .unwrap_err(),
+        ReaderError::Unavailable
+    );
+    assert!(agent.lock().await.requests().is_empty());
+
+    // Only the exact verified cleanup yields one Released report.
+    world.lifecycle.retry_cleanup(assignment).unwrap();
+    wait_records(&world, 0).await;
+    assert_eq!(
+        world.lifecycle.status(assignment).observation,
+        ReaderObservation::Released
+    );
+    let agent = tokio::sync::Mutex::new(ScriptedReportAgent::new(
+        cid(),
+        [Ok(GuardedReportOutcome::Changed)],
+    ));
+    assert_eq!(
+        report_reader_status(&agent, &enrollment, &world.lifecycle, assignment)
+            .await
+            .unwrap(),
+        GuardedReportOutcome::Changed
+    );
+    let requests = agent.lock().await.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].report(), ReaderReport::Released);
+    assert_eq!(agent.lock().await.writes(), 1);
+
+    // Unchanged replay submits no write.
+    let agent = tokio::sync::Mutex::new(ScriptedReportAgent::new(
+        cid(),
+        [Ok(GuardedReportOutcome::Unchanged)],
+    ));
+    assert_eq!(
+        report_reader_status(&agent, &enrollment, &world.lifecycle, assignment)
+            .await
+            .unwrap(),
+        GuardedReportOutcome::Unchanged
+    );
+    assert_eq!(agent.lock().await.writes(), 0);
+
+    // A lost lease is refused as a typed report failure, never a release proof.
+    let agent = tokio::sync::Mutex::new(ScriptedReportAgent::new(
+        cid(),
+        [Err(ControlError::LeaseLost)],
+    ));
+    assert_eq!(
+        report_reader_status(&agent, &enrollment, &world.lifecycle, assignment)
+            .await
+            .unwrap_err(),
+        ReaderError::Report(ControlError::LeaseLost)
+    );
+    assert_eq!(agent.lock().await.writes(), 0);
+}
+
+#[tokio::test]
+async fn reader_report_bridge_failed_open_emits_no_ready_claim() {
+    let world = World::new("d05d-bridge-open-fail", 0, true, 1).await;
+    let pointer = world.pointer(0);
+    let committed = pointer.committed().unwrap();
+    let manifest_key =
+        crate::publication::manifest_key(shard(0), committed.generation(), committed.manifest())
+            .unwrap();
+    world.store.set_missing(manifest_key.as_str().to_owned());
+    assert_eq!(
+        world.lifecycle.reconcile(assignment(0)).await.unwrap_err(),
+        ReaderError::OpenFailed
+    );
+    assert_ne!(
+        world.lifecycle.status(assignment(0)).observation,
+        ReaderObservation::Ready
+    );
+    let agent = tokio::sync::Mutex::new(ScriptedReportAgent::new(
+        cid(),
+        [Ok(GuardedReportOutcome::Changed)],
+    ));
+    assert_eq!(
+        report_reader_status(
+            &agent,
+            &report_enrollment(),
+            &world.lifecycle,
+            assignment(0)
+        )
+        .await
+        .unwrap_err(),
+        ReaderError::Unavailable
+    );
+    assert!(agent.lock().await.requests().is_empty());
+    assert_eq!(agent.lock().await.writes(), 0);
 }

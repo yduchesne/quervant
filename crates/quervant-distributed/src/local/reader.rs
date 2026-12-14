@@ -22,10 +22,19 @@
 //!   pins, admits one successor, and keeps the predecessor charge, workspace and
 //!   pins until actual release.
 //!
-//! The module deliberately has no public constructor and no report codec. It
-//! never writes an ObjectStore, never deletes remote data, never chooses a
-//! generation other than the exact QPUB selection and never infers `Empty` from
-//! a missing or malformed pointer.
+//! D05-D adds one crate-private guarded reporting bridge. It maps an exact
+//! local [`ReaderStatus`] into the typed unverified `ReaderReport` and submits
+//! it through the guarded control agent, preserving the required Bootstrapping
+//! opener for a first Empty/Ready observation. The report is an observation
+//! only: it never opens, pins, cancels or deletes a reader, never grants
+//! readiness and never releases a reservation. D05-D2 owns a fresh independent
+//! probe before any retirement decision; a report may become stale immediately
+//! after emission.
+//!
+//! The module deliberately has no public constructor and no public report entry
+//! point. It never writes an ObjectStore, never deletes remote data, never
+//! chooses a generation other than the exact QPUB selection and never infers
+//! `Empty` from a missing or malformed pointer.
 
 use std::fmt;
 use std::future::Future;
@@ -35,8 +44,12 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::catalog::codec::{PHASE_NORMAL, RecoveryControl};
-use crate::catalog::{LogicalShardId, RoutingTopology, SchemaVersion};
-use crate::control::{Assignment, AssignmentRole, ControlError, NodeTick};
+use crate::catalog::{ClusterId, LogicalShardId, RoutingTopology, SchemaVersion};
+use crate::control::{
+    Assignment, AssignmentRole, ControlError, ControlResult, GuardedReportOutcome, NodeId,
+    NodeTick, ReaderReport, ReportRequest,
+};
+use crate::enrollment::EnrollmentEntry;
 use crate::publication::{
     CommittedGeneration, CommittedGenerationId, PointerState, PublicationId, PublicationPointer,
     RecoveryGeneration, RecoveryOperationId, canonical_data_prefix, pointer_key,
@@ -400,6 +413,8 @@ pub(crate) enum ReaderError {
     StaleCompletion,
     /// The private workspace root holds unattributable reader residue.
     WorkspaceResidue,
+    /// The guarded control report was refused; no claim was created.
+    Report(ControlError),
 }
 
 impl fmt::Display for ReaderError {
@@ -428,6 +443,7 @@ impl fmt::Display for ReaderError {
             Self::WorkspaceResidue => {
                 "reader workspace residue or unreadability requires reconciliation"
             }
+            Self::Report(reason) => return write!(formatter, "reader report: {reason}"),
         })
     }
 }
@@ -451,6 +467,137 @@ impl ReaderError {
             }
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// D05-D guarded reporting bridge.
+// ---------------------------------------------------------------------------
+
+/// The exact unverified report derived from one local lifecycle status.
+///
+/// Identity is checked against the immutable enrolment, the local owner and the
+/// assignment's logical cluster. A diagnostic target alone is never proof: an
+/// `Empty`/ready report additionally requires the installed complete target.
+pub(crate) fn reader_report_from_status(
+    assignment: Assignment,
+    owner: NodeId,
+    enrollment: &EnrollmentEntry,
+    cluster: ClusterId,
+    status: ReaderStatus,
+) -> Result<ReaderReport, ReaderError> {
+    if assignment.role() != AssignmentRole::Reader {
+        return Err(ReaderError::NotReader);
+    }
+    if assignment.node_id() != owner || enrollment.node() != owner {
+        return Err(ReaderError::Proof(ProofFailure::WrongNode));
+    }
+    if enrollment.incarnation() != assignment.incarnation() {
+        return Err(ReaderError::EnrollmentUnavailable);
+    }
+    if cluster != assignment.shard().cluster() {
+        return Err(ReaderError::Proof(ProofFailure::WrongCluster));
+    }
+    match status.observation {
+        ReaderObservation::Opening if status.operation.is_some() => Ok(ReaderReport::Bootstrapping),
+        ReaderObservation::Empty => match status.target {
+            Some(LocalReaderTarget::Empty) => Ok(ReaderReport::ReportedEmpty),
+            _ => Err(ReaderError::NotReady),
+        },
+        ReaderObservation::Ready => match status.target {
+            Some(LocalReaderTarget::Committed(descriptor)) => Ok(ReaderReport::ReportedReady {
+                generation: descriptor.generation().get(),
+                manifest_digest: *descriptor.manifest().digest.as_bytes(),
+            }),
+            _ => Err(ReaderError::NotReady),
+        },
+        // `status` reports `Released` only after the exact drain marker and zero
+        // retained operations; pinned work and unresolved cleanup keep it out.
+        ReaderObservation::Released => Ok(ReaderReport::Released),
+        ReaderObservation::Opening
+        | ReaderObservation::Draining
+        | ReaderObservation::Unavailable => Err(ReaderError::Unavailable),
+    }
+}
+
+/// The bounded guarded control write the bridge needs.
+///
+/// The production implementer is [`crate::control::NodeAgent`]; the native
+/// fixture supplies a scripted implementer so bridge transitions, identity
+/// refusals and write counts are asserted without a real etcd dependency.
+pub(crate) trait GuardedReportAgent: Send {
+    /// The immutable logical cluster identity of the held agent.
+    fn cluster_id(&self) -> ClusterId;
+
+    /// Submit one exact guarded report request.
+    fn report<'a>(
+        &'a mut self,
+        request: ReportRequest,
+    ) -> Pin<Box<dyn Future<Output = ControlResult<GuardedReportOutcome>> + Send + 'a>>;
+}
+
+async fn submit_reader_report<A: GuardedReportAgent>(
+    agent: &tokio::sync::Mutex<A>,
+    assignment: Assignment,
+    report: ReaderReport,
+) -> Result<GuardedReportOutcome, ReaderError> {
+    let request = ReportRequest::new(
+        assignment.shard().index(),
+        assignment.shard().shard(),
+        assignment.assignment_revision(),
+        assignment.incarnation(),
+        report,
+    )
+    .map_err(|_| ReaderError::InvalidConfiguration)?;
+    agent
+        .lock()
+        .await
+        .report(request)
+        .await
+        .map_err(ReaderError::Report)
+}
+
+/// Derive and submit one guarded report for the exact local lifecycle status.
+///
+/// The agent lock is taken only for the bounded control report operation, never
+/// across `ReaderLifecycle::reconcile`, provider I/O or local drain. A first
+/// Empty/ready observation submits the required Bootstrapping opener once, then
+/// re-derives the actual local status; the next transaction reads a fresh
+/// control snapshot. A failure between the writes leaves a valid Bootstrapping
+/// report and a retry resumes from it. Stable replay performs the guarded
+/// control read and no write.
+pub(crate) async fn report_reader_status<A, S>(
+    agent: &tokio::sync::Mutex<A>,
+    enrollment: &EnrollmentEntry,
+    lifecycle: &ReaderLifecycle<S>,
+    assignment: Assignment,
+) -> Result<GuardedReportOutcome, ReaderError>
+where
+    A: GuardedReportAgent,
+    S: ObjectStore + 'static,
+{
+    let cluster = agent.lock().await.cluster_id();
+    let owner = lifecycle.owner().node();
+    let first = reader_report_from_status(
+        assignment,
+        owner,
+        enrollment,
+        cluster,
+        lifecycle.status(assignment),
+    )?;
+    let outcome = submit_reader_report(agent, assignment, first).await?;
+    if outcome != GuardedReportOutcome::Bootstrapped {
+        return Ok(outcome);
+    }
+    // The opener is committed. Re-observe the actual local status; the second
+    // guarded transaction performs its own fresh snapshot read.
+    let actual = reader_report_from_status(
+        assignment,
+        owner,
+        enrollment,
+        cluster,
+        lifecycle.status(assignment),
+    )?;
+    submit_reader_report(agent, assignment, actual).await
 }
 
 /// Why one fresh guarded QPUB selection could not be completed.
@@ -2418,6 +2565,19 @@ impl GuardedReaderAuthority {
             .map(|_| ())
     }
 
+    /// Derive and submit one unverified report from the exact local status.
+    ///
+    /// This is the only route from a local lifecycle observation to a live
+    /// control report. It cannot open, pin, cancel or delete a reader and it
+    /// never grants readiness or releases a reservation.
+    pub(crate) async fn report_status<S: ObjectStore + 'static>(
+        &self,
+        lifecycle: &ReaderLifecycle<S>,
+        assignment: Assignment,
+    ) -> Result<GuardedReportOutcome, ReaderError> {
+        report_reader_status(&self.agent, &self.enrollment, lifecycle, assignment).await
+    }
+
     fn clear_completed(&self) {
         if let Ok(mut completed) = self.completed.lock() {
             *completed = None;
@@ -2525,5 +2685,18 @@ impl super::LocalProofSource for GuardedReaderAuthority {
 impl ReaderAuthority for GuardedReaderAuthority {
     fn observe_reader<'a>(&'a self, assignment: Assignment) -> ReaderEvidenceFuture<'a> {
         Box::pin(self.observe(assignment))
+    }
+}
+
+impl GuardedReportAgent for crate::control::NodeAgent {
+    fn cluster_id(&self) -> ClusterId {
+        crate::control::NodeAgent::cluster_id(self)
+    }
+
+    fn report<'a>(
+        &'a mut self,
+        request: ReportRequest,
+    ) -> Pin<Box<dyn Future<Output = ControlResult<GuardedReportOutcome>> + Send + 'a>> {
+        Box::pin(self.report_guarded(request))
     }
 }

@@ -26,7 +26,9 @@ use super::backend::{
     checked_kv_header, epoch_key, leader_key, live_key, state_key, term_key, validate_lease_reply,
 };
 use super::codec;
-use super::driver::{CoordinatorDriver, NodeDriver};
+use super::driver::{
+    CoordinatorDriver, GuardedReportOutcome, NodeDriver, ReportAction, report_action,
+};
 use super::store::{NodeObs, Store};
 use super::types::*;
 
@@ -2713,6 +2715,7 @@ mod election;
 mod guards;
 mod membership;
 mod placement;
+mod reader_reports;
 mod telemetry;
 mod timing_and_sessions;
 mod transactions;

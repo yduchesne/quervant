@@ -25,7 +25,7 @@
 #   tests/rustfs/run-d04.sh --standalone-counter-regression PERF-07-E/F/H totals only
 #   tests/rustfs/run-d04.sh --publication      D04-P2/D04-I etcd+RustFS authority initialization
 #   tests/rustfs/run-d04.sh --publication-smoke D04-I R2 integration smoke only
-#   tests/rustfs/run-d04.sh --reader-smoke      D05-C R01, R05b and R07-R11 reader smoke
+#   tests/rustfs/run-d04.sh --reader-smoke      D05-C R01, R05b, R07-R11 and D05-D T7-T8
 set -euo pipefail
 
 readonly SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -72,6 +72,9 @@ readonly -a READER_REAL_LIB_TESTS=(
   reader_real_r09_foreign_desire_cannot_fence_local_reader
   reader_real_r10_reopened_recovery_gate_reuses_reader_and_document
   reader_real_r11_valid_stale_gate_cannot_approve_generation_two_qpub
+  reader_report_real_t7_empty_first_commit_and_stable_replay
+  reader_report_real_t8_stale_identity_and_divergent_pointer
+  reader_report_real_t9_drain_cleanup_and_lease_loss
 )
 readonly -a READER_SMOKE_TESTS=(
   local::reader_real::reader_real_r01_empty_first_commit_actual_docs
@@ -81,6 +84,8 @@ readonly -a READER_SMOKE_TESTS=(
   local::reader_real::reader_real_r09_foreign_desire_cannot_fence_local_reader
   local::reader_real::reader_real_r10_reopened_recovery_gate_reuses_reader_and_document
   local::reader_real::reader_real_r11_valid_stale_gate_cannot_approve_generation_two_qpub
+  local::reader_real::reader_report_real_t7_empty_first_commit_and_stable_replay
+  local::reader_real::reader_report_real_t8_stale_identity_and_divergent_pointer
 )
 readonly -a PUBLICATION_TESTS=(
   publication_initialization_creates_exact_authority_on_real_services
@@ -299,7 +304,7 @@ require_core_case() {
   local name="$2"
   local listing
   log "verifying ${target} has executable test ${name}"
-  if ! listing="$(cargo test --locked -p quervant-core --all-features --test "$target" -- --list)"; then
+  if ! listing="$(cargo test --locked -p quervant-core --all-features --test "$target" -- --list --ignored)"; then
     fail "${target} discovery failed"
   fi
   if ! grep -Fxq "${name}: test" <<< "$listing"; then
@@ -325,7 +330,7 @@ require_distributed_case() {
   local name="$2"
   local listing
   log "verifying ${target} has executable test ${name}"
-  if ! listing="$(cargo test --locked -p quervant-distributed --all-features --test "$target" -- --list)"; then
+  if ! listing="$(cargo test --locked -p quervant-distributed --all-features --test "$target" -- --list --ignored)"; then
     fail "${target} discovery failed"
   fi
   if ! grep -Fxq "${name}: test" <<< "$listing"; then
@@ -352,6 +357,32 @@ require_pinned_protoc() {
   fi
 }
 
+# Execute one discovered ignored crate-internal case exactly once and require
+# ordinary Cargo output to report exactly one passed and zero failed tests. A
+# successful Cargo exit that selected or executed no case is a failure, never a
+# passing skip.
+run_distributed_lib_exact() {
+  local label="$1"
+  local name="$2"
+  local output status=0 passed failed
+  log "running ${label} ${name} serially"
+  output="$(cargo test --locked -p quervant-distributed --all-features --lib -- \
+    --ignored --test-threads=1 --exact "$name" 2>&1)" || status=$?
+  printf '%s\n' "$output"
+  if [[ "$status" -ne 0 ]]; then
+    fail "${label} ${name} failed with status ${status}"
+  fi
+  passed="$(printf '%s\n' "$output" \
+    | sed -n 's/^test result: ok\. \([0-9][0-9]*\) passed; \([0-9][0-9]*\) failed;.*/\1/p' \
+    | tail -n 1)"
+  failed="$(printf '%s\n' "$output" \
+    | sed -n 's/^test result: ok\. [0-9][0-9]* passed; \([0-9][0-9]*\) failed;.*/\1/p' \
+    | tail -n 1)"
+  if [[ "$passed" != 1 || "$failed" != 0 ]]; then
+    fail "${label} ${name} executed ${passed:-0} passed / ${failed:-0} failed; expected exactly 1 passed and 0 failed"
+  fi
+}
+
 if [[ "$mode" == "publication" || "$mode" == "publication-smoke" || "$mode" == "reader-smoke" ]]; then
   # The combined owned-etcd + real-provider target polls a large orchestration
   # future; keep a bounded, explicit test-thread stack rather than relying on
@@ -361,7 +392,7 @@ if [[ "$mode" == "publication" || "$mode" == "publication-smoke" || "$mode" == "
   if [[ "$mode" == "publication" ]]; then
     log "verifying ${PUBLICATION_TARGET} has every executable case"
     if ! publication_list="$(cargo test --locked -p quervant-distributed --all-features \
-      --test "$PUBLICATION_TARGET" -- --list)"; then
+      --test "$PUBLICATION_TARGET" -- --list --ignored)"; then
       fail "${PUBLICATION_TARGET} discovery failed"
     fi
     for name in "${PUBLICATION_TESTS[@]}"; do
@@ -372,7 +403,7 @@ if [[ "$mode" == "publication" || "$mode" == "publication-smoke" || "$mode" == "
   fi
   log "verifying the crate-internal publication cases"
   if ! g2_list="$(cargo test --locked -p quervant-distributed --all-features \
-    --lib -- --list)"; then
+    --lib -- --list --ignored)"; then
     fail "publication lib discovery failed"
   fi
   if [[ "$mode" == "publication" ]]; then
@@ -402,11 +433,7 @@ if [[ "$mode" == "publication" || "$mode" == "publication-smoke" || "$mode" == "
       if [[ "$(grep -Fxc "${name}: test" <<< "$g2_list")" != "1" ]]; then
         fail "D05-C lib target is missing or duplicating reader smoke case ${name}"
       fi
-      log "running D05-C reader smoke ${name} serially"
-      if ! cargo test --locked -p quervant-distributed --all-features --lib -- \
-        --ignored --test-threads=1 --exact "$name"; then
-        fail "D05-C reader smoke case ${name} failed"
-      fi
+      run_distributed_lib_exact "D05-C reader smoke" "$name"
     done
     log "D05-C reader smoke passed"
     exit 0
@@ -450,10 +477,7 @@ if [[ "$mode" == "publication" || "$mode" == "publication-smoke" || "$mode" == "
   fi
   log "running the D05-C reader cases serially against ${QUERVANT_RUSTFS_ENDPOINT}"
   for name in "${READER_REAL_LIB_TESTS[@]}"; do
-    if ! cargo test --locked -p quervant-distributed --all-features --lib -- \
-      --ignored --test-threads=1 --exact "local::reader_real::${name}"; then
-      fail "D05-C reader case ${name} failed"
-    fi
+    run_distributed_lib_exact "D05-C reader" "local::reader_real::${name}"
   done
   log "D04-P2/D04-D/D04-E/D04-G2/D04-I/D05-C publication and reader acceptance passed"
   exit 0

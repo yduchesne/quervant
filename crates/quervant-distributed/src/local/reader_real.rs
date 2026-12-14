@@ -51,11 +51,11 @@ use quervant_distributed::catalog::{
 use quervant_distributed::control::{
     Advertisement, Assignment, AssignmentRevision, AssignmentRole, BeginOutcome,
     CONTROL_READ_CATEGORIES, ConfirmOutcome, ControlError, ControlReadCategory, ControlReadProbe,
-    ControlReader, ControlView, Coordinator, CoordinatorId, CoordinatorTick, FailureDomain,
-    FinishOutcome, Incarnation, ManagedIndexView, NodeAgent, NodeCapacity, NodeId, NodeMode,
-    NodeProfile, NodeStatus, NodeTick, NodeView, ObservedReader, PlacementPolicy, ReaderMode,
-    ReaderPlacementView, RecoveryAuthorization, RecoveryOutcome, RoleMask, ShardPlacementView,
-    bootstrap_control,
+    ControlReader, ControlView, Coordinator, CoordinatorId, CoordinatorTick, Diagnostic,
+    FailureDomain, FinishOutcome, GuardedReportOutcome, Incarnation, ManagedIndexView, NodeAgent,
+    NodeCapacity, NodeId, NodeMode, NodeProfile, NodeStatus, NodeTick, NodeView, ObservedReader,
+    PlacementPolicy, ReaderMode, ReaderPlacementView, ReaderReport, RecoveryAuthorization,
+    RecoveryOutcome, RoleMask, ShardPlacementView, bootstrap_control,
 };
 use quervant_distributed::enrollment::{EnrollmentEntry, EnrollmentRoster};
 use quervant_distributed::publication::{
@@ -3312,4 +3312,29 @@ async fn reader_real_r05b_two_slot_overlap_and_private_parents() {
     assert_eq!(rig.reader.deletes.load(Ordering::SeqCst), 0);
 
     rig.finish().await;
+}
+
+// ---------------------------------------------------------------------------
+// D05-D — guarded reader reports at the real combined boundary.
+// ---------------------------------------------------------------------------
+
+#[path = "../../tests/control/reader_report_real.rs"]
+mod reader_report_real;
+
+#[tokio::test]
+#[ignore = "requires owned three-member etcd and pinned RustFS; run tests/distributed/run-publication.sh"]
+async fn reader_report_real_t7_empty_first_commit_and_stable_replay() {
+    reader_report_real::t7_empty_first_commit_and_stable_replay().await;
+}
+
+#[tokio::test]
+#[ignore = "requires owned three-member etcd and pinned RustFS; run tests/distributed/run-publication.sh"]
+async fn reader_report_real_t8_stale_identity_and_divergent_pointer() {
+    reader_report_real::t8_stale_identity_and_divergent_pointer().await;
+}
+
+#[tokio::test]
+#[ignore = "requires owned three-member etcd and pinned RustFS; run tests/distributed/run-publication.sh"]
+async fn reader_report_real_t9_drain_cleanup_and_lease_loss() {
+    reader_report_real::t9_drain_cleanup_and_lease_loss().await;
 }

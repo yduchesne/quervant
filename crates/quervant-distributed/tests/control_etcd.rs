@@ -569,3 +569,5 @@ mod membership;
 mod placement;
 #[path = "control/scenarios/quorum.rs"]
 mod quorum;
+#[path = "control/scenarios/report.rs"]
+mod report;
