@@ -12,7 +12,7 @@ mod pki;
 
 use std::collections::BTreeMap;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -57,6 +57,8 @@ const ENV_LEAF_ONE: &str = "QUERVANT_E2_LEAF_ONE";
 const ENV_LEAF_TWO: &str = "QUERVANT_E2_LEAF_TWO";
 const ENV_LEAF_THREE: &str = "QUERVANT_E2_LEAF_THREE";
 const ENV_FAULT: &str = "QUERVANT_E2_FAULT";
+const ARRIVAL_WATCHDOG: Duration = Duration::from_secs(5);
+const JOIN_WATCHDOG: Duration = Duration::from_secs(5);
 
 fn header(capability: u32, id: u8) -> HeaderInput {
     HeaderInput {
@@ -265,6 +267,48 @@ impl AuthorityChild {
         panic!("no stats line");
     }
 
+    async fn wait_stats<F>(
+        &mut self,
+        label: &str,
+        timeout: Duration,
+        mut predicate: F,
+    ) -> BTreeMap<String, u64>
+    where
+        F: FnMut(&BTreeMap<String, u64>) -> bool,
+    {
+        let deadline = tokio::time::Instant::now() + timeout;
+        let mut last = BTreeMap::new();
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                panic!(
+                    "{label} timed out; last stats: {last:?}; transcript: {:?}",
+                    self.transcript
+                );
+            }
+            match tokio::time::timeout(remaining, self.stats()).await {
+                Ok(stats) => {
+                    if predicate(&stats) {
+                        return stats;
+                    }
+                    last = stats;
+                }
+                Err(_) => panic!(
+                    "{label} timed out; last stats: {last:?}; transcript: {:?}",
+                    self.transcript
+                ),
+            }
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                panic!(
+                    "{label} timed out; last stats: {last:?}; transcript: {:?}",
+                    self.transcript
+                );
+            }
+            tokio::time::sleep(remaining.min(Duration::from_millis(5))).await;
+        }
+    }
+
     async fn prepare(&mut self, tag: &str, value: i64, publication_byte: u8) -> PublishAttempt {
         let lines = self
             .command(&format!("PREPARE {tag} {value} {publication_byte}"))
@@ -438,9 +482,23 @@ impl FaultMode {
     }
 }
 
+struct HoldGate {
+    release: tokio::sync::watch::Receiver<bool>,
+    entered: AtomicU64,
+    live: AtomicU64,
+}
+
+struct HoldGuard(Arc<HoldGate>);
+
+impl Drop for HoldGuard {
+    fn drop(&mut self) {
+        self.0.live.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 struct FaultState {
     mode: AtomicU8,
-    hold: Mutex<Option<tokio::sync::watch::Receiver<bool>>>,
+    hold: Mutex<Option<Arc<HoldGate>>>,
 }
 
 impl FaultState {
@@ -460,20 +518,48 @@ impl FaultState {
     }
 
     fn arm_hold(&self) -> tokio::sync::watch::Sender<bool> {
+        let mut slot = self.hold.lock().unwrap();
+        if let Some(previous) = slot.as_ref() {
+            assert_eq!(
+                previous.live.load(Ordering::SeqCst),
+                0,
+                "cannot re-arm a hold while the previous gate is live"
+            );
+        }
         let (tx, rx) = tokio::sync::watch::channel(false);
-        *self.hold.lock().unwrap() = Some(rx);
+        *slot = Some(Arc::new(HoldGate {
+            release: rx,
+            entered: AtomicU64::new(0),
+            live: AtomicU64::new(0),
+        }));
         tx
     }
 
-    fn release_hold(&self) {
-        *self.hold.lock().unwrap() = None;
+    fn hold_gate(&self) -> Option<Arc<HoldGate>> {
+        self.hold.lock().unwrap().clone()
     }
 
-    async fn wait_hold(&self) {
-        let rx = self.hold.lock().unwrap().clone();
-        let Some(mut rx) = rx else {
+    fn hold_stats(&self) -> (u64, u64) {
+        match self.hold.lock().unwrap().as_ref() {
+            Some(gate) => (
+                gate.entered.load(Ordering::SeqCst),
+                gate.live.load(Ordering::SeqCst),
+            ),
+            None => (0, 0),
+        }
+    }
+
+    async fn wait_hold(&self, gate: Option<Arc<HoldGate>>) {
+        let Some(gate) = gate else {
             return;
         };
+        if *gate.release.borrow() {
+            return;
+        }
+        gate.entered.fetch_add(1, Ordering::SeqCst);
+        gate.live.fetch_add(1, Ordering::SeqCst);
+        let _guard = HoldGuard(Arc::clone(&gate));
+        let mut rx = gate.release.clone();
         while !*rx.borrow() {
             if rx.changed().await.is_err() {
                 break;
@@ -643,12 +729,13 @@ impl<C: Connector + 'static, S: ConditionalObjectStore + 'static>
         request: tonic::Request<awire::PublishGenerationRequest>,
     ) -> Result<tonic::Response<awire::PublicationReply>, tonic::Status> {
         let mode = self.state.mode();
+        let gate = self.state.hold_gate();
         if mode == FaultMode::HoldBeforeInner {
-            self.state.wait_hold().await;
+            self.state.wait_hold(gate.clone()).await;
         }
         let response = self.inner.publish_generation(request).await;
         if mode == FaultMode::HoldAfterInner {
-            self.state.wait_hold().await;
+            self.state.wait_hold(gate).await;
         }
         self.apply_fault(true, response).await
     }
@@ -658,12 +745,13 @@ impl<C: Connector + 'static, S: ConditionalObjectStore + 'static>
         request: tonic::Request<awire::ReconcilePublicationRequest>,
     ) -> Result<tonic::Response<awire::PublicationReply>, tonic::Status> {
         let mode = self.state.mode();
+        let gate = self.state.hold_gate();
         if mode == FaultMode::HoldBeforeInner {
-            self.state.wait_hold().await;
+            self.state.wait_hold(gate.clone()).await;
         }
         let response = self.inner.reconcile_publication(request).await;
         if mode == FaultMode::HoldAfterInner {
-            self.state.wait_hold().await;
+            self.state.wait_hold(gate).await;
         }
         self.apply_fault(false, response).await
     }
@@ -726,6 +814,7 @@ fn authority_rpc_native_child_server() {
         let mut entry_release: Option<tokio::sync::watch::Sender<bool>> = None;
         let mut entry_arrivals = 0u64;
         let mut pre_arrived: Option<tokio::sync::oneshot::Receiver<()>> = None;
+        let mut pre_arrived_seen = 0u64;
         let mut pre_release: Option<tokio::sync::oneshot::Sender<()>> = None;
         let mut hold_tx: Option<tokio::sync::watch::Sender<bool>> = None;
 
@@ -789,10 +878,12 @@ fn authority_rpc_native_child_server() {
                             entry_arrivals += 1;
                         }
                     }
-                    let pre = match pre_arrived.as_mut() {
-                        Some(rx) => u64::from(rx.try_recv().is_ok()),
-                        None => 0,
-                    };
+                    if let Some(rx) = pre_arrived.as_mut()
+                        && rx.try_recv().is_ok()
+                    {
+                        pre_arrived_seen = 1;
+                    }
+                    let (hold_arrived, hold_active) = fault_state.hold_stats();
                     let stats = rig.stats();
                     let counts = rig.object_counts();
                     let mutations = rig.object_mutations();
@@ -801,7 +892,7 @@ fn authority_rpc_native_child_server() {
                     let pointer_rev = rig.pointer().revision().get();
                     let _ = last_attempt.as_ref();
                     println!(
-                        "{STATS_MARKER}publish={} reconcile={} active_work={} gate_busy={} renewal_refusals={} rejections={} creates={} swaps={} deletes={} puts={} pointer_len={} pointer_rev={} entry_arrivals={} pre_arrived={} connections={} peak_connections={} {OK_MARKER}",
+                        "{STATS_MARKER}publish={} reconcile={} active_work={} gate_busy={} renewal_refusals={} rejections={} creates={} swaps={} deletes={} puts={} pointer_len={} pointer_rev={} entry_arrivals={} pre_arrived={} hold_arrived={} hold_active={} connections={} peak_connections={} {OK_MARKER}",
                         stats.publish_dispatched(),
                         stats.reconcile_dispatched(),
                         rig.active_work(),
@@ -815,7 +906,9 @@ fn authority_rpc_native_child_server() {
                         pointer_len,
                         pointer_rev,
                         entry_arrivals,
-                        pre,
+                        pre_arrived_seen,
+                        hold_arrived,
+                        hold_active,
                         shared.active_connections(),
                         shared.peak_accepted_connections(),
                     );
@@ -845,6 +938,7 @@ fn authority_rpc_native_child_server() {
                 "ARM_PRE_DISPATCH" => {
                     let (rx, tx) = rig.service.arm_pre_dispatch();
                     pre_arrived = Some(rx);
+                    pre_arrived_seen = 0;
                     pre_release = Some(tx);
                     println!("{OK_MARKER}");
                 }
@@ -867,7 +961,6 @@ fn authority_rpc_native_child_server() {
                     if let Some(tx) = hold_tx.take() {
                         let _ = tx.send(true);
                     }
-                    fault_state.release_hold();
                     println!("{OK_MARKER}");
                 }
                 "CORRUPT_INTENT" => {
@@ -1766,14 +1859,13 @@ async fn authority_rpc_native_t4_bounds_cancellation_and_channel_reuse() {
                 .await
         }));
     }
-    for _ in 0..500 {
-        let stats = child.stats().await;
-        if stats["active_work"] == 4 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-    assert_eq!(child.stats().await["active_work"], 4);
+    let held_entry = child
+        .wait_stats("T4 service-entry arrivals", ARRIVAL_WATCHDOG, |stats| {
+            stats["entry_arrivals"] == 4 && stats["active_work"] == 4
+        })
+        .await;
+    assert_eq!(held_entry["entry_arrivals"], 4);
+    assert_eq!(held_entry["active_work"], 4);
     let overloaded = client
         .publish_generation(
             header(CAP_PUBLISH_GENERATION_V1, 0x85),
@@ -1791,7 +1883,11 @@ async fn authority_rpc_native_t4_bounds_cancellation_and_channel_reuse() {
     let mut outcomes = 0u64;
     let mut busy = 0u64;
     for task in held {
-        match task.await.unwrap() {
+        let joined = tokio::time::timeout(JOIN_WATCHDOG, task)
+            .await
+            .expect("T4 held entry call joined under finite bound")
+            .expect("T4 held entry task");
+        match joined {
             Ok(AuthorityCallResult::Outcome(_)) => outcomes += 1,
             Ok(other) => panic!("held call returned unknown: {other:?}"),
             Err(error) => {
@@ -1816,6 +1912,7 @@ async fn authority_rpc_native_t4_bounds_cancellation_and_channel_reuse() {
     // extra dispatch, then the first completes exactly once.
     let attempt2 = child.prepare_gen2("b2", 2, 0xb2, 1).await;
     child.command("ARM_PRE_DISPATCH").await;
+    let paused_baseline = child.stats().await;
     let client_a = Arc::clone(&client);
     let attempt_a = attempt2.clone();
     let cancel_a = cancel.clone();
@@ -1829,23 +1926,40 @@ async fn authority_rpc_native_t4_bounds_cancellation_and_channel_reuse() {
             )
             .await
     });
-    for _ in 0..500 {
-        let stats = child.stats().await;
-        if stats["active_work"] == 1 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(5)).await;
+    let witness = child
+        .wait_stats(
+            "T4 pre-dispatch arrival witness",
+            ARRIVAL_WATCHDOG,
+            |stats| {
+                stats["pre_arrived"] == 1
+                    && stats["active_work"] == 1
+                    && stats["publish"] == paused_baseline["publish"]
+                    && stats["reconcile"] == paused_baseline["reconcile"]
+                    && stats["creates"] == paused_baseline["creates"]
+                    && stats["puts"] == paused_baseline["puts"]
+                    && stats["swaps"] == paused_baseline["swaps"]
+                    && stats["deletes"] == paused_baseline["deletes"]
+            },
+        )
+        .await;
+    assert_eq!(witness["pre_arrived"], 1, "paused call reached the gate");
+    assert_eq!(
+        witness["active_work"], 1,
+        "only the paused call is admitted"
+    );
+    for key in [
+        "publish",
+        "reconcile",
+        "creates",
+        "puts",
+        "swaps",
+        "deletes",
+    ] {
+        assert_eq!(
+            witness[key], paused_baseline[key],
+            "pre-dispatch witness changed {key}"
+        );
     }
-    // Give the first call a deterministic moment to reach the armed barrier.
-    for _ in 0..500 {
-        let stats = child.stats().await;
-        if stats["active_work"] == 1 {
-            // The barrier is after issuance, so the gate holder is present.
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-    tokio::time::sleep(Duration::from_millis(20)).await;
     let second = client
         .publish_generation(
             header(CAP_PUBLISH_GENERATION_V1, 0x91),
@@ -1862,14 +1976,26 @@ async fn authority_rpc_native_t4_bounds_cancellation_and_channel_reuse() {
         "paused call has not dispatched"
     );
     assert_eq!(during["swaps"], 1);
+    assert_eq!(during["pre_arrived"], 1, "arrival witness remains latched");
+    assert_eq!(during["creates"], paused_baseline["creates"]);
+    assert_eq!(during["puts"], paused_baseline["puts"]);
+    assert_eq!(during["deletes"], paused_baseline["deletes"]);
     assert!(during["gate_busy"] >= 1);
     child.command("RELEASE_PRE_DISPATCH").await;
-    let first_outcome = completed_result(first.await.unwrap().expect("first call"));
+    let first_joined = tokio::time::timeout(JOIN_WATCHDOG, first)
+        .await
+        .expect("T4 pre-dispatch publish joined under finite bound")
+        .expect("T4 pre-dispatch task");
+    let first_outcome = completed_result(first_joined.expect("first call"));
     assert!(matches!(
         first_outcome.result(),
         PublicationCallResult::Completed(ReconcileOutcome::CommittedCurrent)
     ));
-    let after_first = child.stats().await;
+    let after_first = child
+        .wait_stats("T4 pre-dispatch call drained", ARRIVAL_WATCHDOG, |stats| {
+            stats["active_work"] == 0
+        })
+        .await;
     assert_eq!(after_first["publish"], after_held["publish"] + 1);
     assert_eq!(after_first["swaps"], 2);
     assert_eq!(after_first["active_work"], 0);
@@ -1896,11 +2022,23 @@ async fn authority_rpc_native_t4_bounds_cancellation_and_channel_reuse() {
                 .await
         }));
     }
+    let hold_witness = child
+        .wait_stats("T4 fault-hold arrivals", ARRIVAL_WATCHDOG, |stats| {
+            stats["hold_arrived"] == 8 && stats["hold_active"] == 8
+        })
+        .await;
+    assert_eq!(hold_witness["hold_arrived"], 8);
+    assert_eq!(hold_witness["hold_active"], 8);
     let permit_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     while client.available_calls() != 0 && tokio::time::Instant::now() < permit_deadline {
         tokio::time::sleep(Duration::from_millis(2)).await;
     }
     assert_eq!(client.available_calls(), 0, "all eight permits held");
+    let before_refusal = child.stats().await;
+    assert_eq!(before_refusal["hold_arrived"], 8);
+    assert_eq!(before_refusal["hold_active"], 8);
+    assert_eq!(before_refusal["reconcile"], before_hold["reconcile"]);
+    assert_eq!(before_refusal["publish"], before_hold["publish"]);
     let ninth = client
         .reconcile_publication(
             header(CAP_RECONCILE_PUBLICATION_V1, 0xaa),
@@ -1919,7 +2057,11 @@ async fn authority_rpc_native_t4_bounds_cancellation_and_channel_reuse() {
     let mut reconcile_outcomes = 0u64;
     let mut reconcile_busy = 0u64;
     for task in pending {
-        match task.await.unwrap() {
+        let joined = tokio::time::timeout(JOIN_WATCHDOG, task)
+            .await
+            .expect("T4 released reconcile call joined under finite bound")
+            .expect("T4 pending reconcile task");
+        match joined {
             Ok(AuthorityCallResult::Outcome(_)) => reconcile_outcomes += 1,
             Ok(other) => panic!("released call unknown: {other:?}"),
             Err(error) => {
@@ -1930,6 +2072,13 @@ async fn authority_rpc_native_t4_bounds_cancellation_and_channel_reuse() {
     }
     assert!(reconcile_outcomes >= 1);
     assert_eq!(reconcile_outcomes + reconcile_busy, 8);
+    let after_hold = child
+        .wait_stats("T4 fault holds drained", ARRIVAL_WATCHDOG, |stats| {
+            stats["hold_active"] == 0 && stats["active_work"] == 0
+        })
+        .await;
+    assert_eq!(after_hold["hold_arrived"], 8);
+    assert_eq!(after_hold["hold_active"], 0, "live holds released");
     assert_eq!(
         client.available_calls(),
         8,
@@ -1937,11 +2086,17 @@ async fn authority_rpc_native_t4_bounds_cancellation_and_channel_reuse() {
     );
     child.command("FAULT 0").await;
     let final_stats = child.stats().await;
+    assert_eq!(final_stats["hold_active"], 0);
     assert_eq!(
         final_stats["reconcile"],
         before_hold["reconcile"] + reconcile_outcomes,
         "only admitted calls dispatched and refusals did no work"
     );
+    assert_eq!(final_stats["publish"], before_hold["publish"]);
+    assert_eq!(final_stats["creates"], before_hold["creates"]);
+    assert_eq!(final_stats["puts"], before_hold["puts"]);
+    assert_eq!(final_stats["swaps"], before_hold["swaps"]);
+    assert_eq!(final_stats["deletes"], before_hold["deletes"]);
     assert_eq!(
         final_stats["peak_connections"], 1,
         "no extra handshake across repeated calls"
@@ -2093,7 +2248,7 @@ async fn authority_rpc_native_t6_deadline_cancellation_uncertainty_and_cleanup()
     let mut child = AuthorityChild::spawn(dir.path(), &fixture).await;
     let attempt = child.prepare("u1", 1, 0xa1).await;
     let intent = PublicationIntent::new(attempt.clone(), super::owner_at(1, 1, 1)).unwrap();
-    let client = connect_default(&fixture, child.port, "search-node").await;
+    let client = Arc::new(connect_default(&fixture, child.port, "search-node").await);
 
     // Pre-cancelled client call is definite local refusal with zero submission.
     let cancelled = tokio_util::sync::CancellationToken::new();
@@ -2113,47 +2268,107 @@ async fn authority_rpc_native_t6_deadline_cancellation_uncertainty_and_cleanup()
     );
 
     // Deadline before dispatch: pause after issuance but before D04 dispatch;
-    // the 200 ms deadline expires on both sides with zero provider work.
+    // require the explicit arrival witness, then allow the 8-second deadline to
+    // expire with zero provider work.
     child.command("ARM_PRE_DISPATCH").await;
+    let deadline_baseline = child.stats().await;
     let mut short = header(CAP_PUBLISH_GENERATION_V1, 0xc2);
-    short.timeout_ms = 200;
-    let result = client
-        .publish_generation(
-            short,
-            attempt.clone(),
-            Duration::from_millis(200),
-            &tokio_util::sync::CancellationToken::new(),
+    short.timeout_ms = 8_000;
+    let deadline_client = Arc::clone(&client);
+    let deadline_attempt = attempt.clone();
+    let deadline_task = tokio::spawn(async move {
+        deadline_client
+            .publish_generation(
+                short,
+                deadline_attempt,
+                Duration::from_secs(8),
+                &tokio_util::sync::CancellationToken::new(),
+            )
+            .await
+    });
+    let deadline_witness = child
+        .wait_stats(
+            "T6 pre-dispatch deadline arrival witness",
+            ARRIVAL_WATCHDOG,
+            |stats| {
+                stats["pre_arrived"] == 1
+                    && stats["active_work"] == 1
+                    && stats["publish"] == deadline_baseline["publish"]
+                    && stats["reconcile"] == deadline_baseline["reconcile"]
+                    && stats["creates"] == deadline_baseline["creates"]
+                    && stats["puts"] == deadline_baseline["puts"]
+                    && stats["swaps"] == deadline_baseline["swaps"]
+                    && stats["deletes"] == deadline_baseline["deletes"]
+            },
         )
+        .await;
+    assert_eq!(deadline_witness["pre_arrived"], 1);
+    assert_eq!(deadline_witness["active_work"], 1);
+    for key in [
+        "publish",
+        "reconcile",
+        "creates",
+        "puts",
+        "swaps",
+        "deletes",
+    ] {
+        assert_eq!(
+            deadline_witness[key], deadline_baseline[key],
+            "deadline witness changed {key}"
+        );
+    }
+    let deadline_result = tokio::time::timeout(Duration::from_secs(12), deadline_task)
         .await
+        .expect("deadline call joined under finite bound")
+        .expect("deadline task")
         .expect("deadline response is unknown");
-    assert!(matches!(
-        result,
-        AuthorityCallResult::Unknown(UnknownPublication::Publish { .. })
-    ));
+    match deadline_result {
+        AuthorityCallResult::Unknown(UnknownPublication::Publish {
+            request_id,
+            capability,
+            attempt: returned,
+        }) => {
+            assert_eq!(request_id, RequestId::new(&[0xc2; 16]).unwrap());
+            assert_eq!(capability, CAP_PUBLISH_GENERATION_V1);
+            assert_eq!(returned, attempt);
+        }
+        other => panic!("deadline must be typed unknown, got {other:?}"),
+    }
     // Release is harmless if the barrier already timed out.
     child.command("RELEASE_PRE_DISPATCH").await;
-    for _ in 0..200 {
-        if child.stats().await["active_work"] == 0 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
+    let after_deadline = child
+        .wait_stats("T6 deadline cleanup", ARRIVAL_WATCHDOG, |stats| {
+            stats["active_work"] == 0
+        })
+        .await;
+    for key in [
+        "publish",
+        "reconcile",
+        "creates",
+        "puts",
+        "swaps",
+        "deletes",
+    ] {
+        assert_eq!(
+            after_deadline[key], deadline_baseline[key],
+            "deadline refusal changed {key}"
+        );
     }
-    let after_deadline = child.stats().await;
     assert_eq!(after_deadline["publish"], 0, "no D04 dispatch");
     assert_eq!(after_deadline["swaps"], 0);
     assert_eq!(after_deadline["creates"], 0);
     assert_eq!(after_deadline["active_work"], 0);
 
     // Lost acknowledgment after possible submission: hold the reply after the
-    // real D04 commit, wait until the provider CAS is independently observed,
+    // real D04 commit, require the explicit hold witness and one provider CAS,
     // then cancel the client call and reconcile the exact durable proof. The
-    // pointer write happened exactly once.
+    // live hold must drain before the hold release.
     child.command("HOLD_ARM").await;
     child.command("FAULT 21").await;
-    let client_lost = Arc::new(client);
+    let lost_baseline = child.stats().await;
     let cancel_lost = tokio_util::sync::CancellationToken::new();
     let cancel_lost_clone = cancel_lost.clone();
-    let client_lost_task = Arc::clone(&client_lost);
+    let client_lost_task = Arc::clone(&client);
     let attempt_lost = attempt.clone();
     let lost_task = tokio::spawn(async move {
         client_lost_task
@@ -2165,40 +2380,64 @@ async fn authority_rpc_native_t6_deadline_cancellation_uncertainty_and_cleanup()
             )
             .await
     });
-    let commit_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    while tokio::time::Instant::now() < commit_deadline {
-        let stats = child.stats().await;
-        if stats["publish"] == 1 && stats["swaps"] == 1 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    let before_cancel = child.stats().await;
+    let lost_witness = child
+        .wait_stats(
+            "T6 post-inner hold arrival witness",
+            ARRIVAL_WATCHDOG,
+            |stats| {
+                stats["hold_arrived"] == 1
+                    && stats["hold_active"] == 1
+                    && stats["publish"] == lost_baseline["publish"] + 1
+                    && stats["swaps"] == lost_baseline["swaps"] + 1
+            },
+        )
+        .await;
+    assert_eq!(lost_witness["hold_arrived"], 1);
+    assert_eq!(lost_witness["hold_active"], 1);
     assert_eq!(
-        before_cancel["publish"], 1,
+        lost_witness["publish"],
+        lost_baseline["publish"] + 1,
         "production operation forwarded"
     );
-    assert_eq!(before_cancel["swaps"], 1, "exactly one pointer CAS");
+    assert_eq!(
+        lost_witness["swaps"],
+        lost_baseline["swaps"] + 1,
+        "exactly one pointer CAS"
+    );
     cancel_lost.cancel();
-    let lost = lost_task
+    let lost = tokio::time::timeout(JOIN_WATCHDOG, lost_task)
         .await
-        .unwrap()
+        .expect("T6 lost acknowledgment task joined")
+        .expect("T6 lost acknowledgment task")
         .expect("lost acknowledgment is unknown");
-    assert!(matches!(
-        lost,
-        AuthorityCallResult::Unknown(UnknownPublication::Publish { .. })
-    ));
+    match lost {
+        AuthorityCallResult::Unknown(UnknownPublication::Publish {
+            request_id,
+            capability,
+            attempt: returned,
+        }) => {
+            assert_eq!(request_id, RequestId::new(&[0xc3; 16]).unwrap());
+            assert_eq!(capability, CAP_PUBLISH_GENERATION_V1);
+            assert_eq!(returned, attempt);
+        }
+        other => panic!("lost acknowledgment must be typed unknown, got {other:?}"),
+    }
+    let lost_drained = child
+        .wait_stats("T6 lost-ack hold drained", ARRIVAL_WATCHDOG, |stats| {
+            stats["hold_active"] == 0
+        })
+        .await;
+    assert_eq!(
+        lost_drained["hold_active"], 0,
+        "live hold drained before release"
+    );
     child.command("HOLD_RELEASE").await;
     child.command("FAULT 0").await;
-    let cleanup_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    while tokio::time::Instant::now() < cleanup_deadline {
-        if child.stats().await["active_work"] == 0 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    let client = Arc::try_unwrap(client_lost).unwrap_or_else(|_| panic!("unique client"));
-    let after_lost = child.stats().await;
+    let after_lost = child
+        .wait_stats("T6 lost-ack cleanup", ARRIVAL_WATCHDOG, |stats| {
+            stats["active_work"] == 0
+        })
+        .await;
     assert_eq!(after_lost["publish"], 1, "production operation forwarded");
     assert_eq!(after_lost["swaps"], 1, "exactly one pointer CAS");
     assert_eq!(after_lost["pointer_rev"], 3);
@@ -2219,15 +2458,244 @@ async fn authority_rpc_native_t6_deadline_cancellation_uncertainty_and_cleanup()
         PublicationCallResult::Completed(ReconcileOutcome::CommittedCurrent)
     ));
     let after_reconcile = child.stats().await;
+    assert_eq!(after_reconcile["reconcile"], after_lost["reconcile"] + 1);
+    assert_eq!(after_reconcile["publish"], after_lost["publish"]);
     assert_eq!(after_reconcile["swaps"], 1);
+    assert_eq!(after_reconcile["creates"], after_lost["creates"]);
+    assert_eq!(after_reconcile["puts"], after_lost["puts"]);
+    assert_eq!(after_reconcile["deletes"], after_lost["deletes"]);
     assert_eq!(after_reconcile["pointer_rev"], 3);
+    assert_eq!(after_reconcile["active_work"], 0);
+
+    // Cancellation of a pre-inner Reconcile hold requires an observed server
+    // arrival and live hold, then drains the hold and releases the permit
+    // before the hold release.
+    child.command("HOLD_ARM").await;
+    child.command("FAULT 20").await;
+    let pre_inner_baseline = child.stats().await;
+    let cancel_after = tokio_util::sync::CancellationToken::new();
+    let cancel_clone = cancel_after.clone();
+    let client_clone = Arc::clone(&client);
+    let intent_clone = intent.clone();
+    let pre_inner_task = tokio::spawn(async move {
+        client_clone
+            .reconcile_publication(
+                header(CAP_RECONCILE_PUBLICATION_V1, 0xc6),
+                intent_clone,
+                Duration::from_secs(10),
+                &cancel_clone,
+            )
+            .await
+    });
+    let pre_inner_witness = child
+        .wait_stats(
+            "T6 pre-inner Reconcile hold arrival witness",
+            ARRIVAL_WATCHDOG,
+            |stats| stats["hold_arrived"] == 1 && stats["hold_active"] == 1,
+        )
+        .await;
+    assert_eq!(pre_inner_witness["hold_arrived"], 1);
+    assert_eq!(pre_inner_witness["hold_active"], 1);
+    assert_eq!(
+        pre_inner_witness["reconcile"],
+        pre_inner_baseline["reconcile"]
+    );
+    let permit_deadline = tokio::time::Instant::now() + ARRIVAL_WATCHDOG;
+    while client.available_calls() != 7 && tokio::time::Instant::now() < permit_deadline {
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    assert_eq!(client.available_calls(), 7);
+    cancel_after.cancel();
+    let cancelled_result = tokio::time::timeout(JOIN_WATCHDOG, pre_inner_task)
+        .await
+        .expect("T6 pre-inner cancelled task joined")
+        .expect("T6 pre-inner task")
+        .expect("cancel returns unknown");
+    match cancelled_result {
+        AuthorityCallResult::Unknown(UnknownPublication::Reconcile {
+            request_id,
+            capability,
+            intent: returned,
+        }) => {
+            assert_eq!(request_id, RequestId::new(&[0xc6; 16]).unwrap());
+            assert_eq!(capability, CAP_RECONCILE_PUBLICATION_V1);
+            assert_eq!(returned, intent);
+        }
+        other => panic!("pre-inner cancellation must be typed unknown, got {other:?}"),
+    }
+    let pre_inner_drained = child
+        .wait_stats(
+            "T6 pre-inner Reconcile hold drained",
+            ARRIVAL_WATCHDOG,
+            |stats| stats["hold_active"] == 0 && stats["active_work"] == 0,
+        )
+        .await;
+    assert_eq!(pre_inner_drained["hold_arrived"], 1);
+    assert_eq!(pre_inner_drained["hold_active"], 0);
+    for key in [
+        "publish",
+        "reconcile",
+        "creates",
+        "puts",
+        "swaps",
+        "deletes",
+    ] {
+        assert_eq!(
+            pre_inner_drained[key], pre_inner_baseline[key],
+            "pre-inner cancellation changed {key}"
+        );
+    }
+    assert_eq!(
+        client.available_calls(),
+        8,
+        "permit released on cancellation"
+    );
+    child.command("HOLD_RELEASE").await;
+    child.command("FAULT 0").await;
+
+    // Cancellation of an E-paused publish call requires the same explicit
+    // pre-dispatch witness, releases its client permit and drops the held E
+    // work without any D04 dispatch.
+    child.command("ARM_PRE_DISPATCH").await;
+    let paused_baseline = child.stats().await;
+    let cancel_paused = tokio_util::sync::CancellationToken::new();
+    let cancel_paused_clone = cancel_paused.clone();
+    let client_paused = Arc::clone(&client);
+    let attempt_paused = attempt.clone();
+    let paused_task = tokio::spawn(async move {
+        client_paused
+            .publish_generation(
+                header(CAP_PUBLISH_GENERATION_V1, 0xc7),
+                attempt_paused,
+                Duration::from_secs(10),
+                &cancel_paused_clone,
+            )
+            .await
+    });
+    let paused_witness = child
+        .wait_stats(
+            "T6 E-paused cancellation arrival witness",
+            ARRIVAL_WATCHDOG,
+            |stats| {
+                stats["pre_arrived"] == 1
+                    && stats["active_work"] == 1
+                    && stats["publish"] == paused_baseline["publish"]
+                    && stats["reconcile"] == paused_baseline["reconcile"]
+                    && stats["creates"] == paused_baseline["creates"]
+                    && stats["puts"] == paused_baseline["puts"]
+                    && stats["swaps"] == paused_baseline["swaps"]
+                    && stats["deletes"] == paused_baseline["deletes"]
+            },
+        )
+        .await;
+    assert_eq!(paused_witness["pre_arrived"], 1);
+    assert_eq!(paused_witness["active_work"], 1);
+    for key in [
+        "publish",
+        "reconcile",
+        "creates",
+        "puts",
+        "swaps",
+        "deletes",
+    ] {
+        assert_eq!(
+            paused_witness[key], paused_baseline[key],
+            "paused witness changed {key}"
+        );
+    }
+    cancel_paused.cancel();
+    let paused_result = tokio::time::timeout(JOIN_WATCHDOG, paused_task)
+        .await
+        .expect("T6 paused task joined")
+        .expect("T6 paused task")
+        .expect("paused cancel returns unknown");
+    match paused_result {
+        AuthorityCallResult::Unknown(UnknownPublication::Publish {
+            request_id,
+            capability,
+            attempt: returned,
+        }) => {
+            assert_eq!(request_id, RequestId::new(&[0xc7; 16]).unwrap());
+            assert_eq!(capability, CAP_PUBLISH_GENERATION_V1);
+            assert_eq!(returned, attempt);
+        }
+        other => panic!("paused cancellation must be typed unknown, got {other:?}"),
+    }
+    let cancelled_stats = child
+        .wait_stats("T6 cancelled handler drained", ARRIVAL_WATCHDOG, |stats| {
+            stats["active_work"] == 0
+        })
+        .await;
+    assert_eq!(
+        cancelled_stats["active_work"], 0,
+        "cancelled handler dropped"
+    );
+    for key in [
+        "publish",
+        "reconcile",
+        "creates",
+        "puts",
+        "swaps",
+        "deletes",
+    ] {
+        assert_eq!(
+            cancelled_stats[key], paused_baseline[key],
+            "cancel before dispatch changed {key}"
+        );
+    }
+    assert_eq!(
+        client.available_calls(),
+        8,
+        "permit released on cancellation"
+    );
+    child.command("RELEASE_PRE_DISPATCH").await;
+    let after_release = child.stats().await;
+    for key in [
+        "publish",
+        "reconcile",
+        "creates",
+        "puts",
+        "swaps",
+        "deletes",
+    ] {
+        assert_eq!(
+            after_release[key], paused_baseline[key],
+            "release after cancel changed {key}"
+        );
+    }
+    assert_eq!(after_release["active_work"], 0);
+
+    // The same channel remains healthy after the final paused cancellation.
+    let healthy = completed_result(
+        client
+            .reconcile_publication(
+                header(CAP_RECONCILE_PUBLICATION_V1, 0xc8),
+                intent.clone(),
+                Duration::from_secs(5),
+                &tokio_util::sync::CancellationToken::new(),
+            )
+            .await
+            .expect("healthy reconcile after paused cancellation"),
+    );
+    assert!(matches!(
+        healthy.result(),
+        PublicationCallResult::Completed(ReconcileOutcome::CommittedCurrent)
+    ));
+    let after_healthy = child.stats().await;
+    assert_eq!(after_healthy["reconcile"], paused_baseline["reconcile"] + 1);
+    assert_eq!(after_healthy["publish"], paused_baseline["publish"]);
+    assert_eq!(after_healthy["swaps"], paused_baseline["swaps"]);
+    assert_eq!(after_healthy["creates"], paused_baseline["creates"]);
+    assert_eq!(after_healthy["puts"], paused_baseline["puts"]);
+    assert_eq!(after_healthy["deletes"], paused_baseline["deletes"]);
+    assert_eq!(after_healthy["active_work"], 0);
 
     // Corrupt persisted QINT can never become a confirmed abort/success.
     child.command("CORRUPT_INTENT 161").await;
     let corrupt = completed_result(
         client
             .reconcile_publication(
-                header(CAP_RECONCILE_PUBLICATION_V1, 0xc5),
+                header(CAP_RECONCILE_PUBLICATION_V1, 0xc9),
                 intent.clone(),
                 Duration::from_secs(5),
                 &tokio_util::sync::CancellationToken::new(),
@@ -2243,111 +2711,14 @@ async fn authority_rpc_native_t6_deadline_cancellation_uncertainty_and_cleanup()
         "corrupt QINT must be Failed(Metadata(CorruptRecord)), got {corrupt:?}"
     );
     let final_stats = child.stats().await;
-    assert_eq!(final_stats["swaps"], 1, "reconcile never writes pointer");
+    assert_eq!(
+        final_stats["swaps"], paused_baseline["swaps"],
+        "reconcile never writes pointer"
+    );
+    assert_eq!(final_stats["creates"], paused_baseline["creates"]);
+    assert_eq!(final_stats["puts"], paused_baseline["puts"]);
+    assert_eq!(final_stats["deletes"], paused_baseline["deletes"]);
     assert_eq!(final_stats["active_work"], 0);
-
-    // Cancellation after a held call is released still releases the client
-    // permit and leaves no server work behind.
-    child.command("HOLD_ARM").await;
-    child.command("FAULT 20").await;
-    let cancel_after = tokio_util::sync::CancellationToken::new();
-    let cancel_clone = cancel_after.clone();
-    let client = Arc::new(client);
-    let client_clone = Arc::clone(&client);
-    let intent_clone = intent.clone();
-    let task = tokio::spawn(async move {
-        client_clone
-            .reconcile_publication(
-                header(CAP_RECONCILE_PUBLICATION_V1, 0xc6),
-                intent_clone,
-                Duration::from_secs(5),
-                &cancel_clone,
-            )
-            .await
-    });
-    let permit_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-    while client.available_calls() != 7 && tokio::time::Instant::now() < permit_deadline {
-        tokio::time::sleep(Duration::from_millis(2)).await;
-    }
-    assert_eq!(client.available_calls(), 7);
-    cancel_after.cancel();
-    let cancelled_result = task.await.unwrap().expect("cancel returns unknown");
-    assert!(matches!(
-        cancelled_result,
-        AuthorityCallResult::Unknown(UnknownPublication::Reconcile { .. })
-    ));
-    assert_eq!(
-        client.available_calls(),
-        8,
-        "permit released on cancellation"
-    );
-    child.command("HOLD_RELEASE").await;
-    child.command("FAULT 0").await;
-    for _ in 0..200 {
-        let stats = child.stats().await;
-        if stats["active_work"] == 0 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    // Cancellation of an E-paused publish call releases its client permit and
-    // the server handler drops its held E work without any D04 dispatch.
-    child.command("ARM_PRE_DISPATCH").await;
-    let cancel_paused = tokio_util::sync::CancellationToken::new();
-    let cancel_paused_clone = cancel_paused.clone();
-    let client_paused = Arc::clone(&client);
-    let attempt_paused = attempt.clone();
-    let paused_task = tokio::spawn(async move {
-        client_paused
-            .publish_generation(
-                header(CAP_PUBLISH_GENERATION_V1, 0xc7),
-                attempt_paused,
-                Duration::from_secs(10),
-                &cancel_paused_clone,
-            )
-            .await
-    });
-    for _ in 0..500 {
-        let stats = child.stats().await;
-        if stats["active_work"] == 1 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-    tokio::time::sleep(Duration::from_millis(30)).await;
-    cancel_paused.cancel();
-    let paused_result = paused_task.await.unwrap();
-    let paused_result = match paused_result {
-        Ok(result) => result,
-        Err(error) => panic!("paused cancel returned error {error:?}"),
-    };
-    assert!(
-        matches!(
-            paused_result,
-            AuthorityCallResult::Unknown(UnknownPublication::Publish { .. })
-        ),
-        "paused cancel result {paused_result:?}"
-    );
-    for _ in 0..200 {
-        let stats = child.stats().await;
-        if stats["active_work"] == 0 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-    let cancelled_stats = child.stats().await;
-    assert_eq!(
-        cancelled_stats["active_work"], 0,
-        "cancelled handler dropped"
-    );
-    assert_eq!(
-        cancelled_stats["publish"], final_stats["publish"],
-        "cancel before dispatch did zero D04 work"
-    );
-    child.command("RELEASE_PRE_DISPATCH").await;
-    let after_release = child.stats().await;
-    assert_eq!(after_release["publish"], final_stats["publish"]);
-    assert_eq!(after_release["swaps"], final_stats["swaps"]);
 
     let stopped = child.stop().await;
     assert_eq!(stopped["active_work"], 0);
@@ -2411,6 +2782,415 @@ async fn raw_authority_unary(
         tonic_prost::ProstCodec::<RawRequest, awire::PublicationReply>::new(),
     )
     .await
+}
+
+async fn raw_rejected_unchanged(
+    child: &mut AuthorityChild,
+    channel: &tonic::transport::Channel,
+    path: &'static str,
+    label: &str,
+    bytes: Vec<u8>,
+    expected: (tonic::Code, ErrorCode, Option<RequestId>),
+) {
+    let before = child.stats().await;
+    let result = raw_authority_unary(channel, path, bytes, &[]).await;
+    let after = child.stats().await;
+    for key in [
+        "publish",
+        "reconcile",
+        "creates",
+        "puts",
+        "swaps",
+        "deletes",
+        "pointer_len",
+        "pointer_rev",
+        "active_work",
+    ] {
+        assert_eq!(
+            after[key], before[key],
+            "{label}: pre-dispatch refusal changed {key} (before={before:?}, after={after:?})"
+        );
+    }
+    let status = match result {
+        Err(status) => status,
+        Ok(_) => panic!("{label}: expected a typed rejection, call succeeded"),
+    };
+    assert_typed_status(&status, expected.0, expected.1, expected.2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn authority_rpc_native_t9_raw_server_envelope_and_capability_matrix() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let fixture = pki::generate(dir.path());
+    let mut child = AuthorityChild::spawn(dir.path(), &fixture).await;
+    let attempt = child.prepare("w1", 1, 0xa1).await;
+    let intent = PublicationIntent::new(attempt.clone(), super::owner_at(1, 1, 1)).unwrap();
+    let canonical_intent = intent.encode().unwrap();
+    let channel = raw_authority_channel(&fixture, child.port, "search-node").await;
+    let publish_path = "/quervant.internal.authority.v1.PublicationAuthority/PublishGeneration";
+    let reconcile_path =
+        "/quervant.internal.authority.v1.PublicationAuthority/ReconcilePublication";
+
+    let make_body = |is_publish: bool, header: Option<awire::CallHeader>| -> Vec<u8> {
+        if is_publish {
+            awire::PublishGenerationRequest {
+                header,
+                attempt: Some(authority_codec::attempt_to_wire(&attempt)),
+            }
+            .encode_to_vec()
+        } else {
+            awire::ReconcilePublicationRequest {
+                header,
+                shard: Some(authority_codec::shard_to_wire_public(intent.shard())),
+                canonical_intent: canonical_intent.clone(),
+            }
+            .encode_to_vec()
+        }
+    };
+    let rid = |id: u8| RequestId::new(&[id; 16]).expect("valid test request id");
+
+    for (method_name, path, is_publish) in [
+        ("PublishGeneration", publish_path, true),
+        ("ReconcilePublication", reconcile_path, false),
+    ] {
+        let own = if is_publish {
+            CAP_PUBLISH_GENERATION_V1
+        } else {
+            CAP_RECONCILE_PUBLICATION_V1
+        };
+        let sibling = if is_publish {
+            CAP_RECONCILE_PUBLICATION_V1
+        } else {
+            CAP_PUBLISH_GENERATION_V1
+        };
+        let mut next_id: u8 = if is_publish { 0x10 } else { 0x20 };
+        let mut fresh = || {
+            let id = next_id;
+            next_id += 1;
+            (id, rid(id))
+        };
+        let mut cases: Vec<(String, Option<HeaderInput>, ErrorCode, Option<RequestId>)> =
+            Vec::new();
+
+        cases.push((
+            format!("{method_name} absent header"),
+            None,
+            ErrorCode::InvalidRequest,
+            None,
+        ));
+        let mut zero_id = header(own, 0x01);
+        zero_id.request_id = vec![0u8; 16];
+        cases.push((
+            format!("{method_name} zero request id"),
+            Some(zero_id),
+            ErrorCode::InvalidRequest,
+            None,
+        ));
+        let mut short_id = header(own, 0x02);
+        short_id.request_id = vec![0x02; 15];
+        cases.push((
+            format!("{method_name} short request id"),
+            Some(short_id),
+            ErrorCode::InvalidRequest,
+            None,
+        ));
+
+        let (id, request_id) = fresh();
+        let mut h = header(own, id);
+        h.supported_versions.clear();
+        cases.push((
+            format!("{method_name} empty supported versions"),
+            Some(h),
+            ErrorCode::InvalidRequest,
+            Some(request_id),
+        ));
+
+        let (id, request_id) = fresh();
+        let mut h = header(own, id);
+        h.supported_versions = vec![1, 1];
+        cases.push((
+            format!("{method_name} duplicate supported versions"),
+            Some(h),
+            ErrorCode::InvalidRequest,
+            Some(request_id),
+        ));
+
+        let (id, request_id) = fresh();
+        let mut h = header(own, id);
+        h.required_capabilities.push(0);
+        cases.push((
+            format!("{method_name} zero required capability"),
+            Some(h),
+            ErrorCode::InvalidRequest,
+            Some(request_id),
+        ));
+
+        let (id, request_id) = fresh();
+        let mut h = header(own, id);
+        h.required_capabilities.push(own);
+        cases.push((
+            format!("{method_name} duplicate required capability"),
+            Some(h),
+            ErrorCode::InvalidRequest,
+            Some(request_id),
+        ));
+
+        let (id, request_id) = fresh();
+        let mut h = header(own, id);
+        h.optional_capabilities = vec![own];
+        cases.push((
+            format!("{method_name} required optional overlap"),
+            Some(h),
+            ErrorCode::InvalidRequest,
+            Some(request_id),
+        ));
+
+        let (id, request_id) = fresh();
+        let mut h = header(own, id);
+        h.timeout_ms = 0;
+        cases.push((
+            format!("{method_name} zero timeout"),
+            Some(h),
+            ErrorCode::InvalidRequest,
+            Some(request_id),
+        ));
+
+        let (id, request_id) = fresh();
+        let mut h = header(own, id);
+        h.timeout_ms = 10_001;
+        cases.push((
+            format!("{method_name} over-limit timeout"),
+            Some(h),
+            ErrorCode::InvalidRequest,
+            Some(request_id),
+        ));
+
+        let (id, request_id) = fresh();
+        let mut h = header(own, id);
+        h.supported_versions = (1u32..=9).collect();
+        cases.push((
+            format!("{method_name} over-bound version list"),
+            Some(h),
+            ErrorCode::InvalidRequest,
+            Some(request_id),
+        ));
+
+        let (id, request_id) = fresh();
+        let mut h = header(own, id);
+        h.required_capabilities = (1u32..=17).collect();
+        cases.push((
+            format!("{method_name} over-bound required capabilities"),
+            Some(h),
+            ErrorCode::InvalidRequest,
+            Some(request_id),
+        ));
+
+        let (id, request_id) = fresh();
+        let mut h = header(own, id);
+        h.optional_capabilities = (1u32..=17).collect();
+        cases.push((
+            format!("{method_name} over-bound optional capabilities"),
+            Some(h),
+            ErrorCode::InvalidRequest,
+            Some(request_id),
+        ));
+
+        let (id, request_id) = fresh();
+        let mut h = header(own, id);
+        h.optional_capabilities = (1u32..=16).collect();
+        cases.push((
+            format!("{method_name} over-bound capability entries"),
+            Some(h),
+            ErrorCode::InvalidRequest,
+            Some(request_id),
+        ));
+
+        let (id, request_id) = fresh();
+        let mut h = header(own, id);
+        h.supported_versions = vec![2];
+        cases.push((
+            format!("{method_name} unsupported version"),
+            Some(h),
+            ErrorCode::IncompatibleProtocol,
+            Some(request_id),
+        ));
+
+        let (id, request_id) = fresh();
+        let mut h = header(0, id);
+        h.required_capabilities.clear();
+        cases.push((
+            format!("{method_name} empty required capabilities"),
+            Some(h),
+            ErrorCode::UnsupportedRequiredCapability,
+            Some(request_id),
+        ));
+
+        let (id, request_id) = fresh();
+        let mut h = header(0, id);
+        h.optional_capabilities = vec![own];
+        cases.push((
+            format!("{method_name} method capability optional only"),
+            Some(h),
+            ErrorCode::UnsupportedRequiredCapability,
+            Some(request_id),
+        ));
+
+        let (id, request_id) = fresh();
+        let h = header(sibling, id);
+        cases.push((
+            format!("{method_name} sibling capability required"),
+            Some(h),
+            ErrorCode::UnsupportedRequiredCapability,
+            Some(request_id),
+        ));
+
+        let (id, request_id) = fresh();
+        let mut h = header(own, id);
+        h.required_capabilities.push(99);
+        cases.push((
+            format!("{method_name} own plus unknown required capability"),
+            Some(h),
+            ErrorCode::UnsupportedRequiredCapability,
+            Some(request_id),
+        ));
+
+        let (id, request_id) = fresh();
+        let mut h = header(0, id);
+        h.required_capabilities = vec![1];
+        cases.push((
+            format!("{method_name} D01 negotiation capability required"),
+            Some(h),
+            ErrorCode::UnsupportedRequiredCapability,
+            Some(request_id),
+        ));
+
+        let (id, request_id) = fresh();
+        let mut h = header(0, id);
+        h.required_capabilities = vec![2];
+        cases.push((
+            format!("{method_name} D01 probe capability required"),
+            Some(h),
+            ErrorCode::UnsupportedRequiredCapability,
+            Some(request_id),
+        ));
+
+        for (label, header_input, expected_error, expected_id) in cases {
+            let bytes = make_body(
+                is_publish,
+                header_input.as_ref().map(authority_codec::header_to_wire),
+            );
+            let grpc_code = match expected_error {
+                ErrorCode::InvalidRequest => tonic::Code::InvalidArgument,
+                ErrorCode::IncompatibleProtocol | ErrorCode::UnsupportedRequiredCapability => {
+                    tonic::Code::FailedPrecondition
+                }
+                other => panic!("unexpected expected error {other:?}"),
+            };
+            raw_rejected_unchanged(
+                &mut child,
+                &channel,
+                path,
+                &label,
+                bytes,
+                (grpc_code, expected_error, expected_id),
+            )
+            .await;
+        }
+    }
+
+    let before_positive = child.stats().await;
+    let publish_header = header(CAP_PUBLISH_GENERATION_V1, 0xf1);
+    let publish_request_id = rid(0xf1);
+    let response = raw_authority_unary(
+        &channel,
+        publish_path,
+        make_body(true, Some(authority_codec::header_to_wire(&publish_header))),
+        &[],
+    )
+    .await
+    .expect("valid raw capability-3 publish");
+    let publish_outcome = authority_codec::outcome_from_reply(
+        response.into_inner(),
+        crate::service::ApplicationMethod::PublishGeneration,
+        publish_request_id,
+        CAP_PUBLISH_GENERATION_V1,
+        Some(&attempt),
+        None,
+    )
+    .expect("raw publish reply validates");
+    assert!(matches!(
+        publish_outcome.result(),
+        PublicationCallResult::Completed(ReconcileOutcome::CommittedCurrent)
+    ));
+    let after_publish = child.stats().await;
+    assert_eq!(
+        after_publish["publish"],
+        before_positive["publish"] + 1,
+        "raw publish dispatches once"
+    );
+    assert_eq!(after_publish["reconcile"], before_positive["reconcile"]);
+    assert_eq!(
+        after_publish["swaps"],
+        before_positive["swaps"] + 1,
+        "one publication pointer swap"
+    );
+    assert_eq!(
+        after_publish["pointer_rev"],
+        before_positive["pointer_rev"] + 1,
+        "pointer revision advances exactly once"
+    );
+    assert_eq!(after_publish["active_work"], 0);
+
+    let reconcile_header = header(CAP_RECONCILE_PUBLICATION_V1, 0xf2);
+    let reconcile_request_id = rid(0xf2);
+    let response = raw_authority_unary(
+        &channel,
+        reconcile_path,
+        make_body(
+            false,
+            Some(authority_codec::header_to_wire(&reconcile_header)),
+        ),
+        &[],
+    )
+    .await
+    .expect("valid raw capability-4 reconcile");
+    let reconcile_outcome = authority_codec::outcome_from_reply(
+        response.into_inner(),
+        crate::service::ApplicationMethod::ReconcilePublication,
+        reconcile_request_id,
+        CAP_RECONCILE_PUBLICATION_V1,
+        None,
+        Some(&intent),
+    )
+    .expect("raw reconcile reply validates");
+    assert!(matches!(
+        reconcile_outcome.result(),
+        PublicationCallResult::Completed(ReconcileOutcome::CommittedCurrent)
+    ));
+    let after_reconcile = child.stats().await;
+    assert_eq!(
+        after_reconcile["reconcile"],
+        after_publish["reconcile"] + 1,
+        "raw reconcile dispatches once"
+    );
+    for key in [
+        "publish",
+        "creates",
+        "puts",
+        "swaps",
+        "deletes",
+        "pointer_len",
+        "pointer_rev",
+    ] {
+        assert_eq!(
+            after_reconcile[key], after_publish[key],
+            "read-only raw reconcile changed {key}"
+        );
+    }
+    assert_eq!(after_reconcile["active_work"], 0);
+
+    let stopped = child.stop().await;
+    assert_eq!(stopped["active_work"], 0);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
