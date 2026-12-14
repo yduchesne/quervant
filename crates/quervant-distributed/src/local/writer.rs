@@ -239,8 +239,41 @@ impl WriterEvidence {
     }
 }
 
+/// One verified terminal identity loss from a fresh guarded writer
+/// observation. Terminal losses retire only the exact owned assignment.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum WriterIdentityLoss {
+    /// A canonical pinned append-only enrolment denial.
+    Enrollment,
+    /// A verified stale assignment, removed writer, changed incarnation or
+    /// invalid index lifecycle.
+    Placement,
+    /// A confirmed closed recovery gate or invalid recovery domain.
+    Gate,
+}
+
+impl WriterIdentityLoss {
+    const fn error(self) -> WriterError {
+        match self {
+            Self::Enrollment => WriterError::EnrollmentUnavailable,
+            Self::Placement => WriterError::AssignmentMismatch,
+            Self::Gate => WriterError::Recovering,
+        }
+    }
+}
+
+/// The typed failure of one guarded writer observation.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum WriterAuthorityFailure {
+    /// Fresh evidence proved the exact assignment's identity is gone.
+    Terminal(WriterIdentityLoss),
+    /// The observation was unavailable, uncertain or malformed; fail closed
+    /// without inventing terminal identity loss.
+    Uncertain(ProofFailure),
+}
+
 type WriterEvidenceFuture<'a> =
-    Pin<Box<dyn Future<Output = Result<WriterEvidence, ProofFailure>> + Send + 'a>>;
+    Pin<Box<dyn Future<Output = Result<WriterEvidence, WriterAuthorityFailure>> + Send + 'a>>;
 
 /// The private fresh-evidence seam used by the writer lifecycle.
 pub(crate) trait WriterAuthority: super::LocalProofSource {
@@ -284,6 +317,7 @@ pub(crate) enum WriterError {
     OwnerMismatch,
     DivergentEqualGeneration,
     TargetRegression,
+    RegressiveAuthority,
     NotReady,
     OpenFailed,
     Unavailable,
@@ -314,6 +348,7 @@ impl fmt::Display for WriterError {
             Self::OwnerMismatch => "installed QPUB owner does not match the grant",
             Self::DivergentEqualGeneration => "equal-generation descriptor divergence",
             Self::TargetRegression => "committed target replaced by an empty target",
+            Self::RegressiveAuthority => "writer authority is stale or regressive",
             Self::NotReady => "writer target is not ready",
             Self::OpenFailed => "writer core open failed",
             Self::Unavailable => "writer admission unavailable",
@@ -355,6 +390,38 @@ enum SelectionFailure {
     NotEligible,
     Blocked(WriterError),
     Failed(WriterError),
+}
+
+/// One typed evidence/validation rejection with its terminal classification.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct WriterRejection {
+    error: WriterError,
+    terminal: bool,
+}
+
+impl WriterRejection {
+    const fn terminal(error: WriterError) -> Self {
+        Self {
+            error,
+            terminal: true,
+        }
+    }
+
+    const fn uncertain(error: WriterError) -> Self {
+        Self {
+            error,
+            terminal: false,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum BindingChange {
+    Same,
+    Successor,
+    DivergentEqualGeneration,
+    TargetRegression,
+    RegressiveAuthority,
 }
 
 /// One bounded writer configuration.
@@ -740,6 +807,14 @@ pub(crate) struct WriterLifecycle<S: ObjectStore + 'static> {
     workspace_residue: bool,
     fail_cleanup: Arc<AtomicBool>,
     fail_workspace_removal: Arc<AtomicBool>,
+    #[cfg(test)]
+    post_open_pause: Mutex<Option<WriterPostOpenPause>>,
+}
+
+#[cfg(test)]
+struct WriterPostOpenPause {
+    arrived: tokio::sync::oneshot::Sender<()>,
+    release: tokio::sync::oneshot::Receiver<()>,
 }
 
 /// One retained B2 pin and exact read-only binding for new writer work.
@@ -816,6 +891,8 @@ impl<S: ObjectStore + 'static> WriterLifecycle<S> {
             workspace_residue: !scan.is_clean(),
             fail_cleanup: Arc::new(AtomicBool::new(false)),
             fail_workspace_removal: Arc::new(AtomicBool::new(false)),
+            #[cfg(test)]
+            post_open_pause: Mutex::new(None),
         }
     }
 
@@ -865,6 +942,37 @@ impl<S: ObjectStore + 'static> WriterLifecycle<S> {
     #[cfg(test)]
     pub(crate) fn fail_next_workspace_removal(&self) {
         self.fail_workspace_removal.store(true, Ordering::SeqCst);
+    }
+
+    /// Arm one deterministic pause after `open_from_base` succeeded and before
+    /// fresh post-open evidence is read.
+    #[cfg(test)]
+    pub(crate) fn arm_post_open_pause(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (arrived, arrived_rx) = tokio::sync::oneshot::channel();
+        let (release, release_rx) = tokio::sync::oneshot::channel();
+        *self.post_open_pause.lock().expect("writer pause lock") = Some(WriterPostOpenPause {
+            arrived,
+            release: release_rx,
+        });
+        (arrived_rx, release)
+    }
+
+    #[cfg(test)]
+    async fn run_post_open_pause(&self) {
+        let pause = self
+            .post_open_pause
+            .lock()
+            .expect("writer pause lock")
+            .take();
+        if let Some(pause) = pause {
+            let _ = pause.arrived.send(());
+            let _ = pause.release.await;
+        }
     }
 
     /// Observe the current bounded local writer status without remote I/O.
@@ -986,13 +1094,14 @@ impl<S: ObjectStore + 'static> WriterLifecycle<S> {
         let _select = lane.lock().await;
         self.prune();
 
-        let evidence = self
-            .observe_evidence(assignment)
-            .await
-            .inspect_err(|_| self.fence(assignment))?;
-        let fields = self
-            .validate_evidence(assignment, &evidence)
-            .inspect_err(|_| self.fence(assignment))?;
+        let evidence = match self.observe_evidence(assignment).await {
+            Ok(evidence) => evidence,
+            Err(rejection) => return Err(self.reject_evidence(assignment, rejection)),
+        };
+        let fields = match self.validate_evidence(assignment, &evidence) {
+            Ok(fields) => fields,
+            Err(rejection) => return Err(self.reject_evidence(assignment, rejection)),
+        };
 
         let mut selected: Option<WriterTargetBinding> = None;
         let installed = {
@@ -1005,6 +1114,9 @@ impl<S: ObjectStore + 'static> WriterLifecycle<S> {
                 )
             })
         };
+        if installed.is_none() {
+            self.retire_superseded_local(assignment)?;
+        }
         if let Some((binding, operation, cell)) = installed {
             match self
                 .select_with_operation(operation, assignment, &fields)
@@ -1043,28 +1155,34 @@ impl<S: ObjectStore + 'static> WriterLifecycle<S> {
                         self.fence(assignment);
                         return Err(WriterError::NotReady);
                     }
-                    if same_generation(&binding, &candidate) {
-                        self.fence(assignment);
-                        self.retire_assignment(assignment);
-                        return Err(WriterError::DivergentEqualGeneration);
+                    match classify_binding_change(&binding, &candidate) {
+                        BindingChange::Same => {
+                            self.fence(assignment);
+                            return Err(WriterError::NotReady);
+                        }
+                        BindingChange::DivergentEqualGeneration => {
+                            return Err(self.fence_and_retire(
+                                assignment,
+                                WriterError::DivergentEqualGeneration,
+                            ));
+                        }
+                        BindingChange::TargetRegression => {
+                            return Err(
+                                self.fence_and_retire(assignment, WriterError::TargetRegression)
+                            );
+                        }
+                        BindingChange::RegressiveAuthority => {
+                            return Err(
+                                self.fence_and_retire(assignment, WriterError::RegressiveAuthority)
+                            );
+                        }
+                        BindingChange::Successor => selected = Some(candidate),
                     }
-                    if matches!(binding.target, LocalWriterTarget::Committed(_))
-                        && matches!(candidate.target, LocalWriterTarget::Empty)
-                    {
-                        self.fence(assignment);
-                        self.retire_assignment(assignment);
-                        return Err(WriterError::TargetRegression);
-                    }
-                    selected = Some(candidate);
                 }
                 Err(SelectionFailure::NotEligible) => {}
                 Err(SelectionFailure::Blocked(error)) => return Err(error),
                 Err(SelectionFailure::Failed(error)) => {
-                    self.fence(assignment);
-                    if requires_predecessor_retirement(error) {
-                        self.retire_assignment(assignment);
-                    }
-                    return Err(error);
+                    return Err(self.reject_selection_failure(assignment, error));
                 }
             }
         }
@@ -1145,17 +1263,18 @@ impl<S: ObjectStore + 'static> WriterLifecycle<S> {
                 _ => WriterError::OpenFailed,
             });
         }
-        let final_binding = match self
-            .revalidate(assignment, operation)
-            .await
-            .inspect_err(|_| {
-                self.discard_pending(operation);
-                self.fence(assignment);
-            }) {
+        #[cfg(test)]
+        self.run_post_open_pause().await;
+        let final_binding = match self.revalidate(assignment, operation).await {
             Ok(binding) => binding,
-            Err(error) => {
+            Err(rejection) => {
+                self.discard_pending(operation);
+                if rejection.terminal {
+                    return Err(self.fence_and_retire(assignment, rejection.error));
+                }
+                self.fence(assignment);
                 let _ = self.owner.cancel(operation);
-                return Err(error);
+                return Err(rejection.error);
             }
         };
         let staged = cell.lock().expect("writer cell lock").binding.clone();
@@ -1239,23 +1358,27 @@ impl<S: ObjectStore + 'static> WriterLifecycle<S> {
         if self.owner.pending_cleanup(assignment).is_some() {
             return Err(WriterError::CleanupPending);
         }
-        let evidence = self
-            .observe_evidence(assignment)
-            .await
-            .inspect_err(|_| self.fence(assignment))?;
-        let fields = self
-            .validate_evidence(assignment, &evidence)
-            .inspect_err(|_| self.fence(assignment))?;
-        let (binding, operation, cell) = {
+        let evidence = match self.observe_evidence(assignment).await {
+            Ok(evidence) => evidence,
+            Err(rejection) => return Err(self.reject_evidence(assignment, rejection)),
+        };
+        let fields = match self.validate_evidence(assignment, &evidence) {
+            Ok(fields) => fields,
+            Err(rejection) => return Err(self.reject_evidence(assignment, rejection)),
+        };
+        let installed = {
             let state = self.state.lock().expect("writer state lock");
-            let Some(installed) = state.installed(assignment) else {
-                return Err(WriterError::NotReady);
-            };
-            (
-                installed.binding.clone(),
-                installed.operation,
-                Arc::clone(&installed.cell),
-            )
+            state.installed(assignment).map(|installed| {
+                (
+                    installed.binding.clone(),
+                    installed.operation,
+                    Arc::clone(&installed.cell),
+                )
+            })
+        };
+        let Some((binding, operation, cell)) = installed else {
+            self.retire_superseded_local(assignment)?;
+            return Err(WriterError::NotReady);
         };
         let candidate = match self
             .select_with_operation(operation, assignment, &fields)
@@ -1265,16 +1388,17 @@ impl<S: ObjectStore + 'static> WriterLifecycle<S> {
             Err(SelectionFailure::NotEligible) => return Err(WriterError::NotReady),
             Err(SelectionFailure::Blocked(error)) => return Err(error),
             Err(SelectionFailure::Failed(error)) => {
-                self.fence(assignment);
-                return Err(error);
+                return Err(self.reject_selection_failure(assignment, error));
             }
         };
         if candidate != binding {
-            self.fence(assignment);
-            if same_generation(&binding, &candidate) {
-                return Err(WriterError::DivergentEqualGeneration);
-            }
-            return Err(WriterError::NotReady);
+            let error = match classify_binding_change(&binding, &candidate) {
+                BindingChange::Same | BindingChange::Successor => WriterError::NotReady,
+                BindingChange::DivergentEqualGeneration => WriterError::DivergentEqualGeneration,
+                BindingChange::TargetRegression => WriterError::TargetRegression,
+                BindingChange::RegressiveAuthority => WriterError::RegressiveAuthority,
+            };
+            return Err(self.fence_and_retire(assignment, error));
         }
         let guard = {
             let _transition = self.transition.lock().expect("writer transition lock");
@@ -1363,10 +1487,78 @@ impl<S: ObjectStore + 'static> WriterLifecycle<S> {
         Ok(())
     }
 
-    fn retire_assignment(&self, assignment: Assignment) {
-        let _transition = self.transition.lock().expect("writer transition lock");
-        for operation in self.owner.assignment_operations(assignment) {
-            let _ = self.owner.cancel(operation);
+    fn fence_and_retire(&self, assignment: Assignment, error: WriterError) -> WriterError {
+        self.fence(assignment);
+        match self.cancel(assignment) {
+            Ok(()) => error,
+            Err(cleanup) => cleanup,
+        }
+    }
+
+    fn reject_evidence(&self, assignment: Assignment, rejection: WriterRejection) -> WriterError {
+        if rejection.terminal {
+            self.fence_and_retire(assignment, rejection.error)
+        } else {
+            self.fence(assignment);
+            rejection.error
+        }
+    }
+
+    fn reject_selection_failure(&self, assignment: Assignment, error: WriterError) -> WriterError {
+        if requires_predecessor_retirement(error) {
+            self.fence_and_retire(assignment, error)
+        } else {
+            self.fence(assignment);
+            error
+        }
+    }
+
+    fn retire_superseded_local(&self, current: Assignment) -> Result<(), WriterError> {
+        let mut stale = [None; MAX_TRACKED_WRITER_ASSIGNMENTS];
+        let mut count = 0usize;
+        {
+            let state = self.state.lock().expect("writer state lock");
+            let mut push = |candidate: Assignment| {
+                if candidate == current
+                    || candidate.role() != AssignmentRole::WriterIntent
+                    || candidate.shard() != current.shard()
+                    || candidate.node_id() != current.node_id()
+                    || !self.owner.operation_retained(candidate)
+                {
+                    return;
+                }
+                if count < MAX_TRACKED_WRITER_ASSIGNMENTS
+                    && !stale[..count]
+                        .iter()
+                        .flatten()
+                        .any(|seen| *seen == candidate)
+                {
+                    stale[count] = Some(candidate);
+                    count += 1;
+                }
+            };
+            for installed in &state.installed {
+                push(installed.binding.assignment);
+            }
+            for pending in &state.pending {
+                push(pending.assignment);
+            }
+            for known in &state.known {
+                push(known.assignment);
+            }
+        }
+        let mut failure = None;
+        for old in stale[..count].iter().flatten().copied() {
+            self.fence(old);
+            if let Err(error) = self.cancel(old)
+                && failure.is_none()
+            {
+                failure = Some(error);
+            }
+        }
+        match failure {
+            Some(error) => Err(error),
+            None => Ok(()),
         }
     }
 
@@ -1387,7 +1579,7 @@ impl<S: ObjectStore + 'static> WriterLifecycle<S> {
     async fn observe_evidence(
         &self,
         assignment: Assignment,
-    ) -> Result<WriterEvidence, WriterError> {
+    ) -> Result<WriterEvidence, WriterRejection> {
         self.counters
             .evidence_observations
             .fetch_add(1, Ordering::SeqCst);
@@ -1395,12 +1587,19 @@ impl<S: ObjectStore + 'static> WriterLifecycle<S> {
             .authority
             .observe_writer(assignment)
             .await
-            .map_err(WriterError::Proof)?;
+            .map_err(|failure| match failure {
+                WriterAuthorityFailure::Terminal(loss) => WriterRejection::terminal(loss.error()),
+                WriterAuthorityFailure::Uncertain(reason) => {
+                    WriterRejection::uncertain(WriterError::Proof(reason))
+                }
+            })?;
         self.counters
             .enrollment_checks
             .fetch_add(1, Ordering::SeqCst);
         if !evidence.enrollment_current {
-            return Err(WriterError::EnrollmentUnavailable);
+            return Err(WriterRejection::terminal(
+                WriterError::EnrollmentUnavailable,
+            ));
         }
         Ok(evidence)
     }
@@ -1409,15 +1608,17 @@ impl<S: ObjectStore + 'static> WriterLifecycle<S> {
         &self,
         assignment: Assignment,
         evidence: &WriterEvidence,
-    ) -> Result<WriterPlanFields, WriterError> {
+    ) -> Result<WriterPlanFields, WriterRejection> {
         self.counters
             .assignment_checks
             .fetch_add(1, Ordering::SeqCst);
         if evidence.assignment != assignment {
-            return Err(WriterError::AssignmentMismatch);
+            return Err(WriterRejection::terminal(WriterError::AssignmentMismatch));
         }
         if !evidence.snapshot.desired().contains(&assignment) {
-            return Err(WriterError::Proof(ProofFailure::NotDesired));
+            return Err(WriterRejection::terminal(WriterError::Proof(
+                ProofFailure::NotDesired,
+            )));
         }
         let managed = evidence
             .snapshot
@@ -1425,41 +1626,49 @@ impl<S: ObjectStore + 'static> WriterLifecycle<S> {
             .managed()
             .iter()
             .find(|managed| managed.index_id() == assignment.shard().index())
-            .ok_or(WriterError::Proof(ProofFailure::UnknownPlacement))?;
+            .ok_or_else(|| {
+                WriterRejection::uncertain(WriterError::Proof(ProofFailure::UnknownPlacement))
+            })?;
         if !managed.catalog_current() {
-            return Err(WriterError::BindingMismatch);
+            return Err(WriterRejection::uncertain(WriterError::BindingMismatch));
         }
         if managed.schema_version() != evidence.schema_version
             || managed.schema_sha() != &evidence.schema_sha
             || managed.routing() != evidence.routing
         {
-            return Err(WriterError::BindingMismatch);
+            return Err(WriterRejection::uncertain(WriterError::BindingMismatch));
         }
         let shard = managed
             .shards()
             .iter()
             .find(|shard| shard.shard() == assignment.shard())
-            .ok_or(WriterError::Proof(ProofFailure::UnknownPlacement))?;
+            .ok_or_else(|| {
+                WriterRejection::uncertain(WriterError::Proof(ProofFailure::UnknownPlacement))
+            })?;
         if shard.writer() != Some(assignment) {
-            return Err(WriterError::AssignmentMismatch);
+            return Err(WriterRejection::terminal(WriterError::AssignmentMismatch));
         }
-        let recovery = evidence.recovery.ok_or(WriterError::Recovering)?;
-        let grant = evidence.grant.ok_or(WriterError::GrantUnavailable)?;
+        let recovery = evidence
+            .recovery
+            .ok_or_else(|| WriterRejection::terminal(WriterError::Recovering))?;
+        let grant = evidence
+            .grant
+            .ok_or_else(|| WriterRejection::uncertain(WriterError::GrantUnavailable))?;
         if grant.shard() != assignment.shard()
             || grant.node_id() != assignment.node_id()
             || grant.incarnation() != assignment.incarnation()
             || grant.assignment_revision() != assignment.assignment_revision()
         {
-            return Err(WriterError::GrantMismatch);
+            return Err(WriterRejection::uncertain(WriterError::GrantMismatch));
         }
         if grant.schema_version() != evidence.schema_version
             || grant.schema_sha() != &evidence.schema_sha
             || grant.routing() != evidence.routing
         {
-            return Err(WriterError::BindingMismatch);
+            return Err(WriterRejection::uncertain(WriterError::BindingMismatch));
         }
         if grant.recovery_generation() != recovery.generation() {
-            return Err(WriterError::GrantMismatch);
+            return Err(WriterRejection::uncertain(WriterError::GrantMismatch));
         }
         Ok(WriterPlanFields {
             assignment,
@@ -1510,7 +1719,7 @@ impl<S: ObjectStore + 'static> WriterLifecycle<S> {
         &self,
         assignment: Assignment,
         operation: LocalOperationId,
-    ) -> Result<WriterTargetBinding, WriterError> {
+    ) -> Result<WriterTargetBinding, WriterRejection> {
         let evidence = self.observe_evidence(assignment).await?;
         let fields = self.validate_evidence(assignment, &evidence)?;
         match self
@@ -1518,8 +1727,16 @@ impl<S: ObjectStore + 'static> WriterLifecycle<S> {
             .await
         {
             Ok(binding) => Ok(binding),
-            Err(SelectionFailure::NotEligible) => Err(WriterError::StaleCompletion),
-            Err(SelectionFailure::Blocked(error) | SelectionFailure::Failed(error)) => Err(error),
+            Err(SelectionFailure::NotEligible) => {
+                Err(WriterRejection::uncertain(WriterError::StaleCompletion))
+            }
+            Err(SelectionFailure::Blocked(error) | SelectionFailure::Failed(error)) => {
+                if requires_predecessor_retirement(error) {
+                    Err(WriterRejection::terminal(error))
+                } else {
+                    Err(WriterRejection::uncertain(error))
+                }
+            }
         }
     }
 
@@ -1753,6 +1970,7 @@ fn requires_predecessor_retirement(error: WriterError) -> bool {
             | WriterError::Recovering
             | WriterError::DivergentEqualGeneration
             | WriterError::TargetRegression
+            | WriterError::RegressiveAuthority
             | WriterError::GrantMismatch
     )
 }
@@ -1776,6 +1994,93 @@ fn same_generation(left: &WriterTargetBinding, right: &WriterTargetBinding) -> b
         }
         (LocalWriterTarget::Empty, LocalWriterTarget::Empty) => true,
         _ => false,
+    }
+}
+
+fn same_authority_domain(left: &WriterTargetBinding, right: &WriterTargetBinding) -> bool {
+    left.assignment == right.assignment
+        && left.recovery == right.recovery
+        && left.grant == right.grant
+        && left.owner == right.owner
+}
+
+fn valid_authority_successor(left: &WriterTargetBinding, right: &WriterTargetBinding) -> bool {
+    if right.pointer_revision <= left.pointer_revision {
+        return false;
+    }
+    let old_generation = left.recovery.generation();
+    let new_generation = right.recovery.generation();
+    if new_generation < old_generation {
+        return false;
+    }
+    if new_generation == old_generation {
+        if left.recovery != right.recovery {
+            return false;
+        }
+        // A same-generation owner takeover must advance the durable grant and
+        // installed owner epoch; replay or rollback is not a successor.
+        if right.owner.epoch() <= left.owner.epoch() || right.grant.epoch() <= left.grant.epoch() {
+            return false;
+        }
+    } else {
+        let Some(operation) = right.recovery.operation() else {
+            return false;
+        };
+        if operation.source() < old_generation
+            || right.grant.recovery_generation() != new_generation
+            || right.owner.grant_id().recovery_generation() != new_generation
+        {
+            return false;
+        }
+    }
+    match (left.target, right.target) {
+        (LocalWriterTarget::Committed(old), LocalWriterTarget::Committed(new)) => {
+            match old.generation().cmp(&new.generation()) {
+                std::cmp::Ordering::Less => true,
+                std::cmp::Ordering::Equal => old == new,
+                std::cmp::Ordering::Greater => false,
+            }
+        }
+        _ => true,
+    }
+}
+
+fn classify_binding_change(
+    left: &WriterTargetBinding,
+    right: &WriterTargetBinding,
+) -> BindingChange {
+    if left == right {
+        return BindingChange::Same;
+    }
+    if same_authority_domain(left, right) {
+        if matches!(
+            (left.target, right.target),
+            (LocalWriterTarget::Committed(_), LocalWriterTarget::Empty)
+        ) {
+            return BindingChange::TargetRegression;
+        }
+        if left.target == right.target || same_generation(left, right) {
+            return BindingChange::DivergentEqualGeneration;
+        }
+        return BindingChange::Successor;
+    }
+    if matches!(
+        (left.target, right.target),
+        (LocalWriterTarget::Committed(_), LocalWriterTarget::Empty)
+    ) {
+        return BindingChange::TargetRegression;
+    }
+    if same_generation(left, right)
+        && let (LocalWriterTarget::Committed(old), LocalWriterTarget::Committed(new)) =
+            (left.target, right.target)
+        && old != new
+    {
+        return BindingChange::DivergentEqualGeneration;
+    }
+    if valid_authority_successor(left, right) {
+        BindingChange::Successor
+    } else {
+        BindingChange::RegressiveAuthority
     }
 }
 
@@ -1845,6 +2150,42 @@ async fn read_pointer<Q: ObjectStore>(
     PublicationPointer::decode(&bytes, shard).map_err(|_| WriterError::PointerMalformed)
 }
 
+/// Map one checked guarded control failure without inventing terminal loss.
+fn classify_writer_control_error(error: crate::control::ControlError) -> WriterAuthorityFailure {
+    use crate::control::ControlError;
+    match error {
+        ControlError::Revoked => WriterAuthorityFailure::Terminal(WriterIdentityLoss::Enrollment),
+        ControlError::StaleAssignment | ControlError::InvalidLifecycle => {
+            WriterAuthorityFailure::Terminal(WriterIdentityLoss::Placement)
+        }
+        ControlError::Unavailable
+        | ControlError::Deadline
+        | ControlError::PermissionDenied
+        | ControlError::SnapshotExpired
+        | ControlError::Conflict
+        | ControlError::AmbiguousWrite
+        | ControlError::LeaseUncertain
+        | ControlError::LeaseLost
+        | ControlError::NotLeader
+        | ControlError::NodeBusy
+        | ControlError::NotFound
+        | ControlError::InvalidTransition
+        | ControlError::StaleEntry
+        | ControlError::OperationConflict
+        | ControlError::MissingAuthority
+        | ControlError::InvalidAuthority
+        | ControlError::InvalidInput
+        | ControlError::LimitExceeded
+        | ControlError::NotInitialized
+        | ControlError::AlreadyInitialized
+        | ControlError::WrongCluster
+        | ControlError::UnsupportedFormat
+        | ControlError::CorruptMetadata => {
+            WriterAuthorityFailure::Uncertain(ProofFailure::SourceUnavailable)
+        }
+    }
+}
+
 /// Production fresh writer evidence derived from an actual guarded NodeAgent.
 pub(crate) struct GuardedWriterAuthority {
     agent: tokio::sync::Mutex<crate::control::NodeAgent>,
@@ -1911,32 +2252,56 @@ impl GuardedWriterAuthority {
         }
     }
 
-    async fn observe(&self, assignment: Assignment) -> Result<WriterEvidence, ProofFailure> {
+    async fn observe(
+        &self,
+        assignment: Assignment,
+    ) -> Result<WriterEvidence, WriterAuthorityFailure> {
         let shard = assignment.shard();
         let mut agent = self.agent.lock().await;
-        if !matches!(
-            agent.tick().await,
-            Ok(crate::control::NodeTick::Registered { .. }
-                | crate::control::NodeTick::Renewed { .. })
-        ) {
-            self.clear_completed();
-            return Err(ProofFailure::SourceUnavailable);
+        match agent.tick().await {
+            Ok(
+                crate::control::NodeTick::Registered { .. }
+                | crate::control::NodeTick::Renewed { .. },
+            ) => {}
+            Err(error) => {
+                self.clear_completed();
+                return Err(classify_writer_control_error(error));
+            }
+            Ok(_) => {
+                self.clear_completed();
+                return Err(WriterAuthorityFailure::Uncertain(
+                    ProofFailure::SourceUnavailable,
+                ));
+            }
         }
         let observation = match agent.writer_observation(shard, &self.enrollment).await {
             Ok(observation) => observation,
-            Err(_error) => {
+            Err(error) => {
                 self.clear_completed();
-                return Err(ProofFailure::SourceUnavailable);
+                return Err(classify_writer_control_error(error));
             }
         };
         if self.enrollment.incarnation() != observation.incarnation {
             self.clear_completed();
-            return Err(ProofFailure::SourceUnavailable);
+            return Err(WriterAuthorityFailure::Uncertain(
+                ProofFailure::SourceUnavailable,
+            ));
         }
-        let recovery = observation
-            .recovery
-            .as_ref()
-            .and_then(|gate| RecoveryDomain::from_control(shard, gate));
+        let recovery = match observation.recovery.as_ref() {
+            Some(gate) => match RecoveryDomain::from_control(shard, gate) {
+                Some(domain) => Some(domain),
+                None => {
+                    self.clear_completed();
+                    return Err(WriterAuthorityFailure::Terminal(WriterIdentityLoss::Gate));
+                }
+            },
+            None => {
+                self.clear_completed();
+                return Err(WriterAuthorityFailure::Uncertain(
+                    ProofFailure::SourceUnavailable,
+                ));
+            }
+        };
         let desired: Arc<[Assignment]> = Arc::from(
             observation
                 .view
@@ -1951,15 +2316,21 @@ impl GuardedWriterAuthority {
             observation.incarnation,
             observation.valid_until,
         );
-        let schema = observation
-            .schema
-            .to_schema()
-            .map_err(|_| ProofFailure::SourceUnavailable)?;
+        let schema = match observation.schema.to_schema() {
+            Ok(schema) => schema,
+            Err(_) => {
+                self.clear_completed();
+                return Err(WriterAuthorityFailure::Uncertain(
+                    ProofFailure::SourceUnavailable,
+                ));
+            }
+        };
         let snapshot = ProofSnapshot::new(Arc::new(observation.view), desired, Some(lease));
         *self
             .completed
             .lock()
-            .map_err(|_| ProofFailure::SourceUnavailable)? = Some(snapshot.clone());
+            .map_err(|_| WriterAuthorityFailure::Uncertain(ProofFailure::SourceUnavailable))? =
+            Some(snapshot.clone());
         Ok(WriterEvidence::new(
             snapshot,
             schema,
@@ -1987,5 +2358,58 @@ impl super::LocalProofSource for GuardedWriterAuthority {
 impl WriterAuthority for GuardedWriterAuthority {
     fn observe_writer<'a>(&'a self, assignment: Assignment) -> WriterEvidenceFuture<'a> {
         Box::pin(self.observe(assignment))
+    }
+}
+
+#[cfg(test)]
+mod control_error_classification_tests {
+    use super::*;
+    use crate::control::ControlError;
+
+    #[test]
+    fn writer_control_error_classification_is_terminal_only_for_verified_loss() {
+        assert_eq!(
+            classify_writer_control_error(ControlError::Revoked),
+            WriterAuthorityFailure::Terminal(WriterIdentityLoss::Enrollment)
+        );
+        for error in [
+            ControlError::StaleAssignment,
+            ControlError::InvalidLifecycle,
+        ] {
+            assert_eq!(
+                classify_writer_control_error(error),
+                WriterAuthorityFailure::Terminal(WriterIdentityLoss::Placement)
+            );
+        }
+        for error in [
+            ControlError::InvalidInput,
+            ControlError::LimitExceeded,
+            ControlError::NotInitialized,
+            ControlError::AlreadyInitialized,
+            ControlError::WrongCluster,
+            ControlError::UnsupportedFormat,
+            ControlError::CorruptMetadata,
+            ControlError::Unavailable,
+            ControlError::Deadline,
+            ControlError::PermissionDenied,
+            ControlError::SnapshotExpired,
+            ControlError::Conflict,
+            ControlError::AmbiguousWrite,
+            ControlError::LeaseUncertain,
+            ControlError::LeaseLost,
+            ControlError::NotLeader,
+            ControlError::NodeBusy,
+            ControlError::NotFound,
+            ControlError::InvalidTransition,
+            ControlError::StaleEntry,
+            ControlError::OperationConflict,
+            ControlError::MissingAuthority,
+            ControlError::InvalidAuthority,
+        ] {
+            assert_eq!(
+                classify_writer_control_error(error),
+                WriterAuthorityFailure::Uncertain(ProofFailure::SourceUnavailable)
+            );
+        }
     }
 }

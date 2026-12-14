@@ -50,13 +50,14 @@ use quervant_distributed::control::{
     Advertisement, Assignment, BeginOutcome, ChangeOutcome, ConfirmOutcome, ControlError,
     ControlReader, ControlView, Coordinator, CoordinatorId, CoordinatorTick, FailureDomain,
     FinishOutcome, Incarnation, NodeAgent, NodeCapacity, NodeId, NodeProfile, NodeTick,
-    PlacementPolicy, RoleMask,
+    PlacementPolicy, RecoveryAuthorization, RecoveryOutcome, RoleMask,
 };
 use quervant_distributed::enrollment::{EnrollmentEntry, EnrollmentRoster};
 use quervant_distributed::publication::{
-    GrantId, InstalledOwner, NodeEnrollment, OwnerEpoch, PointerRevision, PublicationCaller,
-    PublicationId, PublicationPointer, PublicationVerifier, PublishAttempt, ReconcileOutcome,
-    RecoveryGeneration, RecoveryOperationId, Transition, WriterGrant, canonical_data_prefix,
+    GrantId, InstalledOwner, NodeEnrollment, OwnerEpoch, PointerRevision, PointerState,
+    PublicationCaller, PublicationId, PublicationPointer, PublicationVerifier, PublishAttempt,
+    ReconcileOutcome, RecoveryGeneration, RecoveryOperationId, Transition, WriterGrant,
+    canonical_data_prefix,
 };
 use quervant_distributed::service::{Principal, ServiceRole};
 use quervant_objectstore::{
@@ -64,7 +65,7 @@ use quervant_objectstore::{
     ObjectStoreError, PutOutcome, PutPrecondition, S3ObjectStore, TransferLimits,
 };
 
-use crate::catalog::codec::{PHASE_FENCING, RecoveryControl};
+use crate::catalog::codec::{PHASE_FENCING, PHASE_NORMAL, RecoveryControl};
 use crate::catalog::store::{grant_key, recovery_key};
 use cluster_fixture::{ClusterFixture, RawRecord};
 use support_publication::PublicationFixture;
@@ -238,6 +239,7 @@ struct Pause {
 struct WriterStore {
     inner: S3ObjectStore,
     gets: Mutex<Vec<String>>,
+    successful_provider_gets: AtomicU64,
     puts: AtomicU64,
     deletes: AtomicU64,
     pause: Mutex<Option<Pause>>,
@@ -248,6 +250,7 @@ impl WriterStore {
         Self {
             inner,
             gets: Mutex::new(Vec::new()),
+            successful_provider_gets: AtomicU64::new(0),
             puts: AtomicU64::new(0),
             deletes: AtomicU64::new(0),
             pause: Mutex::new(None),
@@ -256,8 +259,13 @@ impl WriterStore {
 
     fn reset(&self) {
         self.gets.lock().unwrap().clear();
+        self.successful_provider_gets.store(0, Ordering::SeqCst);
         self.puts.store(0, Ordering::SeqCst);
         self.deletes.store(0, Ordering::SeqCst);
+    }
+
+    fn successful_provider_gets(&self) -> u64 {
+        self.successful_provider_gets.load(Ordering::SeqCst)
     }
 
     fn get_keys(&self) -> Vec<String> {
@@ -328,6 +336,10 @@ impl ObjectStore for WriterStore {
         limits: &TransferLimits,
     ) -> Result<Vec<u8>, ObjectStoreError> {
         self.gets.lock().unwrap().push(key.as_str().to_owned());
+        // Pause only after a successful provider response and before its bytes
+        // are forwarded to Core, so the race witness proves provider work.
+        let bytes = self.inner.get(key, range, limits).await?;
+        self.successful_provider_gets.fetch_add(1, Ordering::SeqCst);
         let pause = if key.as_str().contains("/data/") {
             self.pause.lock().unwrap().take()
         } else {
@@ -337,7 +349,7 @@ impl ObjectStore for WriterStore {
             let _ = pause.arrived.send(());
             let _ = pause.release.await;
         }
-        self.inner.get(key, range, limits).await
+        Ok(bytes)
     }
 
     async fn head(&self, key: &ObjectKey) -> Result<ObjectMetadata, ObjectStoreError> {
@@ -701,6 +713,43 @@ impl RealWriterRig {
         assert_eq!(outcome, ReconcileOutcome::CommittedCurrent);
         self.renew().await;
         self.pointer().revision().get()
+    }
+
+    /// Execute the real privileged D04 recovery to the next generation, then
+    /// allocate and install the exact successor grant/owner.
+    async fn recover_generation_and_install(&mut self, source: u64) -> WriterGrant {
+        self.renew().await;
+        let operation = RecoveryOperationId::from_source(recovery(source)).expect("operation");
+        let principal = Principal::new(
+            "publication-authority".to_owned(),
+            ServiceRole::PublicationAuthority,
+        );
+        let authorization = RecoveryAuthorization::issue(&principal).expect("recovery authority");
+        let verifier = self.verifier.clone();
+        let objects = Arc::new(self.fixture.authority_store(0));
+        assert_eq!(
+            self.coord
+                .recover_generation(&authorization, self.shard, operation, &verifier, objects)
+                .await
+                .expect("real D04 recovery"),
+            RecoveryOutcome::Reopened
+        );
+        self.renew().await;
+        let grant = self
+            .coord
+            .allocate_writer_grant(self.shard, &self.fixture.authority_store(0))
+            .await
+            .expect("allocate successor grant");
+        self.coord
+            .install_owner(
+                self.shard,
+                grant.grant_id(),
+                &self.fixture.authority_store(0),
+            )
+            .await
+            .expect("install successor owner");
+        self.grant = Some(grant);
+        grant
     }
 
     async fn etcd_record(&self, key: &[u8]) -> RawRecord {
@@ -1121,8 +1170,38 @@ async fn writer_real_r03_denied_allocation_install_and_single_evidence_refusals(
         denied_gate
     );
     assert_eq!(rig.fixture.list_keys(), denied_keys);
-    rig.lifecycle.cancel(assignment).unwrap();
+
+    // Node reconciliation observes the canonical pinned denial as terminal
+    // enrolment loss and retires the active exact writer before any explicit
+    // fixture cleanup.
+    let retirement_opens = rig.lifecycle.core_opens();
+    rig.store.reset();
+    assert_eq!(
+        rig.reconcile(assignment).await.unwrap_err(),
+        WriterError::EnrollmentUnavailable
+    );
+    assert_eq!(rig.lifecycle.core_opens(), retirement_opens);
+    assert_eq!(rig.store.puts(), 0);
+    assert_eq!(rig.store.deletes(), 0);
     rig.wait_records_gone().await;
+    assert_eq!(rig.lifecycle.owner().snapshot().held.writer_slots(), 0);
+    assert!(!rig.lifecycle.owner().snapshot().cleanup_pending);
+    assert_eq!(workspace_entries(&rig.workspace), 0);
+    assert_eq!(
+        rig.lifecycle.status(assignment).observation,
+        WriterObservation::Released
+    );
+    assert_eq!(
+        rig.fixture.root_get(&pointer_path).body,
+        denied_pointer_bytes
+    );
+    assert_eq!(rig.fixture.root_etag(&pointer_path), denied_pointer_etag);
+    assert_eq!(rig.etcd_record(&grant_key(rig.shard())).await, denied_grant);
+    assert_eq!(
+        rig.etcd_record(&recovery_key(rig.shard())).await,
+        denied_gate
+    );
+    assert_eq!(rig.fixture.list_keys(), denied_keys);
     rig.finish().await;
 
     // Rig B: installation-only refusal (QPUB owner present, no durable grant),
@@ -1279,12 +1358,21 @@ async fn writer_real_r04_parked_get_gate_change_discards_and_cleans() {
     let (arrived, release) = rig.store.arm_pause();
     let lifecycle = Arc::clone(&rig.lifecycle);
     let reconcile = lifecycle.reconcile(assignment);
+    let store = Arc::clone(&rig.store);
     let shard = rig.shard();
     let mut raw = rig.cluster.raw_client(&rig.cluster.pki.root).await;
     let (result, ()) = tokio::join!(reconcile, async move {
-        arrived.await.expect("real scoped data GET dispatched");
-        // Change the recovery gate in real etcd while the physical open's GET
-        // is parked. A canonical FENCING barrier closes ordinary admission.
+        arrived
+            .await
+            .expect("completed real scoped data GET response parked");
+        assert!(
+            store.successful_provider_gets() >= 1,
+            "provider GET completed before the race barrier"
+        );
+        assert!(store.data_gets() >= 1);
+        // Change the recovery gate in real etcd while the completed response is
+        // parked before Core receives it. A canonical FENCING barrier closes
+        // ordinary admission.
         let operation = RecoveryOperationId::from_source(recovery(1)).unwrap();
         let fencing = RecoveryControl::operational(shard, PHASE_FENCING, *operation.as_bytes())
             .unwrap()
@@ -1297,6 +1385,8 @@ async fn writer_real_r04_parked_get_gate_change_discards_and_cleans() {
     });
     assert_eq!(result.unwrap_err(), WriterError::Recovering);
     assert_eq!(rig.lifecycle.core_opens(), 1);
+    assert!(rig.store.successful_provider_gets() >= 1);
+    assert!(rig.store.data_gets() >= 1);
     assert_eq!(rig.store.puts(), 0);
     assert_eq!(rig.store.deletes(), 0);
     assert_ne!(
@@ -1316,4 +1406,430 @@ async fn writer_real_r04_parked_get_gate_change_discards_and_cleans() {
     assert_eq!(rig.fixture.root_etag(&pointer_path), pointer_etag);
     assert_eq!(rig.etcd_record(&grant_key(rig.shard())).await, grant_before);
     rig.finish().await;
+}
+
+// ---------------------------------------------------------------------------
+// R5 — response-boundary cancellation retains charge until verified cleanup.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+#[ignore = "requires owned three-member etcd and pinned RustFS; run tests/distributed/run-publication.sh"]
+async fn writer_real_r05_response_boundary_cancel_retains_charge_until_cleanup() {
+    let mut rig = RealWriterRig::start("d05f-r05").await;
+    let assignment = rig.assignment();
+    let prepared = rig
+        .prepare(RemoteBaseGeneration::Empty, "a", "alpha", None)
+        .await;
+    rig.publish(&prepared, 0xa1).await;
+    let pointer_path = rig.pointer_path();
+    let pointer_bytes = rig.fixture.root_get(&pointer_path).body;
+    let pointer_etag = rig.fixture.root_etag(&pointer_path);
+    let grant_before = rig.etcd_record(&grant_key(rig.shard())).await;
+    let gate_before = rig.etcd_record(&recovery_key(rig.shard())).await;
+    let keys_before = rig.fixture.list_keys();
+    rig.store.reset();
+    let (arrived, release) = rig.store.arm_pause();
+    let worker_lifecycle = Arc::clone(&rig.lifecycle);
+    let reconcile = async move { worker_lifecycle.reconcile(assignment).await };
+    let lifecycle = Arc::clone(&rig.lifecycle);
+    let store = Arc::clone(&rig.store);
+    let owner = Arc::clone(rig.lifecycle.owner());
+    let workspace = rig.workspace.clone();
+    let (result, ()) = tokio::join!(reconcile, async move {
+        arrived
+            .await
+            .expect("completed provider response parked before forwarding");
+        assert!(store.successful_provider_gets() >= 1);
+        assert!(store.data_gets() >= 1);
+        let operations = owner.assignment_operations(assignment);
+        assert_eq!(operations.len(), 1, "exact opening record retained");
+        let operation = operations[0];
+        let opening = owner.operation(operation).expect("opening B2 record");
+        assert_eq!(opening.phase, super::Phase::Opening);
+        assert!(opening.charged());
+        assert_eq!(owner.snapshot().held.writer_slots(), 1);
+        assert_eq!(workspace_entries(&workspace), 1);
+        assert_ne!(
+            lifecycle.status(assignment).observation,
+            WriterObservation::Ready
+        );
+        assert_ne!(
+            lifecycle.status(assignment).observation,
+            WriterObservation::Empty
+        );
+        lifecycle.cancel(assignment).unwrap();
+        let retiring = owner
+            .operation(operation)
+            .expect("retiring B2 record retains charge");
+        assert_eq!(retiring.phase, super::Phase::Retiring);
+        assert_eq!(owner.snapshot().held.writer_slots(), 1);
+        assert_eq!(workspace_entries(&workspace), 1);
+        release
+            .send(())
+            .expect("release completed provider response");
+    });
+    assert!(matches!(
+        result,
+        Err(WriterError::Cancelled | WriterError::Unavailable | WriterError::OpenFailed)
+    ));
+    assert_eq!(rig.lifecycle.core_opens(), 1);
+    assert_eq!(rig.store.puts(), 0);
+    assert_eq!(rig.store.deletes(), 0);
+    assert_ne!(
+        rig.lifecycle.status(assignment).observation,
+        WriterObservation::Ready
+    );
+    assert_ne!(
+        rig.lifecycle.status(assignment).observation,
+        WriterObservation::Empty
+    );
+    assert!(rig.lifecycle.begin_new_work(assignment).await.is_err());
+    rig.wait_records_gone().await;
+    assert_eq!(rig.lifecycle.owner().snapshot().held.writer_slots(), 0);
+    assert!(!rig.lifecycle.owner().snapshot().cleanup_pending);
+    assert_eq!(workspace_entries(&rig.workspace), 0);
+    assert_eq!(
+        rig.lifecycle.status(assignment).observation,
+        WriterObservation::Released
+    );
+    assert_no_remote_mutation(&rig, &keys_before, &pointer_bytes);
+    assert_eq!(rig.fixture.root_etag(&pointer_path), pointer_etag);
+    assert_eq!(rig.etcd_record(&grant_key(rig.shard())).await, grant_before);
+    assert_eq!(
+        rig.etcd_record(&recovery_key(rig.shard())).await,
+        gate_before
+    );
+    rig.finish().await;
+}
+
+// ---------------------------------------------------------------------------
+// R6 — post-open stale grant after real D04 recovery rejects and cleans.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+#[ignore = "requires owned three-member etcd and pinned RustFS; run tests/distributed/run-publication.sh"]
+async fn writer_real_r06_post_open_stale_grant_recovery_rejects_and_cleans() {
+    let mut rig = RealWriterRig::start("d05f-r06").await;
+    let assignment = rig.assignment();
+    let prepared = rig
+        .prepare(
+            RemoteBaseGeneration::Empty,
+            "a",
+            "alpha",
+            Some("idem-d05f-real-r06"),
+        )
+        .await;
+    rig.publish(&prepared, 0xa1).await;
+    let pointer_path = rig.pointer_path();
+    let old_committed = rig.pointer().committed();
+    assert!(old_committed.is_some());
+    rig.store.reset();
+    let (arrived, release) = rig.lifecycle.arm_post_open_pause();
+    let worker_lifecycle = Arc::clone(&rig.lifecycle);
+    let reconcile = async move { worker_lifecycle.reconcile(assignment).await };
+    let store = Arc::clone(&rig.store);
+    let owner = Arc::clone(rig.lifecycle.owner());
+    let workspace = rig.workspace.clone();
+    let (result, recovery_state) = tokio::join!(reconcile, async {
+        arrived.await.expect("post-open barrier after hydration");
+        assert!(store.successful_provider_gets() >= 1);
+        assert!(store.data_gets() >= 1);
+        assert_eq!(owner.snapshot().held.writer_slots(), 1);
+        assert_eq!(workspace_entries(&workspace), 1);
+        let grant = rig.recover_generation_and_install(1).await;
+        let operation = RecoveryOperationId::from_source(recovery(1)).unwrap();
+        let pointer = rig.pointer();
+        assert_eq!(pointer.state(), PointerState::Normal);
+        assert_eq!(pointer.recovery_generation(), recovery(2));
+        assert_eq!(pointer.recovery_operation(), Some(operation));
+        assert_eq!(
+            pointer.owner().map(|owner| owner.grant_id()),
+            Some(grant.grant_id())
+        );
+        assert_eq!(pointer.committed(), old_committed);
+        let pointer_bytes = rig.fixture.root_get(&pointer_path).body;
+        let pointer_etag = rig.fixture.root_etag(&pointer_path);
+        let grant_record = rig.etcd_record(&grant_key(rig.shard())).await;
+        let gate_record = rig.etcd_record(&recovery_key(rig.shard())).await;
+        let gate = RecoveryControl::decode(&gate_record.value).expect("canonical gate");
+        assert_eq!(gate.phase, PHASE_NORMAL);
+        assert_eq!(gate.effective_generation, 2);
+        assert_eq!(gate.operation(), Some(*operation.as_bytes()));
+        let keys = rig.fixture.list_keys();
+        release.send(()).expect("release post-open barrier");
+        (
+            grant,
+            pointer_bytes,
+            pointer_etag,
+            grant_record,
+            gate_record,
+            keys,
+        )
+    });
+    assert_eq!(result.unwrap_err(), WriterError::StaleCompletion);
+    let (new_grant, pointer_bytes, pointer_etag, grant_record, gate_record, keys) = recovery_state;
+    assert_eq!(rig.lifecycle.core_opens(), 1);
+    assert_eq!(rig.store.puts(), 0);
+    assert_eq!(rig.store.deletes(), 0);
+    assert_ne!(
+        rig.lifecycle.status(assignment).observation,
+        WriterObservation::Ready
+    );
+    assert_ne!(
+        rig.lifecycle.status(assignment).observation,
+        WriterObservation::Empty
+    );
+    assert!(rig.lifecycle.begin_new_work(assignment).await.is_err());
+    rig.wait_records_gone().await;
+    assert_eq!(rig.lifecycle.owner().snapshot().held.writer_slots(), 0);
+    assert!(!rig.lifecycle.owner().snapshot().cleanup_pending);
+    assert_eq!(workspace_entries(&rig.workspace), 0);
+    assert_eq!(rig.fixture.root_get(&pointer_path).body, pointer_bytes);
+    assert_eq!(rig.fixture.root_etag(&pointer_path), pointer_etag);
+    assert_eq!(rig.etcd_record(&grant_key(rig.shard())).await, grant_record);
+    assert_eq!(
+        rig.etcd_record(&recovery_key(rig.shard())).await,
+        gate_record
+    );
+    assert_eq!(rig.fixture.list_keys(), keys);
+    assert_no_remote_mutation(&rig, &keys, &pointer_bytes);
+
+    // A subsequent reconcile opens exactly one new operation on the preserved
+    // committed base under the new authority, with no publication upload.
+    let opens = rig.lifecycle.core_opens();
+    assert_eq!(
+        rig.reconcile(assignment).await.unwrap(),
+        WriterObservation::Ready
+    );
+    assert_eq!(rig.lifecycle.core_opens(), opens + 1);
+    let guard = rig.lifecycle.begin_new_work(assignment).await.unwrap();
+    assert_eq!(guard.binding().grant(), new_grant);
+    assert_eq!(guard.binding().owner().grant_id(), new_grant.grant_id());
+    let expected_remote = RemoteGeneration::new(
+        prepared.candidate().generation(),
+        prepared.candidate().manifest(),
+    )
+    .unwrap();
+    guard
+        .with_writer(|writer| {
+            assert_eq!(
+                writer.confirmed_base(),
+                &RemoteBaseGeneration::Committed(expected_remote)
+            );
+            assert_eq!(
+                query(&writer.reader().unwrap(), "alpha"),
+                vec!["a".to_owned()]
+            );
+            let request = MutationRequest::insert(document("r", "replay"))
+                .with_idempotency_key(IdempotencyKey::new("idem-d05f-real-r06").unwrap());
+            let replay = writer.apply(request).expect("idempotent replay");
+            assert!(replay.replayed, "mutation state preserved after recovery");
+        })
+        .unwrap();
+    drop(guard);
+    assert_eq!(rig.store.puts(), 0);
+    assert_eq!(rig.store.deletes(), 0);
+    assert_no_remote_mutation(&rig, &keys, &pointer_bytes);
+    rig.lifecycle.cancel(assignment).unwrap();
+    rig.wait_records_gone().await;
+    assert_eq!(workspace_entries(&rig.workspace), 0);
+    rig.finish().await;
+}
+
+// ---------------------------------------------------------------------------
+// R7 — valid recovery rollover preserves Empty and committed bases.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+#[ignore = "requires owned three-member etcd and pinned RustFS; run tests/distributed/run-publication.sh"]
+async fn writer_real_r07_valid_recovery_rollover_preserves_empty_and_committed_base() {
+    for committed in [false, true] {
+        let label = if committed {
+            "d05f-r07-committed"
+        } else {
+            "d05f-r07-empty"
+        };
+        let mut rig = RealWriterRig::start(label).await;
+        let assignment = rig.assignment();
+        let pointer_path = rig.pointer_path();
+        let mutation_token = format!("idem-d05f-real-r07-{committed}");
+        let prepared = if committed {
+            let prepared = rig
+                .prepare(
+                    RemoteBaseGeneration::Empty,
+                    "a",
+                    "alpha",
+                    Some(&mutation_token),
+                )
+                .await;
+            rig.publish(&prepared, 0xa1).await;
+            Some(prepared)
+        } else {
+            None
+        };
+        let old_pointer = rig.pointer();
+        let old_committed = old_pointer.committed();
+        assert_eq!(old_committed.is_some(), committed);
+        let expected = if committed {
+            WriterObservation::Ready
+        } else {
+            WriterObservation::Empty
+        };
+        rig.store.reset();
+        assert_eq!(
+            rig.reconcile(assignment)
+                .await
+                .expect("initial writer open"),
+            expected
+        );
+        let opens = rig.lifecycle.core_opens();
+        let old_operation = rig.lifecycle.owner().assignment_operations(assignment)[0];
+        let old_guard = rig.lifecycle.begin_new_work(assignment).await.unwrap();
+        let old_target = old_guard.target();
+        drop(old_guard);
+
+        let new_grant = rig.recover_generation_and_install(1).await;
+        let operation = RecoveryOperationId::from_source(recovery(1)).unwrap();
+        let new_pointer = rig.pointer();
+        assert_eq!(new_pointer.state(), PointerState::Normal);
+        assert_eq!(new_pointer.recovery_generation(), recovery(2));
+        assert_eq!(new_pointer.recovery_operation(), Some(operation));
+        assert_eq!(
+            new_pointer.owner().map(|owner| owner.grant_id()),
+            Some(new_grant.grant_id())
+        );
+        assert_eq!(new_pointer.committed(), old_committed);
+        let new_pointer_bytes = rig.fixture.root_get(&pointer_path).body;
+        let new_pointer_etag = rig.fixture.root_etag(&pointer_path);
+        let new_grant_record = rig.etcd_record(&grant_key(rig.shard())).await;
+        let new_gate_record = rig.etcd_record(&recovery_key(rig.shard())).await;
+        let gate = RecoveryControl::decode(&new_gate_record.value).expect("canonical gate");
+        assert_eq!(gate.phase, PHASE_NORMAL);
+        assert_eq!(gate.effective_generation, 2);
+        assert_eq!(gate.operation(), Some(*operation.as_bytes()));
+        let new_keys = rig.fixture.list_keys();
+        rig.store.reset();
+
+        // Old admission refuses and retires the old operation without opening.
+        assert_eq!(
+            rig.lifecycle.begin_new_work(assignment).await.unwrap_err(),
+            WriterError::NotReady
+        );
+        assert!(rig.lifecycle.owner().operation(old_operation).is_none());
+        assert_eq!(rig.lifecycle.core_opens(), opens);
+        assert_eq!(
+            rig.lifecycle.status(assignment).observation,
+            WriterObservation::Released
+        );
+        rig.wait_records_gone().await;
+        assert_eq!(workspace_entries(&rig.workspace), 0);
+        assert_eq!(rig.lifecycle.owner().snapshot().held.writer_slots(), 0);
+
+        // A subsequent reconcile opens exactly one preserved-base successor.
+        assert_eq!(
+            rig.reconcile(assignment).await.expect("rollover successor"),
+            expected
+        );
+        assert_eq!(rig.lifecycle.core_opens(), opens + 1);
+        if committed {
+            assert!(rig.store.data_gets() > 0, "committed base hydrated");
+        } else {
+            assert_eq!(rig.store.data_gets(), 0, "empty base has no data GET");
+        }
+        assert_eq!(rig.store.puts(), 0);
+        assert_eq!(rig.store.deletes(), 0);
+        let new_operation = rig.lifecycle.owner().assignment_operations(assignment)[0];
+        assert_ne!(new_operation, old_operation);
+        let guard = rig.lifecycle.begin_new_work(assignment).await.unwrap();
+        assert_eq!(guard.operation(), new_operation);
+        assert_eq!(guard.binding().grant(), new_grant);
+        assert_eq!(guard.binding().owner().grant_id(), new_grant.grant_id());
+        assert_eq!(
+            guard.target(),
+            old_target,
+            "complete base descriptor preserved"
+        );
+        if let Some(prepared) = &prepared {
+            let expected_remote = RemoteGeneration::new(
+                prepared.candidate().generation(),
+                prepared.candidate().manifest(),
+            )
+            .unwrap();
+            guard
+                .with_writer(|writer| {
+                    assert_eq!(
+                        writer.confirmed_base(),
+                        &RemoteBaseGeneration::Committed(expected_remote)
+                    );
+                    assert_eq!(
+                        query(&writer.reader().unwrap(), "alpha"),
+                        vec!["a".to_owned()]
+                    );
+                    let request = MutationRequest::insert(document("r", "replay"))
+                        .with_idempotency_key(IdempotencyKey::new(&mutation_token).unwrap());
+                    let replay = writer.apply(request).expect("idempotent replay");
+                    assert!(replay.replayed, "mutation state preserved across recovery");
+                    assert_eq!(
+                        query(&writer.reader().unwrap(), "alpha"),
+                        vec!["a".to_owned()]
+                    );
+                })
+                .unwrap();
+        } else {
+            assert!(guard.is_empty());
+            guard
+                .with_writer(|writer| {
+                    assert_eq!(writer.confirmed_base(), &RemoteBaseGeneration::Empty);
+                })
+                .unwrap();
+        }
+        drop(guard);
+
+        if let Some(prepared) = &prepared {
+            let reader_workspace = temp_workspace("r07-reader");
+            std::fs::create_dir_all(&reader_workspace).unwrap();
+            let reader_store = Arc::new(rig.fixture.reader_store(0));
+            let reader = ExternalGenerationReader::open_exact(
+                reader_store,
+                RemoteConfig::new(
+                    canonical_data_prefix(rig.shard()).unwrap(),
+                    &reader_workspace,
+                )
+                .with_transfer(
+                    RemoteTransferConfig::default()
+                        .with_max_total_http_requests(4)
+                        .with_max_concurrent_ranges(2),
+                ),
+                rig.schema.clone(),
+                AnalyzerRegistry::builtin(),
+                IndexLimits::default(),
+                RemoteGeneration::new(
+                    prepared.candidate().generation(),
+                    prepared.candidate().manifest(),
+                )
+                .unwrap(),
+            )
+            .await
+            .expect("independent fresh reader after recovery rollover");
+            assert_eq!(query(&reader.snapshot(), "alpha"), vec!["a".to_owned()]);
+            drop(reader);
+            let _ = std::fs::remove_dir_all(&reader_workspace);
+        }
+
+        assert_eq!(rig.fixture.root_get(&pointer_path).body, new_pointer_bytes);
+        assert_eq!(rig.fixture.root_etag(&pointer_path), new_pointer_etag);
+        assert_eq!(
+            rig.etcd_record(&grant_key(rig.shard())).await,
+            new_grant_record
+        );
+        assert_eq!(
+            rig.etcd_record(&recovery_key(rig.shard())).await,
+            new_gate_record
+        );
+        assert_no_remote_mutation(&rig, &new_keys, &new_pointer_bytes);
+        rig.lifecycle.cancel(assignment).unwrap();
+        rig.wait_records_gone().await;
+        assert_eq!(workspace_entries(&rig.workspace), 0);
+        rig.finish().await;
+    }
 }

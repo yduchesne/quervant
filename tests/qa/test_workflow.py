@@ -562,6 +562,9 @@ class StandardWorkflowContractTests(unittest.TestCase):
             "writer_real_r02_committed_open_restores_documents_and_mutation_state",
             "writer_real_r03_denied_allocation_install_and_single_evidence_refusals",
             "writer_real_r04_parked_get_gate_change_discards_and_cleans",
+            "writer_real_r05_response_boundary_cancel_retains_charge_until_cleanup",
+            "writer_real_r06_post_open_stale_grant_recovery_rejects_and_cleans",
+            "writer_real_r07_valid_recovery_rollover_preserves_empty_and_committed_base",
         ):
             self.assertIn(name, rustfs_runner)
             self.assertIn(name, writer_source)
@@ -1854,6 +1857,9 @@ chmod +x "$dir/etcd" "$dir/etcdctl"
             "writer_real_r02_committed_open_restores_documents_and_mutation_state",
             "writer_real_r03_denied_allocation_install_and_single_evidence_refusals",
             "writer_real_r04_parked_get_gate_change_discards_and_cleans",
+            "writer_real_r05_response_boundary_cancel_retains_charge_until_cleanup",
+            "writer_real_r06_post_open_stale_grant_recovery_rejects_and_cleans",
+            "writer_real_r07_valid_recovery_rollover_preserves_empty_and_committed_base",
         )
         with tempfile.TemporaryDirectory() as scratch:
             root = Path(scratch)
