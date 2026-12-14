@@ -1396,6 +1396,61 @@ async fn t05_cancellation_pins_deadline_and_cleanup_release_once() {
     assert_eq!(after_deadline.generation(), deadline_id.generation() + 1);
 }
 
+#[tokio::test(start_paused = true)]
+async fn t05_split_cancel_request_and_release_preserve_exact_behavior() {
+    let world = world();
+    let owner = world.owner();
+    let log = Arc::new(TaskLog::default());
+    admitted(&owner, world.reader);
+    let id = run_immediate(&owner, &log, OpenOutcome::Opened).await;
+    assert_eq!(owner.operation(id).unwrap().phase, Phase::Active);
+    assert_eq!(log.cleanups.load(Ordering::SeqCst), 0);
+
+    // The state-only request retires the exact record under the owner lock and
+    // retains its charge without invoking owned cleanup.
+    assert!(owner.request_cancel(id).unwrap());
+    let retiring = owner.operation(id).unwrap();
+    assert_eq!(retiring.phase, Phase::Retiring);
+    assert_eq!(retiring.outcome, Some(OperationOutcome::Cancelled));
+    assert!(retiring.charged());
+    assert_eq!(log.cleanups.load(Ordering::SeqCst), 0);
+    assert_eq!(owner.snapshot().held.memory_mib(), 1024);
+
+    // The release-driving phase performs owned cleanup and releases once; a
+    // repeated drive for the released identity is an idempotent no-op.
+    owner.drive_release_after_cancel(id).unwrap();
+    assert!(owner.operation(id).is_none());
+    assert_eq!(log.cleanups.load(Ordering::SeqCst), 1);
+    assert_eq!(owner.snapshot().released, 1);
+    assert_idle(&owner);
+    owner.drive_release_after_cancel(id).unwrap();
+    assert_eq!(log.cleanups.load(Ordering::SeqCst), 1);
+
+    // A queued reservation is discarded by the request with no release phase.
+    let queued = admitted(&owner, world.reader);
+    assert!(!owner.request_cancel(queued).unwrap());
+    assert!(owner.operation(queued).is_none());
+    assert_eq!(log.cleanups.load(Ordering::SeqCst), 1);
+    assert_idle(&owner);
+    assert_eq!(
+        owner.request_cancel(queued).unwrap_err(),
+        LocalError::UnknownOperation
+    );
+
+    // Public cancel keeps its external behavior through the same split.
+    admitted(&owner, world.reader);
+    let second = run_immediate(&owner, &log, OpenOutcome::Opened).await;
+    owner.cancel(second).unwrap();
+    assert!(owner.operation(second).is_none());
+    assert_eq!(log.cleanups.load(Ordering::SeqCst), 2);
+    assert_idle(&owner);
+    let queued_public = admitted(&owner, world.reader);
+    owner.cancel(queued_public).unwrap();
+    assert!(owner.operation(queued_public).is_none());
+    assert_eq!(log.cleanups.load(Ordering::SeqCst), 2);
+    assert_idle(&owner);
+}
+
 // ---------------------------------------------------------------------------
 // T8: empty, bounded queue, closure ordering and typed pending outcomes.
 // ---------------------------------------------------------------------------

@@ -49,8 +49,8 @@ use crate::publication::{
 use super::reader::{CommittedDescriptor, RecoveryDomain};
 use super::{
     AdmitOutcome, CleanupFailure, DrainOutcome, LocalError, LocalOperationId, LocalOwner,
-    MAX_WRITER_RECORDS, OpenOutcome, OpenWork, OperationOutcome, OperationScope, OperationTarget,
-    Phase, PinGuard, ProofFailure, ProofSnapshot, ScopedObjectStore,
+    MAX_LOCAL_RECORDS, MAX_WRITER_RECORDS, OpenOutcome, OpenWork, OperationOutcome, OperationScope,
+    OperationTarget, Phase, PinGuard, ProofFailure, ProofSnapshot, ScopedObjectStore,
 };
 
 /// The bounded QPUB observation size (the codec hard cap).
@@ -628,34 +628,37 @@ fn is_stale_control_error(error: WriterError) -> bool {
 }
 
 impl WriterFloorState {
+    /// Require one downstream selection to match the exact revision whose
+    /// complete desired view was accepted by serialized bookkeeping. A lower
+    /// revision is stale and a higher revision is unaccepted.
     fn check_revision(&self, state_revision: u64) -> Result<(), WriterError> {
-        if self
-            .state_revision
-            .is_some_and(|accepted| state_revision < accepted)
-        {
-            Err(stale_control_error())
-        } else {
+        if self.state_revision == Some(state_revision) {
             Ok(())
+        } else {
+            Err(stale_control_error())
         }
     }
 
-    fn record_revision(&mut self, state_revision: u64) -> Result<bool, WriterError> {
-        self.check_revision(state_revision)?;
-        let advanced = self
-            .state_revision
-            .is_none_or(|accepted| state_revision > accepted);
-        if advanced {
-            self.state_revision = Some(state_revision);
-        }
-        Ok(advanced)
-    }
-
+    /// Accept one whole validated desired view and advance the retained
+    /// control-revision watermark. This is the sole producer of the accepted
+    /// revision; delayed lower views are refused before any flag mutation.
     fn update_desired(
         &mut self,
         state_revision: u64,
         desired: &[Assignment],
     ) -> Result<(), WriterError> {
-        self.record_revision(state_revision)?;
+        if self
+            .state_revision
+            .is_some_and(|accepted| state_revision < accepted)
+        {
+            return Err(stale_control_error());
+        }
+        if self
+            .state_revision
+            .is_none_or(|accepted| state_revision > accepted)
+        {
+            self.state_revision = Some(state_revision);
+        }
         for floor in &mut self.floors {
             let shard = floor.binding.assignment.shard();
             let node = floor.binding.assignment.node_id();
@@ -694,7 +697,7 @@ impl WriterFloorState {
         state_revision: u64,
         retained: impl Fn(LogicalShardId) -> bool,
     ) -> Result<(), WriterError> {
-        self.record_revision(state_revision)?;
+        self.check_revision(state_revision)?;
         self.prune_with(&retained);
         let shard = candidate.assignment.shard();
         if let Some(floor) = self
@@ -949,6 +952,8 @@ pub(crate) struct WriterLifecycle<S: ObjectStore + 'static> {
     #[cfg(test)]
     post_open_pause: Mutex<Option<WriterPostOpenPause>>,
     #[cfg(test)]
+    cleanup_pause: Arc<Mutex<Option<WriterCleanupPause>>>,
+    #[cfg(test)]
     barriers: Arc<WriterBarriers>,
 }
 
@@ -959,9 +964,16 @@ struct WriterPostOpenPause {
 }
 
 #[cfg(test)]
+struct WriterCleanupPause {
+    arrived: std::sync::mpsc::Sender<()>,
+    release: std::sync::mpsc::Receiver<()>,
+}
+
+#[cfg(test)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum WriterBarrierPoint {
     BeforeDesireBookkeeping,
+    AfterDesireBookkeeping,
     AfterSelection,
     BeforeReadiness,
     BeforePin,
@@ -1099,6 +1111,8 @@ impl<S: ObjectStore + 'static> WriterLifecycle<S> {
             #[cfg(test)]
             post_open_pause: Mutex::new(None),
             #[cfg(test)]
+            cleanup_pause: Arc::new(Mutex::new(None)),
+            #[cfg(test)]
             barriers: Arc::new(WriterBarriers::default()),
         }
     }
@@ -1198,6 +1212,25 @@ impl<S: ObjectStore + 'static> WriterLifecycle<S> {
             let _ = pause.arrived.send(());
             let _ = pause.release.await;
         }
+    }
+
+    /// Arm one bounded one-shot pause at the start of owned cleanup so a test
+    /// can prove unrelated bookkeeping/admission progresses without the writer
+    /// transition lock while local cleanup is stalled.
+    #[cfg(test)]
+    pub(crate) fn arm_cleanup_pause(
+        &self,
+    ) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+        let (arrived, arrived_rx) = std::sync::mpsc::channel();
+        let (release, release_rx) = std::sync::mpsc::channel();
+        *self
+            .cleanup_pause
+            .lock()
+            .expect("writer cleanup pause lock") = Some(WriterCleanupPause {
+            arrived,
+            release: release_rx,
+        });
+        (arrived_rx, release)
     }
 
     /// Observe the current bounded local writer status without remote I/O.
@@ -1335,6 +1368,9 @@ impl<S: ObjectStore + 'static> WriterLifecycle<S> {
         {
             return Err(self.reject_evidence(assignment, WriterRejection::uncertain(error)));
         }
+        #[cfg(test)]
+        self.run_barrier(WriterBarrierPoint::AfterDesireBookkeeping, assignment)
+            .await;
 
         let mut selected: Option<WriterSelection> = None;
         let installed = {
@@ -1348,7 +1384,7 @@ impl<S: ObjectStore + 'static> WriterLifecycle<S> {
             })
         };
         if installed.is_none() {
-            self.retire_superseded_local(assignment)?;
+            self.retire_superseded_local(assignment, fields.state_revision)?;
         }
         if let Some((binding, operation, cell)) = installed {
             match self
@@ -1732,6 +1768,9 @@ impl<S: ObjectStore + 'static> WriterLifecycle<S> {
         {
             return Err(self.reject_evidence(assignment, WriterRejection::uncertain(error)));
         }
+        #[cfg(test)]
+        self.run_barrier(WriterBarrierPoint::AfterDesireBookkeeping, assignment)
+            .await;
         let installed = {
             let state = self.state.lock().expect("writer state lock");
             state.installed(assignment).map(|installed| {
@@ -1743,7 +1782,7 @@ impl<S: ObjectStore + 'static> WriterLifecycle<S> {
             })
         };
         let Some((binding, operation, cell)) = installed else {
-            self.retire_superseded_local(assignment)?;
+            self.retire_superseded_local(assignment, fields.state_revision)?;
             return Err(WriterError::NotReady);
         };
         let selection = match self
@@ -1864,8 +1903,16 @@ impl<S: ObjectStore + 'static> WriterLifecycle<S> {
     }
 
     /// Cancel and retire every retained operation for one assignment.
+    ///
+    /// Exact cancellation is marked under the transition lock so no newer
+    /// admission can interleave, then Core close and workspace removal run
+    /// after that lock is released.
     pub(crate) fn cancel(&self, assignment: Assignment) -> Result<(), WriterError> {
-        let mut failure = None;
+        let mut operations = [None; MAX_LOCAL_RECORDS];
+        let mut drive = [false; MAX_LOCAL_RECORDS];
+        let mut request_errors: [Option<WriterError>; MAX_LOCAL_RECORDS] =
+            [None; MAX_LOCAL_RECORDS];
+        let mut count = 0usize;
         {
             let _transition = self.transition.lock().expect("writer transition lock");
             {
@@ -1875,16 +1922,36 @@ impl<S: ObjectStore + 'static> WriterLifecycle<S> {
                 });
             }
             for operation in self.owner.assignment_operations(assignment) {
-                if let Err(error) = self.owner.cancel(operation)
-                    && failure.is_none()
-                {
-                    failure = Some(error);
+                let index = count;
+                debug_assert!(index < MAX_LOCAL_RECORDS, "assignment operations bounded");
+                operations[index] = Some(operation);
+                count += 1;
+                match self.owner.request_cancel(operation) {
+                    Ok(needs_release) => drive[index] = needs_release,
+                    Err(error) => request_errors[index] = Some(WriterError::from_local(error)),
                 }
+            }
+        }
+        let mut failure = None;
+        for index in 0..count {
+            let error = if let Some(error) = request_errors[index] {
+                Some(error)
+            } else if drive[index] {
+                let operation = operations[index].expect("recorded operation");
+                self.owner
+                    .drive_release_after_cancel(operation)
+                    .err()
+                    .map(WriterError::from_local)
+            } else {
+                None
+            };
+            if failure.is_none() {
+                failure = error;
             }
         }
         self.prune();
         match failure {
-            Some(error) => Err(WriterError::from_local(error)),
+            Some(error) => Err(error),
             None => Ok(()),
         }
     }
@@ -1926,49 +1993,97 @@ impl<S: ObjectStore + 'static> WriterLifecycle<S> {
         }
     }
 
-    fn retire_superseded_local(&self, current: Assignment) -> Result<(), WriterError> {
+    fn retire_superseded_local(
+        &self,
+        current: Assignment,
+        state_revision: u64,
+    ) -> Result<(), WriterError> {
         let mut stale = [None; MAX_TRACKED_WRITER_ASSIGNMENTS];
-        let mut count = 0usize;
+        let mut stale_count = 0usize;
+        let mut operations = [None; MAX_LOCAL_RECORDS];
+        let mut drive = [false; MAX_LOCAL_RECORDS];
+        let mut request_errors: [Option<WriterError>; MAX_LOCAL_RECORDS] =
+            [None; MAX_LOCAL_RECORDS];
+        let mut operation_count = 0usize;
         {
-            let state = self.state.lock().expect("writer state lock");
-            let mut push = |candidate: Assignment| {
-                if candidate == current
-                    || candidate.role() != AssignmentRole::WriterIntent
-                    || candidate.shard() != current.shard()
-                    || candidate.node_id() != current.node_id()
-                    || !self.owner.operation_retained(candidate)
-                {
-                    return;
+            let _transition = self.transition.lock().expect("writer transition lock");
+            {
+                let floors = self.floors.lock().expect("writer floor lock");
+                if let Err(error) = floors.check_revision(state_revision) {
+                    drop(floors);
+                    self.fence(current);
+                    return Err(error);
                 }
-                if count < MAX_TRACKED_WRITER_ASSIGNMENTS
-                    && !stale[..count]
-                        .iter()
-                        .flatten()
-                        .any(|seen| *seen == candidate)
-                {
-                    stale[count] = Some(candidate);
-                    count += 1;
+            }
+            {
+                let state = self.state.lock().expect("writer state lock");
+                let mut push = |candidate: Assignment| {
+                    if candidate == current
+                        || candidate.role() != AssignmentRole::WriterIntent
+                        || candidate.shard() != current.shard()
+                        || candidate.node_id() != current.node_id()
+                        || !self.owner.operation_retained(candidate)
+                    {
+                        return;
+                    }
+                    if stale_count < MAX_TRACKED_WRITER_ASSIGNMENTS
+                        && !stale[..stale_count]
+                            .iter()
+                            .flatten()
+                            .any(|seen| *seen == candidate)
+                    {
+                        stale[stale_count] = Some(candidate);
+                        stale_count += 1;
+                    }
+                };
+                for installed in &state.installed {
+                    push(installed.binding.assignment);
                 }
-            };
-            for installed in &state.installed {
-                push(installed.binding.assignment);
+                for pending in &state.pending {
+                    push(pending.assignment);
+                }
+                for known in &state.known {
+                    push(known.assignment);
+                }
             }
-            for pending in &state.pending {
-                push(pending.assignment);
+            {
+                let mut state = self.state.lock().expect("writer state lock");
+                for old in stale[..stale_count].iter().flatten().copied() {
+                    state.mark_fenced(old);
+                    state.mark_drained(old, |candidate| self.owner.operation_retained(candidate));
+                }
             }
-            for known in &state.known {
-                push(known.assignment);
+            for old in stale[..stale_count].iter().flatten().copied() {
+                for operation in self.owner.assignment_operations(old) {
+                    let index = operation_count;
+                    debug_assert!(index < MAX_LOCAL_RECORDS, "tracked operations bounded");
+                    operations[index] = Some(operation);
+                    operation_count += 1;
+                    match self.owner.request_cancel(operation) {
+                        Ok(needs_release) => drive[index] = needs_release,
+                        Err(error) => request_errors[index] = Some(WriterError::from_local(error)),
+                    }
+                }
             }
         }
         let mut failure = None;
-        for old in stale[..count].iter().flatten().copied() {
-            self.fence(old);
-            if let Err(error) = self.cancel(old)
-                && failure.is_none()
-            {
-                failure = Some(error);
+        for index in 0..operation_count {
+            let error = if let Some(error) = request_errors[index] {
+                Some(error)
+            } else if drive[index] {
+                let operation = operations[index].expect("recorded operation");
+                self.owner
+                    .drive_release_after_cancel(operation)
+                    .err()
+                    .map(WriterError::from_local)
+            } else {
+                None
+            };
+            if failure.is_none() {
+                failure = error;
             }
         }
+        self.prune();
         match failure {
             Some(error) => Err(error),
             None => Ok(()),
@@ -2262,6 +2377,7 @@ impl<S: ObjectStore + 'static> WriterLifecycle<S> {
         state_revision: u64,
         desired: &[Assignment],
     ) -> Result<(), WriterError> {
+        let _transition = self.transition.lock().expect("writer transition lock");
         let mut floors = self.floors.lock().expect("writer floor lock");
         floors.update_desired(state_revision, desired)?;
         floors.prune(&self.owner);
@@ -2452,8 +2568,19 @@ impl<S: ObjectStore + 'static> WriterLifecycle<S> {
             });
         let fail_cleanup = Arc::clone(&self.fail_cleanup);
         let refuse_removal = Arc::clone(&self.fail_workspace_removal);
+        #[cfg(test)]
+        let cleanup_pause = Arc::clone(&self.cleanup_pause);
         let cleanup_cell = Arc::clone(&cell);
         let cleanup = Box::new(move || {
+            #[cfg(test)]
+            if let Some(pause) = cleanup_pause
+                .lock()
+                .expect("writer cleanup pause lock")
+                .take()
+            {
+                let _ = pause.arrived.send(());
+                let _ = pause.release.recv();
+            }
             if fail_cleanup.swap(false, Ordering::SeqCst) {
                 return Err(CleanupFailure);
             }
@@ -3004,6 +3131,7 @@ mod floor_tests {
     #[test]
     fn writer_floor_refuses_capacity_without_evicting_relevant_bindings() {
         let mut state = WriterFloorState::default();
+        state.update_desired(2, &[]).unwrap();
         for shard in 0..u32::try_from(MAX_WRITER_RECORDS).unwrap() {
             let candidate = binding(shard, 2);
             state.advance_with(&candidate, 2, |_| false).unwrap();
@@ -3030,6 +3158,7 @@ mod floor_tests {
     fn writer_floor_prunes_only_after_verified_desire_loss_and_release() {
         let mut state = WriterFloorState::default();
         let candidate = binding(0, 2);
+        state.update_desired(2, &[]).unwrap();
         state.advance_with(&candidate, 2, |_| false).unwrap();
         assert!(state.floors[0].desired);
         state.update_desired(3, &[]).unwrap();
@@ -3109,6 +3238,7 @@ mod floor_tests {
         state.update_desired(20, &[]).unwrap();
         assert!(state.floors.is_empty());
         assert_eq!(state.state_revision, Some(20));
+        assert_eq!(state.check_revision(20), Ok(()));
 
         let a = binding(0, 2);
         assert_eq!(
@@ -3119,13 +3249,25 @@ mod floor_tests {
             state.advance_with(&a, 19, |_| false),
             Err(stale_control_error())
         );
+        assert_eq!(state.check_revision(19), Err(stale_control_error()));
         assert!(state.floors.is_empty());
+        assert_eq!(state.state_revision, Some(20));
 
-        // A newer advance creates its floor and advances the watermark even
-        // when the floor vector was previously empty.
-        state.advance_with(&a, 21, |_| false).unwrap();
+        // A higher revision that skipped whole-view bookkeeping is unaccepted:
+        // it neither creates a floor nor advances the retained watermark.
+        assert_eq!(
+            state.advance_with(&a, 21, |_| false),
+            Err(stale_control_error())
+        );
+        assert_eq!(state.check_revision(21), Err(stale_control_error()));
+        assert!(state.floors.is_empty());
+        assert_eq!(state.state_revision, Some(20));
+
+        // The exact accepted revision creates its floor without moving the
+        // watermark independently of bookkeeping.
+        state.advance_with(&a, 20, |_| false).unwrap();
         assert_eq!(state.floors.len(), 1);
-        assert_eq!(state.state_revision, Some(21));
+        assert_eq!(state.state_revision, Some(20));
 
         state.update_desired(22, &[]).unwrap();
         assert!(!state.floors[0].desired);
@@ -3134,12 +3276,56 @@ mod floor_tests {
             state.advance_with(&b, 21, |_| false),
             Err(stale_control_error())
         );
+        assert_eq!(
+            state.advance_with(&b, 23, |_| false),
+            Err(stale_control_error())
+        );
         assert_eq!(state.floors.len(), 1);
         assert!(!state.floors[0].desired);
-
-        state.advance_with(&b, 22, |_| false).unwrap();
-        assert_eq!(state.floors.len(), 1);
-        assert_eq!(state.floors[0].binding, b);
         assert_eq!(state.state_revision, Some(22));
+
+        // Whole-view bookkeeping remains the sole producer and equal-revision
+        // bookkeeping is idempotent.
+        state
+            .update_desired(22, &[a.assignment, b.assignment])
+            .unwrap();
+        assert_eq!(state.state_revision, Some(22));
+        state
+            .update_desired(23, &[a.assignment, b.assignment])
+            .unwrap();
+        state.advance_with(&b, 23, |_| false).unwrap();
+        assert_eq!(state.floors.len(), 2);
+        assert_eq!(state.state_revision, Some(23));
+    }
+
+    #[test]
+    fn writer_floor_accepts_only_exact_bookkeeping_revision() {
+        let mut state = WriterFloorState::default();
+        let a = binding(0, 2);
+        let b = binding(1, 2);
+
+        // No bookkeeping has been accepted yet, so no downstream selection can
+        // create a floor or pass a final revision check.
+        assert_eq!(state.check_revision(1), Err(stale_control_error()));
+        assert_eq!(
+            state.advance_with(&a, 1, |_| false),
+            Err(stale_control_error())
+        );
+        assert!(state.floors.is_empty());
+        assert_eq!(state.state_revision, None);
+
+        state.update_desired(7, &[a.assignment]).unwrap();
+        assert_eq!(state.check_revision(7), Ok(()));
+        assert_eq!(state.check_revision(6), Err(stale_control_error()));
+        assert_eq!(state.check_revision(8), Err(stale_control_error()));
+        state.advance_with(&a, 7, |_| false).unwrap();
+        assert_eq!(state.floors.len(), 1);
+        assert_eq!(state.state_revision, Some(7));
+        assert_eq!(
+            state.advance_with(&b, 8, |_| false),
+            Err(stale_control_error()),
+            "an unaccepted higher revision still cannot advance a floor"
+        );
+        assert_eq!(state.floors.len(), 1);
     }
 }

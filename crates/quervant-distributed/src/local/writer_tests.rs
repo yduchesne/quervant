@@ -1284,6 +1284,39 @@ fn assert_not_ready_or_empty(status: super::writer::WriterStatus) {
     );
 }
 
+fn install_replacement_b(
+    proof: &NativeProof,
+    fake: &FakeObjectStore,
+    state_revision: u64,
+    desired: Vec<Assignment>,
+) -> Assignment {
+    let target_b = assignment_at(0, 2);
+    let key = pointer_key(shard(0)).unwrap();
+    let current =
+        PublicationPointer::decode(&fake.object(&key).expect("current QPUB"), shard(0)).unwrap();
+    let new_grant = grant_with_recovery(1, 2, 2);
+    let new_owner = owner_with_recovery(1, 2);
+    let replacement =
+        changed(current.install_owner(current.revision(), shard(0), recovery(1), new_owner));
+    proof.set_assignment_in_view(target_b);
+    proof.set_grant(Some(new_grant));
+    proof.set_state_revision(state_revision, desired);
+    fake.insert_raw(&key, &replacement.encode().unwrap());
+    target_b
+}
+
+async fn wait_cleanup_barrier(rx: &std::sync::mpsc::Receiver<()>) {
+    loop {
+        match rx.try_recv() {
+            Ok(()) => return,
+            Err(std::sync::mpsc::TryRecvError::Empty) => tokio::task::yield_now().await,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                panic!("cleanup pause disconnected before arriving")
+            }
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // N4 — invalid variants refuse before Core open or provider PUT.
 // ---------------------------------------------------------------------------
@@ -4279,6 +4312,540 @@ async fn writer_f1_newer_view_between_selection_and_pin_refuses_without_pin() {
         world.lifecycle.status(target_b).observation,
         WriterObservation::Ready
     );
+}
+
+#[tokio::test]
+async fn writer_f1_delayed_post_bookkeeping_view_cannot_retire_newer_writer() {
+    let target_a = assignment(0);
+    let target_b = assignment_at(0, 2);
+    for (entry, label) in [
+        (WriterEntry::Reconcile, "f1-post-bookkeeping-reconcile"),
+        (WriterEntry::BeginNewWork, "f1-post-bookkeeping-new-work"),
+    ] {
+        let pair = PreparedPair::new(label).await;
+        let world = pair.world(&format!("{label}-world"), 2, 2);
+        if matches!(entry, WriterEntry::BeginNewWork) {
+            assert_eq!(
+                world.lifecycle.reconcile(target_a).await.unwrap(),
+                WriterObservation::Ready
+            );
+        }
+        let (arrived_a, release_a) = world
+            .lifecycle
+            .arm_barrier(WriterBarrierPoint::AfterDesireBookkeeping, target_a);
+        let lifecycle_a = Arc::clone(&world.lifecycle);
+        let lifecycle = Arc::clone(&world.lifecycle);
+        let proof = Arc::clone(&world.proof);
+        let fake = Arc::clone(&world.fake);
+        let store = Arc::clone(&world.store);
+        let workspace = world.workspace.clone();
+        let (result_a, flow) = tokio::join!(
+            async move {
+                match entry {
+                    WriterEntry::Reconcile => lifecycle_a.reconcile(target_a).await.map(|_| ()),
+                    WriterEntry::BeginNewWork => {
+                        lifecycle_a.begin_new_work(target_a).await.map(|_| ())
+                    }
+                }
+            },
+            async move {
+                arrived_a.await.expect("A post-bookkeeping barrier");
+                let key = pointer_key(shard(0)).unwrap();
+                let current =
+                    PublicationPointer::decode(&fake.object(&key).expect("current QPUB"), shard(0))
+                        .unwrap();
+                let new_grant = grant_with_recovery(1, 2, 2);
+                let new_owner = owner_with_recovery(1, 2);
+                let replacement = changed(current.install_owner(
+                    current.revision(),
+                    shard(0),
+                    recovery(1),
+                    new_owner,
+                ));
+                proof.set_assignment_in_view(target_b);
+                proof.set_desired(vec![target_b]);
+                proof.set_grant(Some(new_grant));
+                proof.set_state_revision(2, vec![target_b]);
+                fake.insert_raw(&key, &replacement.encode().unwrap());
+
+                assert_eq!(
+                    lifecycle.reconcile(target_b).await,
+                    Ok(WriterObservation::Ready)
+                );
+                let operations = lifecycle.owner().assignment_operations(target_b);
+                assert_eq!(operations.len(), 1, "B is installed before A resumes");
+                let operation = operations[0];
+                let before = lifecycle.owner().operation(operation).unwrap();
+                assert_eq!(before.phase, super::Phase::Active);
+                assert_eq!(before.outcome, Some(super::OperationOutcome::Installed));
+                let status = lifecycle.status(target_b);
+                assert_eq!(status.observation, WriterObservation::Ready);
+                assert_eq!(status.operation, Some(operation));
+                assert_eq!(lifecycle.owner().snapshot().held.writer_slots(), 1);
+                assert_eq!(workspace_entries(&workspace), 1);
+                let opens = lifecycle.core_opens();
+                let workspace_b = workspace_entries(&workspace);
+                let pointer_bytes = fake.object(&key).unwrap();
+                store.reset();
+                release_a.send(()).expect("release A barrier");
+                (operation, before, status, opens, workspace_b, pointer_bytes)
+            }
+        );
+
+        assert_eq!(
+            world.lifecycle.owner().assignment_operations(target_b),
+            vec![flow.0],
+            "delayed A must not retire or replace B's exact operation"
+        );
+        assert_eq!(
+            world.lifecycle.owner().operation(flow.0),
+            Some(flow.1),
+            "B's phase, target, pins and outcome remain unchanged"
+        );
+        assert_eq!(world.lifecycle.status(target_b), flow.2);
+        assert_eq!(world.lifecycle.core_opens(), flow.3);
+        assert_eq!(world.store.qpub_gets(), 0, "A performs no QPUB GET");
+        assert_eq!(world.store.data_gets(), 0, "A transfers no data");
+        assert_eq!(world.store.puts(), 0, "A performs no upload");
+        assert_eq!(workspace_entries(&world.workspace), flow.4);
+        assert_eq!(world.lifecycle.owner().snapshot().held.writer_slots(), 1);
+        let key = pointer_key(shard(0)).unwrap();
+        assert_eq!(
+            world.fake.object(&key).unwrap(),
+            flow.5,
+            "QPUB bytes remain unchanged"
+        );
+        assert_eq!(
+            result_a.unwrap_err(),
+            WriterError::Proof(ProofFailure::SourceUnavailable)
+        );
+        assert_not_ready_or_empty(world.lifecycle.status(target_a));
+        assert_eq!(
+            world.lifecycle.status(target_b).observation,
+            WriterObservation::Ready
+        );
+
+        let fresh = world
+            .lifecycle
+            .begin_new_work(target_b)
+            .await
+            .expect("fresh B pin succeeds after A refusal");
+        assert_eq!(fresh.operation(), flow.0);
+        assert_eq!(fresh.target().generation(), Some(generation(2)));
+        drop(fresh);
+        assert_eq!(world.store.puts(), 0);
+    }
+}
+
+#[tokio::test]
+async fn writer_f1_delayed_post_bookkeeping_view_preserves_opening_writer() {
+    let target_a = assignment(0);
+    let target_b = assignment_at(0, 2);
+    for (entry, label) in [
+        (WriterEntry::Reconcile, "f1-post-opening-reconcile"),
+        (WriterEntry::BeginNewWork, "f1-post-opening-new-work"),
+    ] {
+        let pair = PreparedPair::new(label).await;
+        let world = pair.world(&format!("{label}-world"), 2, 2);
+        if matches!(entry, WriterEntry::BeginNewWork) {
+            assert_eq!(
+                world.lifecycle.reconcile(target_a).await.unwrap(),
+                WriterObservation::Ready
+            );
+        }
+        let (store_arrived, store_release) = world.store.arm_pause_on("/authority/CURRENT");
+        let (arrived_a, release_a) = world
+            .lifecycle
+            .arm_barrier(WriterBarrierPoint::AfterDesireBookkeeping, target_a);
+        let lifecycle_a = Arc::clone(&world.lifecycle);
+        let a_task = tokio::spawn(async move {
+            match entry {
+                WriterEntry::Reconcile => lifecycle_a.reconcile(target_a).await.map(|_| ()),
+                WriterEntry::BeginNewWork => lifecycle_a.begin_new_work(target_a).await.map(|_| ()),
+            }
+        });
+        arrived_a.await.expect("A post-bookkeeping barrier");
+        let installed_b = install_replacement_b(&world.proof, &world.fake, 2, vec![target_b]);
+        assert_eq!(installed_b, target_b);
+        let lifecycle_b = Arc::clone(&world.lifecycle);
+        let b_task = tokio::spawn(async move { lifecycle_b.reconcile(target_b).await });
+        store_arrived.await.expect("B opening QPUB GET pause");
+
+        let operations = world.lifecycle.owner().assignment_operations(target_b);
+        assert_eq!(operations.len(), 1, "B has one opening operation");
+        let operation = operations[0];
+        let opening = world.lifecycle.owner().operation(operation).unwrap();
+        assert_eq!(opening.phase, super::Phase::Opening);
+        assert_eq!(
+            world.lifecycle.status(target_b).observation,
+            WriterObservation::Opening
+        );
+        assert_eq!(world.lifecycle.owner().snapshot().held.writer_slots(), 1);
+        assert_eq!(workspace_entries(&world.workspace), 0);
+        let opens_b = world.lifecycle.core_opens();
+        world.store.reset();
+        release_a.send(()).expect("release A barrier");
+        let a_result = a_task.await.expect("A task joins");
+
+        assert_eq!(
+            world.lifecycle.owner().assignment_operations(target_b),
+            vec![operation],
+            "delayed A must not retire B's opening operation"
+        );
+        assert_eq!(
+            world.lifecycle.owner().operation(operation),
+            Some(opening),
+            "B remains in the same opening phase with its charge"
+        );
+        assert_eq!(
+            world.lifecycle.status(target_b).observation,
+            WriterObservation::Opening
+        );
+        assert_eq!(world.lifecycle.core_opens(), opens_b);
+        assert_eq!(world.store.qpub_gets(), 0, "A performs no QPUB GET");
+        assert_eq!(world.store.data_gets(), 0, "A transfers no data");
+        assert_eq!(world.store.puts(), 0, "A performs no upload");
+        assert_eq!(workspace_entries(&world.workspace), 0);
+        assert_eq!(world.lifecycle.owner().snapshot().held.writer_slots(), 1);
+        assert_eq!(
+            a_result.unwrap_err(),
+            WriterError::Proof(ProofFailure::SourceUnavailable)
+        );
+        assert_not_ready_or_empty(world.lifecycle.status(target_a));
+
+        store_release.send(()).expect("release B opening GET");
+        assert_eq!(
+            b_task.await.expect("B task joins"),
+            Ok(WriterObservation::Ready)
+        );
+        let active = world.lifecycle.owner().operation(operation).unwrap();
+        assert_eq!(active.phase, super::Phase::Active);
+        assert_eq!(active.outcome, Some(super::OperationOutcome::Installed));
+        let status = world.lifecycle.status(target_b);
+        assert_eq!(status.observation, WriterObservation::Ready);
+        assert_eq!(status.operation, Some(operation));
+        assert_eq!(world.lifecycle.core_opens(), opens_b + 1);
+        assert_eq!(world.store.puts(), 0);
+        assert_eq!(workspace_entries(&world.workspace), 1);
+        assert_eq!(world.lifecycle.owner().snapshot().held.writer_slots(), 1);
+
+        let fresh = world.lifecycle.begin_new_work(target_b).await.unwrap();
+        assert_eq!(fresh.operation(), operation);
+        assert_eq!(fresh.target().generation(), Some(generation(2)));
+        fresh
+            .with_writer(|writer| {
+                let reader = writer.reader().unwrap();
+                assert_eq!(query(&reader, "alpha"), vec!["a".to_owned()]);
+                assert_eq!(query(&reader, "beta"), vec!["b".to_owned()]);
+            })
+            .unwrap();
+        drop(fresh);
+        assert_eq!(world.store.puts(), 0);
+    }
+}
+
+#[tokio::test]
+async fn writer_f1_delayed_post_bookkeeping_view_preserves_pinned_writer() {
+    let target_a = assignment(0);
+    let target_b = assignment_at(0, 2);
+    for (entry, label) in [
+        (WriterEntry::Reconcile, "f1-post-pinned-reconcile"),
+        (WriterEntry::BeginNewWork, "f1-post-pinned-new-work"),
+    ] {
+        let pair = PreparedPair::new(label).await;
+        let world = pair.world(&format!("{label}-world"), 2, 2);
+        if matches!(entry, WriterEntry::BeginNewWork) {
+            assert_eq!(
+                world.lifecycle.reconcile(target_a).await.unwrap(),
+                WriterObservation::Ready
+            );
+        }
+        let (arrived_a, release_a) = world
+            .lifecycle
+            .arm_barrier(WriterBarrierPoint::AfterDesireBookkeeping, target_a);
+        let lifecycle_a = Arc::clone(&world.lifecycle);
+        let a_task = tokio::spawn(async move {
+            match entry {
+                WriterEntry::Reconcile => lifecycle_a.reconcile(target_a).await.map(|_| ()),
+                WriterEntry::BeginNewWork => lifecycle_a.begin_new_work(target_a).await.map(|_| ()),
+            }
+        });
+        arrived_a.await.expect("A post-bookkeeping barrier");
+        install_replacement_b(&world.proof, &world.fake, 2, vec![target_b]);
+        assert_eq!(
+            world.lifecycle.reconcile(target_b).await,
+            Ok(WriterObservation::Ready)
+        );
+        let operation = world.lifecycle.owner().assignment_operations(target_b)[0];
+        let held_pin = world.lifecycle.begin_new_work(target_b).await.unwrap();
+        assert_eq!(held_pin.operation(), operation);
+        assert_eq!(held_pin.target().generation(), Some(generation(2)));
+        let before = world.lifecycle.owner().operation(operation).unwrap();
+        assert_eq!(before.phase, super::Phase::Active);
+        assert_eq!(before.pins, 1);
+        let status_before = world.lifecycle.status(target_b);
+        assert_eq!(status_before.observation, WriterObservation::Ready);
+        assert_eq!(status_before.operation, Some(operation));
+        assert_eq!(world.lifecycle.owner().snapshot().pins, 1);
+        assert_eq!(world.lifecycle.owner().snapshot().held.writer_slots(), 1);
+        assert_eq!(workspace_entries(&world.workspace), 1);
+        let opens_b = world.lifecycle.core_opens();
+        let key = pointer_key(shard(0)).unwrap();
+        let pointer_bytes = world.fake.object(&key).unwrap();
+        world.store.reset();
+        release_a.send(()).expect("release A barrier");
+        let a_result = a_task.await.expect("A task joins");
+
+        assert_eq!(
+            world.lifecycle.owner().assignment_operations(target_b),
+            vec![operation],
+            "delayed A must not retire the pinned B operation"
+        );
+        assert_eq!(
+            world.lifecycle.owner().operation(operation),
+            Some(before),
+            "B phase, pins and target remain unchanged"
+        );
+        assert_eq!(world.lifecycle.status(target_b), status_before);
+        assert_eq!(world.lifecycle.owner().snapshot().pins, 1);
+        assert_eq!(world.lifecycle.owner().snapshot().held.writer_slots(), 1);
+        assert_eq!(world.lifecycle.core_opens(), opens_b);
+        assert_eq!(world.store.qpub_gets(), 0, "A performs no QPUB GET");
+        assert_eq!(world.store.data_gets(), 0, "A transfers no data");
+        assert_eq!(world.store.puts(), 0, "A performs no upload");
+        assert_eq!(workspace_entries(&world.workspace), 1);
+        assert_eq!(world.fake.object(&key).unwrap(), pointer_bytes);
+        assert_eq!(
+            a_result.unwrap_err(),
+            WriterError::Proof(ProofFailure::SourceUnavailable)
+        );
+        assert_not_ready_or_empty(world.lifecycle.status(target_a));
+
+        let fresh = world.lifecycle.begin_new_work(target_b).await.unwrap();
+        assert_eq!(fresh.operation(), operation);
+        assert_eq!(fresh.target().generation(), Some(generation(2)));
+        assert_eq!(world.lifecycle.owner().snapshot().pins, 2);
+        drop(fresh);
+        assert_eq!(world.lifecycle.owner().snapshot().pins, 1);
+        assert_eq!(
+            world.lifecycle.status(target_b).observation,
+            WriterObservation::Ready
+        );
+
+        // The held pin and its exact charge remain across an explicit
+        // retirement until actual pin release drives owned cleanup.
+        assert_eq!(world.lifecycle.cancel(target_b), Ok(()));
+        let retiring = world.lifecycle.owner().operation(operation).unwrap();
+        assert_eq!(retiring.phase, super::Phase::Retiring);
+        assert_eq!(retiring.pins, 1);
+        assert_eq!(world.lifecycle.owner().snapshot().pins, 1);
+        assert_eq!(world.lifecycle.owner().snapshot().held.writer_slots(), 1);
+        assert_eq!(workspace_entries(&world.workspace), 1);
+        assert_eq!(
+            world.lifecycle.owner().assignment_operations(target_b),
+            vec![operation]
+        );
+        drop(held_pin);
+        wait_records(&world, 0).await;
+        assert_eq!(world.lifecycle.owner().snapshot().pins, 0);
+        assert_eq!(world.lifecycle.owner().snapshot().held.writer_slots(), 0);
+        assert_eq!(workspace_entries(&world.workspace), 0);
+        assert_eq!(
+            world.lifecycle.status(target_b).observation,
+            WriterObservation::Released
+        );
+        assert_eq!(world.store.puts(), 0);
+    }
+}
+
+#[tokio::test]
+async fn writer_f1_ordered_same_shard_replacement_retires_pinned_predecessor() {
+    let target_a = assignment(0);
+    let target_b = assignment_at(0, 2);
+    let pair = PreparedPair::new("f1-ordered-replacement-control").await;
+    let world = pair.world("f1-ordered-replacement-world", 2, 2);
+    assert_eq!(
+        world.lifecycle.reconcile(target_a).await.unwrap(),
+        WriterObservation::Ready
+    );
+    let opens = world.lifecycle.core_opens();
+    let old_operation = world.lifecycle.owner().assignment_operations(target_a)[0];
+    let held_pin = world.lifecycle.begin_new_work(target_a).await.unwrap();
+    assert_eq!(held_pin.operation(), old_operation);
+    assert_eq!(world.lifecycle.owner().snapshot().held.writer_slots(), 1);
+
+    install_replacement_b(&world.proof, &world.fake, 2, vec![target_b]);
+    world.store.reset();
+    assert_eq!(
+        world.lifecycle.reconcile(target_b).await.unwrap(),
+        WriterObservation::Ready
+    );
+    assert_eq!(world.lifecycle.core_opens(), opens + 1);
+    assert!(world.store.data_gets() > 0);
+    assert_eq!(world.store.puts(), 0);
+    let old = world.lifecycle.owner().operation(old_operation).unwrap();
+    assert_eq!(old.phase, super::Phase::Retiring);
+    assert_eq!(old.outcome, Some(super::OperationOutcome::Cancelled));
+    assert_eq!(old.pins, 1);
+    assert_eq!(
+        world.lifecycle.owner().assignment_operations(target_a),
+        vec![old_operation]
+    );
+    let new_operation = world.lifecycle.owner().assignment_operations(target_b)[0];
+    assert_ne!(new_operation, old_operation);
+    assert_eq!(world.lifecycle.owner().snapshot().held.writer_slots(), 2);
+    assert_eq!(world.lifecycle.owner().snapshot().pins, 1);
+    assert_eq!(workspace_entries(&world.workspace), 2);
+    assert_eq!(
+        world.lifecycle.status(target_b).observation,
+        WriterObservation::Ready
+    );
+    assert_not_ready_or_empty(world.lifecycle.status(target_a));
+
+    let fresh_b = world.lifecycle.begin_new_work(target_b).await.unwrap();
+    assert_eq!(fresh_b.operation(), new_operation);
+    assert_eq!(fresh_b.target().generation(), Some(generation(2)));
+    fresh_b
+        .with_writer(|writer| {
+            let reader = writer.reader().unwrap();
+            assert_eq!(query(&reader, "alpha"), vec!["a".to_owned()]);
+            assert_eq!(query(&reader, "beta"), vec!["b".to_owned()]);
+        })
+        .unwrap();
+    drop(fresh_b);
+    assert_eq!(world.lifecycle.core_opens(), opens + 1);
+    assert_eq!(world.store.puts(), 0);
+
+    drop(held_pin);
+    wait_records(&world, 1).await;
+    assert!(
+        world
+            .lifecycle
+            .owner()
+            .assignment_operations(target_a)
+            .is_empty()
+    );
+    assert_eq!(workspace_entries(&world.workspace), 1);
+    assert_eq!(world.lifecycle.owner().snapshot().held.writer_slots(), 1);
+    assert_eq!(
+        world.lifecycle.status(target_b).observation,
+        WriterObservation::Ready
+    );
+    assert_eq!(
+        world.lifecycle.owner().assignment_operations(target_b),
+        vec![new_operation]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn writer_f1_cleanup_pause_allows_unrelated_bookkeeping_and_keeps_charge() {
+    let fixture = TwoShardFixture::new("f1-cleanup-pause").await;
+    let target_a = fixture.target_a;
+    let target_c = fixture.target_b;
+    let world = &fixture.world;
+    fixture.activate_second_shard();
+    assert_eq!(
+        world.lifecycle.reconcile(target_a).await.unwrap(),
+        WriterObservation::Empty
+    );
+    assert_eq!(
+        world.lifecycle.reconcile(target_c).await.unwrap(),
+        WriterObservation::Ready
+    );
+    let old_operation = world.lifecycle.owner().assignment_operations(target_a)[0];
+    let c_operation = world.lifecycle.owner().assignment_operations(target_c)[0];
+    assert_eq!(world.lifecycle.owner().snapshot().held.writer_slots(), 2);
+    assert_eq!(workspace_entries(&world.workspace), 2);
+    let opens = world.lifecycle.core_opens();
+    assert_eq!(opens, 2);
+
+    let (cleanup_arrived, cleanup_release) = world.lifecycle.arm_cleanup_pause();
+    let new_assignment = assignment_at(0, 2);
+    let key = pointer_key(shard(0)).unwrap();
+    let current = PublicationPointer::decode(&world.fake.object(&key).unwrap(), shard(0)).unwrap();
+    let replacement = changed(current.install_owner(
+        current.revision(),
+        shard(0),
+        recovery(1),
+        owner_with_recovery(1, 2),
+    ));
+    world.proof.set_assignment_in_view(new_assignment);
+    world.proof.set_grant(Some(grant_with_recovery(1, 2, 2)));
+    world
+        .proof
+        .set_state_revision(3, vec![new_assignment, target_c]);
+    world.fake.insert_raw(&key, &replacement.encode().unwrap());
+    world.store.reset();
+    let lifecycle_b = Arc::clone(&world.lifecycle);
+    let b_task = tokio::spawn(async move { lifecycle_b.reconcile(new_assignment).await });
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        wait_cleanup_barrier(&cleanup_arrived),
+    )
+    .await
+    .expect("A cleanup reaches its bounded pause");
+
+    let paused = world.lifecycle.owner().operation(old_operation).unwrap();
+    assert_eq!(paused.phase, super::Phase::Retiring);
+    assert!(!paused.cleanup_done);
+    assert_eq!(workspace_entries(&world.workspace), 2);
+    assert_eq!(world.lifecycle.owner().snapshot().held.writer_slots(), 2);
+    assert_eq!(world.lifecycle.owner().snapshot().records, 2);
+    assert_eq!(world.lifecycle.core_opens(), opens);
+
+    // Another eligible assignment completes its short serialized bookkeeping
+    // and admission while A's local cleanup is stalled; A remains charged and
+    // the transition lock is not held across cleanup.
+    let c_guard = tokio::time::timeout(
+        Duration::from_secs(30),
+        world.lifecycle.begin_new_work(target_c),
+    )
+    .await
+    .expect("unrelated admission does not wait for stalled cleanup")
+    .unwrap();
+    assert_eq!(c_guard.operation(), c_operation);
+    assert_eq!(c_guard.target().generation(), Some(generation(2)));
+    assert_eq!(world.lifecycle.owner().snapshot().pins, 1);
+    assert_eq!(world.lifecycle.owner().snapshot().held.writer_slots(), 2);
+    let still_paused = world.lifecycle.owner().operation(old_operation).unwrap();
+    assert_eq!(still_paused.phase, super::Phase::Retiring);
+    assert!(!still_paused.cleanup_done);
+    assert_eq!(workspace_entries(&world.workspace), 2);
+    assert_eq!(world.lifecycle.core_opens(), opens);
+    drop(c_guard);
+    assert_eq!(world.lifecycle.owner().snapshot().pins, 0);
+
+    cleanup_release.send(()).expect("release A cleanup pause");
+    let b_result = tokio::time::timeout(Duration::from_secs(30), b_task)
+        .await
+        .expect("B reconcile joins")
+        .unwrap();
+    assert_eq!(b_result, Ok(WriterObservation::Empty));
+    assert!(
+        world
+            .lifecycle
+            .owner()
+            .assignment_operations(target_a)
+            .is_empty()
+    );
+    let b_operation = world
+        .lifecycle
+        .owner()
+        .assignment_operations(new_assignment)[0];
+    let b_active = world.lifecycle.owner().operation(b_operation).unwrap();
+    assert_eq!(b_active.phase, super::Phase::Active);
+    assert_eq!(world.lifecycle.core_opens(), opens + 1);
+    assert_eq!(world.lifecycle.owner().snapshot().held.writer_slots(), 2);
+    assert_eq!(workspace_entries(&world.workspace), 2);
+    assert_eq!(
+        world.lifecycle.status(new_assignment).observation,
+        WriterObservation::Empty
+    );
+    assert_eq!(
+        world.lifecycle.status(target_c).observation,
+        WriterObservation::Ready
+    );
+    assert_eq!(world.store.puts(), 0);
 }
 
 #[tokio::test]
