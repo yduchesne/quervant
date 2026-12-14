@@ -59,8 +59,14 @@ const ENV_LEAF_THREE: &str = "QUERVANT_E2_LEAF_THREE";
 const ENV_FAULT: &str = "QUERVANT_E2_FAULT";
 const ARRIVAL_WATCHDOG: Duration = Duration::from_secs(5);
 const JOIN_WATCHDOG: Duration = Duration::from_secs(5);
+const SATURATION_CANCELLATION_CUTOFF: Duration = Duration::from_secs(8);
+const DEADLINE_CLEANUP_CUTOFF: Duration = Duration::from_secs(11);
 
 fn header(capability: u32, id: u8) -> HeaderInput {
+    header_with_timeout(capability, id, 5_000)
+}
+
+fn header_with_timeout(capability: u32, id: u8, timeout_ms: u32) -> HeaderInput {
     HeaderInput {
         request_id: vec![id; 16],
         supported_versions: vec![1],
@@ -70,7 +76,7 @@ fn header(capability: u32, id: u8) -> HeaderInput {
             vec![capability]
         },
         optional_capabilities: Vec::new(),
-        timeout_ms: 5_000,
+        timeout_ms,
     }
 }
 
@@ -271,18 +277,30 @@ impl AuthorityChild {
         &mut self,
         label: &str,
         timeout: Duration,
+        predicate: F,
+    ) -> BTreeMap<String, u64>
+    where
+        F: FnMut(&BTreeMap<String, u64>) -> bool,
+    {
+        let cutoff = tokio::time::Instant::now() + timeout;
+        self.wait_stats_until(label, cutoff, predicate).await
+    }
+
+    async fn wait_stats_until<F>(
+        &mut self,
+        label: &str,
+        cutoff: tokio::time::Instant,
         mut predicate: F,
     ) -> BTreeMap<String, u64>
     where
         F: FnMut(&BTreeMap<String, u64>) -> bool,
     {
-        let deadline = tokio::time::Instant::now() + timeout;
         let mut last = BTreeMap::new();
         loop {
-            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let remaining = cutoff.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() {
                 panic!(
-                    "{label} timed out; last stats: {last:?}; transcript: {:?}",
+                    "{label} cutoff exhausted; last stats: {last:?}; transcript: {:?}",
                     self.transcript
                 );
             }
@@ -298,14 +316,14 @@ impl AuthorityChild {
                     self.transcript
                 ),
             }
-            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let remaining = cutoff.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() {
                 panic!(
-                    "{label} timed out; last stats: {last:?}; transcript: {:?}",
+                    "{label} cutoff exhausted; last stats: {last:?}; transcript: {:?}",
                     self.transcript
                 );
             }
-            tokio::time::sleep(remaining.min(Duration::from_millis(5))).await;
+            tokio::time::sleep(remaining.min(Duration::from_millis(25))).await;
         }
     }
 
@@ -422,6 +440,26 @@ fn completed_result(result: AuthorityCallResult) -> ApplicationOutcome {
     match result {
         AuthorityCallResult::Outcome(outcome) => outcome,
         other => panic!("expected typed outcome, got {other:?}"),
+    }
+}
+
+async fn wait_available_calls(
+    client: &AuthorityClient,
+    expected: usize,
+    cutoff: tokio::time::Instant,
+    label: &str,
+) {
+    loop {
+        let available = client.available_calls();
+        if available == expected {
+            return;
+        }
+        if tokio::time::Instant::now() >= cutoff {
+            panic!(
+                "{label} cutoff exhausted: expected {expected} available client permits, found {available}"
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(2)).await;
     }
 }
 
@@ -1843,29 +1881,41 @@ async fn authority_rpc_native_t4_bounds_cancellation_and_channel_reuse() {
     // Server per-principal admission bound: hold four calls at the deterministic
     // service-entry barrier and require the fifth to be refused immediately.
     child.command("ARM_ENTRY").await;
+    let phase_start = tokio::time::Instant::now();
+    let cancellation_cutoff = phase_start + SATURATION_CANCELLATION_CUTOFF;
     let mut held = Vec::new();
+    let mut held_tokens = Vec::new();
     for index in 0..4u8 {
         let client = Arc::clone(&client);
         let attempt = attempt.clone();
-        let cancel = cancel.clone();
+        let token = tokio_util::sync::CancellationToken::new();
+        held_tokens.push(token.clone());
         held.push(tokio::spawn(async move {
             client
                 .publish_generation(
-                    header(CAP_PUBLISH_GENERATION_V1, 0x80 + index),
+                    header_with_timeout(CAP_PUBLISH_GENERATION_V1, 0x80 + index, 10_000),
                     attempt,
                     Duration::from_secs(10),
-                    &cancel,
+                    &token,
                 )
                 .await
         }));
     }
     let held_entry = child
-        .wait_stats("T4 service-entry arrivals", ARRIVAL_WATCHDOG, |stats| {
+        .wait_stats_until("T4 service-entry arrivals", cancellation_cutoff, |stats| {
             stats["entry_arrivals"] == 4 && stats["active_work"] == 4
         })
         .await;
     assert_eq!(held_entry["entry_arrivals"], 4);
     assert_eq!(held_entry["active_work"], 4);
+    wait_available_calls(
+        &client,
+        4,
+        cancellation_cutoff,
+        "T4 service-entry saturation client permits",
+    )
+    .await;
+    assert_eq!(client.available_calls(), 4, "four permits held");
     let overloaded = client
         .publish_generation(
             header(CAP_PUBLISH_GENERATION_V1, 0x85),
@@ -1876,12 +1926,159 @@ async fn authority_rpc_native_t4_bounds_cancellation_and_channel_reuse() {
         .await
         .expect_err("fifth principal call overloaded");
     assert_remote(overloaded, ErrorCode::ResourceExhausted);
-    let before = child.stats().await;
-    assert_eq!(before["publish"], 0, "no held call dispatched");
-    assert_eq!(before["swaps"], 0);
+    assert_eq!(client.available_calls(), 4, "overload consumed no permit");
+    let before_cancel = child.stats().await;
+    assert_eq!(before_cancel["entry_arrivals"], 4);
+    assert_eq!(before_cancel["active_work"], 4);
+    assert_eq!(before_cancel["publish"], 0, "no held call dispatched");
+    for key in [
+        "publish",
+        "reconcile",
+        "creates",
+        "puts",
+        "swaps",
+        "deletes",
+        "pointer_len",
+        "pointer_rev",
+    ] {
+        assert_eq!(
+            before_cancel[key], held_entry[key],
+            "saturated entry state changed {key}"
+        );
+    }
+    held_tokens[0].cancel();
+    let entry_cancelled = child
+        .wait_stats_until(
+            "T4 service-entry cancellation capacity",
+            cancellation_cutoff,
+            |stats| stats["active_work"] == 3 && stats["entry_arrivals"] == 4,
+        )
+        .await;
+    wait_available_calls(
+        &client,
+        5,
+        cancellation_cutoff,
+        "T4 service-entry cancellation client permit",
+    )
+    .await;
+    assert_eq!(entry_cancelled["entry_arrivals"], 4);
+    assert_eq!(entry_cancelled["active_work"], 3);
+    assert_eq!(client.available_calls(), 5, "canceled permit recovered");
+    for key in [
+        "publish",
+        "reconcile",
+        "creates",
+        "puts",
+        "swaps",
+        "deletes",
+        "pointer_len",
+        "pointer_rev",
+    ] {
+        assert_eq!(
+            entry_cancelled[key], before_cancel[key],
+            "service-entry cancellation changed {key}"
+        );
+    }
+    let cancelled_entry = tokio::time::timeout(JOIN_WATCHDOG, held.remove(0))
+        .await
+        .expect("T4 canceled service-entry task joined")
+        .expect("T4 canceled service-entry task");
+    match cancelled_entry {
+        Ok(AuthorityCallResult::Unknown(UnknownPublication::Publish {
+            request_id,
+            capability,
+            attempt: returned,
+        })) => {
+            assert_eq!(request_id, RequestId::new(&[0x80; 16]).unwrap());
+            assert_eq!(capability, CAP_PUBLISH_GENERATION_V1);
+            assert_eq!(returned, attempt);
+        }
+        other => panic!("service-entry cancellation must be typed unknown, got {other:?}"),
+    }
+    let replacement = {
+        let client = Arc::clone(&client);
+        let attempt = attempt.clone();
+        let token = tokio_util::sync::CancellationToken::new();
+        held_tokens.push(token.clone());
+        tokio::spawn(async move {
+            client
+                .publish_generation(
+                    header_with_timeout(CAP_PUBLISH_GENERATION_V1, 0x86, 10_000),
+                    attempt,
+                    Duration::from_secs(10),
+                    &token,
+                )
+                .await
+        })
+    };
+    let refilled = child
+        .wait_stats_until(
+            "T4 service-entry refilled capacity",
+            cancellation_cutoff,
+            |stats| stats["entry_arrivals"] == 5 && stats["active_work"] == 4,
+        )
+        .await;
+    wait_available_calls(
+        &client,
+        4,
+        cancellation_cutoff,
+        "T4 service-entry refill client permits",
+    )
+    .await;
+    assert_eq!(refilled["entry_arrivals"], 5);
+    assert_eq!(refilled["active_work"], 4);
+    assert_eq!(client.available_calls(), 4, "replacement holds one permit");
+    for key in [
+        "publish",
+        "reconcile",
+        "creates",
+        "puts",
+        "swaps",
+        "deletes",
+        "pointer_len",
+        "pointer_rev",
+    ] {
+        assert_eq!(
+            refilled[key], before_cancel[key],
+            "service-entry refill changed {key}"
+        );
+    }
+    let refilled_overload = client
+        .publish_generation(
+            header(CAP_PUBLISH_GENERATION_V1, 0x87),
+            attempt.clone(),
+            Duration::from_secs(5),
+            &cancel,
+        )
+        .await
+        .expect_err("refilled principal call overloaded");
+    assert_remote(refilled_overload, ErrorCode::ResourceExhausted);
+    let refused_stats = child.stats().await;
+    assert_eq!(
+        refused_stats["entry_arrivals"], 5,
+        "refusal stayed pre-entry"
+    );
+    assert_eq!(refused_stats["active_work"], 4);
+    assert_eq!(client.available_calls(), 4);
+    for key in [
+        "publish",
+        "reconcile",
+        "creates",
+        "puts",
+        "swaps",
+        "deletes",
+        "pointer_len",
+        "pointer_rev",
+    ] {
+        assert_eq!(
+            refused_stats[key], before_cancel[key],
+            "refilled refusal changed {key}"
+        );
+    }
     child.command("RELEASE_ENTRY").await;
     let mut outcomes = 0u64;
     let mut busy = 0u64;
+    held.push(replacement);
     for task in held {
         let joined = tokio::time::timeout(JOIN_WATCHDOG, task)
             .await
@@ -1899,9 +2096,21 @@ async fn authority_rpc_native_t4_bounds_cancellation_and_channel_reuse() {
     assert!(outcomes >= 1, "at least one admitted call dispatched");
     assert_eq!(outcomes + busy, 4);
     let after_held = child.stats().await;
+    assert_eq!(after_held["entry_arrivals"], 5);
     assert_eq!(after_held["active_work"], 0);
+    assert_eq!(after_held["reconcile"], before_cancel["reconcile"]);
     assert_eq!(after_held["swaps"], 1, "at most one D04 CAS");
+    assert_eq!(
+        after_held["pointer_rev"],
+        before_cancel["pointer_rev"] + 1,
+        "one pointer revision from the single CAS"
+    );
     assert!(after_held["publish"] >= 1 && after_held["publish"] <= 4);
+    assert_eq!(
+        client.available_calls(),
+        8,
+        "all client permits released after entry phase"
+    );
     assert_eq!(
         after_held["peak_connections"], 1,
         "one healthy channel reused"
@@ -2006,37 +2215,46 @@ async fn authority_rpc_native_t4_bounds_cancellation_and_channel_reuse() {
     child.command("HOLD_ARM").await;
     child.command("FAULT 20").await;
     let before_hold = child.stats().await;
+    let phase_start = tokio::time::Instant::now();
+    let cancellation_cutoff = phase_start + SATURATION_CANCELLATION_CUTOFF;
     let mut pending = Vec::new();
+    let mut pending_tokens = Vec::new();
     for index in 0..8u8 {
         let client = Arc::clone(&client);
         let intent = intent.clone();
-        let cancel = cancel.clone();
+        let token = tokio_util::sync::CancellationToken::new();
+        pending_tokens.push(token.clone());
         pending.push(tokio::spawn(async move {
             client
                 .reconcile_publication(
-                    header(CAP_RECONCILE_PUBLICATION_V1, 0xa0 + index),
+                    header_with_timeout(CAP_RECONCILE_PUBLICATION_V1, 0xa0 + index, 10_000),
                     intent,
                     Duration::from_secs(10),
-                    &cancel,
+                    &token,
                 )
                 .await
         }));
     }
     let hold_witness = child
-        .wait_stats("T4 fault-hold arrivals", ARRIVAL_WATCHDOG, |stats| {
+        .wait_stats_until("T4 fault-hold arrivals", cancellation_cutoff, |stats| {
             stats["hold_arrived"] == 8 && stats["hold_active"] == 8
         })
         .await;
     assert_eq!(hold_witness["hold_arrived"], 8);
     assert_eq!(hold_witness["hold_active"], 8);
-    let permit_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-    while client.available_calls() != 0 && tokio::time::Instant::now() < permit_deadline {
-        tokio::time::sleep(Duration::from_millis(2)).await;
-    }
+    assert_eq!(hold_witness["active_work"], 0, "holds precede E admission");
+    wait_available_calls(
+        &client,
+        0,
+        cancellation_cutoff,
+        "T4 fault-hold saturation client permits",
+    )
+    .await;
     assert_eq!(client.available_calls(), 0, "all eight permits held");
     let before_refusal = child.stats().await;
     assert_eq!(before_refusal["hold_arrived"], 8);
     assert_eq!(before_refusal["hold_active"], 8);
+    assert_eq!(before_refusal["active_work"], 0);
     assert_eq!(before_refusal["reconcile"], before_hold["reconcile"]);
     assert_eq!(before_refusal["publish"], before_hold["publish"]);
     let ninth = client
@@ -2052,8 +2270,162 @@ async fn authority_rpc_native_t4_bounds_cancellation_and_channel_reuse() {
         matches!(ninth, CallError::LocalValidation(ref error) if error.code() == ErrorCode::ResourceExhausted),
         "expected local overload, got {ninth:?}"
     );
-    assert_eq!(child.stats().await["reconcile"], before_hold["reconcile"]);
+    let before_cancel = child.stats().await;
+    assert_eq!(before_cancel["hold_arrived"], 8);
+    assert_eq!(before_cancel["hold_active"], 8);
+    assert_eq!(before_cancel["active_work"], 0);
+    for key in [
+        "publish",
+        "reconcile",
+        "creates",
+        "puts",
+        "swaps",
+        "deletes",
+        "pointer_len",
+        "pointer_rev",
+    ] {
+        assert_eq!(
+            before_cancel[key], before_refusal[key],
+            "ninth local refusal changed {key}"
+        );
+    }
+    pending_tokens[0].cancel();
+    let hold_cancelled = child
+        .wait_stats_until(
+            "T4 fault-hold cancellation capacity",
+            cancellation_cutoff,
+            |stats| stats["hold_arrived"] == 8 && stats["hold_active"] == 7,
+        )
+        .await;
+    wait_available_calls(
+        &client,
+        1,
+        cancellation_cutoff,
+        "T4 fault-hold cancellation client permit",
+    )
+    .await;
+    assert_eq!(hold_cancelled["hold_arrived"], 8);
+    assert_eq!(hold_cancelled["hold_active"], 7);
+    assert_eq!(
+        hold_cancelled["active_work"], 0,
+        "hold remains pre-admission"
+    );
+    assert_eq!(client.available_calls(), 1, "canceled permit recovered");
+    for key in [
+        "publish",
+        "reconcile",
+        "creates",
+        "puts",
+        "swaps",
+        "deletes",
+        "pointer_len",
+        "pointer_rev",
+    ] {
+        assert_eq!(
+            hold_cancelled[key], before_cancel[key],
+            "fault-hold cancellation changed {key}"
+        );
+    }
+    let cancelled_hold = tokio::time::timeout(JOIN_WATCHDOG, pending.remove(0))
+        .await
+        .expect("T4 canceled fault-hold task joined")
+        .expect("T4 canceled fault-hold task");
+    match cancelled_hold {
+        Ok(AuthorityCallResult::Unknown(UnknownPublication::Reconcile {
+            request_id,
+            capability,
+            intent: returned,
+        })) => {
+            assert_eq!(request_id, RequestId::new(&[0xa0; 16]).unwrap());
+            assert_eq!(capability, CAP_RECONCILE_PUBLICATION_V1);
+            assert_eq!(returned, intent);
+        }
+        other => panic!("fault-hold cancellation must be typed unknown, got {other:?}"),
+    }
+    let replacement = {
+        let client = Arc::clone(&client);
+        let intent = intent.clone();
+        let token = tokio_util::sync::CancellationToken::new();
+        pending_tokens.push(token.clone());
+        tokio::spawn(async move {
+            client
+                .reconcile_publication(
+                    header_with_timeout(CAP_RECONCILE_PUBLICATION_V1, 0xab, 10_000),
+                    intent,
+                    Duration::from_secs(10),
+                    &token,
+                )
+                .await
+        })
+    };
+    let hold_refilled = child
+        .wait_stats_until(
+            "T4 fault-hold refilled capacity",
+            cancellation_cutoff,
+            |stats| stats["hold_arrived"] == 9 && stats["hold_active"] == 8,
+        )
+        .await;
+    wait_available_calls(
+        &client,
+        0,
+        cancellation_cutoff,
+        "T4 fault-hold refill client permits",
+    )
+    .await;
+    assert_eq!(hold_refilled["hold_arrived"], 9);
+    assert_eq!(hold_refilled["hold_active"], 8);
+    assert_eq!(hold_refilled["active_work"], 0);
+    assert_eq!(client.available_calls(), 0, "replacement holds one permit");
+    for key in [
+        "publish",
+        "reconcile",
+        "creates",
+        "puts",
+        "swaps",
+        "deletes",
+        "pointer_len",
+        "pointer_rev",
+    ] {
+        assert_eq!(
+            hold_refilled[key], before_cancel[key],
+            "fault-hold refill changed {key}"
+        );
+    }
+    let tenth = client
+        .reconcile_publication(
+            header(CAP_RECONCILE_PUBLICATION_V1, 0xac),
+            intent.clone(),
+            Duration::from_secs(5),
+            &cancel,
+        )
+        .await
+        .expect_err("tenth caller overloaded");
+    assert!(
+        matches!(tenth, CallError::LocalValidation(ref error) if error.code() == ErrorCode::ResourceExhausted),
+        "expected local overload, got {tenth:?}"
+    );
+    let refused_hold = child.stats().await;
+    assert_eq!(refused_hold["hold_arrived"], 9, "refusal reached no hold");
+    assert_eq!(refused_hold["hold_active"], 8);
+    assert_eq!(refused_hold["active_work"], 0);
+    assert_eq!(client.available_calls(), 0);
+    for key in [
+        "publish",
+        "reconcile",
+        "creates",
+        "puts",
+        "swaps",
+        "deletes",
+        "pointer_len",
+        "pointer_rev",
+    ] {
+        assert_eq!(
+            refused_hold[key], before_cancel[key],
+            "refilled fault-hold refusal changed {key}"
+        );
+    }
     child.command("HOLD_RELEASE").await;
+    pending.push(replacement);
     let mut reconcile_outcomes = 0u64;
     let mut reconcile_busy = 0u64;
     for task in pending {
@@ -2077,8 +2449,16 @@ async fn authority_rpc_native_t4_bounds_cancellation_and_channel_reuse() {
             stats["hold_active"] == 0 && stats["active_work"] == 0
         })
         .await;
-    assert_eq!(after_hold["hold_arrived"], 8);
+    assert_eq!(after_hold["hold_arrived"], 9);
     assert_eq!(after_hold["hold_active"], 0, "live holds released");
+    assert_eq!(after_hold["active_work"], 0);
+    wait_available_calls(
+        &client,
+        8,
+        tokio::time::Instant::now() + ARRIVAL_WATCHDOG,
+        "T4 fault-hold drain client permits",
+    )
+    .await;
     assert_eq!(
         client.available_calls(),
         8,
@@ -2097,6 +2477,8 @@ async fn authority_rpc_native_t4_bounds_cancellation_and_channel_reuse() {
     assert_eq!(final_stats["puts"], before_hold["puts"]);
     assert_eq!(final_stats["swaps"], before_hold["swaps"]);
     assert_eq!(final_stats["deletes"], before_hold["deletes"]);
+    assert_eq!(final_stats["pointer_len"], before_hold["pointer_len"]);
+    assert_eq!(final_stats["pointer_rev"], before_hold["pointer_rev"]);
     assert_eq!(
         final_stats["peak_connections"], 1,
         "no extra handshake across repeated calls"
@@ -2269,11 +2651,14 @@ async fn authority_rpc_native_t6_deadline_cancellation_uncertainty_and_cleanup()
 
     // Deadline before dispatch: pause after issuance but before D04 dispatch;
     // require the explicit arrival witness, then allow the 8-second deadline to
-    // expire with zero provider work.
+    // expire with zero provider work. Observe child cleanup before releasing the
+    // barrier under a cutoff that precedes the independent 12-second handler timeout.
     child.command("ARM_PRE_DISPATCH").await;
     let deadline_baseline = child.stats().await;
     let mut short = header(CAP_PUBLISH_GENERATION_V1, 0xc2);
     short.timeout_ms = 8_000;
+    let deadline_started = tokio::time::Instant::now();
+    let deadline_cutoff = deadline_started + DEADLINE_CLEANUP_CUTOFF;
     let deadline_client = Arc::clone(&client);
     let deadline_attempt = attempt.clone();
     let deadline_task = tokio::spawn(async move {
@@ -2311,35 +2696,77 @@ async fn authority_rpc_native_t6_deadline_cancellation_uncertainty_and_cleanup()
         "puts",
         "swaps",
         "deletes",
+        "pointer_len",
+        "pointer_rev",
     ] {
         assert_eq!(
             deadline_witness[key], deadline_baseline[key],
             "deadline witness changed {key}"
         );
     }
-    let deadline_result = tokio::time::timeout(Duration::from_secs(12), deadline_task)
+    let deadline_drained = child
+        .wait_stats_until(
+            "T6 deadline cleanup before barrier release",
+            deadline_cutoff,
+            |stats| stats["active_work"] == 0,
+        )
+        .await;
+    assert_eq!(
+        deadline_drained["pre_arrived"], 1,
+        "arrival remains latched"
+    );
+    assert_eq!(deadline_drained["active_work"], 0);
+    for key in [
+        "publish",
+        "reconcile",
+        "creates",
+        "puts",
+        "swaps",
+        "deletes",
+        "pointer_len",
+        "pointer_rev",
+    ] {
+        assert_eq!(
+            deadline_drained[key], deadline_baseline[key],
+            "deadline cleanup changed {key}"
+        );
+    }
+    wait_available_calls(
+        &client,
+        8,
+        deadline_cutoff,
+        "T6 deadline client permit release",
+    )
+    .await;
+    let remaining = deadline_cutoff.saturating_duration_since(tokio::time::Instant::now());
+    assert!(
+        !remaining.is_zero(),
+        "T6 deadline cleanup cutoff exhausted before task join"
+    );
+    let deadline_result = tokio::time::timeout(remaining, deadline_task)
         .await
-        .expect("deadline call joined under finite bound")
-        .expect("deadline task")
-        .expect("deadline response is unknown");
+        .expect("T6 deadline task joined before cleanup cutoff")
+        .expect("T6 deadline task");
     match deadline_result {
-        AuthorityCallResult::Unknown(UnknownPublication::Publish {
+        Ok(AuthorityCallResult::Unknown(UnknownPublication::Publish {
             request_id,
             capability,
             attempt: returned,
-        }) => {
+        })) => {
             assert_eq!(request_id, RequestId::new(&[0xc2; 16]).unwrap());
             assert_eq!(capability, CAP_PUBLISH_GENERATION_V1);
             assert_eq!(returned, attempt);
         }
-        other => panic!("deadline must be typed unknown, got {other:?}"),
+        Ok(other) => panic!("deadline must be typed unknown, got {other:?}"),
+        Err(error) => panic!("deadline returned error instead of unknown: {error:?}"),
     }
-    // Release is harmless if the barrier already timed out.
     child.command("RELEASE_PRE_DISPATCH").await;
     let after_deadline = child
-        .wait_stats("T6 deadline cleanup", ARRIVAL_WATCHDOG, |stats| {
-            stats["active_work"] == 0
-        })
+        .wait_stats(
+            "T6 deadline cleanup after release",
+            ARRIVAL_WATCHDOG,
+            |stats| stats["active_work"] == 0,
+        )
         .await;
     for key in [
         "publish",
@@ -2348,6 +2775,8 @@ async fn authority_rpc_native_t6_deadline_cancellation_uncertainty_and_cleanup()
         "puts",
         "swaps",
         "deletes",
+        "pointer_len",
+        "pointer_rev",
     ] {
         assert_eq!(
             after_deadline[key], deadline_baseline[key],
@@ -2373,7 +2802,7 @@ async fn authority_rpc_native_t6_deadline_cancellation_uncertainty_and_cleanup()
     let lost_task = tokio::spawn(async move {
         client_lost_task
             .publish_generation(
-                header(CAP_PUBLISH_GENERATION_V1, 0xc3),
+                header_with_timeout(CAP_PUBLISH_GENERATION_V1, 0xc3, 10_000),
                 attempt_lost,
                 Duration::from_secs(10),
                 &cancel_lost_clone,
