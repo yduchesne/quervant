@@ -1305,9 +1305,13 @@ fn pad_to(mut bytes: Vec<u8>, target: usize) -> Vec<u8> {
     bytes
 }
 
-async fn raw_authority_channel(fixture: &pki::TestPki, port: u16) -> tonic::transport::Channel {
+async fn raw_authority_channel(
+    fixture: &pki::TestPki,
+    port: u16,
+    leaf_name: &str,
+) -> tonic::transport::Channel {
     use tonic::transport::{Certificate, ClientTlsConfig, Endpoint, Identity};
-    let leaf = fixture.client("search-node");
+    let leaf = fixture.client(leaf_name);
     let tls = ClientTlsConfig::new()
         .ca_certificate(Certificate::from_pem(fixture.ca_a_pem()))
         .identity(Identity::from_pem(leaf.cert_pem(), leaf.key_pem()))
@@ -1477,7 +1481,7 @@ async fn authority_rpc_native_t3_roundtrip_reply_validation_and_message_limit() 
     };
     let encoded = reconcile_request.encode_to_vec();
     let exact = pad_to(encoded.clone(), 16_384);
-    let channel = raw_authority_channel(&fixture, child.port).await;
+    let channel = raw_authority_channel(&fixture, child.port, "search-node").await;
     let path = tonic::codegen::http::uri::PathAndQuery::from_static(
         "/quervant.internal.authority.v1.PublicationAuthority/ReconcilePublication",
     );
@@ -2145,6 +2149,238 @@ async fn authority_rpc_native_t6_deadline_cancellation_uncertainty_and_cleanup()
     assert_eq!(after_release["publish"], final_stats["publish"]);
     assert_eq!(after_release["swaps"], final_stats["swaps"]);
 
+    let stopped = child.stop().await;
+    assert_eq!(stopped["active_work"], 0);
+}
+
+// ---------------------------------------------------------------------------
+// F1 — Authority admission precedes Prost decode and metadata parsing.
+// ---------------------------------------------------------------------------
+
+fn typed_status_detail(status: &tonic::Status) -> crate::rpc::wire::ErrorDetail {
+    assert!(
+        !status.details().is_empty(),
+        "expected a typed early status, got bare {:?}: {}",
+        status.code(),
+        status.message()
+    );
+    crate::rpc::wire::ErrorDetail::decode(status.details()).expect("typed error detail")
+}
+
+fn assert_typed_status(
+    status: &tonic::Status,
+    grpc_code: tonic::Code,
+    error: ErrorCode,
+    request_id: Option<RequestId>,
+) {
+    assert_eq!(
+        status.code(),
+        grpc_code,
+        "gRPC code for {error:?}: {}",
+        status.message()
+    );
+    let detail = typed_status_detail(status);
+    assert_eq!(detail.code, error.as_u32(), "typed error code");
+    assert_eq!(
+        detail.request_id,
+        request_id
+            .map(|id| id.to_bytes().to_vec())
+            .unwrap_or_default(),
+        "typed error correlation"
+    );
+}
+
+async fn raw_authority_unary(
+    channel: &tonic::transport::Channel,
+    path: &'static str,
+    bytes: Vec<u8>,
+    timeouts: &[&str],
+) -> Result<tonic::Response<awire::PublicationReply>, tonic::Status> {
+    let mut grpc = tonic::client::Grpc::new(channel.clone());
+    grpc.ready().await.expect("raw grpc ready");
+    let mut request = tonic::Request::new(RawRequest { bytes });
+    for value in timeouts {
+        request.metadata_mut().append(
+            "grpc-timeout",
+            tonic::metadata::MetadataValue::try_from(*value).expect("ascii metadata value"),
+        );
+    }
+    grpc.unary(
+        request,
+        tonic::codegen::http::uri::PathAndQuery::from_static(path),
+        tonic_prost::ProstCodec::<RawRequest, awire::PublicationReply>::new(),
+    )
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn authority_rpc_native_t8_admission_precedes_decode_and_metadata_parsing() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let fixture = pki::generate(dir.path());
+    let mut child = AuthorityChild::spawn(dir.path(), &fixture).await;
+    let attempt = child.prepare("f1", 1, 0xa1).await;
+    let intent = PublicationIntent::new(attempt.clone(), super::owner_at(1, 1, 1)).unwrap();
+    let client = connect_default(&fixture, child.port, "search-node").await;
+    let cancel = tokio_util::sync::CancellationToken::new();
+
+    // Positive controls: authorized well-formed calls for both methods dispatch.
+    let outcome = completed_result(
+        client
+            .publish_generation(
+                header(CAP_PUBLISH_GENERATION_V1, 0x41),
+                attempt.clone(),
+                Duration::from_secs(5),
+                &cancel,
+            )
+            .await
+            .expect("authorized publish control"),
+    );
+    assert!(matches!(
+        outcome.result(),
+        PublicationCallResult::Completed(ReconcileOutcome::CommittedCurrent)
+    ));
+    let reconciled = completed_result(
+        client
+            .reconcile_publication(
+                header(CAP_RECONCILE_PUBLICATION_V1, 0x42),
+                intent.clone(),
+                Duration::from_secs(5),
+                &cancel,
+            )
+            .await
+            .expect("authorized reconcile control"),
+    );
+    assert!(matches!(
+        reconciled.result(),
+        PublicationCallResult::Completed(ReconcileOutcome::CommittedCurrent)
+    ));
+    let control_stats = child.stats().await;
+    assert_eq!(control_stats["publish"], 1);
+    assert_eq!(control_stats["reconcile"], 1);
+
+    let authorized = raw_authority_channel(&fixture, child.port, "search-node").await;
+    let wrong_role = raw_authority_channel(&fixture, child.port, "coordinator").await;
+    let publish_path = "/quervant.internal.authority.v1.PublicationAuthority/PublishGeneration";
+    let reconcile_path =
+        "/quervant.internal.authority.v1.PublicationAuthority/ReconcilePublication";
+
+    let publish_header = header(CAP_PUBLISH_GENERATION_V1, 0x51);
+    let publish_wire = awire::PublishGenerationRequest {
+        header: Some(authority_codec::header_to_wire(&publish_header)),
+        attempt: Some(authority_codec::attempt_to_wire(&attempt)),
+    };
+    let publish_body = publish_wire.encode_to_vec();
+    let publish_request_id = RequestId::new(&[0x51; 16]).unwrap();
+
+    let reconcile_header = header(CAP_RECONCILE_PUBLICATION_V1, 0x52);
+    let reconcile_wire = awire::ReconcilePublicationRequest {
+        header: Some(authority_codec::header_to_wire(&reconcile_header)),
+        shard: Some(authority_codec::shard_to_wire_public(intent.shard())),
+        canonical_intent: intent.encode().unwrap(),
+    };
+    let reconcile_body = reconcile_wire.encode_to_vec();
+    let reconcile_request_id = RequestId::new(&[0x52; 16]).unwrap();
+
+    let malformed = vec![0xff];
+    for (label, path, valid_body, request_id) in [
+        (
+            "PublishGeneration",
+            publish_path,
+            publish_body,
+            publish_request_id,
+        ),
+        (
+            "ReconcilePublication",
+            reconcile_path,
+            reconcile_body,
+            reconcile_request_id,
+        ),
+    ] {
+        // A wrong-role peer cannot use a malformed Protobuf body to reach the
+        // decoder ahead of authorization: the guard refuses before polling.
+        let error = raw_authority_unary(&wrong_role, path, malformed.clone(), &[])
+            .await
+            .expect_err("wrong-role malformed body must be refused");
+        assert_typed_status(
+            &error,
+            tonic::Code::PermissionDenied,
+            ErrorCode::Forbidden,
+            None,
+        );
+
+        // The same malformed bytes from an authorized leaf pass the guard and
+        // fail in Tonic's codec as a bare Internal status.
+        let error = raw_authority_unary(&authorized, path, malformed.clone(), &[])
+            .await
+            .expect_err("authorized malformed body reaches decoder");
+        assert_eq!(
+            error.code(),
+            tonic::Code::Internal,
+            "{label} decoder status"
+        );
+        assert!(
+            error.details().is_empty(),
+            "{label} malformed body must not be a typed application refusal: {}",
+            error.message()
+        );
+
+        // An ASCII but syntactically invalid grpc-timeout is never interpreted
+        // before the wrong-role refusal.
+        let error = raw_authority_unary(&wrong_role, path, valid_body.clone(), &["bogus"])
+            .await
+            .expect_err("wrong-role malformed timeout must be refused");
+        assert_typed_status(
+            &error,
+            tonic::Code::PermissionDenied,
+            ErrorCode::Forbidden,
+            None,
+        );
+
+        // The authorized peer reaches Authority timeout validation and receives
+        // its exact typed InvalidRequest correlated to the envelope.
+        let error = raw_authority_unary(&authorized, path, valid_body.clone(), &["bogus"])
+            .await
+            .expect_err("authorized malformed timeout");
+        assert_typed_status(
+            &error,
+            tonic::Code::InvalidArgument,
+            ErrorCode::InvalidRequest,
+            Some(request_id),
+        );
+
+        // Duplicate timeout metadata fails Authority metadata extraction. A
+        // wrong-role peer must still be refused before that parsing; an
+        // authorized peer reaches the early InvalidRequest.
+        let error = raw_authority_unary(&wrong_role, path, valid_body.clone(), &["1S", "2S"])
+            .await
+            .expect_err("wrong-role duplicate timeout must be refused");
+        assert_typed_status(
+            &error,
+            tonic::Code::PermissionDenied,
+            ErrorCode::Forbidden,
+            None,
+        );
+        let error = raw_authority_unary(&authorized, path, valid_body, &["1S", "2S"])
+            .await
+            .expect_err("authorized duplicate timeout");
+        assert_typed_status(
+            &error,
+            tonic::Code::InvalidArgument,
+            ErrorCode::InvalidRequest,
+            None,
+        );
+    }
+
+    let final_stats = child.stats().await;
+    assert_eq!(
+        final_stats["publish"], 1,
+        "only the positive publish dispatched"
+    );
+    assert_eq!(
+        final_stats["reconcile"], 1,
+        "only the positive reconcile dispatched"
+    );
+    assert_eq!(final_stats["swaps"], control_stats["swaps"]);
     let stopped = child.stop().await;
     assert_eq!(stopped["active_work"], 0);
 }

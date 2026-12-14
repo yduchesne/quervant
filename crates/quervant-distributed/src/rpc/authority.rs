@@ -9,10 +9,12 @@
 //! text. After possible submission every absent, malformed or mismatched reply
 //! is a typed unknown outcome bound to the original attempt or intent.
 
+use std::convert::Infallible;
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use prost::Message;
@@ -22,10 +24,13 @@ use tokio::net::TcpListener;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
+use tonic::codegen::{BoxFuture, Service as TonicService};
+use tonic::transport::server::{TcpConnectInfo, TlsConnectInfo};
 use tonic::{Request, Response, Status};
 
 use crate::control::Connector;
 use crate::publication::{PublicationIntent, PublishAttempt};
+use crate::service::admission::{AuthenticatedPeer, MAX_CHAIN_CERTS, MAX_LEAF_DER_BYTES};
 use crate::service::application::{ApplicationOutcome, PublicationService};
 use crate::service::{
     ApplicationMethod, ErrorCode, HARD_MAX_TIMEOUT_MS, HeaderInput, MAX_MESSAGE_BYTES, PROTOCOL_V1,
@@ -36,9 +41,7 @@ use super::authority_codec;
 use super::authority_wire as wire;
 use super::client::{CallError, ClientConfig, TransportFailure};
 use super::incoming::BoundedIncoming;
-use super::server::{
-    SHUTDOWN_WAIT, ServerError, StartupError, finish_drain, grpc_timeout, peer_leaf,
-};
+use super::server::{SHUTDOWN_WAIT, ServerError, StartupError, finish_drain, grpc_timeout};
 use super::tls::ClientTlsMaterial;
 use super::tls::ServerTlsMaterial;
 use super::wire as control_wire;
@@ -175,6 +178,10 @@ impl<C: Connector + 'static, S: ConditionalObjectStore + 'static> AuthorityServe
             wire::publication_authority_server::PublicationAuthorityServer::new(adapter)
                 .max_decoding_message_size(MAX_MESSAGE_BYTES)
                 .max_encoding_message_size(MAX_MESSAGE_BYTES);
+        let authority = AuthorityHttpService {
+            inner: authority,
+            service: Arc::clone(&self.service),
+        };
         let mut builder = self.builder;
         let router = builder.add_service(authority);
         let drain_signal = {
@@ -219,6 +226,133 @@ impl<C: Connector + 'static, S: ConditionalObjectStore + 'static> AuthorityServe
 enum AuthorityInitial {
     ShutdownRequested,
     UnexpectedExit(Result<(), tonic::transport::Error>),
+}
+
+/// The verified peer inserted by the HTTP admission guard for exactly one
+/// decoded call. It is private to this transport module and cannot be supplied
+/// by a request body, metadata or peer.
+#[derive(Clone)]
+struct GuardedAuthorityPeer(AuthenticatedPeer);
+
+/// HTTP-entry admission guard around the generated Authority service.
+///
+/// It reads only Tonic's verified `TlsConnectInfo<TcpConnectInfo>` leaf
+/// extension, enforces the existing chain/leaf bounds and the SearchNode role
+/// policy, and refuses absent, unbound or wrong-role peers with the established
+/// typed early status before the request body is polled or Prost decodes it.
+/// Authorized calls carry the authenticated peer into the adapter without a
+/// second digest or registry scan.
+struct AuthorityHttpService<C, S, A>
+where
+    C: Connector + 'static,
+    S: ConditionalObjectStore + 'static,
+{
+    inner: wire::publication_authority_server::PublicationAuthorityServer<A>,
+    service: Arc<PublicationService<C, S>>,
+}
+
+impl<C, S, A> Clone for AuthorityHttpService<C, S, A>
+where
+    C: Connector + 'static,
+    S: ConditionalObjectStore + 'static,
+    A: wire::publication_authority_server::PublicationAuthority + Send + Sync + 'static,
+{
+    fn clone(&self) -> Self {
+        Self {
+            inner: self.inner.clone(),
+            service: Arc::clone(&self.service),
+        }
+    }
+}
+
+impl<C, S, A> AuthorityHttpService<C, S, A>
+where
+    C: Connector + 'static,
+    S: ConditionalObjectStore + 'static,
+    A: wire::publication_authority_server::PublicationAuthority + Send + Sync + 'static,
+{
+    fn authenticate_request(
+        &self,
+        request: &mut tonic::codegen::http::Request<tonic::body::Body>,
+    ) -> Result<(), Status> {
+        let method = match request.uri().path() {
+            "/quervant.internal.authority.v1.PublicationAuthority/ReconcilePublication" => {
+                ApplicationMethod::ReconcilePublication
+            }
+            _ => ApplicationMethod::PublishGeneration,
+        };
+        let certs = request
+            .extensions()
+            .get::<TlsConnectInfo<TcpConnectInfo>>()
+            .and_then(|info| info.peer_certs());
+        let leaf_der = match certs.as_deref() {
+            None => None,
+            Some(chain) => {
+                if chain.is_empty() || chain.len() > MAX_CHAIN_CERTS {
+                    return Err(status(ServiceError::early(ErrorCode::Unauthenticated)));
+                }
+                let leaf = chain[0].as_ref();
+                if leaf.is_empty() || leaf.len() > MAX_LEAF_DER_BYTES {
+                    return Err(status(ServiceError::early(ErrorCode::Unauthenticated)));
+                }
+                Some(leaf)
+            }
+        };
+        let peer = self
+            .service
+            .authenticate_caller(leaf_der, method)
+            .map_err(status)?;
+        request.extensions_mut().insert(GuardedAuthorityPeer(peer));
+        Ok(())
+    }
+}
+
+impl<C, S, A> TonicService<tonic::codegen::http::Request<tonic::body::Body>>
+    for AuthorityHttpService<C, S, A>
+where
+    C: Connector + 'static,
+    S: ConditionalObjectStore + 'static,
+    A: wire::publication_authority_server::PublicationAuthority + Send + Sync + 'static,
+{
+    type Response = tonic::codegen::http::Response<tonic::body::Body>;
+    type Error = Infallible;
+    type Future = BoxFuture<Self::Response, Self::Error>;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        <wire::publication_authority_server::PublicationAuthorityServer<A> as TonicService<
+            tonic::codegen::http::Request<tonic::body::Body>,
+        >>::poll_ready(&mut self.inner, cx)
+    }
+
+    fn call(
+        &mut self,
+        mut request: tonic::codegen::http::Request<tonic::body::Body>,
+    ) -> Self::Future {
+        if let Err(status) = self.authenticate_request(&mut request) {
+            let response: tonic::codegen::http::Response<tonic::body::Body> = status.into_http();
+            return Box::pin(std::future::ready(Ok(response)));
+        }
+        <wire::publication_authority_server::PublicationAuthorityServer<A> as TonicService<
+            tonic::codegen::http::Request<tonic::body::Body>,
+        >>::call(&mut self.inner, request)
+    }
+}
+
+impl<C, S, A> tonic::server::NamedService for AuthorityHttpService<C, S, A>
+where
+    C: Connector + 'static,
+    S: ConditionalObjectStore + 'static,
+    A: wire::publication_authority_server::PublicationAuthority + Send + Sync + 'static,
+{
+    const NAME: &'static str = wire::publication_authority_server::SERVICE_NAME;
+}
+
+fn take_authenticated_peer<T>(request: &mut Request<T>) -> Result<AuthenticatedPeer, Status> {
+    request
+        .extensions_mut()
+        .remove::<GuardedAuthorityPeer>()
+        .map(|guarded| guarded.0)
+        .ok_or_else(|| status(ServiceError::early(ErrorCode::Unauthenticated)))
 }
 
 struct AuthorityShutdownOnDrop<C: Connector + 'static, S: ConditionalObjectStore + 'static> {
@@ -267,9 +401,9 @@ impl<C: Connector + 'static, S: ConditionalObjectStore + 'static> AuthorityAdapt
 impl<C: Connector + 'static, S: ConditionalObjectStore + 'static> AuthorityAdapter<C, S> {
     async fn publish(
         &self,
-        request: Request<wire::PublishGenerationRequest>,
+        mut request: Request<wire::PublishGenerationRequest>,
     ) -> Result<Response<wire::PublicationReply>, Status> {
-        let leaf = peer_leaf(&request)?;
+        let peer = take_authenticated_peer(&mut request)?;
         let timeout_header = grpc_timeout(request.metadata())?;
         let message = request.into_inner();
         let Some(header) = message.header else {
@@ -278,8 +412,8 @@ impl<C: Connector + 'static, S: ConditionalObjectStore + 'static> AuthorityAdapt
         let header_input = authority_codec::header_from_wire(header);
         let context = self
             .service
-            .admit_envelope(
-                leaf.as_deref(),
+            .admit_authenticated_envelope(
+                peer,
                 ApplicationMethod::PublishGeneration,
                 &header_input,
                 timeout_header.as_deref(),
@@ -324,9 +458,9 @@ impl<C: Connector + 'static, S: ConditionalObjectStore + 'static> AuthorityAdapt
 
     async fn reconcile(
         &self,
-        request: Request<wire::ReconcilePublicationRequest>,
+        mut request: Request<wire::ReconcilePublicationRequest>,
     ) -> Result<Response<wire::PublicationReply>, Status> {
-        let leaf = peer_leaf(&request)?;
+        let peer = take_authenticated_peer(&mut request)?;
         let timeout_header = grpc_timeout(request.metadata())?;
         let message = request.into_inner();
         let Some(header) = message.header else {
@@ -335,8 +469,8 @@ impl<C: Connector + 'static, S: ConditionalObjectStore + 'static> AuthorityAdapt
         let header_input = authority_codec::header_from_wire(header);
         let context = self
             .service
-            .admit_envelope(
-                leaf.as_deref(),
+            .admit_authenticated_envelope(
+                peer,
                 ApplicationMethod::ReconcilePublication,
                 &header_input,
                 timeout_header.as_deref(),

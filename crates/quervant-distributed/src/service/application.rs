@@ -39,7 +39,8 @@ use crate::publication::{
 };
 
 use super::admission::{
-    Admission, ApplicationContext, AuthRegistry, ConfigError, PeerBinding, RpcLimits,
+    Admission, ApplicationContext, AuthRegistry, AuthenticatedPeer, ConfigError, PeerBinding,
+    RpcLimits,
 };
 use super::error::{ErrorCode, ServiceError};
 use super::negotiation::{ValidatedHeader, validate_header};
@@ -490,6 +491,54 @@ impl<C: Connector, S: ConditionalObjectStore + 'static> PublicationService<C, S>
         self.stats.reject();
     }
 
+    /// Authenticates a verified TLS leaf against the immutable enrollment
+    /// registry and applies the exact application method-role policy.
+    ///
+    /// This is the single static peer check shared by the transport's early
+    /// HTTP guard and the native application entry points. It performs exactly
+    /// one bounded leaf digest and registry scan; the resulting peer is then
+    /// consumed by [`Self::admit_authenticated_envelope`] without a second
+    /// authentication or role lookup.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorCode::Unauthenticated`] when no enrolled binding matches
+    /// and [`ErrorCode::Forbidden`] when the authenticated role may not invoke
+    /// `method`.
+    pub(crate) fn authenticate_caller(
+        &self,
+        leaf_der: Option<&[u8]>,
+        method: ApplicationMethod,
+    ) -> Result<AuthenticatedPeer, ServiceError> {
+        let peer = self.admission.authenticate(leaf_der)?;
+        self.admission.authorize_application(&peer, method)?;
+        Ok(peer)
+    }
+
+    /// Consumes one already-authenticated peer for header validation,
+    /// version/capability negotiation, deadline calculation, shutdown and
+    /// nonblocking work admission.
+    ///
+    /// The returned context owns the permits, deadline and cancellation token.
+    /// No authentication or role lookup is repeated here.
+    ///
+    /// # Errors
+    ///
+    /// Returns a fixed, redacted [`ServiceError`] for any refusal before body
+    /// interpretation and before any permit is held on failure.
+    pub(crate) fn admit_authenticated_envelope(
+        &self,
+        peer: AuthenticatedPeer,
+        method: ApplicationMethod,
+        header: &HeaderInput,
+        grpc_timeout: Option<&str>,
+    ) -> Result<ApplicationContext, ServiceError> {
+        let validated: ValidatedHeader =
+            validate_header(header, self.admission.limits().max_timeout_ms())?;
+        self.admission
+            .admit_application(peer, method, &validated, grpc_timeout)
+    }
+
     /// Performs only envelope authentication, role/version/capability/deadline
     /// validation and nonblocking work admission.
     ///
@@ -509,12 +558,8 @@ impl<C: Connector, S: ConditionalObjectStore + 'static> PublicationService<C, S>
         header: &HeaderInput,
         grpc_timeout: Option<&str>,
     ) -> Result<ApplicationContext, ServiceError> {
-        let peer = self.admission.authenticate(leaf_der)?;
-        self.admission.authorize_application(&peer, method)?;
-        let validated: ValidatedHeader =
-            validate_header(header, self.admission.limits().max_timeout_ms())?;
-        self.admission
-            .admit_application(peer, method, &validated, grpc_timeout)
+        let peer = self.authenticate_caller(leaf_der, method)?;
+        self.admit_authenticated_envelope(peer, method, header, grpc_timeout)
     }
 
     /// Verifies that a decoded body targets exactly the configured scope and

@@ -369,6 +369,7 @@ struct AuthEntry {
 }
 
 /// A verified caller principal plus its per-principal admission handle.
+#[derive(Clone)]
 pub(crate) struct AuthenticatedPeer {
     principal: Principal,
     fingerprint: [u8; 32],

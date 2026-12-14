@@ -13,7 +13,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use quervant_core::remote::{RemoteBaseGeneration, RemoteGeneration};
-use quervant_objectstore::{S3Config, S3ObjectStore, rustfs_reference_capabilities};
+use quervant_objectstore::{
+    ContentDescriptor, ObjectKey, ObjectStore, PutPrecondition, S3Config, S3ObjectStore,
+    TransferLimits, rustfs_reference_capabilities,
+};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, BufWriter};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 
@@ -26,7 +29,7 @@ use crate::control::{
 };
 use crate::enrollment::{EnrollmentEntry, EnrollmentRoster};
 use crate::publication::metadata_tests::{oracle_history_bytes, oracle_intent_bytes};
-use crate::publication::{PublicationHistory, PublicationIntent};
+use crate::publication::{MetadataError, PublicationHistory, PublicationIntent, PublishError};
 use crate::rpc::authority::{
     AuthorityCallResult, AuthorityClient, AuthorityClientConfig, AuthorityServer,
 };
@@ -45,6 +48,8 @@ const READY_MARKER: &str = "E2R_READY ";
 const OK_MARKER: &str = "E2R_OK";
 const STOPPED_MARKER: &str = "E2R_STOPPED ";
 const STATS_MARKER: &str = "E2R_STATS ";
+const DISPOSABLE_KEY: &str = "e2-disposable-extra-write";
+const INJECTED_PUT_BODY: &[u8] = b"e2-disposable-put-control";
 
 fn header(capability: u32, id: u8) -> HeaderInput {
     HeaderInput {
@@ -85,6 +90,315 @@ fn root_object(rig: &RealRig, path: &str) -> (u16, Vec<u8>, Option<String>) {
     let response = rig.fixture.root_get(path);
     let etag = response.etag();
     (response.status, response.body, etag)
+}
+
+type ObjectSnapshot = (u16, Vec<u8>, Option<String>);
+
+fn observed_object(rig: &RealRig, path: &str) -> ObjectSnapshot {
+    let snapshot = root_object(rig, path);
+    if snapshot.0 == 200 {
+        snapshot
+    } else {
+        (snapshot.0, Vec::new(), None)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct AuthorityObjects {
+    pointer: ObjectSnapshot,
+    qint_one: ObjectSnapshot,
+    qint_two: ObjectSnapshot,
+    qhis_one: ObjectSnapshot,
+}
+
+fn authority_objects(
+    rig: &RealRig,
+    intent_one: &PublicationIntent,
+    intent_two: &PublicationIntent,
+) -> AuthorityObjects {
+    AuthorityObjects {
+        pointer: observed_object(rig, &rig.pointer_path()),
+        qint_one: observed_object(rig, &rig.intent_path(intent_one)),
+        qint_two: observed_object(rig, &rig.intent_path(intent_two)),
+        qhis_one: observed_object(rig, &rig.history_path(1)),
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct MutationDelta {
+    creates: i64,
+    puts: i64,
+    swaps: i64,
+    deletes: i64,
+}
+
+fn mutation_delta(
+    before: &std::collections::BTreeMap<String, u64>,
+    after: &std::collections::BTreeMap<String, u64>,
+) -> MutationDelta {
+    let delta = |key: &str| -> i64 {
+        let before_value = before
+            .get(key)
+            .copied()
+            .unwrap_or_else(|| panic!("missing child stats {key}"));
+        let after_value = after
+            .get(key)
+            .copied()
+            .unwrap_or_else(|| panic!("missing child stats {key}"));
+        i64::try_from(after_value).expect("counter fits i64")
+            - i64::try_from(before_value).expect("counter fits i64")
+    };
+    MutationDelta {
+        creates: delta("creates"),
+        puts: delta("puts"),
+        swaps: delta("swaps"),
+        deletes: delta("deletes"),
+    }
+}
+
+fn assert_child_nonmutation(
+    before: &std::collections::BTreeMap<String, u64>,
+    after: &std::collections::BTreeMap<String, u64>,
+    label: &str,
+) {
+    let delta = mutation_delta(before, after);
+    assert_eq!(
+        delta,
+        MutationDelta::default(),
+        "{label}: child mutating-store counters changed: {delta:?} (before={before:?}, after={after:?})"
+    );
+}
+
+#[derive(Clone, Copy, Debug)]
+enum ProofFault {
+    MissingHistory,
+    CorruptHistory,
+    MissingIntent,
+    CorruptIntent,
+}
+
+impl ProofFault {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::MissingHistory => "missing QHIS",
+            Self::CorruptHistory => "corrupt QHIS",
+            Self::MissingIntent => "missing QINT",
+            Self::CorruptIntent => "corrupt QINT",
+        }
+    }
+
+    fn target_path(self, rig: &RealRig, intent_one: &PublicationIntent) -> String {
+        match self {
+            Self::MissingHistory | Self::CorruptHistory => rig.history_path(1),
+            Self::MissingIntent | Self::CorruptIntent => rig.intent_path(intent_one),
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_durable_proof_fault(
+    rig: &mut RealRig,
+    child: &mut RealChild,
+    client_one: &AuthorityClient,
+    intent_one: &PublicationIntent,
+    intent_two: &PublicationIntent,
+    cancel: &tokio_util::sync::CancellationToken,
+    fault: ProofFault,
+    request_id: u8,
+    restore_request_id: u8,
+) {
+    let label = fault.label();
+    let target = fault.target_path(rig, intent_one);
+    let original = root_object(rig, &target);
+    assert_eq!(original.0, 200, "{label}: original target present");
+    assert!(!original.1.is_empty(), "{label}: original target nonempty");
+    assert!(original.2.is_some(), "{label}: original target ETag");
+    let original_bytes = original.1.clone();
+
+    let corrupt = match fault {
+        ProofFault::MissingHistory | ProofFault::MissingIntent => None,
+        ProofFault::CorruptHistory | ProofFault::CorruptIntent => {
+            let mut bytes = original_bytes.clone();
+            bytes[0] ^= 0xff;
+            let put = rig.fixture.root_put(&target, &bytes);
+            assert!(
+                matches!(put.status, 200 | 201),
+                "{label}: root corrupt put status {}",
+                put.status
+            );
+            let induced = root_object(rig, &target);
+            assert_eq!(induced.0, 200, "{label}: corrupt target present");
+            assert_eq!(induced.1, bytes, "{label}: root reads exact corrupt bytes");
+            assert!(induced.2.is_some(), "{label}: corrupt target ETag");
+            Some(bytes)
+        }
+    };
+    if corrupt.is_none() {
+        let deleted = rig.fixture.root_delete(&target);
+        assert!(
+            matches!(deleted.status, 200 | 204),
+            "{label}: root delete status {}",
+            deleted.status
+        );
+        assert_eq!(
+            root_object(rig, &target).0,
+            404,
+            "{label}: root observes absence"
+        );
+    }
+    let induced_target = root_object(rig, &target);
+    match (&corrupt, &induced_target) {
+        (Some(bytes), (status, body, etag)) => {
+            assert_eq!(*status, 200, "{label}: corrupt target status");
+            assert_eq!(body, bytes, "{label}: corrupt target body");
+            assert!(etag.is_some(), "{label}: corrupt target ETag");
+        }
+        (None, (status, _, _)) => {
+            assert_eq!(*status, 404, "{label}: missing target status");
+        }
+    }
+
+    let faulted_objects = authority_objects(rig, intent_one, intent_two);
+    let faulted_etcd = rig.etcd_image().await;
+    let stats_before = child.stats().await;
+    let outcome = completed(
+        client_one
+            .reconcile_publication(
+                header(CAP_RECONCILE_PUBLICATION_V1, request_id),
+                intent_one.clone(),
+                Duration::from_secs(10),
+                cancel,
+            )
+            .await,
+    );
+    match fault {
+        ProofFault::MissingHistory => assert!(
+            matches!(
+                outcome.result(),
+                PublicationCallResult::Failed(PublishError::Metadata(
+                    MetadataError::MissingMetadata
+                ))
+            ),
+            "{label}: expected MissingMetadata, got {:?}",
+            outcome.result()
+        ),
+        ProofFault::CorruptHistory | ProofFault::CorruptIntent => assert!(
+            matches!(
+                outcome.result(),
+                PublicationCallResult::Failed(PublishError::Metadata(MetadataError::CorruptRecord))
+            ),
+            "{label}: expected CorruptRecord, got {:?}",
+            outcome.result()
+        ),
+        ProofFault::MissingIntent => assert!(
+            matches!(
+                outcome.result(),
+                PublicationCallResult::Completed(ReconcileOutcome::OutcomeUnknown)
+            ),
+            "{label}: expected Completed(OutcomeUnknown), got {:?}",
+            outcome.result()
+        ),
+    }
+
+    let stats_after = child.stats().await;
+    assert_eq!(
+        stats_after["reconcile"],
+        stats_before["reconcile"] + 1,
+        "{label}: exactly one reconcile dispatch"
+    );
+    assert_eq!(
+        stats_after["publish"], stats_before["publish"],
+        "{label}: no publish dispatch"
+    );
+    assert_child_nonmutation(&stats_before, &stats_after, label);
+    assert_eq!(
+        stats_after["active_work"], 0,
+        "{label}: admission permit released"
+    );
+    assert_eq!(
+        authority_objects(rig, intent_one, intent_two),
+        faulted_objects,
+        "{label}: CURRENT, faulted proof and unrelated QINT/QHIS unchanged"
+    );
+    assert_eq!(
+        rig.etcd_image().await,
+        faulted_etcd,
+        "{label}: etcd unchanged"
+    );
+    let post_fault_target = root_object(rig, &target);
+    match (&corrupt, &post_fault_target) {
+        (Some(bytes), (status, body, etag)) => {
+            assert_eq!(*status, 200, "{label}: corrupt proof remains present");
+            assert_eq!(body, bytes, "{label}: corrupt proof bytes remain induced");
+            assert!(etag.is_some(), "{label}: corrupt proof ETag remains");
+        }
+        (None, (status, _, _)) => {
+            assert_eq!(*status, 404, "{label}: missing proof remains absent");
+        }
+    }
+
+    // Restore the exact original object with root and re-snapshot because the
+    // restoration PUT can change the object ETag.
+    let restored = rig.fixture.root_put(&target, &original_bytes);
+    assert!(
+        matches!(restored.status, 200 | 201),
+        "{label}: root restore status {}",
+        restored.status
+    );
+    let restored_target = root_object(rig, &target);
+    assert_eq!(restored_target.0, 200, "{label}: restored target present");
+    assert_eq!(
+        restored_target.1, original_bytes,
+        "{label}: restored exact bytes"
+    );
+    assert!(restored_target.2.is_some(), "{label}: restored target ETag");
+
+    let restored_objects = authority_objects(rig, intent_one, intent_two);
+    let restored_etcd = rig.etcd_image().await;
+    let stats_before_restore_call = child.stats().await;
+    let restored_outcome = completed(
+        client_one
+            .reconcile_publication(
+                header(CAP_RECONCILE_PUBLICATION_V1, restore_request_id),
+                intent_one.clone(),
+                Duration::from_secs(10),
+                cancel,
+            )
+            .await,
+    );
+    assert!(
+        matches!(
+            restored_outcome.result(),
+            PublicationCallResult::Completed(ReconcileOutcome::CommittedHistorical)
+        ),
+        "{label}: restored positive historical control got {:?}",
+        restored_outcome.result()
+    );
+    let stats_after_restore_call = child.stats().await;
+    assert_eq!(
+        stats_after_restore_call["reconcile"],
+        stats_before_restore_call["reconcile"] + 1,
+        "{label}: restored historical control dispatches once"
+    );
+    assert_eq!(
+        stats_after_restore_call["publish"], stats_before_restore_call["publish"],
+        "{label}: restored historical control publishes nothing"
+    );
+    assert_child_nonmutation(
+        &stats_before_restore_call,
+        &stats_after_restore_call,
+        &format!("{label} restored control"),
+    );
+    assert_eq!(
+        authority_objects(rig, intent_one, intent_two),
+        restored_objects,
+        "{label}: restored historical control leaves images unchanged"
+    );
+    assert_eq!(
+        rig.etcd_image().await,
+        restored_etcd,
+        "{label}: restored historical control leaves etcd unchanged"
+    );
 }
 
 fn completed(
@@ -419,12 +733,17 @@ fn authority_rpc_real_child_server() {
             roster,
         )
         .unwrap();
+        let s3_endpoint = child_string(&config, "s3_endpoint");
+        let s3_region = child_string(&config, "s3_region");
+        let s3_bucket = child_string(&config, "s3_bucket");
+        let s3_root_access = child_string(&config, "s3_root_access");
+        let s3_root_secret = child_string(&config, "s3_root_secret");
         let objects = Arc::new(GuardedStore::new(
             S3ObjectStore::new(
                 S3Config::new(
-                    child_string(&config, "s3_endpoint"),
-                    child_string(&config, "s3_region"),
-                    child_string(&config, "s3_bucket"),
+                    s3_endpoint.clone(),
+                    s3_region.clone(),
+                    s3_bucket.clone(),
                     child_string(&config, "s3_access"),
                     child_string(&config, "s3_secret"),
                 )
@@ -609,6 +928,39 @@ fn authority_rpc_real_child_server() {
                     use std::io::Write;
                     std::io::stdout().flush().unwrap();
                 }
+                "INJECT_PUT" => {
+                    let key = ObjectKey::parse(DISPOSABLE_KEY).expect("disposable key");
+                    let descriptor = ContentDescriptor::of(INJECTED_PUT_BODY);
+                    let root_store = S3ObjectStore::new(
+                        S3Config::new(
+                            s3_endpoint.clone(),
+                            s3_region.clone(),
+                            s3_bucket.clone(),
+                            s3_root_access.clone(),
+                            s3_root_secret.clone(),
+                        )
+                        .with_capabilities(
+                            rustfs_reference_capabilities()
+                                .with_conditional_versioned_update(true),
+                        )
+                        .with_timeouts(Duration::from_secs(3), Duration::from_secs(20)),
+                    )
+                    .expect("root-backed disposable store");
+                    objects.use_store_for_next_put(root_store);
+                    objects
+                        .put(
+                            &key,
+                            &descriptor,
+                            INJECTED_PUT_BODY,
+                            PutPrecondition::IfAbsent,
+                            &TransferLimits::new(1024),
+                        )
+                        .await
+                        .expect("injected disposable put");
+                    println!("{OK_MARKER}");
+                    use std::io::Write;
+                    std::io::stdout().flush().unwrap();
+                }
                 "STOP" => {
                     shutdown.cancel();
                     server_task.await.expect("server join");
@@ -682,6 +1034,8 @@ fn config_json(rig: &RealRig, workspace: &std::path::Path) -> serde_json::Value 
         "s3_bucket": rig.fixture.bucket,
         "s3_access": rig.fixture.authority.access,
         "s3_secret": rig.fixture.authority.secret,
+        "s3_root_access": rig.fixture.root.access,
+        "s3_root_secret": rig.fixture.root.secret,
         "workspace": workspace.to_string_lossy(),
     })
 }
@@ -782,7 +1136,8 @@ async fn authority_rpc_real_t7_cross_process_publish_takeover_and_reconcile() {
     let client_one = connect_node(&rig, child.port, 0, "localhost").await;
     let cancel = tokio_util::sync::CancellationToken::new();
 
-    // Publish generation one through the cross-process Authority endpoint.
+    // Publish generation one through the cross-process Authority endpoint and
+    // assert exactly its expected immutable QINT create and single QPUB swap.
     let prepared_one = rig.prepare(RemoteBaseGeneration::Empty, "a", 1).await;
     let attempt_one = rig.attempt(
         rig.pointer().revision().get(),
@@ -791,6 +1146,7 @@ async fn authority_rpc_real_t7_cross_process_publish_takeover_and_reconcile() {
         0xa1,
         1,
     );
+    let stats_before_publish_one = child.stats().await;
     let outcome_one = completed(
         client_one
             .publish_generation(
@@ -805,6 +1161,27 @@ async fn authority_rpc_real_t7_cross_process_publish_takeover_and_reconcile() {
         outcome_one.result(),
         PublicationCallResult::Completed(ReconcileOutcome::CommittedCurrent)
     ));
+    let stats_after_publish_one = child.stats().await;
+    assert_eq!(
+        stats_after_publish_one["publish"],
+        stats_before_publish_one["publish"] + 1,
+        "generation-one publish dispatches once"
+    );
+    assert_eq!(
+        stats_after_publish_one["reconcile"], stats_before_publish_one["reconcile"],
+        "generation-one publish does not reconcile-dispatch"
+    );
+    assert_eq!(
+        mutation_delta(&stats_before_publish_one, &stats_after_publish_one),
+        MutationDelta {
+            creates: 1,
+            puts: 0,
+            swaps: 1,
+            deletes: 0,
+        },
+        "generation-one publication creates QINT and performs exactly one pointer swap"
+    );
+    assert_eq!(stats_after_publish_one["publish"], 1);
     let intent_one = PublicationIntent::new(attempt_one.clone(), super::owner_at(1, 1, 1)).unwrap();
     let qint_one = oracle_intent_bytes(&intent_one);
     let (status, qint_one_body, qint_one_etag) = root_object(&rig, &rig.intent_path(&intent_one));
@@ -829,15 +1206,14 @@ async fn authority_rpc_real_t7_cross_process_publish_takeover_and_reconcile() {
     assert!(pointer_one_etag.is_some());
     let reader_one = rig.open_reader(prepared_one.candidate()).await;
     assert_match_all(&rig, &reader_one, &["a"]);
-    let stats_after_one = child.stats().await;
-    assert_eq!(stats_after_one["publish"], 1);
 
     // Current exact reconcile is read-only and matches the raw oracle.
-    let before = (
+    let before_current_one = (
         root_object(&rig, &rig.pointer_path()),
         root_object(&rig, &rig.intent_path(&intent_one)),
         rig.etcd_image().await,
     );
+    let stats_before_current_one = child.stats().await;
     let reconciled_current = completed(
         client_one
             .reconcile_publication(
@@ -852,12 +1228,26 @@ async fn authority_rpc_real_t7_cross_process_publish_takeover_and_reconcile() {
         reconciled_current.result(),
         PublicationCallResult::Completed(ReconcileOutcome::CommittedCurrent)
     ));
-    let stats_reconcile = child.stats().await;
-    assert_eq!(stats_reconcile["publish"], 1);
-    assert_eq!(stats_reconcile["reconcile"], 1);
-    assert_eq!(root_object(&rig, &rig.pointer_path()), before.0);
-    assert_eq!(root_object(&rig, &rig.intent_path(&intent_one)), before.1);
-    assert_eq!(rig.etcd_image().await, before.2);
+    let stats_after_current_one = child.stats().await;
+    assert_eq!(
+        stats_after_current_one["publish"],
+        stats_before_current_one["publish"]
+    );
+    assert_eq!(
+        stats_after_current_one["reconcile"],
+        stats_before_current_one["reconcile"] + 1
+    );
+    assert_child_nonmutation(
+        &stats_before_current_one,
+        &stats_after_current_one,
+        "generation-one current reconcile",
+    );
+    assert_eq!(root_object(&rig, &rig.pointer_path()), before_current_one.0);
+    assert_eq!(
+        root_object(&rig, &rig.intent_path(&intent_one)),
+        before_current_one.1
+    );
+    assert_eq!(rig.etcd_image().await, before_current_one.2);
 
     // Wrong intent owner and wrong scope cannot mutate or dispatch.
     let wrong_owner = PublicationIntent::new(
@@ -872,6 +1262,12 @@ async fn authority_rpc_real_t7_cross_process_publish_takeover_and_reconcile() {
         .unwrap(),
     )
     .unwrap();
+    let before_wrong_owner = (
+        root_object(&rig, &rig.pointer_path()),
+        root_object(&rig, &rig.intent_path(&intent_one)),
+        rig.etcd_image().await,
+    );
+    let stats_before_wrong_owner = child.stats().await;
     let error = client_one
         .reconcile_publication(
             header(CAP_RECONCILE_PUBLICATION_V1, 0x03),
@@ -884,10 +1280,37 @@ async fn authority_rpc_real_t7_cross_process_publish_takeover_and_reconcile() {
     assert!(
         matches!(error, CallError::Remote(ref e) if e.code() == crate::service::ErrorCode::Forbidden)
     );
+    let stats_after_wrong_owner = child.stats().await;
+    assert_eq!(
+        stats_after_wrong_owner["publish"],
+        stats_before_wrong_owner["publish"]
+    );
+    assert_eq!(
+        stats_after_wrong_owner["reconcile"], stats_before_wrong_owner["reconcile"],
+        "wrong owner is refused before D04 reconciliation dispatch"
+    );
+    assert_child_nonmutation(
+        &stats_before_wrong_owner,
+        &stats_after_wrong_owner,
+        "wrong-owner reconcile refusal",
+    );
+    assert_eq!(root_object(&rig, &rig.pointer_path()), before_wrong_owner.0);
+    assert_eq!(
+        root_object(&rig, &rig.intent_path(&intent_one)),
+        before_wrong_owner.1
+    );
+    assert_eq!(rig.etcd_image().await, before_wrong_owner.2);
+
     let mut wrong_scope_wire = crate::rpc::authority_codec::attempt_to_wire(&attempt_one);
     wrong_scope_wire.shard.as_mut().unwrap().shard = 1;
     let wrong_scope =
         crate::rpc::authority_codec::attempt_from_wire(&wrong_scope_wire, None).unwrap();
+    let before_wrong_scope = (
+        root_object(&rig, &rig.pointer_path()),
+        root_object(&rig, &rig.intent_path(&intent_one)),
+        rig.etcd_image().await,
+    );
+    let stats_before_wrong_scope = child.stats().await;
     let error = client_one
         .publish_generation(
             header(CAP_PUBLISH_GENERATION_V1, 0x04),
@@ -900,9 +1323,26 @@ async fn authority_rpc_real_t7_cross_process_publish_takeover_and_reconcile() {
     assert!(
         matches!(error, CallError::Remote(ref e) if e.code() == crate::service::ErrorCode::Forbidden)
     );
-    let stats_refused = child.stats().await;
-    assert_eq!(stats_refused["publish"], 1);
-    assert_eq!(stats_refused["reconcile"], 1);
+    let stats_after_wrong_scope = child.stats().await;
+    assert_eq!(
+        stats_after_wrong_scope["publish"], stats_before_wrong_scope["publish"],
+        "wrong scope is refused before publish dispatch"
+    );
+    assert_eq!(
+        stats_after_wrong_scope["reconcile"],
+        stats_before_wrong_scope["reconcile"]
+    );
+    assert_child_nonmutation(
+        &stats_before_wrong_scope,
+        &stats_after_wrong_scope,
+        "wrong-scope publish refusal",
+    );
+    assert_eq!(root_object(&rig, &rig.pointer_path()), before_wrong_scope.0);
+    assert_eq!(
+        root_object(&rig, &rig.intent_path(&intent_one)),
+        before_wrong_scope.1
+    );
+    assert_eq!(rig.etcd_image().await, before_wrong_scope.2);
 
     // Takeover to incarnation two and publish generation two under new creds.
     assert_eq!(
@@ -927,6 +1367,7 @@ async fn authority_rpc_real_t7_cross_process_publish_takeover_and_reconcile() {
         root_object(&rig, &rig.intent_path(&intent_one)),
         rig.etcd_image().await,
     );
+    let stats_before_hist = child.stats().await;
     let historical = completed(
         client_one
             .reconcile_publication(
@@ -943,6 +1384,17 @@ async fn authority_rpc_real_t7_cross_process_publish_takeover_and_reconcile() {
             ReconcileOutcome::CommittedCurrent | ReconcileOutcome::CommittedHistorical
         )
     ));
+    let stats_after_hist = child.stats().await;
+    assert_eq!(stats_after_hist["publish"], stats_before_hist["publish"]);
+    assert_eq!(
+        stats_after_hist["reconcile"],
+        stats_before_hist["reconcile"] + 1
+    );
+    assert_child_nonmutation(
+        &stats_before_hist,
+        &stats_after_hist,
+        "post-takeover historical reconcile",
+    );
     assert_eq!(root_object(&rig, &rig.pointer_path()), before_hist.0);
     assert_eq!(
         root_object(&rig, &rig.intent_path(&intent_one)),
@@ -964,6 +1416,7 @@ async fn authority_rpc_real_t7_cross_process_publish_takeover_and_reconcile() {
         0xb2,
         2,
     );
+    let stats_before_publish_two = child.stats().await;
     let outcome_two = completed(
         client_two
             .publish_generation(
@@ -978,6 +1431,26 @@ async fn authority_rpc_real_t7_cross_process_publish_takeover_and_reconcile() {
         outcome_two.result(),
         PublicationCallResult::Completed(ReconcileOutcome::CommittedCurrent)
     ));
+    let stats_after_publish_two = child.stats().await;
+    assert_eq!(
+        stats_after_publish_two["publish"],
+        stats_before_publish_two["publish"] + 1,
+        "generation-two publish dispatches once"
+    );
+    assert_eq!(
+        stats_after_publish_two["reconcile"],
+        stats_before_publish_two["reconcile"]
+    );
+    assert_eq!(
+        mutation_delta(&stats_before_publish_two, &stats_after_publish_two),
+        MutationDelta {
+            creates: 2,
+            puts: 0,
+            swaps: 1,
+            deletes: 0,
+        },
+        "generation-two publication creates QINT and predecessor QHIS with exactly one pointer swap"
+    );
     let intent_two = PublicationIntent::new(attempt_two.clone(), super::owner_at(1, 2, 2)).unwrap();
     let qint_two = oracle_intent_bytes(&intent_two);
     let history_one = PublicationHistory::new(shard, intent_one.committed().unwrap()).unwrap();
@@ -1013,16 +1486,11 @@ async fn authority_rpc_real_t7_cross_process_publish_takeover_and_reconcile() {
     let reader_two = rig.open_reader(prepared_two.candidate()).await;
     assert_match_all(&rig, &reader_two, &["a", "b"]);
 
-    // Reconcile current generation two and historical generation one after
-    // takeover with zero pointer writes or object uploads.
-    let snapshot_before = (
-        root_object(&rig, &rig.pointer_path()),
-        root_object(&rig, &rig.intent_path(&intent_one)),
-        root_object(&rig, &rig.intent_path(&intent_two)),
-        root_object(&rig, &rig.history_path(1)),
-        rig.etcd_image().await,
-    );
-    let stats_before_reconciles = child.stats().await;
+    // Reconcile current generation two: per-call child nonmutation and root
+    // bytes/ETags, etcd image and dispatch counts are exact.
+    let snapshot_current_two = authority_objects(&rig, &intent_one, &intent_two);
+    let etcd_current_two = rig.etcd_image().await;
+    let stats_before_current_two = child.stats().await;
     let current_two = completed(
         client_two
             .reconcile_publication(
@@ -1037,6 +1505,32 @@ async fn authority_rpc_real_t7_cross_process_publish_takeover_and_reconcile() {
         current_two.result(),
         PublicationCallResult::Completed(ReconcileOutcome::CommittedCurrent)
     ));
+    let stats_after_current_two = child.stats().await;
+    assert_eq!(
+        stats_after_current_two["publish"],
+        stats_before_current_two["publish"]
+    );
+    assert_eq!(
+        stats_after_current_two["reconcile"],
+        stats_before_current_two["reconcile"] + 1
+    );
+    assert_child_nonmutation(
+        &stats_before_current_two,
+        &stats_after_current_two,
+        "generation-two current reconcile",
+    );
+    assert_eq!(
+        authority_objects(&rig, &intent_one, &intent_two),
+        snapshot_current_two,
+        "current generation-two reconcile leaves every authority image unchanged"
+    );
+    assert_eq!(rig.etcd_image().await, etcd_current_two);
+
+    // Historical generation one reconcile after takeover with per-call
+    // nonmutation and immutable image checks.
+    let snapshot_historical_one = authority_objects(&rig, &intent_one, &intent_two);
+    let etcd_historical_one = rig.etcd_image().await;
+    let stats_before_historical_one = child.stats().await;
     let historical_one = completed(
         client_one
             .reconcile_publication(
@@ -1051,30 +1545,121 @@ async fn authority_rpc_real_t7_cross_process_publish_takeover_and_reconcile() {
         historical_one.result(),
         PublicationCallResult::Completed(ReconcileOutcome::CommittedHistorical)
     ));
-    let stats_after_reconciles = child.stats().await;
+    let stats_after_historical_one = child.stats().await;
     assert_eq!(
-        stats_after_reconciles["publish"], stats_before_reconciles["publish"],
-        "reconciles never publish"
+        stats_after_historical_one["publish"],
+        stats_before_historical_one["publish"]
     );
     assert_eq!(
-        stats_after_reconciles["reconcile"],
-        stats_before_reconciles["reconcile"] + 2
+        stats_after_historical_one["reconcile"],
+        stats_before_historical_one["reconcile"] + 1
+    );
+    assert_child_nonmutation(
+        &stats_before_historical_one,
+        &stats_after_historical_one,
+        "generation-one historical reconcile",
     );
     assert_eq!(
-        root_object(&rig, &rig.pointer_path()),
-        snapshot_before.0,
-        "QPUB bytes and ETag unchanged"
+        authority_objects(&rig, &intent_one, &intent_two),
+        snapshot_historical_one,
+        "historical reconcile leaves every authority image unchanged"
+    );
+    assert_eq!(rig.etcd_image().await, etcd_historical_one);
+
+    // Comparator negative control: after a valid reconciliation and passing
+    // comparison, one extra GuardedStore PUT to a disposable non-authority key
+    // must be detected as exactly puts + 1 while known images stay unchanged.
+    let injection_objects = authority_objects(&rig, &intent_one, &intent_two);
+    let injection_etcd = rig.etcd_image().await;
+    let stats_before_injection = child.stats().await;
+    child.command("INJECT_PUT").await;
+    let stats_after_injection = child.stats().await;
+    let injection_delta = mutation_delta(&stats_before_injection, &stats_after_injection);
+    assert_eq!(
+        injection_delta,
+        MutationDelta {
+            creates: 0,
+            puts: 1,
+            swaps: 0,
+            deletes: 0,
+        },
+        "the nonmutation comparator detects only puts + 1 from the injected extra write"
+    );
+    assert_ne!(
+        injection_delta,
+        MutationDelta::default(),
+        "the same comparator rejects the injected extra write"
     );
     assert_eq!(
-        root_object(&rig, &rig.intent_path(&intent_one)),
-        snapshot_before.1
+        stats_after_injection["publish"],
+        stats_before_injection["publish"]
     );
     assert_eq!(
-        root_object(&rig, &rig.intent_path(&intent_two)),
-        snapshot_before.2
+        stats_after_injection["reconcile"],
+        stats_before_injection["reconcile"]
     );
-    assert_eq!(root_object(&rig, &rig.history_path(1)), snapshot_before.3);
-    assert_eq!(rig.etcd_image().await, snapshot_before.4);
+    assert_eq!(
+        authority_objects(&rig, &intent_one, &intent_two),
+        injection_objects,
+        "disposable extra write leaves known authority images unchanged"
+    );
+    assert_eq!(rig.etcd_image().await, injection_etcd);
+    let disposable = root_object(&rig, DISPOSABLE_KEY);
+    assert_eq!(disposable.0, 200, "disposable object exists");
+    assert_eq!(disposable.1, INJECTED_PUT_BODY);
+    assert!(disposable.2.is_some());
+
+    // F3 — single-fault durable proof loss through the historical RPC. Every
+    // fault has exact typed outcome, one reconcile dispatch, no publish and no
+    // store mutation; each restoration re-proves historical success.
+    run_durable_proof_fault(
+        &mut rig,
+        &mut child,
+        &client_one,
+        &intent_one,
+        &intent_two,
+        &cancel,
+        ProofFault::MissingHistory,
+        0x20,
+        0x21,
+    )
+    .await;
+    run_durable_proof_fault(
+        &mut rig,
+        &mut child,
+        &client_one,
+        &intent_one,
+        &intent_two,
+        &cancel,
+        ProofFault::CorruptHistory,
+        0x22,
+        0x23,
+    )
+    .await;
+    run_durable_proof_fault(
+        &mut rig,
+        &mut child,
+        &client_one,
+        &intent_one,
+        &intent_two,
+        &cancel,
+        ProofFault::MissingIntent,
+        0x24,
+        0x25,
+    )
+    .await;
+    run_durable_proof_fault(
+        &mut rig,
+        &mut child,
+        &client_one,
+        &intent_one,
+        &intent_two,
+        &cancel,
+        ProofFault::CorruptIntent,
+        0x26,
+        0x27,
+    )
+    .await;
 
     // Wrong grant/owner/intent cannot mutate after takeover either.
     let wrong_grant = PublishAttempt::new(
@@ -1087,6 +1672,9 @@ async fn authority_rpc_real_t7_cross_process_publish_takeover_and_reconcile() {
         publication(0xc1),
     )
     .unwrap();
+    let wrong_grant_objects = authority_objects(&rig, &intent_one, &intent_two);
+    let wrong_grant_etcd = rig.etcd_image().await;
+    let stats_before_wrong_grant = child.stats().await;
     let wrong_grant_outcome = completed(
         client_two
             .publish_generation(
@@ -1101,6 +1689,27 @@ async fn authority_rpc_real_t7_cross_process_publish_takeover_and_reconcile() {
         wrong_grant_outcome.result(),
         PublicationCallResult::Failed(_)
     ));
+    let stats_after_wrong_grant = child.stats().await;
+    assert_eq!(
+        stats_after_wrong_grant["publish"],
+        stats_before_wrong_grant["publish"] + 1
+    );
+    assert_eq!(
+        stats_after_wrong_grant["reconcile"],
+        stats_before_wrong_grant["reconcile"]
+    );
+    assert_child_nonmutation(
+        &stats_before_wrong_grant,
+        &stats_after_wrong_grant,
+        "wrong-grant publish",
+    );
+    assert_eq!(
+        authority_objects(&rig, &intent_one, &intent_two),
+        wrong_grant_objects,
+        "wrong-grant publish leaves authority images unchanged"
+    );
+    assert_eq!(rig.etcd_image().await, wrong_grant_etcd);
+
     let wrong_intent = PublicationIntent::new(
         PublishAttempt::new(
             shard,
@@ -1115,6 +1724,9 @@ async fn authority_rpc_real_t7_cross_process_publish_takeover_and_reconcile() {
         super::owner_at(1, 2, 2),
     )
     .unwrap();
+    let wrong_intent_objects = authority_objects(&rig, &intent_one, &intent_two);
+    let wrong_intent_etcd = rig.etcd_image().await;
+    let stats_before_wrong_intent = child.stats().await;
     let wrong_intent_outcome = completed(
         client_two
             .reconcile_publication(
@@ -1133,12 +1745,26 @@ async fn authority_rpc_real_t7_cross_process_publish_takeover_and_reconcile() {
         ),
         "wrong intent must stay non-positive, got {wrong_intent_outcome:?}"
     );
+    let stats_after_wrong_intent = child.stats().await;
     assert_eq!(
-        root_object(&rig, &rig.pointer_path()),
-        snapshot_before.0,
-        "wrong grant/intent never mutates QPUB"
+        stats_after_wrong_intent["publish"],
+        stats_before_wrong_intent["publish"]
     );
-    assert_eq!(rig.etcd_image().await, snapshot_before.4);
+    assert_eq!(
+        stats_after_wrong_intent["reconcile"],
+        stats_before_wrong_intent["reconcile"] + 1
+    );
+    assert_child_nonmutation(
+        &stats_before_wrong_intent,
+        &stats_after_wrong_intent,
+        "wrong-intent reconcile",
+    );
+    assert_eq!(
+        authority_objects(&rig, &intent_one, &intent_two),
+        wrong_intent_objects,
+        "wrong-intent reconcile leaves authority images unchanged"
+    );
+    assert_eq!(rig.etcd_image().await, wrong_intent_etcd);
 
     let stopped = child.stop().await;
     assert_eq!(stopped["active_work"], 0);

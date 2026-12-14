@@ -417,6 +417,7 @@ pub(super) struct GuardedStore<S> {
     versioned_reads: AtomicU64,
     get_keys: Mutex<Vec<String>>,
     pre_cas: Mutex<Option<Pause>>,
+    put_override: Mutex<Option<Arc<S>>>,
 }
 
 struct Pause {
@@ -440,7 +441,16 @@ impl<S> GuardedStore<S> {
             versioned_reads: AtomicU64::new(0),
             get_keys: Mutex::new(Vec::new()),
             pre_cas: Mutex::new(None),
+            put_override: Mutex::new(None),
         }
+    }
+
+    /// Routes exactly the next forwarded `put` through the supplied store
+    /// while retaining this wrapper's single `puts` submission counter.
+    /// Test-only controls use a root-backed store for a disposable key without
+    /// changing the scoped store used by the production publication path.
+    pub(super) fn use_store_for_next_put(&self, store: S) {
+        *self.put_override.lock().unwrap() = Some(Arc::new(store));
     }
 
     pub(super) fn counts(&self) -> (u64, u64, u64) {
@@ -459,6 +469,7 @@ impl<S> GuardedStore<S> {
         self.heads.store(0, Ordering::SeqCst);
         self.versioned_reads.store(0, Ordering::SeqCst);
         self.get_keys.lock().unwrap().clear();
+        self.put_override.lock().unwrap().take();
     }
 
     pub(super) fn heads(&self) -> u64 {
@@ -504,9 +515,9 @@ impl<S: ObjectStore> ObjectStore for GuardedStore<S> {
         limits: &TransferLimits,
     ) -> Result<PutOutcome, ObjectStoreError> {
         self.puts.fetch_add(1, Ordering::SeqCst);
-        self.inner
-            .put(key, expected, body, precondition, limits)
-            .await
+        let override_store = self.put_override.lock().unwrap().take();
+        let target = override_store.as_deref().unwrap_or(&self.inner);
+        target.put(key, expected, body, precondition, limits).await
     }
 
     async fn get(
