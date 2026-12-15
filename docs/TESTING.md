@@ -1344,6 +1344,21 @@ Coordinator mTLS success, wrong-role and wrong-pin denial, repeated negotiation,
 faulted stale/malformed replies after a received request, cancellation,
 four-call saturation, fresh enrollment revocation on an established channel,
 checked child drain and unchanged QPUB/object/etcd state across probe paths.
+Each real Search Node OS child is launched from the absolute test executable with
+an explicit clean environment containing only `QUERVANT_G_REAL_CONFIG` (an
+absolute mode-0600 config with the selected Reader or Writer scoped S3
+credential, node/etcd TLS identity, public CA and endpoints) and the fixed
+`RUST_MIN_STACK=33554432`. The child compares environment names only (also
+tolerating the nonsecret `__LLVM_PROFILE_RT_INIT_ONCE` marker that the LLVM
+coverage runtime injects inside the instrumented test child itself, never
+forwarded by the parent) and emits
+the fixed nonsecret `GR_ENV_REJECTED` code before reading config, creating a
+runtime or binding a socket on any extra entry, without reading or printing a
+rejected value. Parent startup diagnostics render only recognized fixed child
+codes and bounded process status; stdout/stderr lines are drained with bounded
+line lengths and never interpolated into diagnostics. Deterministic OS-child
+controls cover the inherited-privilege rejection (without a secret marker in
+output), the clean allowlist pass and secret-bearing failure summaries.
 
 Directly journaled runners use `CODEGRINDER_CHECK_ARTIFACT_DIR` when supplied:
 they validate it as an owned private directory, write sanitized per-case

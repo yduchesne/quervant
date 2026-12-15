@@ -49,8 +49,8 @@ use quervant_core::remote::{
 };
 use quervant_core::search::{LexicalSearcher, SearchLimits};
 use quervant_objectstore::{S3Config, S3ObjectStore};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, BufWriter};
-use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader, BufWriter};
+use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
 use tokio::sync::Notify;
 use tonic::{Request, Response, Status};
 
@@ -93,6 +93,19 @@ use crate::service::{ErrorCode, HeaderInput, PeerBinding, ServiceRole};
 
 const CHILD_TEST: &str = "control::tests::lifecycle_rpc_real::lifecycle_rpc_real_child";
 const CONFIG_ENV: &str = "QUERVANT_G_REAL_CONFIG";
+const CHILD_STACK_ENV: &str = "RUST_MIN_STACK";
+const CHILD_STACK_BYTES: &str = "33554432";
+// Injected inside the instrumented test child by the LLVM coverage runtime.
+// The parent never forwards it; the child entry only tolerates its presence.
+const COVERAGE_RUNTIME_ENV: &str = "__LLVM_PROFILE_RT_INIT_ONCE";
+const ENV_REJECTED_CODE: &str = "GR_ENV_REJECTED";
+const ENV_REJECTED_EXIT_CODE: i32 = 97;
+const UNKNOWN_CHILD_FAILURE_CODE: &str = "CHILD_STARTUP_UNKNOWN";
+const CHILD_LINE_OVERLONG_CODE: &str = "CHILD_LINE_OVERLONG";
+const CHILD_STARTUP_CODES: [&str; 1] = [ENV_REJECTED_CODE];
+const MAX_CHILD_PROTOCOL_LINE_BYTES: usize = 4096;
+const MAX_CHILD_DIAGNOSTIC_LINE_BYTES: usize = 1024;
+const MAX_CHILD_DIAGNOSTIC_SUMMARY_BYTES: usize = 512;
 const READY_MARKER: &str = "GR_READY ";
 const OK_MARKER: &str = "GR_OK";
 const ERROR_MARKER: &str = "GR_ERR ";
@@ -919,112 +932,268 @@ impl crate::control::lifecycle::EnrollmentFreshness for ScriptedFreshness {
     }
 }
 
+fn child_environment_name_allowed(name: &std::ffi::OsStr) -> bool {
+    name == std::ffi::OsStr::new(CONFIG_ENV)
+        || name == std::ffi::OsStr::new(CHILD_STACK_ENV)
+        || name == std::ffi::OsStr::new(COVERAGE_RUNTIME_ENV)
+}
+
+fn validate_child_environment_names<I>(names: I) -> Result<(), &'static str>
+where
+    I: IntoIterator<Item = std::ffi::OsString>,
+{
+    for name in names {
+        if !child_environment_name_allowed(&name) {
+            return Err(ENV_REJECTED_CODE);
+        }
+    }
+    Ok(())
+}
+
+fn verify_child_environment() -> Result<(), &'static str> {
+    validate_child_environment_names(std::env::vars_os().map(|(name, _)| name))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum BoundedLine {
+    Line(String),
+    Overlong,
+    Closed,
+}
+
+async fn read_bounded_line<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> std::io::Result<BoundedLine> {
+    let mut bytes = Vec::new();
+    let mut overflow = false;
+    let mut saw_any = false;
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            if !saw_any {
+                return Ok(BoundedLine::Closed);
+            }
+            break;
+        }
+        saw_any = true;
+        let newline = available.iter().position(|&byte| byte == b'\n');
+        let take = newline.map_or(available.len(), |index| index + 1);
+        if !overflow {
+            let content_len = if newline.is_some() { take - 1 } else { take };
+            if bytes.len().saturating_add(content_len) > max_bytes {
+                overflow = true;
+                bytes.clear();
+            } else {
+                bytes.extend_from_slice(&available[..content_len]);
+            }
+        }
+        reader.consume(take);
+        if newline.is_some() {
+            break;
+        }
+    }
+    if overflow {
+        return Ok(BoundedLine::Overlong);
+    }
+    while bytes.last() == Some(&b'\r') {
+        bytes.pop();
+    }
+    Ok(BoundedLine::Line(
+        String::from_utf8_lossy(&bytes).into_owned(),
+    ))
+}
+
+fn recognized_child_startup_code(line: &str) -> Option<&'static str> {
+    let trimmed = line.trim();
+    CHILD_STARTUP_CODES
+        .iter()
+        .copied()
+        .find(|code| trimmed == *code)
+}
+
+fn sanitize_diagnostic_reason(reason: &str) -> String {
+    let mut cleaned = String::new();
+    for ch in reason.chars() {
+        if cleaned.len() >= 96 {
+            break;
+        }
+        if ch.is_ascii_alphanumeric() || matches!(ch, ' ' | '_' | '-' | ':' | '/') {
+            cleaned.push(ch);
+        } else {
+            cleaned.push('?');
+        }
+    }
+    if cleaned.is_empty() {
+        "unspecified".to_owned()
+    } else {
+        cleaned
+    }
+}
+
+fn child_startup_failure_summary(
+    reason: &str,
+    code: Option<&'static str>,
+    status: Option<std::process::ExitStatus>,
+) -> String {
+    let reason = sanitize_diagnostic_reason(reason);
+    let code = code.unwrap_or(UNKNOWN_CHILD_FAILURE_CODE);
+    let status = match status {
+        Some(status) => {
+            if let Some(exit) = status.code() {
+                format!("exit={exit}")
+            } else {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::process::ExitStatusExt;
+                    match status.signal() {
+                        Some(signal) => format!("signal={signal}"),
+                        None => "status=unknown".to_owned(),
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    "status=unknown".to_owned()
+                }
+            }
+        }
+        None => "status=unavailable".to_owned(),
+    };
+    let mut summary = format!("lifecycle child failed: reason={reason} code={code} {status}");
+    if summary.len() > MAX_CHILD_DIAGNOSTIC_SUMMARY_BYTES {
+        summary.truncate(MAX_CHILD_DIAGNOSTIC_SUMMARY_BYTES);
+    }
+    summary
+}
+
+async fn drain_child_stderr(stderr: ChildStderr) -> Option<&'static str> {
+    let mut reader = BufReader::new(stderr);
+    let mut found = None;
+    loop {
+        match read_bounded_line(&mut reader, MAX_CHILD_DIAGNOSTIC_LINE_BYTES).await {
+            Ok(BoundedLine::Line(line)) => {
+                if found.is_none() {
+                    found = recognized_child_startup_code(&line);
+                }
+            }
+            Ok(BoundedLine::Overlong) => {}
+            Ok(BoundedLine::Closed) | Err(_) => break,
+        }
+    }
+    found
+}
+
+fn configure_child_environment(command: &mut Command, config_path: &Path) {
+    command
+        .env_clear()
+        .env(CONFIG_ENV, config_path)
+        .env(CHILD_STACK_ENV, CHILD_STACK_BYTES);
+}
+
+fn child_command(exe: &Path, config_path: &Path) -> Command {
+    let mut command = Command::new(exe);
+    command
+        .args([
+            "--exact",
+            CHILD_TEST,
+            "--ignored",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    configure_child_environment(&mut command, config_path);
+    command
+}
+
 struct RealChild {
     child: Child,
     stdin: BufWriter<ChildStdin>,
     stdout: BufReader<ChildStdout>,
-    stderr_task: Option<tokio::task::JoinHandle<Vec<u8>>>,
+    stderr_task: Option<tokio::task::JoinHandle<Option<&'static str>>>,
+    startup_code: Option<&'static str>,
     port: u16,
     pid: u32,
-    transcript: Vec<String>,
 }
 
 impl RealChild {
     async fn spawn(config_path: &Path) -> Self {
-        let exe = std::env::current_exe().expect("test exe");
-        let mut command = Command::new(exe);
-        command
-            .args([
-                "--exact",
-                CHILD_TEST,
-                "--ignored",
-                "--nocapture",
-                "--test-threads=1",
-            ])
-            .env(CONFIG_ENV, config_path)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
+        let exe = std::fs::canonicalize(std::env::current_exe().expect("test exe"))
+            .expect("absolute test exe");
+        let config_path = std::fs::canonicalize(config_path).expect("absolute child config path");
+        let mut command = child_command(&exe, &config_path);
+        if let Some(parent) = config_path.parent() {
+            command.current_dir(parent);
+        }
         let mut child = command.spawn().expect("spawn lifecycle child");
         let pid = child.id().expect("pid");
         let stdin = child.stdin.take().expect("stdin");
         let stdout = child.stdout.take().expect("stdout");
-        let mut stderr = child.stderr.take().expect("stderr");
-        let stderr_task = tokio::spawn(async move {
-            use tokio::io::AsyncReadExt;
-            let mut captured = Vec::new();
-            let mut chunk = [0u8; 4096];
-            loop {
-                match stderr.read(&mut chunk).await {
-                    Ok(0) | Err(_) => break,
-                    Ok(read) => {
-                        if captured.len() < 64 * 1024 {
-                            captured.extend_from_slice(&chunk[..read]);
-                        }
-                    }
-                }
-            }
-            captured
-        });
+        let stderr = child.stderr.take().expect("stderr");
+        let stderr_task = tokio::spawn(drain_child_stderr(stderr));
         let mut harness = Self {
             child,
             stdin: BufWriter::new(stdin),
             stdout: BufReader::new(stdout),
             stderr_task: Some(stderr_task),
+            startup_code: None,
             port: 0,
             pid,
-            transcript: Vec::new(),
         };
         let ready = tokio::time::timeout(Duration::from_secs(120), harness.await_ready()).await;
         match ready {
             Ok(Ok(())) => harness,
-            Ok(Err(reason)) => harness.diag(&reason).await,
+            Ok(Err(reason)) => harness.diag(reason).await,
             Err(_) => harness.diag("child readiness timeout").await,
         }
     }
 
-    async fn diag(&mut self, reason: &str) -> ! {
+    async fn startup_failure_summary(&mut self, reason: &str) -> String {
         let _ = self.child.start_kill();
-        let _ = self.child.wait().await;
-        let stderr = match self.stderr_task.take() {
-            Some(task) => task.await.unwrap_or_default(),
-            None => Vec::new(),
-        };
-        panic!(
-            "lifecycle child failed: {reason}\nstdout:\n{}\nstderr:\n{}",
-            self.transcript.join("\n"),
-            String::from_utf8_lossy(&stderr)
-        );
+        let status = self.child.wait().await.ok();
+        let mut code = self.startup_code;
+        if let Some(task) = self.stderr_task.take()
+            && let Ok(stderr_code) = task.await
+            && code.is_none()
+        {
+            code = stderr_code;
+        }
+        child_startup_failure_summary(reason, code, status)
     }
 
-    async fn next_line(&mut self) -> Option<String> {
-        let mut line = String::new();
-        match self.stdout.read_line(&mut line).await {
-            Ok(0) | Err(_) => None,
-            Ok(_) => {
+    async fn diag(&mut self, reason: &str) -> ! {
+        let summary = self.startup_failure_summary(reason).await;
+        panic!("{summary}");
+    }
+
+    async fn next_line(&mut self) -> Result<Option<String>, &'static str> {
+        match read_bounded_line(&mut self.stdout, MAX_CHILD_PROTOCOL_LINE_BYTES).await {
+            Ok(BoundedLine::Line(line)) => {
                 let line = line.trim_end().to_owned();
-                if !line.is_empty() && !line.starts_with("GR_") {
-                    self.transcript.push(line.clone());
+                if let Some(code) = recognized_child_startup_code(&line) {
+                    self.startup_code = Some(code);
                 }
-                Some(line)
+                Ok(Some(line))
             }
+            Ok(BoundedLine::Closed) => Ok(None),
+            Ok(BoundedLine::Overlong) => Err(CHILD_LINE_OVERLONG_CODE),
+            Err(_) => Ok(None),
         }
     }
 
-    async fn await_ready(&mut self) -> Result<(), String> {
+    async fn await_ready(&mut self) -> Result<(), &'static str> {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
         loop {
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() {
-                return Err("readiness marker missing".to_owned());
+                return Err("readiness marker missing");
             }
-            let Some(line) = tokio::time::timeout(remaining, self.next_line())
+            let line = tokio::time::timeout(remaining, self.next_line())
                 .await
-                .map_err(|_| "stdout timeout".to_owned())?
-            else {
-                return Err("stdout closed before readiness".to_owned());
-            };
+                .map_err(|_| "stdout timeout")??
+                .ok_or("stdout closed before readiness")?;
             if let Some(index) = line.find(READY_MARKER) {
                 let rest = &line[index + READY_MARKER.len()..];
                 let mut reported_pid = 0u32;
@@ -1038,7 +1207,7 @@ impl RealChild {
                     }
                 }
                 if reported_pid != self.pid || reported_pid == 0 || port == 0 {
-                    return Err("readiness identity mismatch".to_owned());
+                    return Err("readiness identity mismatch");
                 }
                 self.port = port;
                 return Ok(());
@@ -1057,12 +1226,14 @@ impl RealChild {
         loop {
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() {
-                panic!("command {command:?} timed out");
+                self.diag("command timeout").await;
             }
-            let line = tokio::time::timeout(remaining, self.next_line())
-                .await
-                .unwrap_or_else(|_| panic!("command {command:?} timed out"))
-                .unwrap_or_else(|| panic!("child stdout closed during {command:?}"));
+            let line = match tokio::time::timeout(remaining, self.next_line()).await {
+                Ok(Ok(Some(line))) => line,
+                Ok(Ok(None)) => self.diag("stdout closed during command").await,
+                Ok(Err(code)) => self.diag(code).await,
+                Err(_) => self.diag("command timeout").await,
+            };
             let is_ok = line == OK_MARKER;
             let error = line.strip_prefix(ERROR_MARKER).map(str::to_owned);
             lines.push(line);
@@ -1086,12 +1257,14 @@ impl RealChild {
         loop {
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() {
-                panic!("command {command:?} timed out");
+                self.diag("command timeout").await;
             }
-            let line = tokio::time::timeout(remaining, self.next_line())
-                .await
-                .unwrap_or_else(|_| panic!("command {command:?} timed out"))
-                .unwrap_or_else(|| panic!("child stdout closed during {command:?}"));
+            let line = match tokio::time::timeout(remaining, self.next_line()).await {
+                Ok(Ok(Some(line))) => line,
+                Ok(Ok(None)) => self.diag("stdout closed during command").await,
+                Ok(Err(code)) => self.diag(code).await,
+                Err(_) => self.diag("command timeout").await,
+            };
             let is_ok = line == OK_MARKER;
             let starts_error = line.starts_with(ERROR_MARKER);
             lines.push(line);
@@ -1122,7 +1295,12 @@ impl RealChild {
         self.stdin.flush().await.expect("flush stop");
         let exchange = async {
             let mut final_stats = BTreeMap::new();
-            while let Some(line) = self.next_line().await {
+            loop {
+                let line = match self.next_line().await {
+                    Ok(Some(line)) => line,
+                    Ok(None) => break,
+                    Err(code) => self.diag(code).await,
+                };
                 if let Some(rest) = line.strip_prefix(STOPPED_MARKER) {
                     for token in rest.split_whitespace() {
                         if let Some((key, value)) = token.split_once('=') {
@@ -1456,6 +1634,12 @@ fn child_search(pin: &ReaderPin<ScopedObjectStore<S3ObjectStore>>, term: &str) -
 #[test]
 #[ignore = "child process entry point launched by the lifecycle_rpc_real parent tests"]
 fn lifecycle_rpc_real_child() {
+    if let Err(code) = verify_child_environment() {
+        eprintln!("{code}");
+        use std::io::Write as _;
+        let _ = std::io::stderr().flush();
+        std::process::exit(ENV_REJECTED_EXIT_CODE);
+    }
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -2026,6 +2210,222 @@ fn authority_bindings(cluster: &ClusterFixture) -> Vec<PeerBinding> {
 
 async fn spawn_real_child(config_path: &Path) -> RealChild {
     RealChild::spawn(config_path).await
+}
+
+async fn spawn_shell_child(script: &str) -> RealChild {
+    let mut command = Command::new("/bin/sh");
+    command
+        .arg("-c")
+        .arg(script)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let mut child = command.spawn().expect("spawn shell child");
+    let pid = child.id().expect("pid");
+    let stdin = child.stdin.take().expect("stdin");
+    let stdout = child.stdout.take().expect("stdout");
+    let stderr = child.stderr.take().expect("stderr");
+    RealChild {
+        child,
+        stdin: BufWriter::new(stdin),
+        stdout: BufReader::new(stdout),
+        stderr_task: Some(tokio::spawn(drain_child_stderr(stderr))),
+        startup_code: None,
+        port: 0,
+        pid,
+    }
+}
+
+#[test]
+fn lifecycle_rpc_real_child_environment_controls() {
+    let temp = temp_dir("child-env-controls");
+    let missing_config = temp.path().join("missing-config.json");
+    let exe = std::fs::canonicalize(std::env::current_exe().expect("test exe"))
+        .expect("absolute test exe");
+    let marker = "synthetic-privileged-secret-marker-7f3a";
+
+    assert_eq!(
+        validate_child_environment_names(vec![
+            std::ffi::OsString::from(CONFIG_ENV),
+            std::ffi::OsString::from(CHILD_STACK_ENV),
+            std::ffi::OsString::from(COVERAGE_RUNTIME_ENV),
+        ]),
+        Ok(())
+    );
+    assert_eq!(
+        validate_child_environment_names(vec![std::ffi::OsString::from("RUSTFS_SECRET_KEY")]),
+        Err(ENV_REJECTED_CODE)
+    );
+
+    // Pre-fix-style launch: inherited privileged names must be rejected
+    // before config parsing, without the rejected value entering output.
+    let mut contaminated = std::process::Command::new(&exe);
+    contaminated
+        .args([
+            "--exact",
+            CHILD_TEST,
+            "--ignored",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(CONFIG_ENV, &missing_config)
+        .env(CHILD_STACK_ENV, CHILD_STACK_BYTES)
+        .env("QUERVANT_RUSTFS_SECRET_KEY", marker)
+        .env("RUSTFS_SECRET_KEY", marker)
+        .current_dir(temp.path())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let output = contaminated.output().expect("run contaminated child");
+    let status = output.status;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(status.code(), Some(ENV_REJECTED_EXIT_CODE));
+    assert!(!stdout.contains(marker));
+    assert!(!stderr.contains(marker));
+    assert!(!stdout.contains("read config"));
+    assert!(!stderr.contains("read config"));
+    let stderr_lines: Vec<&str> = stderr.lines().filter(|line| !line.is_empty()).collect();
+    assert_eq!(stderr_lines, vec![ENV_REJECTED_CODE]);
+    assert!(
+        stdout
+            .lines()
+            .all(|line| recognized_child_startup_code(line).is_none())
+    );
+    let recovered_code = stderr.lines().find_map(recognized_child_startup_code);
+    assert_eq!(recovered_code, Some(ENV_REJECTED_CODE));
+    let summary = child_startup_failure_summary(
+        "stdout closed before readiness",
+        recovered_code,
+        Some(status),
+    );
+    assert!(summary.contains(ENV_REJECTED_CODE), "{summary}");
+    assert!(!summary.contains(marker), "{summary}");
+
+    // The shared isolation helper sets only the explicit allowlist.
+    let env_bin = ["/usr/bin/env", "/bin/env"]
+        .into_iter()
+        .find(|path| Path::new(path).exists())
+        .expect("env binary");
+    let mut probe = Command::new(env_bin);
+    configure_child_environment(&mut probe, &missing_config);
+    let mut probe = probe.into_std();
+    probe.current_dir(temp.path());
+    let probe_output = probe.output().expect("run isolated env probe");
+    assert!(probe_output.status.success());
+    let env_text = String::from_utf8_lossy(&probe_output.stdout);
+    let mut env_names: Vec<String> = env_text
+        .lines()
+        .filter_map(|line| line.split_once('=').map(|(name, _)| name.to_owned()))
+        .collect();
+    env_names.sort();
+    let mut expected = vec![CHILD_STACK_ENV.to_owned(), CONFIG_ENV.to_owned()];
+    expected.sort();
+    assert_eq!(env_names, expected);
+    assert!(
+        env_text
+            .lines()
+            .any(|line| { line == format!("{CONFIG_ENV}={}", missing_config.display()) })
+    );
+    assert!(
+        env_text
+            .lines()
+            .any(|line| line == format!("{CHILD_STACK_ENV}={CHILD_STACK_BYTES}"))
+    );
+
+    // Clean command: passes the early environment check and reaches config read.
+    let mut clean = child_command(&exe, &missing_config).into_std();
+    clean.current_dir(temp.path());
+    let clean_output = clean.output().expect("run clean child");
+    let clean_stdout = String::from_utf8_lossy(&clean_output.stdout);
+    let clean_stderr = String::from_utf8_lossy(&clean_output.stderr);
+    assert_ne!(clean_output.status.code(), Some(ENV_REJECTED_EXIT_CODE));
+    assert!(
+        clean_stdout
+            .lines()
+            .all(|line| recognized_child_startup_code(line).is_none())
+    );
+    assert!(
+        clean_stderr
+            .lines()
+            .all(|line| recognized_child_startup_code(line).is_none())
+    );
+    assert!(
+        clean_stderr.contains("read config"),
+        "clean child did not pass environment check: {clean_stderr}"
+    );
+}
+
+#[tokio::test]
+async fn lifecycle_rpc_real_child_diagnostics_are_value_free_and_bounded() {
+    let marker = "synthetic-child-secret-marker-91b2";
+    let script = format!(
+        "printf '%s\\n' 'SECRET_MARKER={marker}' '{ENV_REJECTED_CODE}' >&2; printf '%s\\n' 'SECRET_MARKER={marker}'; exit 97"
+    );
+    let mut with_code = spawn_shell_child(&script).await;
+    while let Ok(Some(line)) = with_code.next_line().await {
+        assert!(recognized_child_startup_code(&line).is_none());
+    }
+    let summary = with_code
+        .startup_failure_summary("stdout closed before readiness")
+        .await;
+    assert!(summary.contains(ENV_REJECTED_CODE), "{summary}");
+    assert!(summary.contains("exit=97"), "{summary}");
+    assert!(!summary.contains(marker), "{summary}");
+    assert!(summary.len() <= MAX_CHILD_DIAGNOSTIC_SUMMARY_BYTES);
+
+    let unknown_script = format!(
+        "printf '%s\\n' 'SECRET_MARKER={marker}' >&2; printf '%s\\n' 'SECRET_MARKER={marker}'; exit 7"
+    );
+    let mut unknown = spawn_shell_child(&unknown_script).await;
+    while let Ok(Some(_)) = unknown.next_line().await {}
+    let unknown_summary = unknown
+        .startup_failure_summary("stdout closed before readiness")
+        .await;
+    assert!(
+        unknown_summary.contains(UNKNOWN_CHILD_FAILURE_CODE),
+        "{unknown_summary}"
+    );
+    assert!(unknown_summary.contains("exit=7"), "{unknown_summary}");
+    assert!(!unknown_summary.contains(marker), "{unknown_summary}");
+    assert!(unknown_summary.len() <= MAX_CHILD_DIAGNOSTIC_SUMMARY_BYTES);
+}
+
+#[tokio::test]
+async fn lifecycle_rpc_real_child_bounded_lines_reject_overlong() {
+    let overlong = format!(
+        "{}\n{ENV_REJECTED_CODE}\n",
+        "x".repeat(MAX_CHILD_PROTOCOL_LINE_BYTES + 64)
+    );
+    let mut reader = BufReader::new(std::io::Cursor::new(overlong.into_bytes()));
+    assert_eq!(
+        read_bounded_line(&mut reader, MAX_CHILD_PROTOCOL_LINE_BYTES)
+            .await
+            .unwrap(),
+        BoundedLine::Overlong
+    );
+    assert_eq!(
+        read_bounded_line(&mut reader, MAX_CHILD_PROTOCOL_LINE_BYTES)
+            .await
+            .unwrap(),
+        BoundedLine::Line(ENV_REJECTED_CODE.to_owned())
+    );
+    assert_eq!(
+        read_bounded_line(&mut reader, MAX_CHILD_PROTOCOL_LINE_BYTES)
+            .await
+            .unwrap(),
+        BoundedLine::Closed
+    );
+    let summary = child_startup_failure_summary("stdout closed before readiness", None, None);
+    assert!(summary.contains(UNKNOWN_CHILD_FAILURE_CODE), "{summary}");
+    assert!(summary.contains("status=unavailable"), "{summary}");
+    let long_reason = format!("bad {} value", "x".repeat(400));
+    let sanitized = sanitize_diagnostic_reason(&long_reason);
+    assert!(sanitized.len() <= 96);
+    let bounded_summary =
+        child_startup_failure_summary(&long_reason, Some(ENV_REJECTED_CODE), None);
+    assert!(bounded_summary.len() <= MAX_CHILD_DIAGNOSTIC_SUMMARY_BYTES);
 }
 
 async fn child_stats(child: &mut RealChild) -> BTreeMap<String, u64> {
