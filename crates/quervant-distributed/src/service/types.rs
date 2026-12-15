@@ -33,12 +33,22 @@ pub const CAP_PUBLISH_GENERATION_V1: u32 = 3;
 /// Capability: authorized historical publication reconciliation is implemented.
 pub const CAP_RECONCILE_PUBLICATION_V1: u32 = 4;
 
+/// Capability: authenticated read-only slot lifecycle observation is implemented.
+///
+/// This is an application capability on the separate Search Node lifecycle
+/// surface. It is deliberately **not** part of the D01 node-control `[1, 2]`
+/// advertisement or the Authority `[3, 4]` advertisement.
+pub const CAP_OBSERVE_SLOT_V1: u32 = 5;
+
 /// Capabilities advertised by the D01 node-control surface, sorted ascending.
 pub const SUPPORTED_CAPABILITIES: [u32; 2] = [CAP_NEGOTIATION_V1, CAP_TRANSPORT_PROBE_V1];
 
 /// Capabilities supported by the separate publication-authority surface.
 pub const SUPPORTED_APPLICATION_CAPABILITIES: [u32; 2] =
     [CAP_PUBLISH_GENERATION_V1, CAP_RECONCILE_PUBLICATION_V1];
+
+/// Capabilities supported by the separate lifecycle observation surface.
+pub const SUPPORTED_LIFECYCLE_CAPABILITIES: [u32; 1] = [CAP_OBSERVE_SLOT_V1];
 
 /// Protocol versions implemented by this build, ascending.
 pub(crate) const SUPPORTED_VERSIONS: [u32; 1] = [PROTOCOL_V1];
@@ -171,6 +181,40 @@ impl ApplicationMethod {
         match self {
             Self::PublishGeneration => "PublishGeneration",
             Self::ReconcilePublication => "ReconcilePublication",
+        }
+    }
+}
+
+/// A method on the separate Search Node lifecycle observation surface.
+///
+/// ObserveSlot is read-only: it never mutates placement, opens or drains a
+/// handle, publishes, or reconciles an authority pointer.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LifecycleMethod {
+    /// Observe one exact installed reader or writer slot.
+    ObserveSlot,
+}
+
+impl LifecycleMethod {
+    /// Returns the stable method identifier.
+    #[must_use]
+    pub const fn id(self) -> u32 {
+        match self {
+            Self::ObserveSlot => CAP_OBSERVE_SLOT_V1,
+        }
+    }
+
+    /// Returns the capability a caller must require for this method.
+    #[must_use]
+    pub const fn required_capability(self) -> u32 {
+        self.id()
+    }
+
+    /// Returns the stable method name used in diagnostics.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ObserveSlot => "ObserveSlot",
         }
     }
 }

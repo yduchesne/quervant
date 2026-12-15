@@ -40,6 +40,8 @@ use quervant_objectstore::{ObjectStore, ObjectStoreError, TransferLimits};
 use sha2::{Digest, Sha256};
 
 use crate::catalog::{LogicalShardId, RoutingTopology, SchemaVersion};
+use crate::control::lifecycle::{LifecycleRequest, LifecycleResult, WriterSlotBinding};
+use crate::control::placement::SlotTarget;
 use crate::control::{Assignment, AssignmentRole};
 use crate::enrollment::EnrollmentEntry;
 use crate::publication::{
@@ -1892,6 +1894,138 @@ impl<S: ObjectStore + 'static> WriterLifecycle<S> {
             observation: WriterObservation::Unavailable,
             operation: first,
             target: diagnostic_target,
+        }
+    }
+
+    /// Observe one exact installed writer slot for the D05-G lifecycle probe.
+    ///
+    /// This is a read-only observation of the actual local owner state. It does
+    /// not reconcile, open, pin, drain, cancel or release anything and never
+    /// performs remote I/O. A positive result exists only for the currently
+    /// active installed writer cell with an exact matching assignment, optional
+    /// expected local operation generation, opening or separately confirmed
+    /// effective binding, installed grant/owner and complete Empty or committed
+    /// descriptor. Status diagnostic targets, pending candidates, historical
+    /// targets, blocked, fenced, draining, poisoned, uncertain or cleanup-pending
+    /// work are `Unavailable`. `Released` requires the exact settled drained
+    /// assignment with no retained operation, pin, permit, workspace or cleanup.
+    pub(crate) fn probe_slot(&self, request: &LifecycleRequest) -> LifecycleResult {
+        let assignment = request.assignment;
+        if assignment.role() != AssignmentRole::WriterIntent
+            || request.native == 0
+            || request.cluster != assignment.shard().cluster()
+        {
+            return LifecycleResult::Unavailable;
+        }
+        if self.transition.is_poisoned() || self.state.is_poisoned() || self.floors.is_poisoned() {
+            return LifecycleResult::Unavailable;
+        }
+        // Observe one coherent snapshot under the established state -> cell ->
+        // owner lock order. The state lock is retained until the selected
+        // installed cell, its writer/workspace and the exact owner operation
+        // have all been checked, so a concurrent drain, cancellation,
+        // replacement or cleanup cannot detach the returned binding from the
+        // operation it names. No lock is held across I/O (this path performs
+        // none) and all locks are released before the typed result is built.
+        let state = match self.state.lock() {
+            Ok(state) => state,
+            Err(_) => return LifecycleResult::Unavailable,
+        };
+        let operations = self.owner.assignment_operations(assignment);
+        let mut retained = 0usize;
+        for operation in &operations {
+            if self.owner.operation(*operation).is_some() {
+                retained += 1;
+            }
+        }
+        if retained == 0 {
+            if request.operation.is_some()
+                || !state.is_drained(assignment)
+                || self.owner.pending_cleanup(assignment).is_some()
+            {
+                return LifecycleResult::Unavailable;
+            }
+            drop(state);
+            return LifecycleResult::Released { assignment };
+        }
+        if state.draining
+            || state.is_fenced(assignment)
+            || state.blocked_binding(assignment).is_some()
+            || state.pending_publication(assignment).is_some()
+            || self.owner.pending_cleanup(assignment).is_some()
+        {
+            return LifecycleResult::Unavailable;
+        }
+        let Some(installed) = state.installed(assignment) else {
+            return LifecycleResult::Unavailable;
+        };
+        if installed.binding.assignment() != assignment
+            || request
+                .operation
+                .is_some_and(|expected| expected != installed.operation)
+        {
+            return LifecycleResult::Unavailable;
+        }
+        let operation = installed.operation;
+        let opening = installed.binding.clone();
+        let effective = installed
+            .confirmed
+            .as_ref()
+            .unwrap_or(&installed.binding)
+            .clone();
+        if operation.generation() == 0
+            || operation.assignment() != assignment
+            || effective.assignment() != assignment
+        {
+            return LifecycleResult::Unavailable;
+        }
+        let cell = match installed.cell.lock() {
+            Ok(cell) => cell,
+            Err(_) => return LifecycleResult::Unavailable,
+        };
+        if cell.failure.is_some()
+            || cell.writer.is_none()
+            || cell.writer_checked_out
+            || cell.workspace.is_none()
+            || cell.binding.as_ref() != Some(&opening)
+        {
+            return LifecycleResult::Unavailable;
+        }
+        let ready = self.owner.operation(operation).is_some_and(|snapshot| {
+            snapshot.phase == Phase::Active && !snapshot.uncertain && snapshot.settled
+        });
+        drop(cell);
+        drop(state);
+        if !ready {
+            return LifecycleResult::Unavailable;
+        }
+        let target = match effective.target() {
+            LocalWriterTarget::Empty => SlotTarget::Empty,
+            LocalWriterTarget::Committed(descriptor) => {
+                match crate::publication::CommittedGeneration::new(
+                    descriptor.generation(),
+                    descriptor.manifest(),
+                    descriptor.publication_id(),
+                    descriptor.intent(),
+                ) {
+                    Ok(committed) => SlotTarget::Committed(committed),
+                    Err(_) => return LifecycleResult::Unavailable,
+                }
+            }
+        };
+        let binding = match WriterSlotBinding::new(
+            assignment,
+            operation,
+            effective.grant(),
+            effective.owner(),
+            target,
+        ) {
+            Ok(binding) => binding,
+            Err(_) => return LifecycleResult::Unavailable,
+        };
+        match binding.target {
+            SlotTarget::Empty => LifecycleResult::WriterEmpty(binding),
+            SlotTarget::Committed(_) => LifecycleResult::WriterCommitted(binding),
         }
     }
 
@@ -4769,6 +4903,13 @@ impl GuardedWriterAuthority {
             completed: Mutex::new(None),
             enrollment,
         }
+    }
+
+    /// Withdraw the guarded node live session for process-handoff tests.
+    #[cfg(test)]
+    pub(crate) async fn leave(&self) {
+        let mut agent = self.agent.lock().await;
+        let _ = agent.leave().await;
     }
 
     #[cfg(test)]

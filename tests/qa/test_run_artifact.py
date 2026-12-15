@@ -1,0 +1,893 @@
+#!/usr/bin/env python3
+"""Executable contract tests for the private runner result protocol."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import stat
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+HELPER = ROOT / "tests" / "qa" / "run_artifact.py"
+RUN_D04 = ROOT / "tests" / "rustfs" / "run-d04.sh"
+RUN_PUBLICATION = ROOT / "tests" / "distributed" / "run-publication.sh"
+
+G_CASES = (
+    "lifecycle_rpc_real_g01_reader_empty_commit_and_replacement",
+    "lifecycle_rpc_real_g02_writer_confirmation_handoff_and_release",
+    "lifecycle_rpc_real_g03_auth_replay_revocation_and_bounds",
+)
+
+
+def private_dir(base: Path, name: str = "artifact") -> Path:
+    path = base / name
+    path.mkdir(mode=0o700)
+    os.chmod(path, 0o700)
+    return path
+
+
+def read_result(directory: Path) -> dict:
+    raw = (directory / "result.json").read_bytes()
+    assert len(raw) <= 16384
+    return json.loads(raw)
+
+
+def assert_result_schema(test: unittest.TestCase, directory: Path, outcome: str, exit_code: int) -> dict:
+    result = read_result(directory)
+    test.assertEqual(set(result), {"version", "outcome", "exit_code", "reason_code"})
+    test.assertEqual(result["version"], 1)
+    test.assertEqual(result["outcome"], outcome)
+    test.assertEqual(result["exit_code"], exit_code)
+    test.assertRegex(result["reason_code"], r"^[A-Z][A-Z0-9_]{0,79}$")
+    st = os.lstat(directory / "result.json")
+    test.assertTrue(stat.S_ISREG(st.st_mode))
+    test.assertEqual(st.st_nlink, 1)
+    test.assertEqual(st.st_mode & 0o777, 0o600)
+    test.assertLessEqual(st.st_size, 16384)
+    return result
+
+
+class RunArtifactHelperTests(unittest.TestCase):
+    def run_helper(self, *args: str) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            ["python3", str(HELPER), *args],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+
+    def test_filter_output_stream_is_bounded_and_secret_free(self) -> None:
+        lines = [
+            "test control::tests::lifecycle_rpc_real::g01 ... ok",
+            "local::reader_real::r01: test",
+            "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+            "SECRET-MARKER=do-not-persist",
+            "x" * 10000,
+            "test arbitrary display text ... ok",
+            "test result: FAILED. 2 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out",
+        ]
+        result = subprocess.run(
+            ["python3", str(HELPER), "filter-output"],
+            input="\n".join(lines) + "\n",
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stderr, "")
+        self.assertIn(
+            "test control::tests::lifecycle_rpc_real::g01 ... ok", result.stdout
+        )
+        self.assertIn("local::reader_real::r01: test", result.stdout)
+        self.assertIn(
+            "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out",
+            result.stdout,
+        )
+        self.assertIn(
+            "test result: FAILED. 2 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out",
+            result.stdout,
+        )
+        self.assertNotIn("SECRET-MARKER", result.stdout)
+        self.assertNotIn("x" * 100, result.stdout)
+        self.assertNotIn("arbitrary display text", result.stdout)
+        self.assertNotIn("finished in", result.stdout)
+
+        flood = "".join(
+            f"test control::tests::case_{index:05d} ... ok\n" for index in range(2100)
+        )
+        bounded = subprocess.run(
+            ["python3", str(HELPER), "filter-output"],
+            input=flood,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(bounded.returncode, 0, bounded.stderr)
+        output_lines = bounded.stdout.splitlines()
+        self.assertLessEqual(len(output_lines), 2050)
+        self.assertEqual(
+            output_lines[-1], "output sanitized: additional lines suppressed"
+        )
+
+    def test_private_result_and_sanitized_cases_schema(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            os.chmod(base, 0o700)
+            artifact = private_dir(base)
+            cases = base / "cases.tsv"
+            cases.write_text(
+                "case_one\tPASS\t\ttests/rustfs/run-d04.sh\tsecret "
+                + "a" * 64
+                + "\n"
+                "case_two\tFAIL\tEXIT_42\ttests/distributed/run-publication.sh\tbad token\twith tab\n".replace(
+                    "\twith tab", " with tab"
+                ),
+                encoding="utf-8",
+            )
+            result = self.run_helper(
+                "write-result",
+                "--dir",
+                str(artifact),
+                "--outcome",
+                "TEST_FAILURE",
+                "--exit-code",
+                "1",
+                "--reason-code",
+                "CASE_FAILED",
+                "--cases",
+                str(cases),
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            assert_result_schema(self, artifact, "TEST_FAILURE", 1)
+            payload = json.loads((artifact / "cases.json").read_text(encoding="utf-8"))
+            self.assertEqual(payload["version"], 1)
+            self.assertEqual(len(payload["cases"]), 2)
+            self.assertEqual(
+                set(payload["cases"][0]),
+                {"id", "status", "error_code", "source", "context"},
+            )
+            self.assertEqual(payload["cases"][0]["id"], "case_one")
+            self.assertEqual(payload["cases"][0]["status"], "PASS")
+            self.assertIn("<redacted>", payload["cases"][0]["context"])
+            self.assertNotIn("a" * 64, (artifact / "cases.json").read_text(encoding="utf-8"))
+            self.assertEqual(payload["cases"][1]["error_code"], "EXIT_42")
+            self.assertTrue(stat.S_ISREG(os.lstat(artifact / "cases.json").st_mode))
+            self.assertEqual(os.lstat(artifact / "cases.json").st_nlink, 1)
+            self.assertEqual(os.lstat(artifact / "cases.json").st_mode & 0o777, 0o600)
+
+            # A second attempt never overwrites earlier evidence.
+            original_result = (artifact / "result.json").read_bytes()
+            original_cases = (artifact / "cases.json").read_bytes()
+            again = self.run_helper(
+                "write-result",
+                "--dir",
+                str(artifact),
+                "--outcome",
+                "PASS",
+                "--exit-code",
+                "0",
+                "--reason-code",
+                "OVERWRITE",
+            )
+            self.assertNotEqual(again.returncode, 0)
+            self.assertIn("earlier evidence preserved", again.stderr)
+            self.assertEqual((artifact / "result.json").read_bytes(), original_result)
+            self.assertEqual((artifact / "cases.json").read_bytes(), original_cases)
+            self.assertEqual(
+                sorted(path.name for path in artifact.iterdir()),
+                ["cases.json", "result.json"],
+            )
+
+    def test_outcomes_exit_consistency_and_invalid_inputs(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            os.chmod(base, 0o700)
+            for outcome, code in (
+                ("PASS", 0),
+                ("TEST_FAILURE", 1),
+                ("ENVIRONMENT_FAILURE", 2),
+                ("UNKNOWN", 3),
+            ):
+                directory = private_dir(base, outcome)
+                result = self.run_helper(
+                    "write-result",
+                    "--dir",
+                    str(directory),
+                    "--outcome",
+                    outcome,
+                    "--exit-code",
+                    str(code),
+                    "--reason-code",
+                    "VALID_REASON",
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                assert_result_schema(self, directory, outcome, code)
+
+            invalid_cases = (
+                ("PASS", 1, "BAD_EXIT"),
+                ("TEST_FAILURE", 0, "BAD_EXIT"),
+                ("TEST_FAILURE", 124, "OUT_OF_RANGE"),
+                ("TEST_FAILURE", 126, "OUT_OF_RANGE"),
+                ("TEST_FAILURE", 1, "lower"),
+                ("TEST_FAILURE", 1, "BAD-REASON"),
+                ("OTHER", 1, "BAD_OUTCOME"),
+            )
+            for index, (outcome, code, reason) in enumerate(invalid_cases):
+                directory = private_dir(base, f"invalid-{index}")
+                result = self.run_helper(
+                    "write-result",
+                    "--dir",
+                    str(directory),
+                    "--outcome",
+                    outcome,
+                    "--exit-code",
+                    str(code),
+                    "--reason-code",
+                    reason,
+                )
+                self.assertNotEqual(result.returncode, 0, (outcome, code, reason))
+                self.assertFalse((directory / "result.json").exists())
+
+            # Public directory, symlink directory, and malformed case evidence fail closed.
+            public = base / "public"
+            public.mkdir(mode=0o755)
+            os.chmod(public, 0o755)
+            self.assertNotEqual(
+                self.run_helper(
+                    "write-result",
+                    "--dir",
+                    str(public),
+                    "--outcome",
+                    "PASS",
+                    "--exit-code",
+                    "0",
+                    "--reason-code",
+                    "OK",
+                ).returncode,
+                0,
+            )
+            link = base / "link"
+            link.symlink_to(private_dir(base, "link-target"))
+            self.assertNotEqual(self.run_helper("validate-dir", str(link)).returncode, 0)
+
+            for bad_case in (
+                "../escape\tPASS\t\ttests/a.sh\tctx",
+                "id\tUNKNOWN_STATUS\t\ttests/a.sh\tctx",
+                "id\tFAIL\tbad-code\ttests/a.sh\tctx",
+                "id\tFAIL\t\ttests/a.sh\t" + "x" * 300,
+                "id\tFAIL\t\ttests/a.sh\tline\nbreak",
+            ):
+                cases = base / "bad-cases.tsv"
+                cases.write_text(bad_case + "\n", encoding="utf-8")
+                directory = private_dir(base, f"badcase-{abs(hash(bad_case))}")
+                result = self.run_helper(
+                    "write-result",
+                    "--dir",
+                    str(directory),
+                    "--outcome",
+                    "TEST_FAILURE",
+                    "--exit-code",
+                    "1",
+                    "--reason-code",
+                    "BAD_CASE",
+                    "--cases",
+                    str(cases),
+                )
+                self.assertNotEqual(result.returncode, 0, bad_case)
+                self.assertFalse((directory / "result.json").exists())
+
+            # An earlier symlink result is never followed or replaced.
+            symlink_dir = private_dir(base, "symlink-result")
+            real_dir = private_dir(base, "real")
+            real_result = real_dir / "result.json"
+            real_result.write_bytes(b'{"sentinel":true}\n')
+            os.chmod(real_result, 0o600)
+            (symlink_dir / "result.json").symlink_to(real_result)
+            before = real_result.read_bytes()
+            self.assertNotEqual(
+                self.run_helper(
+                    "write-result",
+                    "--dir",
+                    str(symlink_dir),
+                    "--outcome",
+                    "PASS",
+                    "--exit-code",
+                    "0",
+                    "--reason-code",
+                    "OK",
+                ).returncode,
+                0,
+            )
+            self.assertTrue((symlink_dir / "result.json").is_symlink())
+            self.assertEqual(real_result.read_bytes(), before)
+
+
+class SyntheticRunnerProtocolTests(unittest.TestCase):
+    def lifecycle_runner_env(self, scratch: Path, base_env: dict) -> dict:
+        bin_dir = scratch / "bin"
+        bin_dir.mkdir(exist_ok=True)
+        real_python = subprocess.run(
+            ["python3", "-c", "import sys; print(sys.executable)"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        ).stdout.strip()
+        protoc = bin_dir / "protoc"
+        protoc.write_text(
+            "#!/usr/bin/env bash\n"
+            'if [[ "${1:-}" == "--version" ]]; then printf \'libprotoc 31.1\\n\'; exit 0; fi\n'
+            "exit 0\n",
+            encoding="utf-8",
+        )
+        protoc.chmod(0o755)
+        python = bin_dir / "python3"
+        python.write_text(
+            "#!/usr/bin/env bash\n"
+            'if [[ "${1:-}" == "tests/etcd/protoc-path.py" ]]; then\n'
+            '  printf \'%s\\n\' "$QA_PROTOC_PATH"\n'
+            "  exit 0\n"
+            "fi\n"
+            f'exec "{real_python}" "$@"\n',
+            encoding="utf-8",
+        )
+        python.chmod(0o755)
+        curl = bin_dir / "curl"
+        curl.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+        curl.chmod(0o755)
+        rustc = bin_dir / "rustc"
+        rustc.write_text(
+            "#!/usr/bin/env bash\necho 'rustc 1.98.1 (stub)'\n", encoding="utf-8"
+        )
+        rustc.chmod(0o755)
+        cargo = bin_dir / "cargo"
+        cargo.write_text(
+            "#!/usr/bin/env bash\n"
+            'printf "%s\\n" "$*" >> "$QA_CARGO_LOG"\n'
+            'if [[ "${1:-}" == "--version" ]]; then echo "cargo 1.98.1 (stub)"; exit 0; fi\n'
+            'if [[ "${1:-}" == "fetch" ]]; then exit 0; fi\n'
+            'if [[ "$*" == *" --list --ignored"* ]]; then\n'
+            '  if [[ "${QA_LIST_MISSING:-0}" != "1" ]]; then\n'
+            "    printf '%s\\n' \\\n"
+            "      'control::tests::publication_g2_real::publication_i_real_r01_initial_domains_precede_grants: test' \\\n"
+            "      'control::tests::publication_g2_real::publication_i_real_r02_owner_takeover_preserves_generation_and_opens_both_views: test' \\\n"
+            "      'control::tests::publication_g2_real::publication_i_real_r03_single_winner_per_base_in_both_legal_orders: test' \\\n"
+            "      'control::tests::publication_g2_real::publication_i_real_r04_ambiguous_submission_reconciles_exact_history: test' \\\n"
+            "      'control::tests::publication_g2_real::publication_i_real_r05_failover_resumes_exact_recovery_operation: test' \\\n"
+            "      'control::tests::publication_g2_real::publication_i_real_r06_barrier_fences_both_orders_and_reopens_exactly: test' \\\n"
+            "      'control::tests::publication_g2_real::publication_g2_real_r01_publishes_two_generations_on_real_services: test' \\\n"
+            "      'control::tests::publication_g2_real::publication_service_real::publication_service_real_r1_publishes_and_historically_reconciles: test' \\\n"
+            "      'control::tests::publication_g2_real::publication_service_real::publication_service_real_r2_refuses_before_any_dispatch_or_cas: test' \\\n"
+            "      'control::tests::publication_g2_real::publication_service_real::publication_service_real_r3_uncertainty_conflict_and_corrupt_history: test' \\\n"
+            "      'control::tests::publication_g2_real::publication_service_real::publication_service_real_r4_exclusive_turn_and_due_renewal: test' \\\n"
+            "      'control::tests::publication_g2_real::publication_service_real::publication_service_real_r5_failed_renewal_reconciles_historical_before_reacquisition: test' \\\n"
+            "      'control::tests::publication_g2::authority_rpc_real::authority_rpc_real_t7_cross_process_publish_takeover_and_reconcile: test'\n"
+            "    [[ \"${QA_OMIT_LIFECYCLE_CASE:-}\" != lifecycle_rpc_real_g01_reader_empty_commit_and_replacement ]] && echo 'control::tests::lifecycle_rpc_real::lifecycle_rpc_real_g01_reader_empty_commit_and_replacement: test'\n"
+            "    [[ \"${QA_OMIT_LIFECYCLE_CASE:-}\" != lifecycle_rpc_real_g02_writer_confirmation_handoff_and_release ]] && echo 'control::tests::lifecycle_rpc_real::lifecycle_rpc_real_g02_writer_confirmation_handoff_and_release: test'\n"
+            "    [[ \"${QA_OMIT_LIFECYCLE_CASE:-}\" != lifecycle_rpc_real_g03_auth_replay_revocation_and_bounds ]] && echo 'control::tests::lifecycle_rpc_real::lifecycle_rpc_real_g03_auth_replay_revocation_and_bounds: test'\n"
+            '    [[ "${QA_DUPLICATE_LIFECYCLE_CASE:-0}" == "1" ]] && echo "control::tests::lifecycle_rpc_real::lifecycle_rpc_real_g01_reader_empty_commit_and_replacement: test"\n'
+            "  fi\n"
+            "  exit 0\n"
+            "fi\n"
+            'if [[ -n "${QA_SECRET_MARKER:-}" && "${1:-}" != "--version" ]]; then\n'
+            '  printf "SECRET-MARKER=%s\\n" "$QA_SECRET_MARKER"\n'
+            '  printf "SECRET-MARKER=%s\\n" "$QA_SECRET_MARKER" >&2\n'
+            "fi\n"
+            'if [[ "${QA_FAIL_LIFECYCLE:-0}" == "1" && "$*" == *"lifecycle_rpc_real_"* ]]; then exit "${QA_FAIL_LIFECYCLE_STATUS:-42}"; fi\n'
+            'if [[ "$*" == *" --ignored --test-threads=1 --exact "* ]]; then\n'
+            '  if [[ "${QA_ZERO_LIFECYCLE:-0}" == "1" ]]; then\n'
+            "    printf '%s\\n' 'test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s'\n"
+            "  else\n"
+            '    case_name="${*##*--exact }"\n'
+            '    printf "test %s ... ok\\n" "$case_name"\n'
+            "    printf '%s\\n' 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s'\n"
+            "  fi\n"
+            "fi\n"
+            "exit 0\n",
+            encoding="utf-8",
+        )
+        cargo.chmod(0o755)
+        env = base_env.copy()
+        env.pop("PROTOC", None)
+        env.pop("CODEGRINDER_CHECK_ARTIFACT_DIR", None)
+        env.update(
+            {
+                "PATH": f"{bin_dir}{os.pathsep}{base_env.get('PATH', '')}",
+                "QA_PROTOC_PATH": str(protoc),
+                "QA_CARGO_LOG": str(scratch / "cargo.log"),
+                "QUERVANT_RUSTFS_ENDPOINT": "http://127.0.0.1:9000",
+                "QUERVANT_RUSTFS_REGION": "us-east-1",
+                "QUERVANT_RUSTFS_BUCKET": "qa-disposable",
+                "QUERVANT_RUSTFS_ACCESS_KEY": "qa-root",
+                "QUERVANT_RUSTFS_SECRET_KEY": "qa-secret",
+            }
+        )
+        return env
+
+    def test_run_d04_supplied_dir_precedence_pass_failure_env_and_cleanup(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            os.chmod(base, 0o700)
+            tmp = base / "tmp"
+            tmp.mkdir(mode=0o700)
+            env = self.lifecycle_runner_env(base, os.environ.copy())
+            env["TMPDIR"] = str(tmp)
+            artifact = private_dir(base, "supplied")
+            env["CODEGRINDER_CHECK_ARTIFACT_DIR"] = str(artifact)
+
+            success = subprocess.run(
+                ["bash", str(RUN_D04), "--lifecycle-smoke"],
+                cwd=ROOT,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            self.assertEqual(success.returncode, 0, success.stderr)
+            assert_result_schema(self, artifact, "PASS", 0)
+            payload = json.loads((artifact / "cases.json").read_text(encoding="utf-8"))
+            ids = [case["id"] for case in payload["cases"]]
+            for name in G_CASES:
+                self.assertIn(f"control::tests::lifecycle_rpc_real::{name}", ids)
+            self.assertTrue(all(case["status"] == "PASS" for case in payload["cases"]))
+            self.assertEqual(list(tmp.iterdir()), [], "standalone/private temp files cleaned")
+
+            # Missing discovered case fails closed, never PASS.
+            missing = dict(env, QA_OMIT_LIFECYCLE_CASE=G_CASES[0])
+            missing_artifact = private_dir(base, "missing")
+            missing["CODEGRINDER_CHECK_ARTIFACT_DIR"] = str(missing_artifact)
+            result = subprocess.run(
+                ["bash", str(RUN_D04), "--lifecycle-smoke"],
+                cwd=ROOT,
+                env=missing,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            assert_result_schema(self, missing_artifact, "TEST_FAILURE", 1)
+            self.assertIn("missing or duplicating executable test", result.stderr)
+
+            # Duplicate discovered case fails closed, never PASS.
+            duplicate = dict(env, QA_DUPLICATE_LIFECYCLE_CASE="1")
+            dup_artifact = private_dir(base, "duplicate")
+            duplicate["CODEGRINDER_CHECK_ARTIFACT_DIR"] = str(dup_artifact)
+            result = subprocess.run(
+                ["bash", str(RUN_D04), "--lifecycle-smoke"],
+                cwd=ROOT,
+                env=duplicate,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            assert_result_schema(self, dup_artifact, "TEST_FAILURE", 1)
+            self.assertIn("missing or duplicating executable test", result.stderr)
+
+            # A failed selected case keeps its sanitized per-case failure.
+            failing = dict(env, QA_FAIL_LIFECYCLE="1")
+            fail_artifact = private_dir(base, "failed")
+            failing["CODEGRINDER_CHECK_ARTIFACT_DIR"] = str(fail_artifact)
+            result = subprocess.run(
+                ["bash", str(RUN_D04), "--lifecycle-smoke"],
+                cwd=ROOT,
+                env=failing,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            self.assertEqual(result.returncode, 42)
+            assert_result_schema(self, fail_artifact, "UNKNOWN", 42)
+            failed_cases = json.loads((fail_artifact / "cases.json").read_text(encoding="utf-8"))
+            self.assertTrue(
+                any(
+                    case["status"] == "FAIL"
+                    and case["error_code"] == "EXIT_42"
+                    and case["id"].endswith(G_CASES[0])
+                    for case in failed_cases["cases"]
+                )
+            )
+            self.assertIn("failed with status 42", result.stderr)
+
+            # Environment prerequisite failure is distinct from a test failure.
+            env_bad = dict(env)
+            env_bad["CODEGRINDER_CHECK_ARTIFACT_DIR"] = str(private_dir(base, "environment"))
+            for name in (
+                "QUERVANT_RUSTFS_ENDPOINT",
+                "QUERVANT_RUSTFS_REGION",
+                "QUERVANT_RUSTFS_BUCKET",
+                "QUERVANT_RUSTFS_ACCESS_KEY",
+                "QUERVANT_RUSTFS_SECRET_KEY",
+            ):
+                env_bad.pop(name, None)
+            env_bad["QUERVANT_RUSTFS_ENDPOINT"] = "http://127.0.0.1:9000"
+            result = subprocess.run(
+                ["bash", str(RUN_D04), "--lifecycle-smoke"],
+                cwd=ROOT,
+                env=env_bad,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            self.assertEqual(result.returncode, 2)
+            result_payload = assert_result_schema(
+                self, base / "environment", "ENVIRONMENT_FAILURE", 2
+            )
+            self.assertEqual(result_payload["reason_code"], "PARTIAL_RUSTFS_CONFIGURATION")
+
+            # Without the supplied directory the runner uses private standalone
+            # output and removes it on exit.
+            standalone_env = dict(env)
+            standalone_env.pop("CODEGRINDER_CHECK_ARTIFACT_DIR", None)
+            standalone = subprocess.run(
+                ["bash", str(RUN_D04), "--lifecycle-smoke"],
+                cwd=ROOT,
+                env=standalone_env,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            self.assertEqual(standalone.returncode, 0, standalone.stderr)
+            self.assertEqual(list(tmp.iterdir()), [], "standalone artifact safely cleaned")
+
+            # An existing result is preserved and never replaced.
+            preserved = private_dir(base, "preserved")
+            sentinel = b'{"version":1,"outcome":"UNKNOWN","exit_code":3,"reason_code":"SENTINEL"}\n'
+            (preserved / "result.json").write_bytes(sentinel)
+            os.chmod(preserved / "result.json", 0o600)
+            preserve_env = dict(env, CODEGRINDER_CHECK_ARTIFACT_DIR=str(preserved))
+            result = subprocess.run(
+                ["bash", str(RUN_D04), "--lifecycle-smoke"],
+                cwd=ROOT,
+                env=preserve_env,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual((preserved / "result.json").read_bytes(), sentinel)
+            self.assertFalse((preserved / "cases.json").exists())
+
+    def test_run_d04_zero_case_and_secret_output_controls(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            os.chmod(base, 0o700)
+            tmp = base / "tmp"
+            tmp.mkdir(mode=0o700)
+            env = self.lifecycle_runner_env(base, os.environ.copy())
+            env["TMPDIR"] = str(tmp)
+
+            # A successful Cargo exit that reports zero executed cases is a
+            # proven discovery/selection defect, never PASS.
+            zero_artifact = private_dir(base, "zero")
+            zero_env = dict(
+                env,
+                CODEGRINDER_CHECK_ARTIFACT_DIR=str(zero_artifact),
+                QA_ZERO_LIFECYCLE="1",
+            )
+            zero = subprocess.run(
+                ["bash", str(RUN_D04), "--lifecycle-smoke"],
+                cwd=ROOT,
+                env=zero_env,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            self.assertNotEqual(zero.returncode, 0)
+            payload = assert_result_schema(self, zero_artifact, "TEST_FAILURE", 1)
+            self.assertEqual(payload["reason_code"], "UNEXPECTED_CASE_COUNT")
+            self.assertIn("executed 0 passed / 0 failed", zero.stderr)
+
+            # Secret-bearing child output never reaches retained diagnostics,
+            # while safe case IDs and outcome counts remain actionable.
+            secret_artifact = private_dir(base, "secret")
+            secret_env = dict(
+                env,
+                CODEGRINDER_CHECK_ARTIFACT_DIR=str(secret_artifact),
+                QA_SECRET_MARKER="synthetic-secret-marker",
+            )
+            secret = subprocess.run(
+                ["bash", str(RUN_D04), "--lifecycle-smoke"],
+                cwd=ROOT,
+                env=secret_env,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            self.assertEqual(secret.returncode, 0, secret.stderr)
+            assert_result_schema(self, secret_artifact, "PASS", 0)
+            persisted = secret.stdout + secret.stderr
+            for path in secret_artifact.iterdir():
+                persisted += path.read_text(encoding="utf-8")
+            self.assertNotIn("SECRET-MARKER", persisted)
+            self.assertIn("1 passed; 0 failed", secret.stdout)
+            self.assertIn(G_CASES[0], persisted)
+            self.assertEqual(list(tmp.iterdir()), [], "standalone/private temp cleaned")
+
+    def test_runner_unmarked_exit_one_and_two_are_unknown(self) -> None:
+        real_mktemp = shutil.which("mktemp")
+        self.assertIsNotNone(real_mktemp)
+        for runner, args, plain_mktemp in (
+            (RUN_D04, ("--lifecycle-smoke",), True),
+            (RUN_PUBLICATION, ("--lifecycle-smoke",), False),
+        ):
+            with tempfile.TemporaryDirectory() as raw:
+                base = Path(raw)
+                os.chmod(base, 0o700)
+                tmp = base / "tmp"
+                tmp.mkdir(mode=0o700)
+                env = self.lifecycle_runner_env(base, os.environ.copy())
+                env["TMPDIR"] = str(tmp)
+                env["RUNNER_TEMP"] = str(tmp)
+                bin_dir = base / "bin"
+                if runner == RUN_PUBLICATION:
+                    self._install_publication_stubs(base)
+                stub = bin_dir / "mktemp"
+                if plain_mktemp:
+                    body = (
+                        "#!/usr/bin/env bash\n"
+                        'if [[ $# -eq 0 ]]; then exit "${QA_MKTEMP_STATUS:-1}"; fi\n'
+                        f'exec "{real_mktemp}" "$@"\n'
+                    )
+                else:
+                    body = (
+                        "#!/usr/bin/env bash\n"
+                        'if [[ " $* " == *" -d "* && "$*" == *"quervant-publication."* ]]; then\n'
+                        '  exit "${QA_MKTEMP_STATUS:-1}"\n'
+                        "fi\n"
+                        f'exec "{real_mktemp}" "$@"\n'
+                    )
+                stub.write_text(body, encoding="utf-8")
+                stub.chmod(0o755)
+                for status in (1, 2):
+                    artifact = private_dir(base, f"unmarked-{status}-{runner.name}")
+                    run_env = dict(
+                        env,
+                        CODEGRINDER_CHECK_ARTIFACT_DIR=str(artifact),
+                        QA_MKTEMP_STATUS=str(status),
+                    )
+                    result = subprocess.run(
+                        ["bash", str(runner), *args],
+                        cwd=ROOT,
+                        env=run_env,
+                        capture_output=True,
+                        text=True,
+                        timeout=60,
+                    )
+                    self.assertEqual(result.returncode, status, result.stderr)
+                    payload = assert_result_schema(self, artifact, "UNKNOWN", status)
+                    self.assertEqual(payload["reason_code"], "UNCLASSIFIED_FAILURE")
+                self.assertEqual(list(tmp.iterdir()), [], "private temp cleaned")
+
+    def test_run_publication_child_failure_is_unknown_without_g_pass(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            os.chmod(base, 0o700)
+            tmp = base / "tmp"
+            tmp.mkdir(mode=0o700)
+            env = self.lifecycle_runner_env(base, os.environ.copy())
+            env["TMPDIR"] = str(tmp)
+            self._install_publication_stubs(base)
+            for status in (2, 42):
+                artifact = private_dir(base, f"child-fail-{status}")
+                fail_env = dict(
+                    env,
+                    CODEGRINDER_CHECK_ARTIFACT_DIR=str(artifact),
+                    QA_FAIL_LIFECYCLE="1",
+                    QA_FAIL_LIFECYCLE_STATUS=str(status),
+                    QA_SECRET_MARKER="child-secret-marker",
+                )
+                result = subprocess.run(
+                    ["bash", str(RUN_PUBLICATION), "--lifecycle-smoke"],
+                    cwd=ROOT,
+                    env=fail_env,
+                    capture_output=True,
+                    text=True,
+                    timeout=120,
+                )
+                self.assertEqual(result.returncode, status, result.stderr)
+                payload = assert_result_schema(self, artifact, "UNKNOWN", status)
+                self.assertEqual(payload["reason_code"], "CHILD_UNKNOWN_FAILURE")
+                cases = json.loads(
+                    (artifact / "cases.json").read_text(encoding="utf-8")
+                )["cases"]
+                g_passes = [
+                    case
+                    for case in cases
+                    if "lifecycle_rpc_real" in case["id"]
+                    and case["status"] == "PASS"
+                ]
+                self.assertEqual(g_passes, [])
+                child_cases = [
+                    case
+                    for case in cases
+                    if case["id"] == "rustfs_child_lifecycle-smoke"
+                ]
+                self.assertEqual(len(child_cases), 1)
+                self.assertEqual(child_cases[0]["status"], "FAIL")
+                self.assertEqual(
+                    child_cases[0]["error_code"], f"CHILD_EXIT_{status}"
+                )
+                persisted = result.stdout + result.stderr
+                for path in artifact.iterdir():
+                    persisted += path.read_text(encoding="utf-8")
+                self.assertNotIn("SECRET-MARKER", persisted)
+                self.assertIn(f"failed with status {status}", result.stderr)
+            self.assertEqual(list(tmp.iterdir()), [], "nested/standalone temp cleaned")
+
+    def test_owned_fixture_failure_persists_no_secret(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            os.chmod(base, 0o700)
+            env = self.lifecycle_runner_env(base, os.environ.copy())
+            for name in (
+                "QUERVANT_RUSTFS_ENDPOINT",
+                "QUERVANT_RUSTFS_REGION",
+                "QUERVANT_RUSTFS_BUCKET",
+                "QUERVANT_RUSTFS_ACCESS_KEY",
+                "QUERVANT_RUSTFS_SECRET_KEY",
+            ):
+                env.pop(name, None)
+            artifact = private_dir(base, "secret-free")
+            env["CODEGRINDER_CHECK_ARTIFACT_DIR"] = str(artifact)
+            podman = base / "bin" / "podman"
+            podman.write_text(
+                "#!/usr/bin/env bash\n"
+                "if [[ \" $* \" == *\" up \"* ]]; then\n"
+                "  printf 'STDOUT-SECRET-MARKER=%s\\n' \"${RUSTFS_SECRET_KEY:-}\"\n"
+                "  printf 'STDERR-SECRET-MARKER=%s\\n' \"${RUSTFS_SECRET_KEY:-}\" >&2\n"
+                "  exit 1\n"
+                "fi\n"
+                "exit 0\n",
+                encoding="utf-8",
+            )
+            podman.chmod(0o755)
+            result = subprocess.run(
+                ["bash", str(RUN_D04), "--lifecycle-smoke"],
+                cwd=ROOT,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            assert_result_schema(self, artifact, "ENVIRONMENT_FAILURE", 2)
+            persisted = result.stdout + result.stderr
+            for path in artifact.iterdir():
+                persisted += path.read_text(encoding="utf-8")
+            self.assertNotIn("STDOUT-SECRET-MARKER", persisted)
+            self.assertNotIn("STDERR-SECRET-MARKER", persisted)
+            self.assertIsNone(re.search(r"\b[0-9a-f]{64}\b", persisted))
+
+    def _install_publication_stubs(self, base: Path) -> None:
+        bin_dir = base / "bin"
+        sha = bin_dir / "sha256sum"
+        sha.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+        sha.chmod(0o755)
+        stat_stub = bin_dir / "stat"
+        stat_stub.write_text(
+            "#!/usr/bin/env bash\n"
+            'if [[ "$*" == *"-c %s"* ]]; then echo 25282039; else /usr/bin/stat "$@"; fi\n',
+            encoding="utf-8",
+        )
+        stat_stub.chmod(0o755)
+        tar = bin_dir / "tar"
+        tar.write_text(
+            "#!/usr/bin/env bash\n"
+            'dest=""\nwhile [[ $# -gt 0 ]]; do if [[ "$1" == "-C" ]]; then dest="$2"; shift 2; continue; fi; shift; done\n'
+            'dir="$dest/etcd-v3.6.17-linux-amd64"\nmkdir -p "$dir"\n'
+            'printf \'#!/usr/bin/env bash\\nif [[ "${1:-}" == "--version" ]]; then echo "etcd Version: 3.6.17"; fi\\n\' > "$dir/etcd"\n'
+            'printf \'#!/usr/bin/env bash\\nif [[ "${1:-}" == "version" ]]; then echo "etcdctl version: 3.6.17"; fi\\n\' > "$dir/etcdctl"\n'
+            'chmod +x "$dir/etcd" "$dir/etcdctl"\n',
+            encoding="utf-8",
+        )
+        tar.chmod(0o755)
+        curl = bin_dir / "curl"
+        curl.write_text(
+            "#!/usr/bin/env bash\n"
+            'out=""\nwhile [[ $# -gt 0 ]]; do if [[ "$1" == "--output" ]]; then out="$2"; shift 2; continue; fi; shift; done\n'
+            '[[ -n "$out" ]] && printf archive > "$out"\nexit 0\n',
+            encoding="utf-8",
+        )
+        curl.chmod(0o755)
+
+    def test_run_publication_nested_runner_isolation_and_classification(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            os.chmod(base, 0o700)
+            tmp = base / "tmp"
+            tmp.mkdir(mode=0o700)
+            env = self.lifecycle_runner_env(base, os.environ.copy())
+            env["TMPDIR"] = str(tmp)
+            self._install_publication_stubs(base)
+
+            artifact = private_dir(base, "publication")
+            env["CODEGRINDER_CHECK_ARTIFACT_DIR"] = str(artifact)
+            result = subprocess.run(
+                ["bash", str(RUN_PUBLICATION), "--lifecycle-smoke"],
+                cwd=ROOT,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            assert_result_schema(self, artifact, "PASS", 0)
+            payload = json.loads((artifact / "cases.json").read_text(encoding="utf-8"))
+            ids = [case["id"] for case in payload["cases"]]
+            self.assertEqual(ids.count("rustfs_child_lifecycle-smoke"), 1)
+            for name in G_CASES:
+                self.assertEqual(
+                    ids.count(f"control::tests::lifecycle_rpc_real::{name}"), 1
+                )
+            self.assertEqual(list(tmp.iterdir()), [], "nested/standalone temp cleaned")
+
+            # Invalid usage is an execution/environment failure with exact exit status.
+            invalid_artifact = private_dir(base, "invalid")
+            invalid_env = dict(
+                env, CODEGRINDER_CHECK_ARTIFACT_DIR=str(invalid_artifact)
+            )
+            invalid = subprocess.run(
+                ["bash", str(RUN_PUBLICATION), "--bogus"],
+                cwd=ROOT,
+                env=invalid_env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(invalid.returncode, 2)
+            self.assertIn("usage:", invalid.stderr)
+            payload = assert_result_schema(
+                self, invalid_artifact, "ENVIRONMENT_FAILURE", 2
+            )
+            self.assertEqual(payload["reason_code"], "INVALID_USAGE")
+
+            # Toolchain mismatch is an environment failure.
+            bad_artifact = private_dir(base, "bad-toolchain")
+            bad_env = dict(env)
+            bad_env["CODEGRINDER_CHECK_ARTIFACT_DIR"] = str(bad_artifact)
+            bad_rustc = base / "badbin"
+            bad_rustc.mkdir()
+            rustc = bad_rustc / "rustc"
+            rustc.write_text("#!/usr/bin/env bash\necho 'rustc 1.0'\n", encoding="utf-8")
+            rustc.chmod(0o755)
+            bad_env["PATH"] = f"{bad_rustc}{os.pathsep}{bad_env['PATH']}"
+            toolchain = subprocess.run(
+                ["bash", str(RUN_PUBLICATION), "--lifecycle-smoke"],
+                cwd=ROOT,
+                env=bad_env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(toolchain.returncode, 2)
+            payload = assert_result_schema(
+                self, bad_artifact, "ENVIRONMENT_FAILURE", 2
+            )
+            self.assertEqual(payload["reason_code"], "TOOLCHAIN_MISMATCH")
+
+            # Invalid usage writes ENVIRONMENT_FAILURE into a supplied directory.
+            usage_artifact = private_dir(base, "usage")
+            usage_env = dict(env, CODEGRINDER_CHECK_ARTIFACT_DIR=str(usage_artifact))
+            rejected = subprocess.run(
+                ["bash", str(RUN_PUBLICATION), "--bogus"],
+                cwd=ROOT,
+                env=usage_env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(rejected.returncode, 2)
+            payload = assert_result_schema(
+                self, usage_artifact, "ENVIRONMENT_FAILURE", 2
+            )
+            self.assertEqual(payload["reason_code"], "INVALID_USAGE")
+
+
+if __name__ == "__main__":
+    unittest.main()

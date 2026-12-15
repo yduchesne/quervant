@@ -2165,6 +2165,54 @@ impl ClusterFixture {
         }
     }
 
+    /// Grant one node role read access to one additional exact enrolment
+    /// identity (count, principal, leaf, node incarnation and denial keys).
+    ///
+    /// Used by the D05-G real lifecycle fixture's distinct successor
+    /// incarnation identity, which is not one of the four fixed node
+    /// principals provisioned in `provision_rbac`.
+    #[allow(dead_code)]
+    pub async fn grant_exact_enrollment_read(
+        &self,
+        node: NodeId,
+        principal: &str,
+        fingerprint: [u8; 32],
+    ) {
+        let id = node.get();
+        assert!(
+            (1..=4).contains(&id),
+            "fixture node {id} has no provisioned node role"
+        );
+        let role = format!("d03-node-{id:016x}-role");
+        let cluster_hex: String = cluster_id()
+            .as_bytes()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        let enrolment = format!("/quervant/v1/enrollment/{cluster_hex}");
+        let principal_hex: String = principal
+            .bytes()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        let fingerprint_hex: String = fingerprint
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        let mut keys = vec![
+            format!("{enrolment}/count"),
+            format!("{enrolment}/principal/{principal_hex}"),
+            format!("{enrolment}/leaf/{fingerprint_hex}"),
+        ];
+        for incarnation in 1..=2u64 {
+            keys.push(format!("{enrolment}/node/{id:016x}/{incarnation:016x}"));
+            keys.push(format!("{enrolment}/revoked/{id:016x}{incarnation:016x}"));
+        }
+        for key in keys {
+            self.etcdctl(&["role", "grant-permission", &role, "read", &key])
+                .await;
+        }
+    }
+
     /// Assert the real authorization scope of one recovery gate.
     ///
     /// D05-C reader credentials may point-read only the recovery record of a

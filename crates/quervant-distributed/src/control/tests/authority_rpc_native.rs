@@ -6,6 +6,7 @@
 //! are test-only orchestration outside the production RPC.
 
 #![allow(dead_code)]
+#![allow(clippy::duplicate_mod)]
 
 #[path = "../../../tests/rpc/pki.rs"]
 mod pki;

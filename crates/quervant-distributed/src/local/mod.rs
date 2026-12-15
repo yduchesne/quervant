@@ -114,10 +114,18 @@ use crate::control::{
     NodeProfile, NodeStatus, PlacementPolicy, ReaderMode,
 };
 
-#[allow(unused_imports)]
-pub(crate) use reader::InProcessReaderProbe;
 pub(crate) use reader::RecoveryDomain;
+#[cfg(test)]
+pub(crate) use reader::{GuardedReaderAuthority, ReaderAuthority, ReaderConfig};
+#[allow(unused_imports)]
+pub(crate) use reader::{InProcessReaderProbe, ReaderLifecycle, ReaderPin};
 pub(crate) use store::{ScopeRenewal, ScopedObjectStore, StoreGate, StoreScope};
+#[cfg(test)]
+pub(crate) use writer::{
+    GuardedWriterAuthority, WriterAuthority, WriterConfig, WriterPublicationTransport,
+};
+#[allow(unused_imports)]
+pub(crate) use writer::{WriterLifecycle, WriterWorkGuard};
 
 /// Maximum retained reader records (matches the D05-B reader ceiling).
 pub(crate) const MAX_READER_RECORDS: usize = 16;
@@ -186,19 +194,22 @@ impl LocalOperationId {
         self.generation
     }
 
+    /// Build one exact operation identity from a validated assignment and a
+    /// nonzero local generation.
+    pub(crate) fn for_assignment(assignment: Assignment, generation: u64) -> Option<Self> {
+        (generation != 0).then_some(Self {
+            assignment,
+            generation,
+        })
+    }
+
     /// Build one exact operation identity for a crate test fixture only.
     #[cfg(test)]
     pub(crate) fn test_operation(
         assignment: Assignment,
         generation: u64,
     ) -> crate::control::ControlResult<Self> {
-        if generation == 0 {
-            return Err(ControlError::InvalidInput);
-        }
-        Ok(Self {
-            assignment,
-            generation,
-        })
+        Self::for_assignment(assignment, generation).ok_or(ControlError::InvalidInput)
     }
 }
 
