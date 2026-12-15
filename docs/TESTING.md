@@ -1317,7 +1317,11 @@ D05-G adds the separate read-only `SearchNodeLifecycle/ObserveSlot` mTLS surface
 unavailable observation contract, actual-owner observation over the installed
 reader and writer cells, a Coordinator transport with fresh D05-A enrollment,
 pinned server leaf, one shared four-permit bound, bounded channel reuse and
-mandatory Coordinator-only admission.
+mandatory Coordinator-only admission. Same-key concurrent misses coalesce
+through the per-key lock held across TLS connect, post-connect checks and
+cache publication, so one physical connection serves the overlapping calls;
+late RPC failures evict only the exact cached entry they used and never remove
+a newer healthy publication.
 
 | Evidence | Command |
 |---|---|

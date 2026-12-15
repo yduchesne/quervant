@@ -544,7 +544,7 @@ struct CachedChannel {
 }
 
 struct ChannelPoolState {
-    entries: Vec<CachedChannel>,
+    entries: Vec<Arc<CachedChannel>>,
     locks: BTreeMap<ChannelKey, Arc<tokio::sync::Mutex<()>>>,
 }
 
@@ -575,7 +575,7 @@ impl ChannelPool {
         ))
     }
 
-    fn cached(&self, key: &ChannelKey) -> Result<Option<tonic::transport::Channel>, CallError> {
+    fn cached(&self, key: &ChannelKey) -> Result<Option<Arc<CachedChannel>>, CallError> {
         let state = self
             .state
             .lock()
@@ -584,10 +584,14 @@ impl ChannelPool {
             .entries
             .iter()
             .find(|entry| &entry.key == key)
-            .map(|entry| entry.channel.clone()))
+            .map(Arc::clone))
     }
 
-    fn insert(&self, key: ChannelKey, channel: tonic::transport::Channel) -> Result<(), CallError> {
+    fn insert(
+        &self,
+        key: ChannelKey,
+        channel: tonic::transport::Channel,
+    ) -> Result<Arc<CachedChannel>, CallError> {
         let mut state = self
             .state
             .lock()
@@ -596,13 +600,16 @@ impl ChannelPool {
         if state.entries.len() >= MAX_CACHED_CHANNELS {
             state.entries.remove(0);
         }
-        state.entries.push(CachedChannel { key, channel });
-        Ok(())
+        let entry = Arc::new(CachedChannel { key, channel });
+        state.entries.push(Arc::clone(&entry));
+        Ok(entry)
     }
 
-    fn invalidate_key(&self, key: &ChannelKey) {
+    fn invalidate_if_current(&self, key: &ChannelKey, entry: &Arc<CachedChannel>) {
         if let Ok(mut state) = self.state.lock() {
-            state.entries.retain(|entry| &entry.key != key);
+            state
+                .entries
+                .retain(|current| !(&current.key == key && Arc::ptr_eq(current, entry)));
         }
     }
 
@@ -637,9 +644,40 @@ struct LifecycleShared {
     #[cfg(test)]
     connects: AtomicU64,
     #[cfg(test)]
+    connect_attempts: AtomicU64,
+    #[cfg(test)]
     lookups: AtomicU64,
     #[cfg(test)]
     calls: AtomicU64,
+    #[cfg(test)]
+    publish_pause: std::sync::Mutex<Option<PublishPause>>,
+}
+
+#[cfg(test)]
+struct PublishPause {
+    arrived: tokio::sync::watch::Sender<bool>,
+    release: tokio::sync::watch::Receiver<bool>,
+}
+
+#[cfg(test)]
+impl LifecycleShared {
+    async fn pause_before_publish(&self) {
+        let pause = self
+            .publish_pause
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        let Some(pause) = pause else {
+            return;
+        };
+        let _ = pause.arrived.send(true);
+        let mut release = pause.release;
+        while !*release.borrow() {
+            if release.changed().await.is_err() {
+                break;
+            }
+        }
+    }
 }
 
 /// Cloned Coordinator lifecycle transport with one shared four-permit set and
@@ -708,9 +746,13 @@ impl LifecycleTransport {
                 #[cfg(test)]
                 connects: AtomicU64::new(0),
                 #[cfg(test)]
+                connect_attempts: AtomicU64::new(0),
+                #[cfg(test)]
                 lookups: AtomicU64::new(0),
                 #[cfg(test)]
                 calls: AtomicU64::new(0),
+                #[cfg(test)]
+                publish_pause: std::sync::Mutex::new(None),
             }),
         }))
     }
@@ -738,6 +780,29 @@ impl LifecycleTransport {
     #[cfg(test)]
     pub(crate) fn connect_count(&self) -> u64 {
         self.shared.connects.load(Ordering::SeqCst)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn connect_attempt_count(&self) -> u64 {
+        self.shared.connect_attempts.load(Ordering::SeqCst)
+    }
+
+    #[cfg(test)]
+    fn install_publish_pause(
+        &self,
+    ) -> (
+        tokio::sync::watch::Receiver<bool>,
+        tokio::sync::watch::Sender<bool>,
+    ) {
+        let (arrived, arrived_rx) = tokio::sync::watch::channel(false);
+        let (release_tx, release) = tokio::sync::watch::channel(false);
+        *self
+            .shared
+            .publish_pause
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some(PublishPause { arrived, release });
+        (arrived_rx, release_tx)
     }
 
     #[cfg(test)]
@@ -898,14 +963,9 @@ impl LifecycleTransport {
                 Some(request_id),
             )));
         }
-        let channel = match self.channel(&key, endpoint, deadline, cancel).await {
-            Ok(channel) => channel,
-            Err(error) => {
-                if should_invalidate(&error) {
-                    self.shared.pool.invalidate_key(&key);
-                }
-                return Err(error);
-            }
+        let entry = match self.channel(&key, endpoint, deadline, cancel).await {
+            Ok(entry) => entry,
+            Err(error) => return Err(error),
         };
         if cancel.is_cancelled() {
             return Err(CallError::LocalValidation(ServiceError::early(
@@ -913,10 +973,11 @@ impl LifecycleTransport {
             )));
         }
         let remaining = remaining_before(deadline)?;
-        let mut client =
-            wire::search_node_lifecycle_client::SearchNodeLifecycleClient::new(channel)
-                .max_decoding_message_size(MAX_MESSAGE_BYTES)
-                .max_encoding_message_size(MAX_MESSAGE_BYTES);
+        let mut client = wire::search_node_lifecycle_client::SearchNodeLifecycleClient::new(
+            entry.channel.clone(),
+        )
+        .max_decoding_message_size(MAX_MESSAGE_BYTES)
+        .max_encoding_message_size(MAX_MESSAGE_BYTES);
         let mut tonic_request = tonic::Request::new(request_wire);
         tonic_request.set_timeout(remaining);
         #[cfg(test)]
@@ -927,7 +988,7 @@ impl LifecycleTransport {
             Race::Completed(Err(status)) => {
                 let error = super::codec::call_error_from_status(status, request_id, true);
                 if should_invalidate(&error) {
-                    self.shared.pool.invalidate_key(&key);
+                    self.shared.pool.invalidate_if_current(&key, &entry);
                 }
                 return Err(error);
             }
@@ -946,7 +1007,7 @@ impl LifecycleTransport {
         ) {
             Ok(result) => result,
             Err(error) => {
-                self.shared.pool.invalidate_key(&key);
+                self.shared.pool.invalidate_if_current(&key, &entry);
                 return Err(error);
             }
         };
@@ -968,7 +1029,7 @@ impl LifecycleTransport {
         endpoint: &LifecycleEndpointConfig,
         deadline: Instant,
         cancel: &CancellationToken,
-    ) -> Result<tonic::transport::Channel, CallError> {
+    ) -> Result<Arc<CachedChannel>, CallError> {
         let key_lock = self.shared.pool.key_lock(key)?;
         let guard = {
             let lock = key_lock.lock();
@@ -987,8 +1048,8 @@ impl LifecycleTransport {
                 ErrorCode::Cancelled,
             )));
         }
-        if let Some(channel) = self.shared.pool.cached(key)? {
-            return Ok(channel);
+        if let Some(entry) = self.shared.pool.cached(key)? {
+            return Ok(entry);
         }
         let now = Instant::now();
         if now >= deadline {
@@ -1010,7 +1071,12 @@ impl LifecycleTransport {
             .initial_connection_window_size(endpoint.config.connection_window())
             .http2_adaptive_window(false)
             .max_frame_size(MAX_FRAME_SIZE);
-        let channel = match race_deadline(connect_deadline, cancel, endpoint.connect()).await {
+        let connect = async {
+            #[cfg(test)]
+            self.shared.connect_attempts.fetch_add(1, Ordering::SeqCst);
+            endpoint.connect().await
+        };
+        let channel = match race_deadline(connect_deadline, cancel, connect).await {
             Race::Completed(Ok(channel)) => channel,
             Race::Completed(Err(_)) => {
                 return Err(CallError::Transport(TransportFailure::TlsOrConnect));
@@ -1022,7 +1088,6 @@ impl LifecycleTransport {
                 )));
             }
         };
-        drop(guard);
         if cancel.is_cancelled() {
             return Err(CallError::LocalValidation(ServiceError::early(
                 ErrorCode::Cancelled,
@@ -1033,8 +1098,19 @@ impl LifecycleTransport {
         }
         #[cfg(test)]
         self.shared.connects.fetch_add(1, Ordering::SeqCst);
-        self.shared.pool.insert(key.clone(), channel.clone())?;
-        Ok(channel)
+        #[cfg(test)]
+        self.shared.pause_before_publish().await;
+        if cancel.is_cancelled() {
+            return Err(CallError::LocalValidation(ServiceError::early(
+                ErrorCode::Cancelled,
+            )));
+        }
+        if Instant::now() >= deadline {
+            return Err(CallError::Transport(TransportFailure::Deadline));
+        }
+        let entry = self.shared.pool.insert(key.clone(), channel)?;
+        drop(guard);
+        Ok(entry)
     }
 }
 
@@ -1435,10 +1511,18 @@ mod tests {
 
     impl ServerRig {
         async fn start(result: LifecycleResult) -> Self {
+            Self::start_with_limits(result, RpcLimits::default()).await
+        }
+
+        async fn start_with_limits(result: LifecycleResult, limits: RpcLimits) -> Self {
             let dir = tempfile::tempdir().expect("pki dir");
             let pki = pki::generate(dir.path());
             let observer = TestObserver::new(result);
-            let service = Self::service(&pki, Arc::clone(&observer) as Arc<dyn SlotObserver>);
+            let service = Self::service_with_limits(
+                &pki,
+                Arc::clone(&observer) as Arc<dyn SlotObserver>,
+                limits,
+            );
             let tls = TestServerTls::new(
                 std::fs::read(&pki.server.cert).unwrap(),
                 std::fs::read(&pki.server.key).unwrap(),
@@ -1465,6 +1549,14 @@ mod tests {
         }
 
         fn service(pki: &TestPki, observer: Arc<dyn SlotObserver>) -> Arc<LifecycleService> {
+            Self::service_with_limits(pki, observer, RpcLimits::default())
+        }
+
+        fn service_with_limits(
+            pki: &TestPki,
+            observer: Arc<dyn SlotObserver>,
+            limits: RpcLimits,
+        ) -> Arc<LifecycleService> {
             let bindings = pki
                 .bindings()
                 .into_iter()
@@ -1479,7 +1571,7 @@ mod tests {
                 Incarnation::new(1).unwrap(),
             )
             .unwrap();
-            LifecycleService::new(RpcLimits::default(), bindings, host, observer).unwrap()
+            LifecycleService::new(limits, bindings, host, observer).unwrap()
         }
 
         fn roster(&self) -> EnrollmentRoster {
@@ -3044,6 +3136,538 @@ mod tests {
         }
         request.header.as_mut().unwrap().request_id = vec![7u8; chosen];
         request
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    async fn t7_concurrent_same_key_miss_coalesces_one_connect_at_connection_limit() {
+        let mut rig = ServerRig::start_with_limits(
+            reader_committed(),
+            RpcLimits::default().with_max_connections(1),
+        )
+        .await;
+        let endpoint = rig.endpoint_for(rig.pki.client("coordinator"), rig.pki.server.fingerprint);
+        let freshness = ScriptedFreshness::ok();
+        let transport = LifecycleTransport::new(
+            cid(),
+            NATIVE,
+            rig.roster(),
+            vec![endpoint.clone()],
+            Arc::clone(&freshness) as Arc<dyn EnrollmentFreshness>,
+        )
+        .unwrap();
+        let key = transport.channel_key(&endpoint);
+        let request = reader_request();
+        let (mut arrived, release_tx) = transport.install_publish_pause();
+
+        let first_transport = Arc::clone(&transport);
+        let first_request = request;
+        let first = tokio::spawn(async move {
+            first_transport
+                .observe(
+                    &first_request,
+                    Duration::from_secs(5),
+                    &CancellationToken::new(),
+                )
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(5), arrived.wait_for(|value| *value))
+            .await
+            .expect("first call reaches post-connect publication pause")
+            .unwrap();
+        assert_eq!(transport.connect_attempt_count(), 1);
+        assert_eq!(transport.connect_count(), 1);
+        assert_eq!(transport.cached_channels(), 0);
+        assert_eq!(transport.available_calls(), 3);
+
+        // The per-key lock remains held across TLS publication. A queued
+        // same-key caller cannot observe an empty cache and open a second
+        // connection.
+        let key_lock = transport.shared.pool.key_lock(&key).unwrap();
+        assert!(
+            key_lock.try_lock().is_err(),
+            "per-key lock is held through channel publication"
+        );
+        let second_transport = Arc::clone(&transport);
+        let second_request = request;
+        let second = tokio::spawn(async move {
+            second_transport
+                .observe(
+                    &second_request,
+                    Duration::from_secs(5),
+                    &CancellationToken::new(),
+                )
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while transport.lookup_count() < 2 || transport.available_calls() > 2 {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .expect("second call admitted and queued");
+        assert_eq!(
+            transport.connect_attempt_count(),
+            1,
+            "queued same-key caller performs no second connect attempt"
+        );
+
+        release_tx.send(true).unwrap();
+        let first = tokio::time::timeout(Duration::from_secs(5), first)
+            .await
+            .expect("first settles")
+            .unwrap()
+            .expect("first positive");
+        let second = tokio::time::timeout(Duration::from_secs(5), second)
+            .await
+            .expect("second settles")
+            .unwrap()
+            .expect("second positive");
+        assert_eq!(first, reader_committed());
+        assert_eq!(second, reader_committed());
+        assert_eq!(transport.connect_attempt_count(), 1);
+        assert_eq!(transport.connect_count(), 1);
+        assert_eq!(transport.cached_channels(), 1);
+        assert_eq!(transport.lookup_count(), 2);
+        assert_eq!(freshness.calls(), 2);
+        assert_eq!(rig.observer.calls(), 2);
+        assert_eq!(transport.available_calls(), 4);
+        assert_eq!(
+            rig.service
+                .shared_stats()
+                .snapshot()
+                .peak_accepted_connections(),
+            1,
+            "one physical connection serves both same-key calls"
+        );
+        rig.stop().await;
+        assert_eq!(rig.service.active_work(), 0);
+    }
+
+    #[derive(Clone)]
+    struct OrderedFaultAdapter {
+        inner: LifecycleAdapter,
+        seen: Arc<AtomicU64>,
+        old_arrived: watch::Sender<bool>,
+        old_release: watch::Receiver<bool>,
+    }
+
+    #[tonic::async_trait]
+    impl wire::search_node_lifecycle_server::SearchNodeLifecycle for OrderedFaultAdapter {
+        async fn observe_slot(
+            &self,
+            request: Request<wire::ObserveSlotRequest>,
+        ) -> Result<Response<wire::ObserveSlotReply>, Status> {
+            let index = self.seen.fetch_add(1, Ordering::SeqCst);
+            let mut response = self.inner.observe_slot(request).await?;
+            if index < 2 {
+                response.get_mut().request_id = vec![0xee; 16];
+            }
+            if index == 0 {
+                let _ = self.old_arrived.send(true);
+                let mut release = self.old_release.clone();
+                while !*release.borrow() {
+                    if release.changed().await.is_err() {
+                        break;
+                    }
+                }
+            }
+            Ok(response)
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    async fn t8_late_old_failure_does_not_evict_newer_healthy_channel() {
+        let dir = tempfile::tempdir().unwrap();
+        let pki = pki::generate(dir.path());
+        let observer = TestObserver::new(reader_committed());
+        let service = ServerRig::service_with_limits(
+            &pki,
+            Arc::clone(&observer) as Arc<dyn SlotObserver>,
+            RpcLimits::default().with_max_connections(2),
+        );
+        let tls = TestServerTls::new(
+            std::fs::read(&pki.server.cert).unwrap(),
+            std::fs::read(&pki.server.key).unwrap(),
+            std::fs::read(&pki.ca_a).unwrap(),
+        )
+        .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let shutdown = CancellationToken::new();
+        let seen = Arc::new(AtomicU64::new(0));
+        let (old_arrived_tx, mut old_arrived_rx) = watch::channel(false);
+        let (old_release_tx, old_release_rx) = watch::channel(false);
+        let adapter = OrderedFaultAdapter {
+            inner: LifecycleAdapter::new(Arc::clone(&service)),
+            seen: Arc::clone(&seen),
+            old_arrived: old_arrived_tx,
+            old_release: old_release_rx,
+        };
+        let server = LifecycleServer::new(tls, Arc::clone(&service)).unwrap();
+        let stop = shutdown.clone();
+        let task = tokio::spawn(async move {
+            let _ = server.serve_with(listener, stop, adapter).await;
+        });
+        let roster = EnrollmentRoster::new(
+            cid(),
+            NATIVE,
+            vec![
+                EnrollmentEntry::new(
+                    "ordered-fault-node",
+                    pki.server.fingerprint,
+                    NodeId::new(1).unwrap(),
+                    Incarnation::new(1).unwrap(),
+                    ServiceRole::SearchNode,
+                )
+                .unwrap(),
+            ],
+        )
+        .unwrap();
+        let client_tls = TestClientTls::new(
+            pki.client("coordinator").cert_pem(),
+            pki.client("coordinator").key_pem(),
+            std::fs::read(&pki.ca_a).unwrap(),
+            "localhost",
+        )
+        .unwrap();
+        let endpoint = LifecycleEndpointConfig::new(
+            NodeId::new(1).unwrap(),
+            Incarnation::new(1).unwrap(),
+            format!("https://127.0.0.1:{port}"),
+            client_tls,
+            pki.server.fingerprint,
+        )
+        .unwrap();
+        let freshness = ScriptedFreshness::ok();
+        let transport = LifecycleTransport::new(
+            cid(),
+            NATIVE,
+            roster,
+            vec![endpoint.clone()],
+            Arc::clone(&freshness) as Arc<dyn EnrollmentFreshness>,
+        )
+        .unwrap();
+        let key = transport.channel_key(&endpoint);
+        let request = reader_request();
+
+        // Call 1 receives an invalid reply held on the server, pinning the old
+        // channel handle while the pool entry can still be replaced.
+        let old_transport = Arc::clone(&transport);
+        let old = tokio::spawn(async move {
+            old_transport
+                .observe(&request, Duration::from_secs(5), &CancellationToken::new())
+                .await
+        });
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            old_arrived_rx.wait_for(|value| *value),
+        )
+        .await
+        .expect("old call reaches held invalid reply")
+        .unwrap();
+        assert_eq!(seen.load(Ordering::SeqCst), 1);
+        assert_eq!(transport.connect_attempt_count(), 1);
+        assert_eq!(transport.connect_count(), 1);
+        assert_eq!(transport.cached_channels(), 1);
+
+        // Call 2 fails and evicts the old channel entry while call 1 is held.
+        let evict = transport
+            .observe(&request, Duration::from_secs(5), &CancellationToken::new())
+            .await;
+        assert!(
+            matches!(evict, Err(CallError::ProtocolViolation(_))),
+            "evicting call must fail: {evict:?}"
+        );
+        assert_eq!(transport.cached_channels(), 0);
+        assert_eq!(transport.connect_attempt_count(), 1);
+        assert_eq!(transport.lookup_count(), 2);
+
+        // Call 3 publishes a newer healthy channel with a new physical
+        // connection; capacity two permits the old connection to remain open.
+        let newer_positive = transport
+            .observe(&request, Duration::from_secs(5), &CancellationToken::new())
+            .await
+            .expect("newer healthy channel");
+        assert_eq!(newer_positive, reader_committed());
+        assert_eq!(transport.connect_attempt_count(), 2);
+        assert_eq!(transport.connect_count(), 2);
+        assert_eq!(transport.cached_channels(), 1);
+        assert_eq!(transport.lookup_count(), 3);
+        let newer = {
+            let state = transport.shared.pool.state.lock().unwrap();
+            state
+                .entries
+                .iter()
+                .find(|entry| entry.key == key)
+                .map(Arc::clone)
+        }
+        .expect("newer entry cached");
+        // Release call 1's old invalid reply after the newer channel exists.
+        old_release_tx.send(true).unwrap();
+        let old_result = tokio::time::timeout(Duration::from_secs(5), old)
+            .await
+            .expect("old call settles")
+            .unwrap();
+        assert!(
+            matches!(old_result, Err(CallError::ProtocolViolation(_))),
+            "old call remains a failure: {old_result:?}"
+        );
+        assert_eq!(seen.load(Ordering::SeqCst), 3);
+        assert_eq!(transport.cached_channels(), 1, "newer entry survives");
+        assert_eq!(transport.connect_attempt_count(), 2);
+        assert_eq!(transport.connect_count(), 2);
+        let surviving = {
+            let state = transport.shared.pool.state.lock().unwrap();
+            state
+                .entries
+                .iter()
+                .find(|entry| entry.key == key)
+                .map(Arc::clone)
+        }
+        .expect("newer entry still cached");
+        assert!(
+            Arc::ptr_eq(&newer, &surviving),
+            "newer cached identity remains published"
+        );
+        // Call 4 reuses the surviving newer channel without another connect.
+        let reuse = transport
+            .observe(&request, Duration::from_secs(5), &CancellationToken::new())
+            .await
+            .expect("reuse newer healthy channel");
+        assert_eq!(reuse, reader_committed());
+        assert_eq!(transport.connect_attempt_count(), 2);
+        assert_eq!(transport.connect_count(), 2);
+        assert_eq!(transport.lookup_count(), 4);
+        assert_eq!(freshness.calls(), 4);
+        assert_eq!(observer.calls(), 4);
+        assert_eq!(transport.cached_channels(), 1);
+        assert_eq!(transport.available_calls(), 4);
+        assert_eq!(seen.load(Ordering::SeqCst), 4);
+
+        shutdown.cancel();
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("server shutdown bounded")
+            .unwrap();
+        assert_eq!(service.active_work(), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn t9_post_connect_cancel_and_deadline_publish_nothing() {
+        let mut rig = ServerRig::start(reader_committed()).await;
+        let endpoint = rig.endpoint_for(rig.pki.client("coordinator"), rig.pki.server.fingerprint);
+        let request = reader_request();
+
+        // Cancellation after successful TLS connect but before publication
+        // returns Cancelled with zero cached entry, zero RPC and a released
+        // permit.
+        let cancel_transport = LifecycleTransport::new(
+            cid(),
+            NATIVE,
+            rig.roster(),
+            vec![endpoint.clone()],
+            ScriptedFreshness::ok(),
+        )
+        .unwrap();
+        let (mut arrived, release_tx) = cancel_transport.install_publish_pause();
+        let cancel = CancellationToken::new();
+        let cancel_call = cancel.clone();
+        let task_transport = Arc::clone(&cancel_transport);
+        let task_request = request;
+        let task = tokio::spawn(async move {
+            task_transport
+                .observe(&task_request, Duration::from_secs(5), &cancel_call)
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(5), arrived.wait_for(|value| *value))
+            .await
+            .expect("post-connect pause arrived")
+            .unwrap();
+        assert_eq!(cancel_transport.connect_attempt_count(), 1);
+        assert_eq!(cancel_transport.connect_count(), 1);
+        assert_eq!(cancel_transport.cached_channels(), 0);
+        cancel.cancel();
+        release_tx.send(true).unwrap();
+        let cancelled = tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("cancelled call settles")
+            .unwrap();
+        assert!(matches!(cancelled, Err(CallError::LocalValidation(_))));
+        assert_eq!(cancel_transport.cached_channels(), 0);
+        assert_eq!(cancel_transport.connect_attempt_count(), 1);
+        assert_eq!(cancel_transport.connect_count(), 1);
+        assert_eq!(cancel_transport.lookup_count(), 1);
+        assert_eq!(cancel_transport.call_count(), 0);
+        assert_eq!(cancel_transport.available_calls(), 4);
+        assert_eq!(rig.observer.calls(), 0);
+
+        // Deadline expiry after successful TLS connect but before publication
+        // likewise publishes nothing and releases the permit.
+        let deadline_transport = LifecycleTransport::new(
+            cid(),
+            NATIVE,
+            rig.roster(),
+            vec![endpoint.clone()],
+            ScriptedFreshness::ok(),
+        )
+        .unwrap();
+        let (mut arrived, release_tx) = deadline_transport.install_publish_pause();
+        let timeout = Duration::from_millis(100);
+        let task_transport = Arc::clone(&deadline_transport);
+        let task_request = request;
+        let task = tokio::spawn(async move {
+            task_transport
+                .observe(&task_request, timeout, &CancellationToken::new())
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(5), arrived.wait_for(|value| *value))
+            .await
+            .expect("post-connect pause arrived")
+            .unwrap();
+        assert_eq!(deadline_transport.cached_channels(), 0);
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        release_tx.send(true).unwrap();
+        let expired = tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("expired call settles")
+            .unwrap();
+        assert!(
+            matches!(
+                expired,
+                Err(CallError::Transport(TransportFailure::Deadline))
+            ),
+            "unexpected expired result: {expired:?}"
+        );
+        assert_eq!(deadline_transport.cached_channels(), 0);
+        assert_eq!(deadline_transport.connect_attempt_count(), 1);
+        assert_eq!(deadline_transport.connect_count(), 1);
+        assert_eq!(deadline_transport.lookup_count(), 1);
+        assert_eq!(deadline_transport.call_count(), 0);
+        assert_eq!(deadline_transport.available_calls(), 4);
+        assert_eq!(rig.observer.calls(), 0);
+
+        rig.stop().await;
+        assert_eq!(rig.service.active_work(), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn t10_failed_connect_and_insertion_failure_publish_nothing() {
+        let mut rig = ServerRig::start(reader_committed()).await;
+        let request = reader_request();
+
+        // A failed connect returns the typed failure, records one physical
+        // attempt, publishes no entry and releases the permit.
+        let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_port = closed.local_addr().unwrap().port();
+        drop(closed);
+        let failed_endpoint = LifecycleEndpointConfig::new(
+            NodeId::new(1).unwrap(),
+            Incarnation::new(1).unwrap(),
+            format!("https://127.0.0.1:{closed_port}"),
+            rig.client_tls(rig.pki.client("coordinator")),
+            rig.pki.server.fingerprint,
+        )
+        .unwrap();
+        let failed = LifecycleTransport::new(
+            cid(),
+            NATIVE,
+            rig.roster(),
+            vec![failed_endpoint],
+            ScriptedFreshness::ok(),
+        )
+        .unwrap();
+        let error = failed
+            .observe(&request, Duration::from_secs(5), &CancellationToken::new())
+            .await
+            .expect_err("connect failure");
+        assert!(matches!(
+            error,
+            CallError::Transport(TransportFailure::TlsOrConnect)
+        ));
+        assert_eq!(failed.connect_attempt_count(), 1);
+        assert_eq!(failed.connect_count(), 0);
+        assert_eq!(failed.cached_channels(), 0);
+        assert_eq!(failed.lookup_count(), 1);
+        assert_eq!(failed.call_count(), 0);
+        assert_eq!(failed.available_calls(), 4);
+        assert_eq!(rig.observer.calls(), 0);
+
+        // An injected publication failure after a successful TLS connection
+        // returns Closed, publishes nothing and releases the key guard.
+        let endpoint = rig.endpoint_for(rig.pki.client("coordinator"), rig.pki.server.fingerprint);
+        let insert_transport = LifecycleTransport::new(
+            cid(),
+            NATIVE,
+            rig.roster(),
+            vec![endpoint.clone()],
+            ScriptedFreshness::ok(),
+        )
+        .unwrap();
+        let key = insert_transport.channel_key(&endpoint);
+        let key_lock = insert_transport.shared.pool.key_lock(&key).unwrap();
+        let (mut arrived, release_tx) = insert_transport.install_publish_pause();
+        let task_transport = Arc::clone(&insert_transport);
+        let task_request = request;
+        let task = tokio::spawn(async move {
+            task_transport
+                .observe(
+                    &task_request,
+                    Duration::from_secs(5),
+                    &CancellationToken::new(),
+                )
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(5), arrived.wait_for(|value| *value))
+            .await
+            .expect("post-connect pause arrived")
+            .unwrap();
+        assert_eq!(insert_transport.connect_attempt_count(), 1);
+        assert_eq!(insert_transport.connect_count(), 1);
+        assert_eq!(insert_transport.cached_channels(), 0);
+        assert!(
+            key_lock.try_lock().is_err(),
+            "guard held before publication"
+        );
+
+        let poison_target = &insert_transport.shared.pool.state;
+        let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = poison_target.lock().unwrap();
+            panic!("poison channel pool state for insertion failure");
+        }));
+        assert!(poisoned.is_err());
+        assert!(insert_transport.shared.pool.state.is_poisoned());
+
+        release_tx.send(true).unwrap();
+        let failed_insert = tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("insertion failure settles")
+            .unwrap();
+        assert!(matches!(
+            failed_insert,
+            Err(CallError::Transport(TransportFailure::Closed))
+        ));
+        let entries = insert_transport
+            .shared
+            .pool
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entries
+            .len();
+        assert_eq!(entries, 0, "insertion failure publishes no entry");
+        assert_eq!(insert_transport.connect_attempt_count(), 1);
+        assert_eq!(insert_transport.connect_count(), 1);
+        assert_eq!(insert_transport.lookup_count(), 1);
+        assert_eq!(insert_transport.call_count(), 0);
+        assert_eq!(insert_transport.available_calls(), 4);
+        assert!(
+            key_lock.try_lock().is_ok(),
+            "key guard released after insertion failure"
+        );
+        assert_eq!(rig.observer.calls(), 0);
+
+        rig.stop().await;
+        assert_eq!(rig.service.active_work(), 0);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
