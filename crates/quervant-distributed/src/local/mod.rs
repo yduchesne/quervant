@@ -2453,6 +2453,48 @@ impl LocalOwner {
         })
     }
 
+    /// Run one synchronous exact-operation confirmation decision while holding
+    /// the B2 owner-state lock.
+    ///
+    /// The closure runs only when the same record is still `Active`, live,
+    /// un-cancelled, non-uncertain, within its applicable phase deadline and
+    /// under open owner admission. The caller must perform only bounded local
+    /// state mutation inside `action`: no owner re-entry, await, Core close or
+    /// cleanup runs while this lock is held.
+    pub(crate) fn finalize_active_operation<R>(
+        &self,
+        id: LocalOperationId,
+        assignment: Assignment,
+        action: impl FnOnce() -> R,
+    ) -> Option<R> {
+        let state = self.inner.lock();
+        if !state.admission.is_open() {
+            return None;
+        }
+        let record = state.record(id)?;
+        if record.id.assignment != assignment
+            || record.phase != Phase::Active
+            || !record.live.load(Ordering::Acquire)
+            || record.cancellation.is_cancelled()
+            || record.uncertain
+            || record.blocks_admission()
+        {
+            return None;
+        }
+        let now = Instant::now();
+        let node_deadline = state.node_deadline;
+        if record.due_outcome(node_deadline, now).is_some() {
+            return None;
+        }
+        if record
+            .phase_deadline(node_deadline)
+            .is_some_and(|deadline| now >= deadline)
+        {
+            return None;
+        }
+        Some(action())
+    }
+
     /// One explicit operation observation.
     pub(crate) fn operation(&self, id: LocalOperationId) -> Option<OperationSnapshot> {
         let state = self.inner.lock();
@@ -3727,6 +3769,17 @@ impl LocalOwner {
         if let Some(record) = self.inner.lock().record_mut(id) {
             record.opening_deadline = boundary;
         }
+    }
+
+    /// Advance only the supervision observation clock for deterministic
+    /// deadline retirement controls.
+    #[cfg(test)]
+    pub(crate) fn force_reconcile_clock_offset(&self, offset: Duration) {
+        *self
+            .inner
+            .reconcile_clock_offset
+            .lock()
+            .expect("reconcile clock lock") = offset;
     }
 
     /// Drive the real settlement path with an explicit identity so a stale

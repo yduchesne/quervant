@@ -1063,20 +1063,50 @@ impl<S: ObjectStore + 'static> WriterLifecycleState<S> {
     }
 
     fn has_pending_publication_record(&self, pending: &PendingPublication) -> bool {
+        self.has_pending_publication_exact(
+            pending.assignment,
+            pending.operation,
+            &pending.binding,
+            &pending.intent,
+        )
+    }
+
+    fn has_pending_publication_exact(
+        &self,
+        assignment: Assignment,
+        operation: LocalOperationId,
+        binding: &WriterTargetBinding,
+        intent: &PublicationIntent,
+    ) -> bool {
         self.pending_publications.iter().any(|existing| {
-            existing.operation == pending.operation
-                && existing.assignment == pending.assignment
-                && existing.binding == pending.binding
-                && existing.intent == pending.intent
+            existing.operation == operation
+                && existing.assignment == assignment
+                && existing.binding == *binding
+                && existing.intent == *intent
         })
     }
 
     fn remove_pending_publication_record(&mut self, pending: &PendingPublication) {
+        self.remove_pending_publication_exact(
+            pending.assignment,
+            pending.operation,
+            &pending.binding,
+            &pending.intent,
+        );
+    }
+
+    fn remove_pending_publication_exact(
+        &mut self,
+        assignment: Assignment,
+        operation: LocalOperationId,
+        binding: &WriterTargetBinding,
+        intent: &PublicationIntent,
+    ) {
         self.pending_publications.retain(|existing| {
-            !(existing.operation == pending.operation
-                && existing.assignment == pending.assignment
-                && existing.binding == pending.binding
-                && existing.intent == pending.intent)
+            !(existing.operation == operation
+                && existing.assignment == assignment
+                && existing.binding == *binding
+                && existing.intent == *intent)
         });
     }
 
@@ -1213,6 +1243,8 @@ struct WriterCounters {
     enrollment_checks: Arc<AtomicU64>,
     assignment_checks: Arc<AtomicU64>,
     recovery_checks: Arc<AtomicU64>,
+    #[cfg(test)]
+    core_confirmations: Arc<AtomicU64>,
 }
 
 /// The installed-grant private writer lifecycle.
@@ -1321,6 +1353,8 @@ pub(crate) enum WriterBarrierPoint {
     AfterSelection,
     BeforeReadiness,
     BeforePin,
+    AfterCurrentProof,
+    AfterConfirmation,
 }
 
 #[cfg(test)]
@@ -1448,18 +1482,12 @@ impl<S: ObjectStore + 'static> fmt::Debug for WriterWorkGuard<S> {
     }
 }
 
-/// Result of the direct post-success confirmation gate.
-// The complete confirmed binding is retained without boxing because this is a
-// rare terminal result and avoiding an allocation keeps the confirmation path
-// direct.
-#[allow(clippy::large_enum_variant)]
-enum DirectConfirm {
+/// Result of the shared exact-operation confirmation finalization gate.
+enum FinalizationOutcome {
+    Confirmed,
     Refused,
     CoreFailed,
-    Confirmed {
-        binding: WriterTargetBinding,
-        state_revision: u64,
-    },
+    Floor(WriterError),
 }
 
 /// Owned checkout of the Core writer and all B2 obligations for one F2
@@ -1506,7 +1534,12 @@ impl<S: ObjectStore + 'static> MutationWriterGuard<'_, S> {
                 cell.failure = Some(WriterError::OpenFailed);
             }
         }
-        self.lifecycle.fence(self.operation.assignment());
+        if !self
+            .lifecycle
+            .has_other_assignment_commitment(self.operation.assignment(), self.operation)
+        {
+            self.lifecycle.fence(self.operation.assignment());
+        }
         let _ = self.lifecycle.owner.request_cancel(self.operation);
     }
 }
@@ -1589,6 +1622,29 @@ impl<S: ObjectStore + 'static> WriterLifecycle<S> {
     #[cfg(test)]
     pub(crate) fn selection_lanes(&self) -> usize {
         self.lanes.lanes.lock().expect("writer lane lock").len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn core_confirmation_calls(&self) -> u64 {
+        self.counters.core_confirmations.load(Ordering::SeqCst)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn corrupt_pending_prepared_for_test(
+        &self,
+        operation: LocalOperationId,
+        prepared: PreparedGeneration,
+    ) -> bool {
+        let mut state = self.state.lock().expect("writer state lock");
+        let Some(pending) = state
+            .pending_publications
+            .iter_mut()
+            .find(|pending| pending.operation == operation)
+        else {
+            return false;
+        };
+        pending.prepared = prepared;
+        true
     }
 
     #[cfg(test)]
@@ -2728,36 +2784,60 @@ impl<S: ObjectStore + 'static> WriterLifecycle<S> {
                 let result = outcome.result();
                 match result {
                     PublicationCallResult::Completed(ReconcileOutcome::CommittedCurrent) => {
-                        match self
-                            .confirm_direct_locked(assignment, &mut guard, &prepared, &intent)
+                        let selection = match self
+                            .verify_current_commitment_locked(
+                                assignment,
+                                guard.operation,
+                                &guard.renewal,
+                                &guard.binding,
+                                &intent,
+                            )
                             .await
                         {
-                            DirectConfirm::Confirmed {
-                                binding,
-                                state_revision,
-                            } => {
+                            Ok(selection) => selection,
+                            Err(_) => {
+                                guard
+                                    .restore_writer()
+                                    .map_err(WriterOperationError::Writer)?;
+                                return Err(WriterOperationError::ConfirmationRefused);
+                            }
+                        };
+                        #[cfg(test)]
+                        self.run_barrier(WriterBarrierPoint::AfterCurrentProof, assignment)
+                            .await;
+                        let outcome = self.finalize_confirmation_locked(
+                            assignment,
+                            guard.operation,
+                            &guard.binding,
+                            &selection.binding,
+                            selection.state_revision,
+                            &intent,
+                            &prepared,
+                            &guard.cell,
+                            Some(&mut guard.writer),
+                        );
+                        match outcome {
+                            FinalizationOutcome::Confirmed => {
                                 let generation = intent.generation();
                                 let publication_id = intent.publication_id();
-                                self.install_confirmed_locked(
-                                    assignment,
-                                    &mut guard,
-                                    &intent,
-                                    &binding,
-                                    state_revision,
-                                )
-                                .map_err(WriterOperationError::Writer)?;
+                                drop(guard);
+                                self.prune();
+                                #[cfg(test)]
+                                self.run_barrier(WriterBarrierPoint::AfterConfirmation, assignment)
+                                    .await;
                                 Ok(WriterOperationOutcome::Confirmed {
                                     generation,
                                     publication_id,
                                 })
                             }
-                            DirectConfirm::Refused => {
-                                guard
-                                    .restore_writer()
-                                    .map_err(WriterOperationError::Writer)?;
+                            FinalizationOutcome::Refused | FinalizationOutcome::Floor(_) => {
+                                drop(guard);
+                                self.prune();
                                 Err(WriterOperationError::ConfirmationRefused)
                             }
-                            DirectConfirm::CoreFailed => {
+                            FinalizationOutcome::CoreFailed => {
+                                drop(guard);
+                                self.prune();
                                 Err(WriterOperationError::Core(CoreStage::Confirm))
                             }
                         }
@@ -3066,106 +3146,152 @@ impl<S: ObjectStore + 'static> WriterLifecycle<S> {
         Ok(selection)
     }
 
-    async fn confirm_direct_locked(
+    #[allow(clippy::too_many_arguments)]
+    fn finalize_confirmation_locked(
         &self,
         assignment: Assignment,
-        guard: &mut MutationWriterGuard<'_, S>,
-        prepared: &PreparedGeneration,
+        operation: LocalOperationId,
+        opening_binding: &WriterTargetBinding,
+        confirmed_binding: &WriterTargetBinding,
+        state_revision: u64,
         intent: &PublicationIntent,
-    ) -> DirectConfirm {
-        let selection = match self
-            .verify_current_commitment_locked(
-                assignment,
-                guard.operation,
-                &guard.renewal,
-                &guard.binding,
-                intent,
-            )
-            .await
+        prepared: &PreparedGeneration,
+        cell: &ScopedWriterCell<S>,
+        checked_out_writer: Option<&mut Option<ExternalPublicationWriter<ScopedObjectStore<S>>>>,
+    ) -> FinalizationOutcome {
+        let _transition = self.transition.lock().expect("writer transition lock");
         {
-            Ok(selection) => selection,
-            Err(_) => return DirectConfirm::Refused,
-        };
-        if let Err(error) = self.advance_floor(&selection.binding, selection.state_revision) {
-            let _ = self.reject_floor_error(assignment, error);
-            return DirectConfirm::Refused;
+            let mut floors = self.floors.lock().expect("writer floor lock");
+            if let Err(error) = floors.advance(confirmed_binding, state_revision, &self.owner) {
+                return FinalizationOutcome::Floor(error);
+            }
         }
-        let active = self
+        let mut state = self.state.lock().expect("writer state lock");
+        if state.draining
+            || state.is_drained(assignment)
+            || !state.has_pending_publication_exact(assignment, operation, opening_binding, intent)
+        {
+            return FinalizationOutcome::Refused;
+        }
+        let Some(installed_index) = state.installed.iter().position(|installed| {
+            installed.binding.assignment == assignment
+                && installed.operation == operation
+                && installed.binding == *opening_binding
+                && Arc::ptr_eq(&installed.cell, cell)
+        }) else {
+            return FinalizationOutcome::Refused;
+        };
+        let mut cell_lock = cell.lock().expect("writer cell lock");
+        if cell_lock.binding.as_ref() != Some(opening_binding) || cell_lock.workspace.is_none() {
+            return FinalizationOutcome::Refused;
+        }
+        let checked_out = match checked_out_writer.as_ref() {
+            Some(slot) => {
+                if !cell_lock.writer_checked_out || cell_lock.writer.is_some() || slot.is_none() {
+                    return FinalizationOutcome::Refused;
+                }
+                true
+            }
+            None => {
+                if cell_lock.writer_checked_out || cell_lock.writer.is_none() {
+                    return FinalizationOutcome::Refused;
+                }
+                false
+            }
+        };
+        let mut checked_out_writer = checked_out_writer;
+        #[cfg(test)]
+        let confirmations = Arc::clone(&self.counters.core_confirmations);
+        let decision = self
             .owner
-            .operation(guard.operation)
-            .is_some_and(|snapshot| snapshot.phase == Phase::Active);
-        let installed_matches = self
-            .state
-            .lock()
-            .expect("writer state lock")
-            .installed(assignment)
-            .is_some_and(|installed| {
-                installed.operation == guard.operation
-                    && installed.binding == guard.opening_binding
-                    && Arc::ptr_eq(&installed.cell, &guard.cell)
+            .finalize_active_operation(operation, assignment, || {
+                let core = {
+                    let writer = if checked_out {
+                        checked_out_writer
+                            .as_mut()
+                            .expect("checked-out writer slot")
+                            .as_mut()
+                            .expect("checked-out writer")
+                    } else {
+                        cell_lock.writer.as_mut().expect("installed writer")
+                    };
+                    #[cfg(test)]
+                    confirmations.fetch_add(1, Ordering::SeqCst);
+                    writer.confirm_publication(prepared)
+                };
+                if core.is_err() {
+                    return FinalizationOutcome::CoreFailed;
+                }
+                if checked_out {
+                    let writer = checked_out_writer
+                        .as_mut()
+                        .expect("checked-out writer slot")
+                        .take()
+                        .expect("checked-out writer");
+                    cell_lock.writer = Some(writer);
+                    cell_lock.writer_checked_out = false;
+                }
+                let installed = &mut state.installed[installed_index];
+                installed.confirmed = Some(confirmed_binding.clone());
+                installed.requires_reopen = true;
+                if let Some(known) = state
+                    .known
+                    .iter_mut()
+                    .rev()
+                    .find(|known| known.operation == operation)
+                {
+                    known.target = Some(confirmed_binding.target);
+                }
+                state.remove_pending_publication_exact(
+                    assignment,
+                    operation,
+                    opening_binding,
+                    intent,
+                );
+                state.clear_blocked_if_unneeded(opening_binding, assignment);
+                if !state
+                    .pending_publications
+                    .iter()
+                    .any(|pending| pending.assignment == assignment)
+                {
+                    state.clear_fenced(assignment);
+                }
+                FinalizationOutcome::Confirmed
             });
-        if !active || !installed_matches {
-            return DirectConfirm::Refused;
-        }
-        let Some(writer) = guard.writer.as_mut() else {
-            return DirectConfirm::Refused;
-        };
-        if writer.confirm_publication(prepared).is_err() {
-            return DirectConfirm::CoreFailed;
-        }
-        DirectConfirm::Confirmed {
-            binding: selection.binding,
-            state_revision: selection.state_revision,
-        }
+        decision.unwrap_or(FinalizationOutcome::Refused)
     }
 
-    fn install_confirmed_locked(
+    fn retire_refused_confirmation(
         &self,
         assignment: Assignment,
-        guard: &mut MutationWriterGuard<'_, S>,
-        intent: &PublicationIntent,
-        binding: &WriterTargetBinding,
-        state_revision: u64,
-    ) -> Result<(), WriterError> {
-        let _transition = self.transition.lock().expect("writer transition lock");
-        let active = self
-            .owner
-            .operation(guard.operation)
-            .is_some_and(|snapshot| snapshot.phase == Phase::Active);
-        if !active {
-            return Err(WriterError::Cancelled);
+        operation: LocalOperationId,
+        opening_binding: &WriterTargetBinding,
+        cell: &ScopedWriterCell<S>,
+    ) {
+        let writer = {
+            let mut cell_lock = cell.lock().expect("writer cell lock");
+            if cell_lock.binding.as_ref() == Some(opening_binding) && !cell_lock.writer_checked_out
+            {
+                let writer = cell_lock.writer.take();
+                cell_lock.writer_checked_out = false;
+                writer
+            } else {
+                None
+            }
+        };
+        if let Some(writer) = writer {
+            let close_failed = writer.close().is_err();
+            if close_failed {
+                let mut cell_lock = cell.lock().expect("writer cell lock");
+                if cell_lock.failure.is_none() {
+                    cell_lock.failure = Some(WriterError::OpenFailed);
+                }
+            }
         }
-        guard.restore_writer()?;
-        let mut state = self.state.lock().expect("writer state lock");
-        let installed = state
-            .installed
-            .iter_mut()
-            .find(|installed| installed.binding.assignment == assignment)
-            .ok_or(WriterError::NotReady)?;
-        if installed.operation != guard.operation
-            || installed.binding != guard.opening_binding
-            || !Arc::ptr_eq(&installed.cell, &guard.cell)
-        {
-            return Err(WriterError::NotReady);
+        if !self.has_other_assignment_commitment(assignment, operation) {
+            self.fence(assignment);
         }
-        installed.confirmed = Some(binding.clone());
-        installed.requires_reopen = true;
-        if let Some(known) = state
-            .known
-            .iter_mut()
-            .rev()
-            .find(|known| known.operation == guard.operation)
-        {
-            known.target = Some(binding.target);
-        }
-        state.remove_pending_publication(intent);
-        state.clear_blocked_if_unneeded(&guard.binding, assignment);
-        state.clear_fenced(assignment);
-        drop(state);
-        if let Err(error) = self.advance_floor(binding, state_revision) {
-            return Err(self.reject_floor_error(assignment, error));
-        }
-        Ok(())
+        let _ = self.owner.request_cancel(operation);
     }
 
     fn pending_installed_snapshot(
@@ -3194,6 +3320,27 @@ impl<S: ObjectStore + 'static> WriterLifecycle<S> {
             .pending
             .iter()
             .any(|pending| pending.assignment == assignment && pending.operation != operation)
+    }
+
+    /// Whether one refused exact operation shares its assignment with any
+    /// other installed, opening or pending-publication commitment. A refused
+    /// original must never clear or set a successor's assignment fence.
+    fn has_other_assignment_commitment(
+        &self,
+        assignment: Assignment,
+        operation: LocalOperationId,
+    ) -> bool {
+        let state = self.state.lock().expect("writer state lock");
+        state.installed.iter().any(|installed| {
+            installed.binding.assignment == assignment && installed.operation != operation
+        }) || state
+            .pending
+            .iter()
+            .any(|pending| pending.assignment == assignment && pending.operation != operation)
+            || state
+                .pending_publications
+                .iter()
+                .any(|pending| pending.assignment == assignment && pending.operation != operation)
     }
 
     fn settle_pending_terminal_locked(
@@ -3350,102 +3497,54 @@ impl<S: ObjectStore + 'static> WriterLifecycle<S> {
                         return Err(WriterOperationError::ConfirmationRefused);
                     }
                 };
-                let installed_matches = self
-                    .state
-                    .lock()
-                    .expect("writer state lock")
-                    .installed(assignment)
-                    .is_some_and(|installed| {
-                        installed.operation == pending.operation
-                            && installed.binding == pending.binding
-                            && Arc::ptr_eq(&installed.cell, &cell)
-                    });
-                if !installed_matches {
-                    drop(pin);
-                    return Err(WriterOperationError::ConfirmationRefused);
-                }
-                {
-                    let state = self.state.lock().expect("writer state lock");
-                    if !state.has_pending_publication_record(&pending) {
-                        drop(state);
+                #[cfg(test)]
+                self.run_barrier(WriterBarrierPoint::AfterCurrentProof, assignment)
+                    .await;
+                match self.finalize_confirmation_locked(
+                    assignment,
+                    operation,
+                    &pending.binding,
+                    &selection.binding,
+                    selection.state_revision,
+                    &pending.intent,
+                    &pending.prepared,
+                    &cell,
+                    None,
+                ) {
+                    FinalizationOutcome::Confirmed => {
                         drop(pin);
-                        return Err(WriterOperationError::PendingPublication);
+                        self.prune();
+                        #[cfg(test)]
+                        self.run_barrier(WriterBarrierPoint::AfterConfirmation, assignment)
+                            .await;
+                        Ok(WriterOperationOutcome::ReconciledCurrent {
+                            generation: pending.intent.generation(),
+                            publication_id: pending.intent.publication_id(),
+                        })
+                    }
+                    FinalizationOutcome::Refused | FinalizationOutcome::Floor(_) => {
+                        self.retire_refused_confirmation(
+                            assignment,
+                            operation,
+                            &pending.binding,
+                            &cell,
+                        );
+                        drop(pin);
+                        self.prune();
+                        Err(WriterOperationError::ConfirmationRefused)
+                    }
+                    FinalizationOutcome::CoreFailed => {
+                        self.retire_refused_confirmation(
+                            assignment,
+                            operation,
+                            &pending.binding,
+                            &cell,
+                        );
+                        drop(pin);
+                        self.prune();
+                        Err(WriterOperationError::Core(CoreStage::Confirm))
                     }
                 }
-                if let Err(error) = self.advance_floor(&selection.binding, selection.state_revision)
-                {
-                    let _ = self.reject_floor_error(assignment, error);
-                    drop(pin);
-                    return Err(WriterOperationError::ConfirmationRefused);
-                }
-                let confirmed = {
-                    let mut cell_lock = cell.lock().expect("writer cell lock");
-                    if cell_lock.binding.as_ref() != Some(&pending.binding)
-                        || cell_lock.writer_checked_out
-                    {
-                        drop(cell_lock);
-                        drop(pin);
-                        return Err(WriterOperationError::ConfirmationRefused);
-                    }
-                    let Some(mut writer) = cell_lock.writer.take() else {
-                        drop(cell_lock);
-                        drop(pin);
-                        return Err(WriterOperationError::ConfirmationRefused);
-                    };
-                    cell_lock.writer_checked_out = true;
-                    drop(cell_lock);
-                    let result = writer.confirm_publication(&pending.prepared);
-                    let mut cell_lock = cell.lock().expect("writer cell lock");
-                    if result.is_ok() {
-                        cell_lock.writer = Some(writer);
-                        cell_lock.writer_checked_out = false;
-                    } else {
-                        drop(writer);
-                        cell_lock.writer_checked_out = false;
-                    }
-                    result
-                };
-                if confirmed.is_err() {
-                    let _ = self.owner.request_cancel(operation);
-                    drop(pin);
-                    return Err(WriterOperationError::Core(CoreStage::Confirm));
-                }
-                let _transition = self.transition.lock().expect("writer transition lock");
-                {
-                    let mut state = self.state.lock().expect("writer state lock");
-                    if !state.has_pending_publication_record(&pending) {
-                        drop(state);
-                        drop(pin);
-                        return Err(WriterOperationError::PendingPublication);
-                    }
-                    let Some(installed) = state.installed.iter_mut().find(|installed| {
-                        installed.binding.assignment == assignment
-                            && installed.operation == pending.operation
-                            && installed.binding == pending.binding
-                    }) else {
-                        drop(state);
-                        drop(pin);
-                        return Err(WriterOperationError::ConfirmationRefused);
-                    };
-                    installed.confirmed = Some(selection.binding.clone());
-                    installed.requires_reopen = true;
-                    if let Some(known) = state
-                        .known
-                        .iter_mut()
-                        .rev()
-                        .find(|known| known.operation == pending.operation)
-                    {
-                        known.target = Some(selection.binding.target);
-                    }
-                    state.remove_pending_publication_record(&pending);
-                    state.clear_blocked_if_unneeded(&pending.binding, assignment);
-                    state.clear_fenced(assignment);
-                }
-                drop(pin);
-                Ok(WriterOperationOutcome::ReconciledCurrent {
-                    generation: pending.intent.generation(),
-                    publication_id: pending.intent.publication_id(),
-                })
             }
             PublicationCallResult::Completed(ReconcileOutcome::CommittedHistorical) => {
                 self.settle_pending_terminal_locked(assignment, &pending)?;
