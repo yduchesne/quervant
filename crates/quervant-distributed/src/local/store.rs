@@ -40,7 +40,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use super::{LocalOperationId, OwnerInner};
+use super::{LocalError, LocalOperationId, OwnerInner};
 use crate::capacity::NodeShare;
 
 /// Maximum bytes one wrapped GET may request, matching the fixed node burst.
@@ -350,6 +350,80 @@ impl Drop for CallGuard {
     }
 }
 
+/// One immutable snapshot of an operation's live scope bounds.
+///
+/// A writer-opening scope may be renewed by a fresh B2 acquisition; every
+/// provider call snapshots these fields once at invocation and never observes
+/// a renewal that arrives after its own dispatch.
+#[derive(Clone, Debug)]
+pub(super) struct ScopeSnapshot {
+    cancel: CancellationToken,
+    live: Arc<AtomicBool>,
+    deadline: Instant,
+}
+
+impl ScopeSnapshot {
+    fn check_admitted(&self, owner: &OwnerInner, now: Instant) -> Result<(), ObjectStoreError> {
+        if !owner.is_alive() || !self.live.load(Ordering::Acquire) || self.cancel.is_cancelled() {
+            return Err(ObjectStoreError::Cancelled);
+        }
+        if now >= self.deadline {
+            return Err(ObjectStoreError::Timeout);
+        }
+        Ok(())
+    }
+}
+
+/// The private renewal handle of one opening-issued store scope.
+///
+/// It is only mutable through [`LocalOwner`]'s fresh acquisition path; holding
+/// this value grants no authority to extend an expired or cancelled scope.
+#[derive(Clone)]
+pub(crate) struct ScopeRenewal {
+    id: LocalOperationId,
+    cell: Arc<Mutex<ScopeSnapshot>>,
+}
+
+impl ScopeRenewal {
+    /// The exact operation identity this scope belongs to.
+    pub(crate) const fn id(&self) -> LocalOperationId {
+        self.id
+    }
+
+    /// The current snapshotted absolute deadline.
+    pub(crate) fn deadline(&self) -> Instant {
+        self.cell.lock().expect("scope renewal lock").deadline
+    }
+
+    /// The current cooperative cancellation token.
+    pub(crate) fn cancellation(&self) -> CancellationToken {
+        self.cell.lock().expect("scope renewal lock").cancel.clone()
+    }
+
+    /// Replace the shared snapshot only for the exact operation, assignment
+    /// and incarnation that own this renewal handle.
+    pub(super) fn renew(
+        &self,
+        id: LocalOperationId,
+        assignment: super::Assignment,
+        incarnation: super::Incarnation,
+        deadline: Instant,
+        cancel: CancellationToken,
+        live: Arc<AtomicBool>,
+    ) -> Result<(), LocalError> {
+        if self.id != id || id.assignment() != assignment || assignment.incarnation() != incarnation
+        {
+            return Err(LocalError::Stale(id));
+        }
+        *self.cell.lock().expect("scope renewal lock") = ScopeSnapshot {
+            cancel,
+            live,
+            deadline,
+        };
+        Ok(())
+    }
+}
+
 /// The admission context of one already admitted local operation.
 ///
 /// The scope is only constructed by [`super::LocalOwner::store_scope`] or by the
@@ -397,9 +471,13 @@ impl StoreScope {
     }
 
     /// The absolute deadline this scope was issued with.
-    #[cfg(test)]
     pub(crate) fn deadline(&self) -> Instant {
         self.deadline
+    }
+
+    /// The cooperative cancellation token captured for this scope.
+    pub(crate) fn cancellation(&self) -> CancellationToken {
+        self.cancel.clone()
     }
 
     /// Wrap `inner` with this operation's bounded admission.
@@ -409,10 +487,33 @@ impl StoreScope {
             owner: Arc::clone(&self.owner),
             id: self.id,
             gate: Arc::clone(&self.gate),
+            scope: Arc::new(Mutex::new(ScopeSnapshot {
+                cancel: self.cancel.clone(),
+                live: Arc::clone(&self.live),
+                deadline: self.deadline,
+            })),
+        }
+    }
+
+    /// Wrap `inner` with a renewable same-operation scope and its private
+    /// renewal handle. Only an owner fresh acquisition can update the handle.
+    pub(crate) fn wrap_renewable<S: ObjectStore>(
+        &self,
+        inner: Arc<S>,
+    ) -> (ScopedObjectStore<S>, ScopeRenewal) {
+        let cell = Arc::new(Mutex::new(ScopeSnapshot {
             cancel: self.cancel.clone(),
             live: Arc::clone(&self.live),
             deadline: self.deadline,
-        }
+        }));
+        let scoped = ScopedObjectStore {
+            inner,
+            owner: Arc::clone(&self.owner),
+            id: self.id,
+            gate: Arc::clone(&self.gate),
+            scope: Arc::clone(&cell),
+        };
+        (scoped, ScopeRenewal { id: self.id, cell })
     }
 }
 
@@ -428,34 +529,35 @@ pub(crate) struct ScopedObjectStore<S> {
     owner: Arc<OwnerInner>,
     id: LocalOperationId,
     gate: Arc<StoreGate>,
-    cancel: CancellationToken,
-    live: Arc<AtomicBool>,
-    deadline: Instant,
+    scope: Arc<Mutex<ScopeSnapshot>>,
 }
 
 impl<S: ObjectStore> ScopedObjectStore<S> {
-    fn check_admitted(&self, now: Instant) -> Result<(), ObjectStoreError> {
-        if !self.owner.is_alive()
-            || !self.live.load(Ordering::Acquire)
-            || self.cancel.is_cancelled()
-        {
-            return Err(ObjectStoreError::Cancelled);
-        }
-        if now >= self.deadline {
-            return Err(ObjectStoreError::Timeout);
-        }
-        Ok(())
+    /// Snapshot the current renewed scope once for one provider invocation.
+    fn snapshot(&self) -> ScopeSnapshot {
+        self.scope.lock().expect("scope snapshot lock").clone()
+    }
+
+    fn check_admitted(
+        &self,
+        snapshot: &ScopeSnapshot,
+        now: Instant,
+    ) -> Result<(), ObjectStoreError> {
+        snapshot.check_admitted(&self.owner, now)
     }
 
     /// Acquire the shared in-flight permit, bounded by cancellation/deadline.
-    async fn permit(&self) -> Result<OwnedSemaphorePermit, ObjectStoreError> {
-        self.check_admitted(Instant::now())?;
+    async fn permit(
+        &self,
+        snapshot: &ScopeSnapshot,
+    ) -> Result<OwnedSemaphorePermit, ObjectStoreError> {
+        self.check_admitted(snapshot, Instant::now())?;
         let acquire = Arc::clone(&self.gate.permits).acquire_owned();
         tokio::pin!(acquire);
         tokio::select! {
             biased;
-            _ = self.cancel.cancelled() => Err(ObjectStoreError::Cancelled),
-            outcome = tokio::time::timeout_at(self.deadline, acquire) => match outcome {
+            _ = snapshot.cancel.cancelled() => Err(ObjectStoreError::Cancelled),
+            outcome = tokio::time::timeout_at(snapshot.deadline, acquire) => match outcome {
                 Ok(Ok(permit)) => Ok(permit),
                 Ok(Err(_closed)) => Err(ObjectStoreError::Cancelled),
                 Err(_elapsed) => Err(ObjectStoreError::Timeout),
@@ -482,12 +584,16 @@ impl<S: ObjectStore> ScopedObjectStore<S> {
 
     /// Wait until the GET bucket could cover the request, without a provider
     /// permit and without debiting. The bucket lock is released before sleep.
-    async fn wait_for_get_credit(&self, limits: &TransferLimits) -> Result<(), ObjectStoreError> {
+    async fn wait_for_get_credit(
+        &self,
+        snapshot: &ScopeSnapshot,
+        limits: &TransferLimits,
+    ) -> Result<(), ObjectStoreError> {
         let bytes = limits.max_bytes;
         let required = GetBudget::required_units(bytes);
         loop {
             let wait = {
-                self.check_admitted(Instant::now())?;
+                self.check_admitted(snapshot, Instant::now())?;
                 #[cfg(test)]
                 let hook = self
                     .gate
@@ -505,7 +611,7 @@ impl<S: ObjectStore> ScopedObjectStore<S> {
                 };
                 let mut budget = self.gate.budget();
                 let now = Instant::now();
-                self.check_admitted(now)?;
+                self.check_admitted(snapshot, now)?;
                 budget.refill(now);
                 let wait = if budget.units >= required {
                     None
@@ -524,8 +630,8 @@ impl<S: ObjectStore> ScopedObjectStore<S> {
             };
             tokio::select! {
                 biased;
-                _ = self.cancel.cancelled() => return Err(ObjectStoreError::Cancelled),
-                _ = tokio::time::sleep_until(self.deadline) => {
+                _ = snapshot.cancel.cancelled() => return Err(ObjectStoreError::Cancelled),
+                _ = tokio::time::sleep_until(snapshot.deadline) => {
                     return Err(ObjectStoreError::Timeout);
                 }
                 _ = tokio::time::sleep(wait) => {}
@@ -535,13 +641,16 @@ impl<S: ObjectStore> ScopedObjectStore<S> {
 
     fn after_dispatch<T>(
         &self,
+        snapshot: &ScopeSnapshot,
         result: Result<T, ObjectStoreError>,
     ) -> Result<T, ObjectStoreError> {
         match result {
             // An inner typed failure is passed through unchanged; consumed
             // tokens and the held permit are not refunded.
             Err(error) => Err(error),
-            Ok(value) => self.check_admitted(Instant::now()).map(|()| value),
+            Ok(value) => self
+                .check_admitted(snapshot, Instant::now())
+                .map(|()| value),
         }
     }
 }
@@ -559,18 +668,19 @@ impl<S: ObjectStore> ObjectStore for ScopedObjectStore<S> {
         precondition: PutPrecondition,
         limits: &TransferLimits,
     ) -> Result<PutOutcome, ObjectStoreError> {
-        let mut call = self.owner.begin_call(self.id, self.deadline)?;
-        let permit = self.permit().await?;
-        self.check_admitted(Instant::now())?;
+        let snapshot = self.snapshot();
+        let mut call = self.owner.begin_call(self.id, snapshot.deadline)?;
+        let permit = self.permit(&snapshot).await?;
+        self.check_admitted(&snapshot, Instant::now())?;
         call.set_permit(permit);
-        call.dispatch(self.deadline)?;
+        call.dispatch(snapshot.deadline)?;
         let outcome = self
             .inner
             .put(key, expected, body, precondition, limits)
             .await;
         // The permit is retained until the inner future has settled.
         call.finish();
-        self.after_dispatch(outcome)
+        self.after_dispatch(&snapshot, outcome)
     }
 
     async fn get(
@@ -580,20 +690,21 @@ impl<S: ObjectStore> ObjectStore for ScopedObjectStore<S> {
         limits: &TransferLimits,
     ) -> Result<Vec<u8>, ObjectStoreError> {
         self.validate_get(limits)?;
-        let mut call = self.owner.begin_call(self.id, self.deadline)?;
+        let snapshot = self.snapshot();
+        let mut call = self.owner.begin_call(self.id, snapshot.deadline)?;
         loop {
             // A credit waiter holds no provider permit, so unrelated HEAD, PUT
             // and DELETE calls keep using the configured provider capacity.
-            self.wait_for_get_credit(limits).await?;
-            let permit = self.permit().await?;
-            match call.dispatch_get(self.deadline, limits.max_bytes)? {
+            self.wait_for_get_credit(&snapshot, limits).await?;
+            let permit = self.permit(&snapshot).await?;
+            match call.dispatch_get(snapshot.deadline, limits.max_bytes)? {
                 true => {
                     call.set_permit(permit);
                     let bytes = self.inner.get(key, range, limits).await;
                     // The permit and the consumed tokens are retained until the
                     // inner future has settled.
                     call.finish();
-                    return self.after_dispatch(bytes);
+                    return self.after_dispatch(&snapshot, bytes);
                 }
                 // Another GET took the observed credit; release the permit and
                 // resume the finite, deadline-bounded credit wait.
@@ -603,25 +714,27 @@ impl<S: ObjectStore> ObjectStore for ScopedObjectStore<S> {
     }
 
     async fn head(&self, key: &ObjectKey) -> Result<ObjectMetadata, ObjectStoreError> {
-        let mut call = self.owner.begin_call(self.id, self.deadline)?;
-        let permit = self.permit().await?;
-        self.check_admitted(Instant::now())?;
+        let snapshot = self.snapshot();
+        let mut call = self.owner.begin_call(self.id, snapshot.deadline)?;
+        let permit = self.permit(&snapshot).await?;
+        self.check_admitted(&snapshot, Instant::now())?;
         call.set_permit(permit);
-        call.dispatch(self.deadline)?;
+        call.dispatch(snapshot.deadline)?;
         let metadata = self.inner.head(key).await;
         call.finish();
-        self.after_dispatch(metadata)
+        self.after_dispatch(&snapshot, metadata)
     }
 
     async fn delete(&self, key: &ObjectKey) -> Result<(), ObjectStoreError> {
-        let mut call = self.owner.begin_call(self.id, self.deadline)?;
-        let permit = self.permit().await?;
-        self.check_admitted(Instant::now())?;
+        let snapshot = self.snapshot();
+        let mut call = self.owner.begin_call(self.id, snapshot.deadline)?;
+        let permit = self.permit(&snapshot).await?;
+        self.check_admitted(&snapshot, Instant::now())?;
         call.set_permit(permit);
-        call.dispatch(self.deadline)?;
+        call.dispatch(snapshot.deadline)?;
         let outcome = self.inner.delete(key).await;
         call.finish();
-        self.after_dispatch(outcome)
+        self.after_dispatch(&snapshot, outcome)
     }
 }
 

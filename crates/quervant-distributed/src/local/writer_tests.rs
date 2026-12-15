@@ -19,6 +19,9 @@ use quervant_core::contract::budget::Budgets;
 use quervant_core::contract::document::{
     Cardinality, Document, DocumentKey, FieldValues, IdempotencyKey, MutationRequest,
 };
+use quervant_core::contract::mutation::{
+    MutationAction, MutationBatch, MutationCommand, MutationTarget,
+};
 use quervant_core::contract::query::Query;
 use quervant_core::contract::result::TopK;
 use quervant_core::contract::schema::{FieldDefinition, FieldOptions, Schema};
@@ -46,20 +49,29 @@ use crate::control::{
 };
 use crate::publication::{
     CommittedGeneration, CommittedGenerationId, GrantId, InstalledOwner, OwnerEpoch,
-    PointerRevision, PointerState, PublicationId, PublicationPointer, RecoveryGeneration,
-    RecoveryOperationId, Transition, WriterGrant, canonical_data_prefix, pointer_key,
+    PointerRevision, PointerState, PublicationId, PublicationIntent, PublicationPointer,
+    PublishAttempt, PublishError, ReconcileOutcome, RecoveryGeneration, RecoveryOperationId,
+    Transition, WriterGrant, canonical_data_prefix, pointer_key,
 };
 
 use super::reader::RecoveryDomain;
 use super::writer::{
-    GuardedWriterAuthority, LocalWriterTarget, WriterAuthority, WriterAuthorityFailure,
+    CoreStage, GuardedWriterAuthority, LocalWriterTarget, WriterAuthority, WriterAuthorityFailure,
     WriterBarrierPoint, WriterConfig, WriterError, WriterEvidence, WriterIdentityLoss,
-    WriterLifecycle, WriterObservation,
+    WriterLifecycle, WriterObservation, WriterOperationError, WriterOperationOutcome,
+    WriterPublicationTransport,
 };
 use super::{
     LocalError, LocalLeaseProof, LocalOwner, LocalProofSource, OpenOutcome, OpenWork, ProofFailure,
     ProofSnapshot,
 };
+use crate::rpc::authority::{AuthorityCallResult, UnknownPublication};
+use crate::rpc::client::CallError;
+use crate::service::application::{ApplicationOutcome, PublicationCallResult};
+use crate::service::{
+    CAP_PUBLISH_GENERATION_V1, CAP_RECONCILE_PUBLICATION_V1, ErrorCode, HeaderInput, ServiceError,
+};
+use tokio_util::sync::CancellationToken;
 
 const NATIVE: u64 = 0x0102_0304_0506_0708;
 const SCHEMA_SHA: [u8; 32] = [0x11; 32];
@@ -154,6 +166,13 @@ fn document(key: &str, body: &str) -> Document {
         )
         .unwrap();
     document
+}
+
+fn insert_batch(key: &str, body: &str) -> MutationBatch {
+    MutationBatch::new(vec![MutationCommand::new(
+        MutationTarget::Key(DocumentKey::new(key).unwrap()),
+        MutationAction::Insert(document(key, body)),
+    )])
 }
 
 fn temp_workspace(label: &str) -> tempfile::TempDir {
@@ -498,6 +517,362 @@ impl ObjectStore for CountingStore {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum FakePublishMode {
+    Apply,
+    ApplyThenUnknown,
+    FalseSuccess,
+    MismatchedAttemptEcho,
+    HoldUntilCancel,
+    PredispatchError,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum FakeReconcileMode {
+    Compute,
+    Unknown,
+    PredispatchError,
+}
+
+struct FakePublishPause {
+    arrived: oneshot::Sender<()>,
+    release: oneshot::Receiver<()>,
+}
+
+struct FakeAuthority {
+    fake: Arc<FakeObjectStore>,
+    shard: crate::catalog::LogicalShardId,
+    publish_calls: AtomicU64,
+    reconcile_calls: AtomicU64,
+    cas_applied: AtomicU64,
+    committed: Mutex<Vec<PublicationIntent>>,
+    publish_mode: Mutex<FakePublishMode>,
+    reconcile_mode: Mutex<FakeReconcileMode>,
+    last_publish: Mutex<Option<(PublishAttempt, Vec<u8>)>>,
+    publish_pause: Mutex<Option<FakePublishPause>>,
+    defer_failure: Mutex<Option<CallError>>,
+    post_apply_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+impl FakeAuthority {
+    fn new(fake: Arc<FakeObjectStore>, shard: crate::catalog::LogicalShardId) -> Self {
+        Self {
+            fake,
+            shard,
+            publish_calls: AtomicU64::new(0),
+            reconcile_calls: AtomicU64::new(0),
+            cas_applied: AtomicU64::new(0),
+            committed: Mutex::new(Vec::new()),
+            publish_mode: Mutex::new(FakePublishMode::Apply),
+            reconcile_mode: Mutex::new(FakeReconcileMode::Compute),
+            last_publish: Mutex::new(None),
+            publish_pause: Mutex::new(None),
+            defer_failure: Mutex::new(None),
+            post_apply_hook: Mutex::new(None),
+        }
+    }
+
+    fn set_publish_mode(&self, mode: FakePublishMode) {
+        *self.publish_mode.lock().unwrap() = mode;
+    }
+
+    fn set_reconcile_mode(&self, mode: FakeReconcileMode) {
+        *self.reconcile_mode.lock().unwrap() = mode;
+    }
+
+    fn arm_publish_pause(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (arrived, arrived_rx) = oneshot::channel();
+        let (release, release_rx) = oneshot::channel();
+        *self.publish_pause.lock().unwrap() = Some(FakePublishPause {
+            arrived,
+            release: release_rx,
+        });
+        (arrived_rx, release)
+    }
+
+    fn publish_calls(&self) -> u64 {
+        self.publish_calls.load(Ordering::SeqCst)
+    }
+
+    fn reconcile_calls(&self) -> u64 {
+        self.reconcile_calls.load(Ordering::SeqCst)
+    }
+
+    fn cas_applied(&self) -> u64 {
+        self.cas_applied.load(Ordering::SeqCst)
+    }
+
+    fn committed(&self) -> Vec<PublicationIntent> {
+        self.committed.lock().unwrap().clone()
+    }
+
+    fn last_publish(&self) -> Option<(PublishAttempt, Vec<u8>)> {
+        self.last_publish.lock().unwrap().clone()
+    }
+
+    fn set_post_apply_hook(&self, hook: impl FnOnce() + Send + 'static) {
+        *self.post_apply_hook.lock().unwrap() = Some(Box::new(hook));
+    }
+
+    fn pointer_for(&self, shard: crate::catalog::LogicalShardId) -> PublicationPointer {
+        let key = pointer_key(shard).unwrap();
+        let bytes = self.fake.object(&key).expect("pointer object");
+        PublicationPointer::decode(&bytes, shard).expect("valid pointer")
+    }
+
+    fn pointer(&self) -> PublicationPointer {
+        self.pointer_for(self.shard)
+    }
+
+    fn set_pointer_for(&self, pointer: &PublicationPointer) {
+        self.fake.insert_raw(
+            &pointer_key(pointer.shard()).unwrap(),
+            &pointer.encode().unwrap(),
+        );
+    }
+
+    fn set_pointer(&self, pointer: &PublicationPointer) {
+        self.set_pointer_for(pointer);
+    }
+
+    fn apply_publish(&self, attempt: &PublishAttempt, intent: &PublicationIntent) -> bool {
+        let pointer = self.pointer_for(attempt.shard());
+        if pointer.revision() != attempt.expected_revision() {
+            return false;
+        }
+        let committed = match intent.committed() {
+            Ok(committed) => committed,
+            Err(_) => return false,
+        };
+        let transition = pointer.publish_generation(
+            attempt.expected_revision(),
+            attempt.shard(),
+            attempt.recovery_generation(),
+            intent.owner(),
+            pointer.committed(),
+            committed,
+        );
+        let Ok(Transition::Changed(successor)) = transition else {
+            return false;
+        };
+        self.set_pointer_for(&successor);
+        self.cas_applied.fetch_add(1, Ordering::SeqCst);
+        self.committed.lock().unwrap().push(intent.clone());
+        true
+    }
+
+    fn outcome(
+        request_id: crate::service::RequestId,
+        capability: u32,
+        attempt: PublishAttempt,
+        result: PublicationCallResult,
+    ) -> ApplicationOutcome {
+        ApplicationOutcome::Publish {
+            request_id,
+            capability,
+            attempt,
+            result,
+        }
+    }
+
+    fn reconcile_outcome(
+        &self,
+        intent: &PublicationIntent,
+    ) -> Result<ReconcileOutcome, PublishError> {
+        let pointer = self.pointer_for(intent.shard());
+        let target = intent.committed().map_err(|_| PublishError::Unavailable)?;
+        let committed = self.committed.lock().unwrap().clone();
+        let recorded = committed.iter().any(|entry| entry == intent);
+        match pointer.committed() {
+            Some(current) if current == target => Ok(ReconcileOutcome::CommittedCurrent),
+            Some(current) if current.generation().get() > target.generation().get() => {
+                if recorded {
+                    Ok(ReconcileOutcome::CommittedHistorical)
+                } else {
+                    Ok(ReconcileOutcome::Conflict { winner: current })
+                }
+            }
+            Some(current) => Ok(ReconcileOutcome::Conflict { winner: current }),
+            None => {
+                if pointer.revision().get() > intent.expected_revision().get() {
+                    Ok(ReconcileOutcome::Rejected)
+                } else {
+                    Ok(ReconcileOutcome::OutcomeUnknown)
+                }
+            }
+        }
+    }
+}
+
+fn fake_header_request_id(header: &HeaderInput) -> crate::service::RequestId {
+    crate::service::RequestId::new(&header.request_id).expect("valid request id")
+}
+
+impl WriterPublicationTransport for FakeAuthority {
+    fn publish_generation<'a>(
+        &'a self,
+        header: HeaderInput,
+        attempt: PublishAttempt,
+        _timeout: Duration,
+        cancel: &'a CancellationToken,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<AuthorityCallResult, CallError>> + Send + 'a>,
+    > {
+        Box::pin(async move {
+            self.publish_calls.fetch_add(1, Ordering::SeqCst);
+            let request_id = fake_header_request_id(&header);
+            let capability = CAP_PUBLISH_GENERATION_V1;
+            *self.last_publish.lock().unwrap() = Some((attempt.clone(), header.request_id));
+            let mode = *self.publish_mode.lock().unwrap();
+            if let Some(error) = self.defer_failure.lock().unwrap().take() {
+                return Err(error);
+            }
+            if mode == FakePublishMode::PredispatchError {
+                return Err(CallError::Remote(ServiceError::new(
+                    ErrorCode::Unavailable,
+                    None,
+                )));
+            }
+            if mode == FakePublishMode::HoldUntilCancel {
+                let pause = self.publish_pause.lock().unwrap().take();
+                if let Some(pause) = pause {
+                    let _ = pause.arrived.send(());
+                    tokio::select! {
+                        biased;
+                        () = cancel.cancelled() => {
+                            return Ok(AuthorityCallResult::Unknown(
+                                UnknownPublication::Publish {
+                                    request_id,
+                                    capability,
+                                    attempt,
+                                },
+                            ));
+                        }
+                        _ = pause.release => {}
+                    }
+                }
+                if cancel.is_cancelled() {
+                    return Ok(AuthorityCallResult::Unknown(UnknownPublication::Publish {
+                        request_id,
+                        capability,
+                        attempt,
+                    }));
+                }
+            } else {
+                let pause = self.publish_pause.lock().unwrap().take();
+                if let Some(pause) = pause {
+                    let _ = pause.arrived.send(());
+                    let _ = pause.release.await;
+                }
+            }
+            let owner = InstalledOwner::new(
+                nid(1),
+                inc(1),
+                attempt.grant_id().owner_epoch(),
+                attempt.grant_id(),
+                attempt.recovery_generation(),
+            )
+            .unwrap();
+            let intent = PublicationIntent::new(attempt.clone(), owner).unwrap();
+            let result = match mode {
+                FakePublishMode::FalseSuccess => {
+                    PublicationCallResult::Completed(ReconcileOutcome::CommittedCurrent)
+                }
+                FakePublishMode::MismatchedAttemptEcho => {
+                    let alternate = PublishAttempt::new(
+                        attempt.shard(),
+                        attempt.recovery_generation(),
+                        attempt.grant_id(),
+                        attempt.expected_revision(),
+                        attempt.base().clone(),
+                        attempt.candidate().clone(),
+                        PublicationId::from_bytes([0xee; 16]).unwrap(),
+                    )
+                    .unwrap();
+                    return Ok(AuthorityCallResult::Outcome(Self::outcome(
+                        request_id,
+                        capability,
+                        alternate,
+                        PublicationCallResult::Completed(ReconcileOutcome::CommittedCurrent),
+                    )));
+                }
+                FakePublishMode::ApplyThenUnknown => {
+                    if self.apply_publish(&attempt, &intent) {
+                        return Ok(AuthorityCallResult::Unknown(UnknownPublication::Publish {
+                            request_id,
+                            capability,
+                            attempt,
+                        }));
+                    }
+                    PublicationCallResult::Completed(ReconcileOutcome::Rejected)
+                }
+                FakePublishMode::Apply | FakePublishMode::HoldUntilCancel => {
+                    if self.apply_publish(&attempt, &intent) {
+                        if let Some(hook) = self.post_apply_hook.lock().unwrap().take() {
+                            hook();
+                        }
+                        PublicationCallResult::Completed(ReconcileOutcome::CommittedCurrent)
+                    } else {
+                        PublicationCallResult::Completed(ReconcileOutcome::Rejected)
+                    }
+                }
+                FakePublishMode::PredispatchError => unreachable!(),
+            };
+            Ok(AuthorityCallResult::Outcome(Self::outcome(
+                request_id, capability, attempt, result,
+            )))
+        })
+    }
+
+    fn reconcile_publication<'a>(
+        &'a self,
+        header: HeaderInput,
+        intent: PublicationIntent,
+        _timeout: Duration,
+        _cancel: &'a CancellationToken,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<AuthorityCallResult, CallError>> + Send + 'a>,
+    > {
+        Box::pin(async move {
+            self.reconcile_calls.fetch_add(1, Ordering::SeqCst);
+            let request_id = fake_header_request_id(&header);
+            let capability = CAP_RECONCILE_PUBLICATION_V1;
+            let mode = *self.reconcile_mode.lock().unwrap();
+            if mode == FakeReconcileMode::PredispatchError {
+                return Err(CallError::Remote(ServiceError::new(
+                    ErrorCode::Unavailable,
+                    None,
+                )));
+            }
+            let outcome = if mode == FakeReconcileMode::Unknown {
+                ReconcileOutcome::OutcomeUnknown
+            } else {
+                match self.reconcile_outcome(&intent) {
+                    Ok(outcome) => outcome,
+                    Err(error) => {
+                        return Ok(AuthorityCallResult::Outcome(
+                            ApplicationOutcome::Reconcile {
+                                request_id,
+                                capability,
+                                intent,
+                                result: PublicationCallResult::Failed(error),
+                            },
+                        ));
+                    }
+                }
+            };
+            Ok(AuthorityCallResult::Outcome(
+                ApplicationOutcome::Reconcile {
+                    request_id,
+                    capability,
+                    intent,
+                    result: PublicationCallResult::Completed(outcome),
+                },
+            ))
+        })
+    }
+}
+
 struct ShardAuthorityState {
     assignment: Assignment,
     recovery: Option<RecoveryDomain>,
@@ -769,6 +1144,7 @@ struct World {
     proof: Arc<NativeProof>,
     store: Arc<CountingStore>,
     fake: Arc<FakeObjectStore>,
+    authority: Arc<FakeAuthority>,
     lifecycle: Arc<WriterLifecycle<CountingStore>>,
     workspace: std::path::PathBuf,
     _temp: tempfile::TempDir,
@@ -888,16 +1264,18 @@ impl World {
             )
             .unwrap(),
         );
+        let authority = Arc::new(FakeAuthority::new(Arc::clone(&fake), shard(0)));
         let lifecycle = Arc::new(WriterLifecycle::new(
             owner,
             proof.clone(),
             Arc::clone(&store),
-            WriterConfig::new(&workspace),
+            WriterConfig::new(&workspace).with_publisher(authority.clone()),
         ));
         Self {
             proof,
             store,
             fake,
+            authority,
             lifecycle,
             workspace,
             _temp: temp,
@@ -1196,7 +1574,17 @@ struct TwoShardFixture {
 
 impl TwoShardFixture {
     async fn new(label: &str) -> Self {
-        let world = World::new(&format!("{label}-world"), false, 2, 2).await;
+        Self::new_with(label, 2, 2).await
+    }
+
+    async fn new_with(label: &str, writer_slots: u8, materializations: u64) -> Self {
+        let world = World::new(
+            &format!("{label}-world"),
+            false,
+            writer_slots,
+            materializations,
+        )
+        .await;
         let target_a = assignment(0);
         let target_b = assignment(1);
         let b_first_ws = temp_workspace(&format!("{label}-b-first"));
@@ -4946,4 +5334,1117 @@ fn writer_guarded_authority_exposes_no_public_constructor_and_bound_helpers() {
     fn assert_authority<T: WriterAuthority>() {}
     assert_authority::<GuardedWriterAuthority>();
     assert_eq!(super::writer::WRITER_POINTER_LIMIT, 512);
+}
+
+// ---------------------------------------------------------------------------
+// D05-F2 — private publication composition, confirmation and reconciliation.
+// ---------------------------------------------------------------------------
+
+fn insert_batch_with_idempotency(key: &str, body: &str, token: &str) -> MutationBatch {
+    insert_batch(key, body).with_idempotency_key(IdempotencyKey::new(token).unwrap())
+}
+
+async fn open_reader_for_pointer(
+    world: &World,
+    workspace: &std::path::Path,
+    pointer: &PublicationPointer,
+) -> ExternalGenerationReader<FakeObjectStore> {
+    let committed = pointer.committed().expect("committed descriptor");
+    ExternalGenerationReader::open_exact(
+        Arc::clone(&world.fake),
+        RemoteConfig::new(canonical_data_prefix(shard(0)).unwrap(), workspace),
+        schema(),
+        AnalyzerRegistry::builtin(),
+        IndexLimits::default(),
+        RemoteGeneration::new(committed.generation().get(), committed.manifest()).unwrap(),
+    )
+    .await
+    .expect("independent reader")
+}
+
+#[tokio::test]
+async fn writer_pub_t1_empty_commit_confirmed_reopen_and_documents() {
+    let world = World::new("pub-t1", false, 2, 2).await;
+    let target = assignment(0);
+    assert_eq!(
+        world.lifecycle.reconcile(target).await.unwrap(),
+        WriterObservation::Empty
+    );
+    let opens = world.lifecycle.core_opens();
+    assert_eq!(opens, 1);
+    let outcome = world
+        .lifecycle
+        .operate_write(target, Some(insert_batch("a", "alpha")))
+        .await
+        .expect("first publication");
+    let WriterOperationOutcome::Confirmed {
+        generation: published_generation,
+        publication_id,
+    } = outcome
+    else {
+        panic!("expected confirmed generation, got {outcome:?}");
+    };
+    assert_eq!(published_generation, 1);
+    assert_ne!(publication_id.as_bytes(), &[0u8; 16]);
+    assert_eq!(world.authority.publish_calls(), 1);
+    assert_eq!(world.authority.cas_applied(), 1);
+    assert_eq!(
+        world.lifecycle.core_opens(),
+        opens,
+        "first batch reuses open"
+    );
+    let pointer = world.pointer();
+    let committed = pointer.committed().expect("current committed");
+    let intents = world.authority.committed();
+    assert_eq!(intents.len(), 1);
+    assert_eq!(intents[0].publication_id(), publication_id);
+    assert_eq!(intents[0].committed().unwrap(), committed);
+    assert_eq!(pointer.owner(), Some(owner_at(1)));
+    assert_eq!(pointer.revision(), revision(3));
+    assert!(world.store.puts() > 0, "candidate was uploaded");
+
+    let reader_ws = temp_workspace("pub-t1-reader1");
+    let reader = open_reader_for_pointer(&world, reader_ws.path(), &pointer).await;
+    assert_eq!(query(&reader.snapshot(), "alpha"), vec!["a".to_owned()]);
+    drop(reader);
+
+    // Quiet reconcile of the confirmed unchanged descriptor reuses the handle.
+    let before_quiet_opens = world.lifecycle.core_opens();
+    world.store.reset();
+    assert_eq!(
+        world.lifecycle.reconcile(target).await.unwrap(),
+        WriterObservation::Ready
+    );
+    assert_eq!(world.lifecycle.core_opens(), before_quiet_opens);
+    assert_eq!(world.store.puts(), 0);
+    assert_eq!(world.store.qpub_gets(), 1);
+    assert_eq!(world.authority.cas_applied(), 1);
+    let status = world.lifecycle.status(target);
+    assert_eq!(status.observation, WriterObservation::Ready);
+    assert_eq!(
+        status.target.and_then(|value| value.generation()),
+        Some(generation(1))
+    );
+
+    // The next changed batch rolls over once from the confirmed base.
+    let outcome = world
+        .lifecycle
+        .operate_write(target, Some(insert_batch("b", "beta")))
+        .await
+        .expect("successor publication");
+    let WriterOperationOutcome::Confirmed {
+        generation: second_generation,
+        ..
+    } = outcome
+    else {
+        panic!("expected second confirmed generation");
+    };
+    assert_eq!(second_generation, 2);
+    assert_eq!(world.lifecycle.core_opens(), before_quiet_opens + 1);
+    assert_eq!(world.authority.publish_calls(), 2);
+    assert_eq!(world.authority.cas_applied(), 2);
+    let pointer = world.pointer();
+    assert_eq!(pointer.committed().unwrap().generation(), generation(2));
+    let reader = open_reader_for_pointer(&world, reader_ws.path(), &pointer).await;
+    assert_eq!(query(&reader.snapshot(), "alpha"), vec!["a".to_owned()]);
+    assert_eq!(query(&reader.snapshot(), "beta"), vec!["b".to_owned()]);
+    drop(reader);
+
+    // Explicit no-change probe publishes nothing and uploads nothing.
+    let opens = world.lifecycle.core_opens();
+    let calls = world.authority.publish_calls();
+    world.store.reset();
+    assert_eq!(
+        world.lifecycle.operate_write(target, None).await.unwrap(),
+        WriterOperationOutcome::NoChange
+    );
+    assert_eq!(world.lifecycle.core_opens(), opens);
+    assert_eq!(world.authority.publish_calls(), calls);
+    assert_eq!(world.authority.cas_applied(), 2);
+    assert_eq!(world.store.puts(), 0);
+
+    world.lifecycle.cancel(target).unwrap();
+    wait_records(&world, 0).await;
+    assert_eq!(workspace_entries(&world.workspace), 0);
+}
+
+#[tokio::test]
+async fn writer_pub_t2_no_change_replay_and_quiet_confirmation_do_no_publication_work() {
+    let world = World::new("pub-t2", false, 2, 2).await;
+    let target = assignment(0);
+    assert_eq!(
+        world.lifecycle.reconcile(target).await.unwrap(),
+        WriterObservation::Empty
+    );
+    let batch = insert_batch_with_idempotency("a", "alpha", "pub-t2-replay");
+    assert!(matches!(
+        world
+            .lifecycle
+            .operate_write(target, Some(batch.clone()))
+            .await
+            .unwrap(),
+        WriterOperationOutcome::Confirmed { generation: 1, .. }
+    ));
+    assert_eq!(world.authority.publish_calls(), 1);
+    assert_eq!(world.authority.cas_applied(), 1);
+
+    let opens = world.lifecycle.core_opens();
+    let pointer_bytes = world.fake.object(&pointer_key(shard(0)).unwrap()).unwrap();
+    world.store.reset();
+    let outcome = world
+        .lifecycle
+        .operate_write(target, Some(batch))
+        .await
+        .expect("replay preparation");
+    assert_eq!(outcome, WriterOperationOutcome::NoChange);
+    assert_eq!(world.lifecycle.core_opens(), opens + 1, "one clean reopen");
+    assert_eq!(
+        world.authority.publish_calls(),
+        1,
+        "no second publication ID"
+    );
+    assert_eq!(world.authority.cas_applied(), 1, "no second CAS");
+    assert_eq!(world.store.puts(), 0, "no candidate upload");
+    assert_eq!(
+        world.fake.object(&pointer_key(shard(0)).unwrap()).unwrap(),
+        pointer_bytes
+    );
+
+    // Quiet reconciliation after confirmation remains zero-open, zero-upload.
+    let opens = world.lifecycle.core_opens();
+    let qpub = world.lifecycle.qpub_reads();
+    let evidence = world.lifecycle.evidence_observations();
+    world.store.reset();
+    for _ in 0..16 {
+        assert_eq!(
+            world.lifecycle.reconcile(target).await.unwrap(),
+            WriterObservation::Ready
+        );
+    }
+    assert_eq!(world.lifecycle.core_opens(), opens);
+    assert_eq!(world.store.puts(), 0);
+    assert_eq!(world.store.qpub_gets(), 16);
+    assert_eq!(world.lifecycle.qpub_reads(), qpub + 16);
+    assert_eq!(world.lifecycle.evidence_observations(), evidence + 16);
+    assert_eq!(world.authority.publish_calls(), 1);
+    assert_eq!(world.authority.cas_applied(), 1);
+
+    world.lifecycle.cancel(target).unwrap();
+    wait_records(&world, 0).await;
+}
+
+#[tokio::test]
+async fn writer_pub_t4_lost_ack_reconciles_once_and_unresolved_keeps_admission_closed() {
+    let world = World::new("pub-t4", false, 2, 2).await;
+    let target = assignment(0);
+    assert_eq!(
+        world.lifecycle.reconcile(target).await.unwrap(),
+        WriterObservation::Empty
+    );
+    world
+        .authority
+        .set_publish_mode(FakePublishMode::ApplyThenUnknown);
+    let outcome = world
+        .lifecycle
+        .operate_write(target, Some(insert_batch("a", "alpha")))
+        .await
+        .expect("lost acknowledgment outcome");
+    assert_eq!(outcome, WriterOperationOutcome::OutcomeUnknown);
+    assert_eq!(world.authority.publish_calls(), 1);
+    assert_eq!(world.authority.cas_applied(), 1);
+    let pointer_before = world.fake.object(&pointer_key(shard(0)).unwrap()).unwrap();
+    let pointer = world.pointer();
+    assert_eq!(pointer.committed().unwrap().generation(), generation(1));
+    let committed = world.authority.committed();
+    assert_eq!(committed.len(), 1);
+    let original_publication = committed[0].publication_id();
+    assert_eq!(
+        pointer.committed().unwrap(),
+        committed[0].committed().unwrap()
+    );
+    assert_ne!(
+        world.lifecycle.status(target).observation,
+        WriterObservation::Ready
+    );
+    assert_eq!(
+        world.lifecycle.begin_new_work(target).await.unwrap_err(),
+        WriterError::PublicationPending
+    );
+    assert_eq!(
+        world
+            .lifecycle
+            .operate_write(target, Some(insert_batch("x", "xray")))
+            .await
+            .unwrap_err(),
+        WriterOperationError::PendingPublication
+    );
+
+    // Reconciliation confirms the exact original current commitment once,
+    // without a second CAS or candidate upload.
+    world.store.reset();
+    let outcome = world
+        .lifecycle
+        .operate_write(target, None)
+        .await
+        .expect("current reconciliation");
+    assert_eq!(
+        outcome,
+        WriterOperationOutcome::ReconciledCurrent {
+            generation: 1,
+            publication_id: original_publication,
+        }
+    );
+    assert_eq!(world.authority.reconcile_calls(), 1);
+    assert_eq!(world.authority.cas_applied(), 1, "no second CAS");
+    assert_eq!(world.authority.publish_calls(), 1, "no second publish");
+    assert_eq!(
+        world.store.puts(),
+        0,
+        "no candidate upload during reconcile"
+    );
+    assert_eq!(
+        world.fake.object(&pointer_key(shard(0)).unwrap()).unwrap(),
+        pointer_before
+    );
+    assert_eq!(
+        world.lifecycle.status(target).observation,
+        WriterObservation::Ready
+    );
+    let guard = world.lifecycle.begin_new_work(target).await.unwrap();
+    assert_eq!(guard.target().generation(), Some(generation(1)));
+    drop(guard);
+
+    // A second changed operation reaches a second lost acknowledgment and an
+    // explicitly unresolved reconciliation keeps admission closed and charges
+    // owned until cleanup releases them exactly once.
+    world
+        .authority
+        .set_publish_mode(FakePublishMode::ApplyThenUnknown);
+    let outcome = world
+        .lifecycle
+        .operate_write(target, Some(insert_batch("b", "beta")))
+        .await
+        .unwrap();
+    assert_eq!(outcome, WriterOperationOutcome::OutcomeUnknown);
+    assert_eq!(world.authority.cas_applied(), 2);
+    let second_pointer_bytes = world.fake.object(&pointer_key(shard(0)).unwrap()).unwrap();
+    world
+        .authority
+        .set_reconcile_mode(FakeReconcileMode::Unknown);
+    let opens = world.lifecycle.core_opens();
+    world.store.reset();
+    assert_eq!(
+        world.lifecycle.operate_write(target, None).await.unwrap(),
+        WriterOperationOutcome::OutcomeUnknown
+    );
+    assert_eq!(
+        world.lifecycle.operate_write(target, None).await.unwrap(),
+        WriterOperationOutcome::OutcomeUnknown
+    );
+    assert_eq!(world.authority.reconcile_calls(), 3);
+    assert_eq!(world.authority.cas_applied(), 2);
+    assert_eq!(world.authority.publish_calls(), 2);
+    assert_eq!(world.lifecycle.core_opens(), opens);
+    assert_eq!(world.store.puts(), 0);
+    assert_eq!(
+        world.fake.object(&pointer_key(shard(0)).unwrap()).unwrap(),
+        second_pointer_bytes
+    );
+    assert_eq!(
+        world.lifecycle.begin_new_work(target).await.unwrap_err(),
+        WriterError::PublicationPending
+    );
+    assert_eq!(world.lifecycle.owner().snapshot().held.writer_slots(), 1);
+    assert_eq!(workspace_entries(&world.workspace), 1);
+    world.lifecycle.cancel(target).unwrap();
+    wait_records(&world, 0).await;
+    assert_eq!(world.lifecycle.owner().snapshot().held.writer_slots(), 0);
+    assert_eq!(workspace_entries(&world.workspace), 0);
+}
+
+#[tokio::test]
+async fn writer_pub_t5_pre_submission_and_stale_identity_refuse_without_cas() {
+    let target = assignment(0);
+    let batch = || insert_batch("a", "alpha");
+
+    // Verified pre-dispatch timeout and Authority leadership refusal happen
+    // after local preparation but before any CAS or local confirmation.
+    for (label, error) in [
+        (
+            "timeout",
+            CallError::Remote(ServiceError::new(ErrorCode::DeadlineExceeded, None)),
+        ),
+        (
+            "leadership",
+            CallError::Remote(ServiceError::new(ErrorCode::Unavailable, None)),
+        ),
+    ] {
+        let world = World::new(&format!("pub-t5-{label}"), false, 2, 2).await;
+        assert_eq!(
+            world.lifecycle.reconcile(target).await.unwrap(),
+            WriterObservation::Empty
+        );
+        let pointer_bytes = world.fake.object(&pointer_key(shard(0)).unwrap()).unwrap();
+        *world.authority.defer_failure.lock().unwrap() = Some(error);
+        let result = world.lifecycle.operate_write(target, Some(batch())).await;
+        assert_eq!(result.unwrap_err(), WriterOperationError::E2Transport);
+        assert_eq!(world.authority.cas_applied(), 0);
+        assert_eq!(world.authority.publish_calls(), 1);
+        assert_eq!(
+            world.fake.object(&pointer_key(shard(0)).unwrap()).unwrap(),
+            pointer_bytes
+        );
+        assert_ne!(
+            world.lifecycle.status(target).observation,
+            WriterObservation::Ready
+        );
+        assert!(world.lifecycle.begin_new_work(target).await.is_err());
+        wait_records(&world, 0).await;
+        assert_eq!(workspace_entries(&world.workspace), 0);
+    }
+
+    // Wrong assignment, incarnation, owner/grant, enrolment, recovery gate and
+    // expired lease each refuse new submission with zero CAS and unchanged QPUB.
+    for case in [
+        "assignment",
+        "incarnation",
+        "grant",
+        "enrolment",
+        "recovery",
+        "lease",
+    ] {
+        let world = World::new(&format!("pub-t5-{case}"), false, 2, 2).await;
+        assert_eq!(
+            world.lifecycle.reconcile(target).await.unwrap(),
+            WriterObservation::Empty
+        );
+        let pointer_bytes = world.fake.object(&pointer_key(shard(0)).unwrap()).unwrap();
+        let old_operation = world.lifecycle.owner().assignment_operations(target)[0];
+        match case {
+            "assignment" => world.proof.set_assignment_in_view(assignment_at(0, 2)),
+            "incarnation" => world.proof.set_live_incarnation(inc(2)),
+            "grant" => world.proof.set_grant(Some(grant_with_recovery(1, 2, 1))),
+            "enrolment" => world.proof.set_enrollment_current(false),
+            "recovery" => world.proof.set_recovery(None),
+            "lease" => world.proof.set_lease(Some(LocalLeaseProof::fixture(
+                nid(1),
+                inc(1),
+                tokio::time::Instant::now() - Duration::from_secs(1),
+            ))),
+            _ => unreachable!(),
+        }
+        let result = world.lifecycle.operate_write(target, Some(batch())).await;
+        let error = result.expect_err("stale identity must refuse");
+        assert!(
+            matches!(error, WriterOperationError::Writer(_)),
+            "{case}: expected typed writer refusal, got {error:?}"
+        );
+        assert_eq!(world.authority.publish_calls(), 0, "{case}: no E2 call");
+        assert_eq!(world.authority.cas_applied(), 0, "{case}: no CAS");
+        assert_eq!(
+            world.fake.object(&pointer_key(shard(0)).unwrap()).unwrap(),
+            pointer_bytes,
+            "{case}: QPUB unchanged"
+        );
+        assert_ne!(
+            world.lifecycle.status(target).observation,
+            WriterObservation::Ready,
+            "{case}: no local readiness"
+        );
+        let _ = old_operation;
+    }
+}
+
+#[tokio::test]
+async fn writer_pub_t9_false_success_echo_and_authority_corruption_refuse_confirmation() {
+    let target = assignment(0);
+    // Correlated false success without QPUB mutation must not confirm Core.
+    for (label, mode, corrupt) in [
+        ("false-success", FakePublishMode::FalseSuccess, None),
+        (
+            "mismatched-echo",
+            FakePublishMode::MismatchedAttemptEcho,
+            None,
+        ),
+        ("missing-qpub", FakePublishMode::Apply, Some("missing")),
+        ("corrupt-qpub", FakePublishMode::Apply, Some("corrupt")),
+    ] {
+        let world = World::new(&format!("pub-t9-{label}"), false, 2, 2).await;
+        assert_eq!(
+            world.lifecycle.reconcile(target).await.unwrap(),
+            WriterObservation::Empty
+        );
+        world.authority.set_publish_mode(mode);
+        let key = pointer_key(shard(0)).unwrap();
+        if let Some(kind) = corrupt {
+            if kind == "missing" {
+                let store = Arc::clone(&world.store);
+                let key_text = key.as_str().to_owned();
+                world
+                    .authority
+                    .set_post_apply_hook(move || store.set_missing(key_text));
+            } else {
+                let fake = Arc::clone(&world.fake);
+                let key_clone = key.clone();
+                world.authority.set_post_apply_hook(move || {
+                    fake.insert_raw(&key_clone, b"corrupt");
+                });
+            }
+        }
+        let pointer_before = world.fake.object(&key).unwrap();
+        let result = world
+            .lifecycle
+            .operate_write(target, Some(insert_batch("a", "alpha")))
+            .await;
+        let expected_error = match mode {
+            FakePublishMode::FalseSuccess => WriterOperationError::ConfirmationRefused,
+            FakePublishMode::MismatchedAttemptEcho => WriterOperationError::E2InvalidReply,
+            _ => WriterOperationError::ConfirmationRefused,
+        };
+        assert_eq!(
+            result.unwrap_err(),
+            expected_error,
+            "{label}: expected refusal at the post-preparation boundary"
+        );
+        assert_ne!(
+            world.lifecycle.status(target).observation,
+            WriterObservation::Ready,
+            "{label}: no local readiness"
+        );
+        assert_eq!(
+            world.lifecycle.begin_new_work(target).await.unwrap_err(),
+            WriterError::PublicationPending,
+            "{label}: pending remains admission-closed"
+        );
+        if corrupt.is_none() {
+            assert_eq!(
+                world.fake.object(&key).unwrap(),
+                pointer_before,
+                "{label}: QPUB unchanged"
+            );
+        }
+        if mode == FakePublishMode::Apply {
+            assert_eq!(world.authority.cas_applied(), 1, "{label}: CAS applied");
+        } else {
+            assert_eq!(world.authority.cas_applied(), 0, "{label}: no CAS");
+        }
+    }
+}
+
+#[tokio::test]
+async fn writer_pub_t3_materialization_limit_pending_serialization_and_competing_winner() {
+    let fixture = TwoShardFixture::new_with("pub-t3", 2, 1).await;
+    fixture.activate_second_shard();
+    let target_a = fixture.target_a;
+    let target_b = fixture.target_b;
+    let world = fixture.world;
+    assert_eq!(
+        world.lifecycle.reconcile(target_a).await.unwrap(),
+        WriterObservation::Empty
+    );
+    assert_eq!(
+        world.lifecycle.reconcile(target_b).await.unwrap(),
+        WriterObservation::Ready
+    );
+    let opens = world.lifecycle.core_opens();
+    assert_eq!(opens, 2);
+
+    let (arrived, release) = world.authority.arm_publish_pause();
+    let first_lifecycle = Arc::clone(&world.lifecycle);
+    let first = tokio::spawn(async move {
+        first_lifecycle
+            .operate_write(target_a, Some(insert_batch("a1", "alpha")))
+            .await
+    });
+    arrived
+        .await
+        .expect("first publish parked after preparation");
+    assert_eq!(world.authority.publish_calls(), 1);
+    assert_eq!(world.authority.cas_applied(), 0);
+    assert_eq!(
+        world
+            .lifecycle
+            .owner()
+            .snapshot()
+            .held
+            .materialization_slots(),
+        1
+    );
+    assert!(
+        world
+            .lifecycle
+            .owner()
+            .snapshot()
+            .peak
+            .materialization_slots()
+            <= 1
+    );
+
+    // One-over-limit materialization admission rejects before apply/prepare.
+    let puts_before = world.store.puts();
+    let capacity = world
+        .lifecycle
+        .operate_write(target_b, Some(insert_batch("b1", "beta")))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        capacity,
+        WriterOperationError::Writer(WriterError::Capacity)
+    );
+    assert_eq!(world.lifecycle.core_opens(), opens, "no extra Core open");
+    assert_eq!(world.store.puts(), puts_before, "no second local upload");
+    assert_eq!(world.authority.publish_calls(), 1);
+    assert_eq!(
+        world
+            .lifecycle
+            .owner()
+            .snapshot()
+            .held
+            .materialization_slots(),
+        1
+    );
+
+    // A simultaneous same-shard changed operation waits on the lane and does
+    // not prepare a second candidate while the first is pending.
+    let second_lifecycle = Arc::clone(&world.lifecycle);
+    let mut second = tokio::spawn(async move {
+        second_lifecycle
+            .operate_write(target_a, Some(insert_batch("a2", "alpha2")))
+            .await
+    });
+    tokio::select! {
+        result = &mut second => panic!("same-shard operation progressed while pending: {result:?}"),
+        _ = tokio::task::yield_now() => {}
+    }
+    assert_eq!(world.lifecycle.core_opens(), opens);
+    assert_eq!(world.store.puts(), puts_before);
+    assert_eq!(world.authority.publish_calls(), 1);
+    assert_ne!(
+        world.lifecycle.status(target_a).observation,
+        WriterObservation::Ready
+    );
+
+    release.send(()).expect("release first publish");
+    let first_outcome = first.await.expect("first join").expect("first result");
+    assert!(matches!(
+        first_outcome,
+        WriterOperationOutcome::Confirmed { generation: 1, .. }
+    ));
+    let second_outcome = second.await.expect("second join").expect("second result");
+    assert!(matches!(
+        second_outcome,
+        WriterOperationOutcome::Confirmed { generation: 2, .. }
+    ));
+    assert_eq!(world.authority.cas_applied(), 2);
+    assert_eq!(world.lifecycle.core_opens(), opens + 1, "one rollover open");
+    assert_eq!(
+        world
+            .lifecycle
+            .owner()
+            .snapshot()
+            .held
+            .materialization_slots(),
+        0
+    );
+
+    // Competing valid owner attempts produce one winning generation; the loser
+    // leaves immutable bytes uncommitted and submits no CAS.
+    let fake = Arc::new(FakeObjectStore::immutable());
+    let seed_ws = temp_workspace("pub-t3-seed");
+    let prepared = prepare_generation(&fake, seed_ws.path(), &[("seed", "seed")], None).await;
+    let first_world = World::from_parts(
+        temp_workspace("pub-t3-compete-a"),
+        Arc::clone(&fake),
+        prepared.clone(),
+        false,
+        2,
+        2,
+        false,
+    );
+    let second_world = World::from_parts(
+        temp_workspace("pub-t3-compete-b"),
+        Arc::clone(&fake),
+        prepared,
+        false,
+        2,
+        2,
+        false,
+    );
+    assert_eq!(
+        first_world.lifecycle.reconcile(target_a).await.unwrap(),
+        WriterObservation::Empty
+    );
+    assert_eq!(
+        second_world.lifecycle.reconcile(target_a).await.unwrap(),
+        WriterObservation::Empty
+    );
+    let (arrived, release) = first_world.authority.arm_publish_pause();
+    let old_lifecycle = Arc::clone(&first_world.lifecycle);
+    let old_call = tokio::spawn(async move {
+        old_lifecycle
+            .operate_write(target_a, Some(insert_batch("old", "epsilon")))
+            .await
+    });
+    arrived.await.expect("old attempt parked before CAS");
+    let winner = second_world
+        .lifecycle
+        .operate_write(target_a, Some(insert_batch("winner", "omega")))
+        .await
+        .expect("winner publication");
+    assert!(matches!(
+        winner,
+        WriterOperationOutcome::Confirmed { generation: 1, .. }
+    ));
+    release.send(()).expect("release losing old attempt");
+    let loser = old_call
+        .await
+        .expect("loser join")
+        .expect("loser typed outcome");
+    assert_eq!(loser, WriterOperationOutcome::Rejected);
+    let pointer_bytes = fake
+        .object(&pointer_key(shard(0)).unwrap())
+        .expect("committed pointer");
+    let pointer = PublicationPointer::decode(&pointer_bytes, shard(0)).unwrap();
+    let winning_attempt = second_world.authority.last_publish().unwrap().0;
+    let losing_attempt = first_world.authority.last_publish().unwrap().0;
+    assert_ne!(
+        winning_attempt.publication_id(),
+        losing_attempt.publication_id()
+    );
+    assert_eq!(
+        pointer.committed().unwrap().publication_id(),
+        winning_attempt.publication_id()
+    );
+    assert_ne!(
+        pointer.committed().unwrap().manifest(),
+        losing_attempt.candidate().manifest()
+    );
+    assert_eq!(second_world.authority.cas_applied(), 1);
+    assert_eq!(first_world.authority.cas_applied(), 0);
+    // Losing immutable candidate bytes exist but no authoritative pointer names them.
+    let losing_manifest_key = format!(
+        "{}/index/manifests/g-{:016x}-{}.manifest",
+        canonical_data_prefix(shard(0)).unwrap().as_str(),
+        losing_attempt.generation(),
+        losing_attempt.candidate().manifest().digest.to_hex()
+    );
+    assert!(fake.contains(&ObjectKey::parse(losing_manifest_key).unwrap()));
+}
+
+#[tokio::test]
+async fn writer_pub_t6_old_publication_before_takeover_reconciles_historical_without_old_admission()
+{
+    let target = assignment(0);
+    let fake = Arc::new(FakeObjectStore::immutable());
+    let seed_ws = temp_workspace("pub-t6-seed");
+    let prepared = prepare_generation(&fake, seed_ws.path(), &[("seed", "seed")], None).await;
+    let old_world = World::from_parts(
+        temp_workspace("pub-t6-old"),
+        Arc::clone(&fake),
+        prepared.clone(),
+        false,
+        2,
+        2,
+        false,
+    );
+    assert_eq!(
+        old_world.lifecycle.reconcile(target).await.unwrap(),
+        WriterObservation::Empty
+    );
+    old_world
+        .authority
+        .set_publish_mode(FakePublishMode::ApplyThenUnknown);
+    let old_outcome = old_world
+        .lifecycle
+        .operate_write(target, Some(insert_batch("a", "alpha")))
+        .await
+        .unwrap();
+    assert_eq!(old_outcome, WriterOperationOutcome::OutcomeUnknown);
+    assert_eq!(old_world.authority.cas_applied(), 1);
+    let old_intent = old_world.authority.committed().pop().unwrap();
+    let old_publication = old_intent.publication_id();
+
+    // Successor owner installation preserves the committed generation/document.
+    let current = old_world.pointer();
+    let new_grant = grant_with_recovery(1, 2, 1);
+    let new_owner = owner_with_recovery(1, 2);
+    let successor_pointer =
+        changed(current.install_owner(current.revision(), shard(0), recovery(1), new_owner));
+    let successor_world = World::from_parts(
+        temp_workspace("pub-t6-succ"),
+        Arc::clone(&fake),
+        prepared,
+        false,
+        2,
+        2,
+        false,
+    );
+    successor_world.set_pointer(&successor_pointer);
+    successor_world.proof.set_grant(Some(new_grant));
+    assert_eq!(
+        successor_world.lifecycle.reconcile(target).await.unwrap(),
+        WriterObservation::Ready
+    );
+    let guard = successor_world
+        .lifecycle
+        .begin_new_work(target)
+        .await
+        .unwrap();
+    let expected_remote =
+        RemoteGeneration::new(1, successor_pointer.committed().unwrap().manifest()).unwrap();
+    guard
+        .with_writer(|writer| {
+            assert_eq!(
+                writer.confirmed_base(),
+                &RemoteBaseGeneration::Committed(expected_remote)
+            );
+            assert_eq!(
+                query(&writer.reader().unwrap(), "alpha"),
+                vec!["a".to_owned()]
+            );
+        })
+        .unwrap();
+    drop(guard);
+
+    // A later commit under the successor makes the old intent historical.
+    let later = successor_world
+        .lifecycle
+        .operate_write(target, Some(insert_batch("b", "beta")))
+        .await
+        .expect("later successor commit");
+    assert!(matches!(
+        later,
+        WriterOperationOutcome::Confirmed { generation: 2, .. }
+    ));
+    let pointer_before = fake.object(&pointer_key(shard(0)).unwrap()).unwrap();
+    let historical = old_world
+        .lifecycle
+        .operate_write(target, None)
+        .await
+        .expect("historical reconciliation");
+    assert_eq!(
+        historical,
+        WriterOperationOutcome::ReconciledHistorical {
+            generation: 1,
+            publication_id: old_publication,
+        }
+    );
+    assert_eq!(old_world.authority.cas_applied(), 1, "no second CAS");
+    assert_eq!(old_world.authority.publish_calls(), 1, "no second publish");
+    assert_eq!(
+        fake.object(&pointer_key(shard(0)).unwrap()).unwrap(),
+        pointer_before
+    );
+    assert_ne!(
+        old_world.lifecycle.status(target).observation,
+        WriterObservation::Ready
+    );
+    assert!(
+        old_world.lifecycle.begin_new_work(target).await.is_err(),
+        "historical proof never reopens old admission"
+    );
+    wait_records(&old_world, 0).await;
+    // Old publication after successor installation is refused with no CAS.
+    let rejected = old_world
+        .lifecycle
+        .operate_write(target, Some(insert_batch("c", "gamma")))
+        .await;
+    assert!(rejected.is_err());
+    assert_eq!(old_world.authority.publish_calls(), 1);
+    assert_eq!(old_world.authority.cas_applied(), 1);
+    assert_eq!(
+        fake.object(&pointer_key(shard(0)).unwrap()).unwrap(),
+        pointer_before
+    );
+    successor_world.lifecycle.cancel(target).unwrap();
+    wait_records(&successor_world, 0).await;
+}
+
+#[tokio::test]
+async fn writer_pub_t7_success_reply_owner_change_never_confirms_old_and_recovery_reopens_exact() {
+    let target = assignment(0);
+    let world = World::new("pub-t7", false, 2, 2).await;
+    assert_eq!(
+        world.lifecycle.reconcile(target).await.unwrap(),
+        WriterObservation::Empty
+    );
+    let new_grant = grant_with_recovery(1, 2, 1);
+    let new_owner = owner_with_recovery(1, 2);
+    let fake = Arc::clone(&world.fake);
+    let proof = Arc::clone(&world.proof);
+    world.authority.set_post_apply_hook(move || {
+        let key = pointer_key(shard(0)).unwrap();
+        let current = PublicationPointer::decode(&fake.object(&key).unwrap(), shard(0)).unwrap();
+        let successor =
+            changed(current.install_owner(current.revision(), shard(0), recovery(1), new_owner));
+        fake.insert_raw(&key, &successor.encode().unwrap());
+        proof.set_grant(Some(new_grant));
+    });
+    let result = world
+        .lifecycle
+        .operate_write(target, Some(insert_batch("a", "alpha")))
+        .await;
+    assert_eq!(
+        result.unwrap_err(),
+        WriterOperationError::ConfirmationRefused
+    );
+    assert_eq!(world.authority.cas_applied(), 1, "durable success recorded");
+    let old_publication = world.authority.committed()[0].publication_id();
+    let pointer = world.pointer();
+    assert_eq!(pointer.committed().unwrap().generation(), generation(1));
+    assert_eq!(pointer.owner(), Some(new_owner));
+    assert_eq!(
+        world.lifecycle.begin_new_work(target).await.unwrap_err(),
+        WriterError::PublicationPending
+    );
+
+    // The exact successor opens from the verified committed base without
+    // confirming or presenting the old admission as ready.
+    let opens = world.lifecycle.core_opens();
+    assert_eq!(
+        world.lifecycle.reconcile(target).await.unwrap(),
+        WriterObservation::Ready
+    );
+    assert_eq!(world.lifecycle.core_opens(), opens + 1);
+    let guard = world.lifecycle.begin_new_work(target).await.unwrap();
+    assert_eq!(guard.binding().owner(), new_owner);
+    guard
+        .with_writer(|writer| {
+            assert_eq!(
+                query(&writer.reader().unwrap(), "alpha"),
+                vec!["a".to_owned()]
+            );
+        })
+        .unwrap();
+    drop(guard);
+
+    // The fresh successor may publish its own new generation while the old
+    // superseded intent remains bounded for read-only historical reconciliation.
+    let second = world
+        .lifecycle
+        .operate_write(target, Some(insert_batch("b", "beta")))
+        .await
+        .unwrap();
+    let WriterOperationOutcome::Confirmed { generation: 2, .. } = second else {
+        panic!("expected successor confirmation");
+    };
+    assert_eq!(
+        world.lifecycle.operate_write(target, None).await.unwrap(),
+        WriterOperationOutcome::ReconciledHistorical {
+            generation: 1,
+            publication_id: old_publication,
+        }
+    );
+    assert_eq!(
+        world.pointer().committed().unwrap().generation(),
+        generation(2)
+    );
+
+    // Recovery barrier advances the recovery generation and invalidates the old
+    // grant while preserving the committed base and documents.
+    let recovered_grant = grant_with_recovery(2, 1, 1);
+    let recovered_owner = owner_with_recovery(2, 1);
+    let recovered = recovered_pointer(&world.pointer(), 1, 1);
+    world.proof.set_recovery(completed_recovery(shard(0), 1));
+    world.proof.set_grant(Some(recovered_grant));
+    world.set_pointer(&recovered);
+    assert_eq!(
+        world.lifecycle.reconcile(target).await.unwrap(),
+        WriterObservation::Ready
+    );
+    let guard = world.lifecycle.begin_new_work(target).await.unwrap();
+    assert_eq!(guard.binding().grant(), recovered_grant);
+    assert_eq!(guard.binding().owner(), recovered_owner);
+    assert_eq!(guard.target().generation(), Some(generation(2)));
+    guard
+        .with_writer(|writer| {
+            assert_eq!(
+                query(&writer.reader().unwrap(), "alpha"),
+                vec!["a".to_owned()]
+            );
+            assert_eq!(
+                query(&writer.reader().unwrap(), "beta"),
+                vec!["b".to_owned()]
+            );
+        })
+        .unwrap();
+    drop(guard);
+    world.lifecycle.cancel(target).unwrap();
+    wait_records(&world, 0).await;
+}
+
+#[tokio::test]
+async fn writer_pub_t8_cancellation_during_preparation_submission_and_drain_retains_charges() {
+    let target = assignment(0);
+
+    // Cancellation during preparation read-back settles the provider call,
+    // closes the writer and releases charges exactly once without publication.
+    let prep = World::new("pub-t8-prep", false, 2, 2).await;
+    assert_eq!(
+        prep.lifecycle.reconcile(target).await.unwrap(),
+        WriterObservation::Empty
+    );
+    let (arrived, release) = prep.store.arm_pause();
+    let worker = Arc::clone(&prep.lifecycle);
+    let task = tokio::spawn(async move {
+        worker
+            .operate_write(target, Some(insert_batch("a", "alpha")))
+            .await
+    });
+    arrived.await.expect("preparation read-back parked");
+    assert_eq!(
+        prep.lifecycle
+            .owner()
+            .snapshot()
+            .held
+            .materialization_slots(),
+        1
+    );
+    assert_eq!(workspace_entries(&prep.workspace), 1);
+    prep.lifecycle.cancel(target).unwrap();
+    release.send(()).expect("release preparation read-back");
+    let result = task.await.expect("prep task join");
+    assert!(matches!(
+        result,
+        Err(WriterOperationError::Core(CoreStage::Prepare))
+            | Err(WriterOperationError::Writer(WriterError::Cancelled))
+    ));
+    wait_records(&prep, 0).await;
+    assert_eq!(prep.authority.publish_calls(), 0);
+    assert_eq!(prep.authority.cas_applied(), 0);
+    assert_eq!(
+        prep.lifecycle
+            .owner()
+            .snapshot()
+            .held
+            .materialization_slots(),
+        0
+    );
+    assert_eq!(workspace_entries(&prep.workspace), 0);
+
+    // Cancellation after possible client submission keeps the pending original
+    // intent and charges until the call settles and cleanup is verified.
+    let submitted = World::new("pub-t8-submit", false, 2, 2).await;
+    assert_eq!(
+        submitted.lifecycle.reconcile(target).await.unwrap(),
+        WriterObservation::Empty
+    );
+    submitted
+        .authority
+        .set_publish_mode(FakePublishMode::HoldUntilCancel);
+    let (arrived, _release) = submitted.authority.arm_publish_pause();
+    let worker = Arc::clone(&submitted.lifecycle);
+    let task = tokio::spawn(async move {
+        worker
+            .operate_write(target, Some(insert_batch("a", "alpha")))
+            .await
+    });
+    arrived.await.expect("client submission parked");
+    assert_eq!(submitted.authority.publish_calls(), 1);
+    assert_eq!(submitted.authority.cas_applied(), 0);
+    assert_eq!(
+        submitted
+            .lifecycle
+            .owner()
+            .snapshot()
+            .held
+            .materialization_slots(),
+        1
+    );
+    assert_eq!(workspace_entries(&submitted.workspace), 1);
+    submitted.lifecycle.fail_next_workspace_removal();
+    submitted.lifecycle.cancel(target).unwrap();
+    let result = task.await.expect("submit task join");
+    assert_eq!(result.unwrap(), WriterOperationOutcome::OutcomeUnknown);
+    assert_eq!(submitted.authority.cas_applied(), 0);
+    assert!(submitted.lifecycle.owner().snapshot().cleanup_pending);
+    assert_eq!(workspace_entries(&submitted.workspace), 1);
+    assert_eq!(
+        submitted
+            .lifecycle
+            .owner()
+            .snapshot()
+            .held
+            .materialization_slots(),
+        1
+    );
+    submitted.lifecycle.fail_next_workspace_removal();
+    assert_eq!(
+        submitted.lifecycle.retry_cleanup(target).unwrap_err(),
+        WriterError::CleanupPending
+    );
+    assert_eq!(workspace_entries(&submitted.workspace), 1);
+    submitted.lifecycle.retry_cleanup(target).unwrap();
+    assert_eq!(workspace_entries(&submitted.workspace), 0);
+    assert!(!submitted.lifecycle.owner().snapshot().cleanup_pending);
+    assert_eq!(
+        submitted.lifecycle.owner().snapshot().held.writer_slots(),
+        0
+    );
+
+    // Drain fences new admission immediately but lets in-flight work settle;
+    // shutdown retains charges until actual release.
+    let drained = World::new("pub-t8-drain", false, 2, 2).await;
+    assert_eq!(
+        drained.lifecycle.reconcile(target).await.unwrap(),
+        WriterObservation::Empty
+    );
+    let (arrived, release) = drained.authority.arm_publish_pause();
+    let worker = Arc::clone(&drained.lifecycle);
+    let task = tokio::spawn(async move {
+        worker
+            .operate_write(target, Some(insert_batch("a", "alpha")))
+            .await
+    });
+    arrived.await.expect("drain publish parked");
+    drained.lifecycle.begin_drain();
+    assert_eq!(
+        drained.lifecycle.status(target).observation,
+        WriterObservation::Draining
+    );
+    assert_eq!(workspace_entries(&drained.workspace), 1);
+    release.send(()).expect("release drain publish");
+    let result = task.await.expect("drain task join");
+    assert_eq!(
+        result.unwrap_err(),
+        WriterOperationError::ConfirmationRefused
+    );
+    assert_eq!(
+        drained.lifecycle.begin_new_work(target).await.unwrap_err(),
+        WriterError::Unavailable
+    );
+    assert_eq!(drained.authority.cas_applied(), 1);
+    assert_eq!(drained.lifecycle.owner().snapshot().held.writer_slots(), 1);
+    assert_eq!(workspace_entries(&drained.workspace), 1);
+    drained.lifecycle.shutdown();
+    wait_records(&drained, 0).await;
+    assert_eq!(drained.lifecycle.owner().snapshot().held.writer_slots(), 0);
+    assert_eq!(workspace_entries(&drained.workspace), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn writer_pub_t9_delayed_first_mutation_after_opening_deadline_renews_scope() {
+    let world = World::new("pub-t9-idle", false, 2, 2).await;
+    let target = assignment(0);
+    assert_eq!(
+        world.lifecycle.reconcile(target).await.unwrap(),
+        WriterObservation::Empty
+    );
+    let opens = world.lifecycle.core_opens();
+    tokio::time::advance(Duration::from_secs(121)).await;
+    let outcome = world
+        .lifecycle
+        .operate_write(target, Some(insert_batch("a", "alpha")))
+        .await
+        .expect("idle writer scope renewed from fresh acquisition");
+    assert!(matches!(
+        outcome,
+        WriterOperationOutcome::Confirmed { generation: 1, .. }
+    ));
+    assert_eq!(world.lifecycle.core_opens(), opens);
+    assert_eq!(world.authority.publish_calls(), 1);
+    assert_eq!(world.authority.cas_applied(), 1);
+    let reader_ws = temp_workspace("pub-t9-idle-reader");
+    let reader = open_reader_for_pointer(&world, reader_ws.path(), &world.pointer()).await;
+    assert_eq!(query(&reader.snapshot(), "alpha"), vec!["a".to_owned()]);
 }

@@ -29,6 +29,7 @@
 #   tests/rustfs/run-d04.sh --authority-rpc-smoke D05-E2 T7 Authority RPC smoke only
 #   tests/rustfs/run-d04.sh --reader-smoke      D05-C R01, R05b, R07-R11 and D05-D T7-T8
 #   tests/rustfs/run-d04.sh --writer-smoke      D05-F R01 writer acceptance only
+#   tests/rustfs/run-d04.sh --writer-f2-smoke   D05-F2 publication/writer acceptance only
 set -euo pipefail
 
 readonly SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -120,6 +121,26 @@ readonly -a WRITER_REAL_LIB_TESTS=(
   writer_real_r06_post_open_stale_grant_recovery_rejects_and_cleans
   writer_real_r07_valid_recovery_rollover_preserves_empty_and_committed_base
 )
+readonly -a WRITER_F2_REAL_LIB_TESTS=(
+  writer_real_f2_r08_publication_confirmation_reopen_replay_and_quiet
+  writer_real_f2_r09_lost_ack_reconciliation_and_predispatch_timeout
+  writer_real_f2_r10_false_success_refuses_confirmation_and_positive_control_confirms
+  writer_real_f2_r11_missing_and_corrupt_qpub_refuse_then_restore_confirms
+  writer_real_f2_r12_takeover_owner_change_and_recovery_handoff
+  writer_real_f2_r13_materialization_limit_and_same_shard_serialization
+  writer_real_f2_r14_cancellation_after_submission_and_cleanup_quarantine
+  writer_real_f2_r15_recovery_barrier_invalidates_grant_and_preserves_state
+)
+readonly WRITER_F2_SMOKE_TESTS=(
+  local::writer_real::writer_real_f2_r08_publication_confirmation_reopen_replay_and_quiet
+  local::writer_real::writer_real_f2_r09_lost_ack_reconciliation_and_predispatch_timeout
+  local::writer_real::writer_real_f2_r10_false_success_refuses_confirmation_and_positive_control_confirms
+  local::writer_real::writer_real_f2_r11_missing_and_corrupt_qpub_refuse_then_restore_confirms
+  local::writer_real::writer_real_f2_r12_takeover_owner_change_and_recovery_handoff
+  local::writer_real::writer_real_f2_r13_materialization_limit_and_same_shard_serialization
+  local::writer_real::writer_real_f2_r14_cancellation_after_submission_and_cleanup_quarantine
+  local::writer_real::writer_real_f2_r15_recovery_barrier_invalidates_grant_and_preserves_state
+)
 readonly -a WRITER_SMOKE_TESTS=(
   local::writer_real::writer_real_r01_empty_install_cold_open_and_healthy_reconcile
   local::writer_real::writer_real_r02_committed_open_restores_documents_and_mutation_state
@@ -174,7 +195,7 @@ fail() {
 }
 
 if [[ "$#" -gt 1 ]]; then
-  fail "usage: $0 [--credential-smoke|--credential-boundary-smoke|--core-preparation-smoke|--metadata-smoke|--standalone-counter-regression|--publication|--publication-smoke|--authority-smoke|--authority-rpc-smoke|--reader-smoke|--writer-smoke]"
+  fail "usage: $0 [--credential-smoke|--credential-boundary-smoke|--core-preparation-smoke|--metadata-smoke|--standalone-counter-regression|--publication|--publication-smoke|--authority-smoke|--authority-rpc-smoke|--reader-smoke|--writer-smoke|--writer-f2-smoke]"
 fi
 case "${1:-}" in
   "")
@@ -213,8 +234,11 @@ case "${1:-}" in
   --writer-smoke)
     mode="writer-smoke"
     ;;
+  --writer-f2-smoke)
+    mode="writer-f2-smoke"
+    ;;
   *)
-    fail "usage: $0 [--credential-smoke|--credential-boundary-smoke|--core-preparation-smoke|--metadata-smoke|--standalone-counter-regression|--publication|--publication-smoke|--authority-smoke|--authority-rpc-smoke|--reader-smoke|--writer-smoke]"
+    fail "usage: $0 [--credential-smoke|--credential-boundary-smoke|--core-preparation-smoke|--metadata-smoke|--standalone-counter-regression|--publication|--publication-smoke|--authority-smoke|--authority-rpc-smoke|--reader-smoke|--writer-smoke|--writer-f2-smoke]"
     ;;
 esac
 
@@ -434,7 +458,7 @@ run_distributed_lib_exact() {
   fi
 }
 
-if [[ "$mode" == "publication" || "$mode" == "publication-smoke" || "$mode" == "authority-smoke" || "$mode" == "authority-rpc-smoke" || "$mode" == "reader-smoke" || "$mode" == "writer-smoke" ]]; then
+if [[ "$mode" == "publication" || "$mode" == "publication-smoke" || "$mode" == "authority-smoke" || "$mode" == "authority-rpc-smoke" || "$mode" == "reader-smoke" || "$mode" == "writer-smoke" || "$mode" == "writer-f2-smoke" ]]; then
   # The combined owned-etcd + real-provider target polls a large orchestration
   # future; keep a bounded, explicit test-thread stack rather than relying on
   # the harness default.
@@ -503,6 +527,22 @@ if [[ "$mode" == "publication" || "$mode" == "publication-smoke" || "$mode" == "
       run_distributed_lib_exact "D05-F writer smoke" "$name"
     done
     log "D05-F writer smoke passed"
+    exit 0
+  fi
+  if [[ "$mode" == "writer-f2-smoke" ]]; then
+    if [[ "$(printf '%s\n' "${WRITER_F2_SMOKE_TESTS[@]}" | sort | uniq -d)" != "" ]]; then
+      fail "D05-F2 writer smoke selection contains duplicate case names"
+    fi
+    if [[ "${#WRITER_F2_SMOKE_TESTS[@]}" -eq 0 ]]; then
+      fail "D05-F2 writer smoke selection is empty"
+    fi
+    for name in "${WRITER_F2_SMOKE_TESTS[@]}"; do
+      if [[ "$(grep -Fxc "${name}: test" <<< "$g2_list")" != "1" ]]; then
+        fail "D05-F2 lib target is missing or duplicating writer smoke case ${name}"
+      fi
+      run_distributed_lib_exact "D05-F2 writer smoke" "$name"
+    done
+    log "D05-F2 writer smoke passed"
     exit 0
   fi
   if [[ "$mode" == "publication-smoke" ]]; then
@@ -607,6 +647,21 @@ if [[ "$mode" == "publication" || "$mode" == "publication-smoke" || "$mode" == "
   log "running the D05-F writer cases serially against ${QUERVANT_RUSTFS_ENDPOINT}"
   for name in "${WRITER_REAL_LIB_TESTS[@]}"; do
     run_distributed_lib_exact "D05-F writer" "local::writer_real::${name}"
+  done
+  if [[ "$(printf '%s\n' "${WRITER_F2_REAL_LIB_TESTS[@]}" | sort | uniq -d)" != "" ]]; then
+    fail "D05-F2 writer selection contains duplicate case names"
+  fi
+  if [[ "${#WRITER_F2_REAL_LIB_TESTS[@]}" -eq 0 ]]; then
+    fail "D05-F2 writer selection is empty"
+  fi
+  for name in "${WRITER_F2_REAL_LIB_TESTS[@]}"; do
+    if [[ "$(grep -Fxc "local::writer_real::${name}: test" <<< "$g2_list")" != "1" ]]; then
+      fail "D05-F2 lib target is missing or duplicating executable test ${name}"
+    fi
+  done
+  log "running the D05-F2 writer cases serially against ${QUERVANT_RUSTFS_ENDPOINT}"
+  for name in "${WRITER_F2_REAL_LIB_TESTS[@]}"; do
+    run_distributed_lib_exact "D05-F2 writer" "local::writer_real::${name}"
   done
   log "D04-P2/D04-D/D04-E/D04-G2/D04-I/D05-C/D05-E/D05-F publication and writer acceptance passed"
   exit 0

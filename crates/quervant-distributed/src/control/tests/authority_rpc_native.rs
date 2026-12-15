@@ -18,7 +18,7 @@ use std::time::Duration;
 
 use prost::Message;
 use quervant_core::remote::{RemoteBaseGeneration, RemoteGeneration};
-use quervant_objectstore::ConditionalObjectStore;
+use quervant_objectstore::{ConditionalObjectStore, ContentDescriptor};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, BufWriter};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 
@@ -37,7 +37,7 @@ use crate::rpc::authority_codec;
 use crate::rpc::authority_wire as awire;
 use crate::rpc::client::CallError;
 use crate::rpc::tls::{ClientTlsMaterial, ServerTlsMaterial};
-use crate::service::application::{ApplicationOutcome, PublicationCallResult};
+use crate::service::application::{ApplicationOutcome, PublicationCallResult, RenewalOutcome};
 use crate::service::{
     CAP_PUBLISH_GENERATION_V1, CAP_RECONCILE_PUBLICATION_V1, ErrorCode, HeaderInput, RequestId,
 };
@@ -49,6 +49,8 @@ const OK_MARKER: &str = "E2_OK";
 const STOPPED_MARKER: &str = "E2_STOPPED ";
 const ATTEMPT_MARKER: &str = "E2_ATTEMPT ";
 const STATS_MARKER: &str = "E2_STATS ";
+const RENEWAL_MARKER: &str = "E2_RENEWAL ";
+const POINTER_MARKER: &str = "E2_POINTER ";
 const ENV_DIR: &str = "QUERVANT_E2_CHILD_DIR";
 const ENV_SERVER_CERT: &str = "QUERVANT_E2_SERVER_CERT";
 const ENV_SERVER_KEY: &str = "QUERVANT_E2_SERVER_KEY";
@@ -327,6 +329,37 @@ impl AuthorityChild {
         }
     }
 
+    async fn renew(&mut self) -> bool {
+        let lines = self.command("RENEW").await;
+        let mut renewed = false;
+        let mut live = false;
+        for line in &lines {
+            if let Some(index) = line.find(RENEWAL_MARKER) {
+                for token in line[index + RENEWAL_MARKER.len()..].split_whitespace() {
+                    if let Some(value) = token.strip_prefix("renewed=") {
+                        renewed = value == "1";
+                    }
+                    if let Some(value) = token.strip_prefix("live=") {
+                        live = value == "1";
+                    }
+                }
+            }
+        }
+        renewed && live
+    }
+
+    async fn pointer_bytes(&mut self) -> Vec<u8> {
+        let lines = self.command("POINTER").await;
+        let hex = lines
+            .iter()
+            .find_map(|line| {
+                line.find(POINTER_MARKER)
+                    .map(|i| &line[i + POINTER_MARKER.len()..])
+            })
+            .expect("pointer line");
+        hex_decode(hex.trim())
+    }
+
     async fn prepare(&mut self, tag: &str, value: i64, publication_byte: u8) -> PublishAttempt {
         let lines = self
             .command(&format!("PREPARE {tag} {value} {publication_byte}"))
@@ -537,6 +570,9 @@ impl Drop for HoldGuard {
 struct FaultState {
     mode: AtomicU8,
     hold: Mutex<Option<Arc<HoldGate>>>,
+    inner_current: AtomicU64,
+    inner_other: AtomicU64,
+    inner_error: AtomicU64,
 }
 
 impl FaultState {
@@ -544,7 +580,48 @@ impl FaultState {
         Self {
             mode: AtomicU8::new(0),
             hold: Mutex::new(None),
+            inner_current: AtomicU64::new(0),
+            inner_other: AtomicU64::new(0),
+            inner_error: AtomicU64::new(0),
         }
+    }
+
+    fn record_inner_response(
+        &self,
+        response: &Result<tonic::Response<awire::PublicationReply>, tonic::Status>,
+    ) {
+        match response {
+            Err(_) => {
+                self.inner_error.fetch_add(1, Ordering::SeqCst);
+            }
+            Ok(response) => {
+                let current = matches!(
+                    response
+                        .get_ref()
+                        .result
+                        .as_ref()
+                        .and_then(|result| result.kind.as_ref()),
+                    Some(awire::publication_result::Kind::Completed(outcome))
+                        if matches!(
+                            outcome.outcome.as_ref(),
+                            Some(awire::reconcile_outcome::Outcome::CommittedCurrent(_))
+                        )
+                );
+                if current {
+                    self.inner_current.fetch_add(1, Ordering::SeqCst);
+                } else {
+                    self.inner_other.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+        }
+    }
+
+    fn inner_stats(&self) -> (u64, u64, u64) {
+        (
+            self.inner_current.load(Ordering::SeqCst),
+            self.inner_other.load(Ordering::SeqCst),
+            self.inner_error.load(Ordering::SeqCst),
+        )
     }
 
     fn set(&self, value: u8) {
@@ -772,6 +849,7 @@ impl<C: Connector + 'static, S: ConditionalObjectStore + 'static>
             self.state.wait_hold(gate.clone()).await;
         }
         let response = self.inner.publish_generation(request).await;
+        self.state.record_inner_response(&response);
         if mode == FaultMode::HoldAfterInner {
             self.state.wait_hold(gate).await;
         }
@@ -788,6 +866,7 @@ impl<C: Connector + 'static, S: ConditionalObjectStore + 'static>
             self.state.wait_hold(gate.clone()).await;
         }
         let response = self.inner.reconcile_publication(request).await;
+        self.state.record_inner_response(&response);
         if mode == FaultMode::HoldAfterInner {
             self.state.wait_hold(gate).await;
         }
@@ -922,6 +1001,7 @@ fn authority_rpc_native_child_server() {
                         pre_arrived_seen = 1;
                     }
                     let (hold_arrived, hold_active) = fault_state.hold_stats();
+                    let (inner_current, inner_other, inner_error) = fault_state.inner_stats();
                     let stats = rig.stats();
                     let counts = rig.object_counts();
                     let mutations = rig.object_mutations();
@@ -930,13 +1010,14 @@ fn authority_rpc_native_child_server() {
                     let pointer_rev = rig.pointer().revision().get();
                     let _ = last_attempt.as_ref();
                     println!(
-                        "{STATS_MARKER}publish={} reconcile={} active_work={} gate_busy={} renewal_refusals={} rejections={} creates={} swaps={} deletes={} puts={} pointer_len={} pointer_rev={} entry_arrivals={} pre_arrived={} hold_arrived={} hold_active={} connections={} peak_connections={} {OK_MARKER}",
+                        "{STATS_MARKER}publish={} reconcile={} active_work={} gate_busy={} renewal_refusals={} rejections={} renewals={} creates={} swaps={} deletes={} puts={} pointer_len={} pointer_rev={} entry_arrivals={} pre_arrived={} hold_arrived={} hold_active={} inner_current={} inner_other={} inner_error={} connections={} peak_connections={} {OK_MARKER}",
                         stats.publish_dispatched(),
                         stats.reconcile_dispatched(),
                         rig.active_work(),
                         stats.gate_busy(),
                         stats.renewal_refusals(),
                         stats.pre_dispatch_rejections(),
+                        stats.renewals(),
                         counts.0,
                         counts.1,
                         counts.2,
@@ -947,9 +1028,36 @@ fn authority_rpc_native_child_server() {
                         pre_arrived_seen,
                         hold_arrived,
                         hold_active,
+                        inner_current,
+                        inner_other,
+                        inner_error,
                         shared.active_connections(),
                         shared.peak_accepted_connections(),
                     );
+                }
+                "RENEW" => {
+                    let outcome = rig.service.renew().await;
+                    let (renewed, live) = match outcome {
+                        RenewalOutcome::Renewed(_) => {
+                            let live = rig
+                                .service
+                                .coordinator_for_test()
+                                .try_lock()
+                                .is_ok_and(|coordinator| coordinator.has_live_session());
+                            (true, live)
+                        }
+                        _ => (false, false),
+                    };
+                    println!(
+                        "{RENEWAL_MARKER}renewed={} live={}",
+                        u8::from(renewed),
+                        u8::from(live)
+                    );
+                    println!("{OK_MARKER}");
+                }
+                "POINTER" => {
+                    println!("{POINTER_MARKER}{}", hex_encode(&rig.pointer_bytes()));
+                    println!("{OK_MARKER}");
                 }
                 "REVOKE1" => {
                     rig.revoke_incarnation_one().await;
@@ -2788,10 +2896,34 @@ async fn authority_rpc_native_t6_deadline_cancellation_uncertainty_and_cleanup()
     assert_eq!(after_deadline["creates"], 0);
     assert_eq!(after_deadline["active_work"], 0);
 
+    // The deliberate eight-second deadline wait consumes most of the original
+    // local lease proof. Renew through the production service after the first
+    // phase has drained and the barrier is released so the next publication is
+    // authorized by a fresh live proof.
+    let before_renew = child.stats().await;
+    assert!(
+        child.renew().await,
+        "T6 renewal must establish a live leader proof"
+    );
+    let after_renew = child.stats().await;
+    assert_eq!(
+        after_renew["renewals"],
+        before_renew["renewals"] + 1,
+        "renewal establishes a new proof"
+    );
+    assert_eq!(
+        after_renew["renewal_refusals"], before_renew["renewal_refusals"],
+        "renewal itself was not refused"
+    );
+    assert_eq!(after_renew["publish"], before_renew["publish"]);
+    assert_eq!(after_renew["swaps"], before_renew["swaps"]);
+    assert_eq!(after_renew["pointer_rev"], before_renew["pointer_rev"]);
+
     // Lost acknowledgment after possible submission: hold the reply after the
-    // real D04 commit, require the explicit hold witness and one provider CAS,
-    // then cancel the client call and reconcile the exact durable proof. The
-    // live hold must drain before the hold release.
+    // real D04 commit, require the explicit hold witness, the exact inner
+    // CommittedCurrent classification and one provider CAS, then cancel the
+    // client call and reconcile the exact durable proof. The live hold must
+    // drain before the hold release.
     child.command("HOLD_ARM").await;
     child.command("FAULT 21").await;
     let lost_baseline = child.stats().await;
@@ -2817,7 +2949,6 @@ async fn authority_rpc_native_t6_deadline_cancellation_uncertainty_and_cleanup()
                 stats["hold_arrived"] == 1
                     && stats["hold_active"] == 1
                     && stats["publish"] == lost_baseline["publish"] + 1
-                    && stats["swaps"] == lost_baseline["swaps"] + 1
             },
         )
         .await;
@@ -2829,9 +2960,27 @@ async fn authority_rpc_native_t6_deadline_cancellation_uncertainty_and_cleanup()
         "production operation forwarded"
     );
     assert_eq!(
+        lost_witness["inner_current"],
+        lost_baseline["inner_current"] + 1,
+        "inner reply is exactly CommittedCurrent before cancellation"
+    );
+    assert_eq!(
+        lost_witness["inner_other"], lost_baseline["inner_other"],
+        "no non-current inner result in the lost-ack phase"
+    );
+    assert_eq!(
+        lost_witness["inner_error"], lost_baseline["inner_error"],
+        "no transport error in the lost-ack phase"
+    );
+    assert_eq!(
         lost_witness["swaps"],
         lost_baseline["swaps"] + 1,
         "exactly one pointer CAS"
+    );
+    assert_eq!(
+        lost_witness["pointer_rev"],
+        lost_baseline["pointer_rev"] + 1,
+        "authoritative pointer revision advanced exactly once"
     );
     cancel_lost.cancel();
     let lost = tokio::time::timeout(JOIN_WATCHDOG, lost_task)
@@ -3151,6 +3300,218 @@ async fn authority_rpc_native_t6_deadline_cancellation_uncertainty_and_cleanup()
 
     let stopped = child.stop().await;
     assert_eq!(stopped["active_work"], 0);
+}
+
+// ---------------------------------------------------------------------------
+// T6 negative/positive controls for the post-inner classification oracle.
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn authority_rpc_native_t6_post_inner_verification_failure_negative_and_positive_controls() {
+    // Negative control: reach the real D04 invocation and the post-inner hold
+    // with a structurally valid attempt whose candidate manifest is absent.
+    // Verification fails before any intent create or pointer CAS; the hold
+    // still arrives, so only the classified inner reply and independent store
+    // observation distinguish this false witness from a committed reply.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let fixture = pki::generate(dir.path());
+    let mut child = AuthorityChild::spawn(dir.path(), &fixture).await;
+    let valid_attempt = child.prepare("n1", 1, 0xa1).await;
+    let missing_candidate = RemoteGeneration::new(
+        valid_attempt.generation(),
+        ContentDescriptor::of(b"missing-candidate-manifest-for-negative-control"),
+    )
+    .expect("valid missing candidate identity");
+    let bad_attempt = PublishAttempt::new(
+        valid_attempt.shard(),
+        valid_attempt.recovery_generation(),
+        valid_attempt.grant_id(),
+        valid_attempt.expected_revision(),
+        valid_attempt.base().clone(),
+        missing_candidate,
+        valid_attempt.publication_id(),
+    )
+    .expect("structurally valid attempt with absent candidate");
+    let client = Arc::new(connect_default(&fixture, child.port, "search-node").await);
+    let pointer_before = child.pointer_bytes().await;
+    child.command("HOLD_ARM").await;
+    child.command("FAULT 21").await;
+    let baseline = child.stats().await;
+    let neg_client = Arc::clone(&client);
+    let neg_task = tokio::spawn(async move {
+        neg_client
+            .publish_generation(
+                header_with_timeout(CAP_PUBLISH_GENERATION_V1, 0xc5, 10_000),
+                bad_attempt,
+                Duration::from_secs(10),
+                &tokio_util::sync::CancellationToken::new(),
+            )
+            .await
+    });
+    let held = child
+        .wait_stats(
+            "T6 negative control post-inner hold arrival",
+            ARRIVAL_WATCHDOG,
+            |stats| {
+                stats["hold_arrived"] == 1
+                    && stats["hold_active"] == 1
+                    && stats["publish"] == baseline["publish"] + 1
+            },
+        )
+        .await;
+    assert_eq!(held["hold_arrived"], 1);
+    assert_eq!(held["hold_active"], 1);
+    assert_eq!(
+        held["publish"],
+        baseline["publish"] + 1,
+        "negative control reached the inner D04 invocation"
+    );
+    assert_eq!(
+        held["inner_current"], baseline["inner_current"],
+        "failed verification is never classified as CommittedCurrent"
+    );
+    assert_eq!(
+        held["inner_other"],
+        baseline["inner_other"] + 1,
+        "failed verification is a non-current application result"
+    );
+    assert_eq!(held["inner_error"], baseline["inner_error"]);
+    assert_eq!(held["swaps"], baseline["swaps"], "zero pointer CAS");
+    assert_eq!(held["creates"], baseline["creates"], "zero intent create");
+    assert_eq!(held["puts"], baseline["puts"]);
+    assert_eq!(held["deletes"], baseline["deletes"]);
+    assert_eq!(held["pointer_len"], baseline["pointer_len"]);
+    assert_eq!(held["pointer_rev"], baseline["pointer_rev"]);
+    assert_eq!(
+        child.pointer_bytes().await,
+        pointer_before,
+        "authoritative pointer unchanged while the failed reply is held"
+    );
+    child.command("HOLD_RELEASE").await;
+    child.command("FAULT 0").await;
+    let neg_result = tokio::time::timeout(JOIN_WATCHDOG, neg_task)
+        .await
+        .expect("negative control task joined")
+        .expect("negative control task")
+        .expect("negative control completes with a typed failure");
+    let neg_outcome = completed_result(neg_result);
+    assert!(
+        matches!(
+            neg_outcome.result(),
+            PublicationCallResult::Failed(PublishError::Candidate(_))
+        ),
+        "negative control reply must be a non-current candidate failure, got {neg_outcome:?}"
+    );
+    let after_neg = child
+        .wait_stats("T6 negative control drained", ARRIVAL_WATCHDOG, |stats| {
+            stats["hold_active"] == 0 && stats["active_work"] == 0
+        })
+        .await;
+    assert_eq!(after_neg["inner_current"], baseline["inner_current"]);
+    assert_eq!(after_neg["inner_other"], baseline["inner_other"] + 1);
+    assert_eq!(after_neg["inner_error"], baseline["inner_error"]);
+    assert_eq!(after_neg["swaps"], baseline["swaps"]);
+    assert_eq!(after_neg["creates"], baseline["creates"]);
+    assert_eq!(after_neg["puts"], baseline["puts"]);
+    assert_eq!(after_neg["deletes"], baseline["deletes"]);
+    assert_eq!(child.pointer_bytes().await, pointer_before);
+    let stopped = child.stop().await;
+    assert_eq!(stopped["active_work"], 0);
+
+    // Positive control on a fresh disposable child: a valid candidate reaches
+    // the same post-inner boundary and is classified CommittedCurrent with one
+    // exact pointer CAS and revision advancement.
+    let dir_ok = tempfile::tempdir().expect("tempdir");
+    let fixture_ok = pki::generate(dir_ok.path());
+    let mut child_ok = AuthorityChild::spawn(dir_ok.path(), &fixture_ok).await;
+    let attempt = child_ok.prepare("p1", 1, 0xa1).await;
+    let intent = PublicationIntent::new(attempt.clone(), super::owner_at(1, 1, 1)).unwrap();
+    let client_ok = Arc::new(connect_default(&fixture_ok, child_ok.port, "search-node").await);
+    let pointer_before_ok = child_ok.pointer_bytes().await;
+    child_ok.command("HOLD_ARM").await;
+    child_ok.command("FAULT 21").await;
+    let baseline_ok = child_ok.stats().await;
+    let ok_client = Arc::clone(&client_ok);
+    let ok_attempt = attempt.clone();
+    let ok_task = tokio::spawn(async move {
+        ok_client
+            .publish_generation(
+                header_with_timeout(CAP_PUBLISH_GENERATION_V1, 0xc7, 10_000),
+                ok_attempt,
+                Duration::from_secs(10),
+                &tokio_util::sync::CancellationToken::new(),
+            )
+            .await
+    });
+    let held_ok = child_ok
+        .wait_stats(
+            "T6 positive control post-inner hold arrival",
+            ARRIVAL_WATCHDOG,
+            |stats| {
+                stats["hold_arrived"] == 1
+                    && stats["hold_active"] == 1
+                    && stats["publish"] == baseline_ok["publish"] + 1
+            },
+        )
+        .await;
+    assert_eq!(held_ok["hold_arrived"], 1);
+    assert_eq!(held_ok["hold_active"], 1);
+    assert_eq!(held_ok["publish"], baseline_ok["publish"] + 1);
+    assert_eq!(
+        held_ok["inner_current"],
+        baseline_ok["inner_current"] + 1,
+        "valid candidate is classified CommittedCurrent before hold release"
+    );
+    assert_eq!(held_ok["inner_other"], baseline_ok["inner_other"]);
+    assert_eq!(held_ok["inner_error"], baseline_ok["inner_error"]);
+    assert_eq!(held_ok["swaps"], baseline_ok["swaps"] + 1);
+    assert_eq!(held_ok["pointer_rev"], baseline_ok["pointer_rev"] + 1);
+    assert_eq!(held_ok["pointer_rev"], 3);
+    let pointer_held_ok = child_ok.pointer_bytes().await;
+    assert_ne!(
+        pointer_held_ok, pointer_before_ok,
+        "authoritative pointer advanced exactly once"
+    );
+    child_ok.command("HOLD_RELEASE").await;
+    child_ok.command("FAULT 0").await;
+    let ok_result = tokio::time::timeout(JOIN_WATCHDOG, ok_task)
+        .await
+        .expect("positive control task joined")
+        .expect("positive control task")
+        .expect("positive control completes with a typed outcome");
+    let ok_outcome = completed_result(ok_result);
+    assert!(matches!(
+        ok_outcome.result(),
+        PublicationCallResult::Completed(ReconcileOutcome::CommittedCurrent)
+    ));
+    let after_ok = child_ok
+        .wait_stats("T6 positive control drained", ARRIVAL_WATCHDOG, |stats| {
+            stats["hold_active"] == 0 && stats["active_work"] == 0
+        })
+        .await;
+    assert_eq!(after_ok["swaps"], baseline_ok["swaps"] + 1);
+    assert_eq!(after_ok["pointer_rev"], 3);
+    assert_eq!(child_ok.pointer_bytes().await, pointer_held_ok);
+    let reconciled = completed_result(
+        client_ok
+            .reconcile_publication(
+                header(CAP_RECONCILE_PUBLICATION_V1, 0xc8),
+                intent,
+                Duration::from_secs(5),
+                &tokio_util::sync::CancellationToken::new(),
+            )
+            .await
+            .expect("positive control reconcile"),
+    );
+    assert!(matches!(
+        reconciled.result(),
+        PublicationCallResult::Completed(ReconcileOutcome::CommittedCurrent)
+    ));
+    let after_reconcile = child_ok.stats().await;
+    assert_eq!(after_reconcile["swaps"], baseline_ok["swaps"] + 1);
+    assert_eq!(after_reconcile["pointer_rev"], 3);
+    let stopped_ok = child_ok.stop().await;
+    assert_eq!(stopped_ok["active_work"], 0);
 }
 
 // ---------------------------------------------------------------------------
