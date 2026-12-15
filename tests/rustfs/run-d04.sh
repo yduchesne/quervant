@@ -68,6 +68,7 @@ readonly -a PUBLICATION_SERVICE_REAL_LIB_TESTS=(
   control::tests::publication_g2_real::publication_service_real::publication_service_real_r2_refuses_before_any_dispatch_or_cas
   control::tests::publication_g2_real::publication_service_real::publication_service_real_r3_uncertainty_conflict_and_corrupt_history
   control::tests::publication_g2_real::publication_service_real::publication_service_real_r4_exclusive_turn_and_due_renewal
+  control::tests::publication_g2_real::publication_service_real::publication_service_real_r5_failed_renewal_reconciles_historical_before_reacquisition
 )
 readonly PUBLICATION_SERVICE_SMOKE_TEST="control::tests::publication_g2_real::publication_service_real::publication_service_real_r1_publishes_and_historically_reconciles"
 readonly -a AUTHORITY_RPC_REAL_LIB_TESTS=(

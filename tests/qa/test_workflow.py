@@ -519,6 +519,7 @@ class StandardWorkflowContractTests(unittest.TestCase):
             "publication_service_real_r2_refuses_before_any_dispatch_or_cas",
             "publication_service_real_r3_uncertainty_conflict_and_corrupt_history",
             "publication_service_real_r4_exclusive_turn_and_due_renewal",
+            "publication_service_real_r5_failed_renewal_reconciles_historical_before_reacquisition",
         )
         for name in service_tests:
             self.assertIn(name, rustfs_runner)
@@ -856,7 +857,8 @@ class StandardWorkflowContractTests(unittest.TestCase):
             "      'control::tests::publication_g2_real::publication_service_real::publication_service_real_r1_publishes_and_historically_reconciles: test' \\\n"
             "      'control::tests::publication_g2_real::publication_service_real::publication_service_real_r2_refuses_before_any_dispatch_or_cas: test' \\\n"
             "      'control::tests::publication_g2_real::publication_service_real::publication_service_real_r3_uncertainty_conflict_and_corrupt_history: test' \\\n"
-            "      'control::tests::publication_g2_real::publication_service_real::publication_service_real_r4_exclusive_turn_and_due_renewal: test'\n"
+            "      'control::tests::publication_g2_real::publication_service_real::publication_service_real_r4_exclusive_turn_and_due_renewal: test' \\\n"
+            "      'control::tests::publication_g2_real::publication_service_real::publication_service_real_r5_failed_renewal_reconciles_historical_before_reacquisition: test'\n"
             "    if [[ \"${QA_OMIT_AUTHORITY_RPC:-0}\" != \"1\" ]]; then\n"
             "      echo 'control::tests::publication_g2::authority_rpc_real::authority_rpc_real_t7_cross_process_publish_takeover_and_reconcile: test'\n"
             "    fi\n"
@@ -1844,6 +1846,7 @@ chmod +x "$dir/etcd" "$dir/etcdctl"
             "publication_service_real_r2_refuses_before_any_dispatch_or_cas",
             "publication_service_real_r3_uncertainty_conflict_and_corrupt_history",
             "publication_service_real_r4_exclusive_turn_and_due_renewal",
+            "publication_service_real_r5_failed_renewal_reconciles_historical_before_reacquisition",
         )
         reader_tests = (
             "reader_real_r01_empty_first_commit_actual_docs",

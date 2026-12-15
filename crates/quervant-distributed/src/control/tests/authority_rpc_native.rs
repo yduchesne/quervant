@@ -329,10 +329,11 @@ impl AuthorityChild {
         }
     }
 
-    async fn renew(&mut self) -> bool {
+    async fn renew_typed(&mut self) -> (bool, bool, String) {
         let lines = self.command("RENEW").await;
         let mut renewed = false;
         let mut live = false;
+        let mut outcome = String::new();
         for line in &lines {
             if let Some(index) = line.find(RENEWAL_MARKER) {
                 for token in line[index + RENEWAL_MARKER.len()..].split_whitespace() {
@@ -342,9 +343,17 @@ impl AuthorityChild {
                     if let Some(value) = token.strip_prefix("live=") {
                         live = value == "1";
                     }
+                    if let Some(value) = token.strip_prefix("outcome=") {
+                        outcome = value.to_owned();
+                    }
                 }
             }
         }
+        (renewed, live, outcome)
+    }
+
+    async fn renew(&mut self) -> bool {
+        let (renewed, live, _) = self.renew_typed().await;
         renewed && live
     }
 
@@ -1037,22 +1046,37 @@ fn authority_rpc_native_child_server() {
                 }
                 "RENEW" => {
                     let outcome = rig.service.renew().await;
-                    let (renewed, live) = match outcome {
+                    let (renewed, live, kind) = match outcome {
                         RenewalOutcome::Renewed(_) => {
                             let live = rig
                                 .service
                                 .coordinator_for_test()
                                 .try_lock()
                                 .is_ok_and(|coordinator| coordinator.has_live_session());
-                            (true, live)
+                            (true, live, "Renewed".to_owned())
                         }
-                        _ => (false, false),
+                        RenewalOutcome::Deferred => (false, false, "Deferred".to_owned()),
+                        RenewalOutcome::Failed(error) => {
+                            (false, false, format!("Failed({error:?})"))
+                        }
                     };
                     println!(
-                        "{RENEWAL_MARKER}renewed={} live={}",
+                        "{RENEWAL_MARKER}renewed={} live={} outcome={kind}",
                         u8::from(renewed),
                         u8::from(live)
                     );
+                    println!("{OK_MARKER}");
+                }
+                "EXPIRE_LEADER" => {
+                    {
+                        let mut coordinator = rig
+                            .service
+                            .coordinator_for_test()
+                            .lock()
+                            .await;
+                        coordinator.tick().await.expect("refresh bounded local proof");
+                    }
+                    rig.expire_leader_lease();
                     println!("{OK_MARKER}");
                 }
                 "POINTER" => {
@@ -2683,6 +2707,75 @@ async fn authority_rpc_native_t5_revocation_takeover_and_historical_boundary() {
     assert_eq!(after_hist["swaps"], 2, "reconcile writes no pointer");
     assert_eq!(after_hist["reconcile"], 1);
 
+    // Expire the owned leader lease and expose the exact typed renewal result.
+    // The completed failure must keep new RPC publication refused before D04
+    // while exact-intent RPC reconciliation still reaches D04 read-only.
+    let refresh = child.stats().await;
+    child.command("EXPIRE_LEADER").await;
+    let (renewed, live, renewal_outcome) = child.renew_typed().await;
+    assert!(!renewed && !live);
+    assert_eq!(
+        renewal_outcome, "Failed(NotLeader)",
+        "expired native leader lease must expose exact typed failure"
+    );
+    let refused_after_failure = old_client
+        .publish_generation(
+            header(CAP_PUBLISH_GENERATION_V1, 0xb7),
+            attempt.clone(),
+            Duration::from_secs(5),
+            &cancel,
+        )
+        .await
+        .expect_err("failed renewal refuses RPC publication before D04");
+    assert_remote(refused_after_failure, ErrorCode::Unavailable);
+    let after_failure = child.stats().await;
+    assert_eq!(
+        after_failure["publish"], refresh["publish"],
+        "failed-renewal publication refusal reaches no D04 dispatch"
+    );
+    assert_eq!(
+        after_failure["swaps"], refresh["swaps"],
+        "failed-renewal publication refusal writes no pointer"
+    );
+    assert_eq!(
+        after_failure["renewals"], refresh["renewals"],
+        "failed renewal is not counted as established"
+    );
+    let reconciled_after_failure = completed_result(
+        old_client
+            .reconcile_publication(
+                header(CAP_RECONCILE_PUBLICATION_V1, 0xb8),
+                intent.clone(),
+                Duration::from_secs(5),
+                &cancel,
+            )
+            .await
+            .expect("RPC reconcile after failed renewal"),
+    );
+    assert!(matches!(
+        reconciled_after_failure.result(),
+        PublicationCallResult::Completed(ReconcileOutcome::CommittedCurrent)
+    ));
+    let after_failed_reconcile = child.stats().await;
+    assert_eq!(
+        after_failed_reconcile["reconcile"],
+        after_failure["reconcile"] + 1,
+        "RPC reconcile after failed renewal reaches D04 exactly once"
+    );
+    assert_eq!(
+        after_failed_reconcile["swaps"], after_failure["swaps"],
+        "RPC reconcile writes no pointer"
+    );
+    assert_eq!(after_failed_reconcile["creates"], after_failure["creates"]);
+    assert_eq!(after_failed_reconcile["puts"], after_failure["puts"]);
+    assert_eq!(after_failed_reconcile["deletes"], after_failure["deletes"]);
+
+    // Reacquire a fresh bounded proof before the successor publication control.
+    assert!(
+        child.renew().await,
+        "fresh owned-lease reacquisition after failure must establish proof"
+    );
+
     // Revocation of the original owner denies even historical reconciliation.
     child.command("REVOKE1").await;
     let error = old_client
@@ -2696,7 +2789,7 @@ async fn authority_rpc_native_t5_revocation_takeover_and_historical_boundary() {
         .expect_err("revoked historical owner");
     assert_remote(error, ErrorCode::Forbidden);
     let after_revoke = child.stats().await;
-    assert_eq!(after_revoke["reconcile"], 1);
+    assert_eq!(after_revoke["reconcile"], 2);
 
     // Replacement credentials on a newly verified channel succeed for the new
     // generation, proving the refusal was about fresh E admission not transport.
