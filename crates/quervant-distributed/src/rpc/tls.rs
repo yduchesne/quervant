@@ -127,6 +127,7 @@ impl fmt::Debug for ServerTlsMaterial {
 }
 
 /// Client-side TLS material: identity, trust root and expected server DNS name.
+#[derive(Clone)]
 pub struct ClientTlsMaterial {
     cert_chain_pem: Vec<u8>,
     key_pem: Vec<u8>,

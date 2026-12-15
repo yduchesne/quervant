@@ -17,6 +17,7 @@
 #   tests/distributed/run-publication.sh --writer-smoke
 #   tests/distributed/run-publication.sh --writer-f2-smoke
 #   tests/distributed/run-publication.sh --lifecycle-smoke
+#   tests/distributed/run-publication.sh --host-smoke
 #
 # The no-argument form is the mandatory combined runner. The optional
 # `--integration-smoke` form uses the same owned-service and toolchain setup but
@@ -55,7 +56,7 @@ env_fail() {
   exit 2
 }
 usage_fail() {
-  printf '%s\n' "usage: run-publication.sh [--integration-smoke|--authority-smoke|--authority-rpc-smoke|--reader-smoke|--writer-smoke|--writer-f2-smoke|--lifecycle-smoke]" >&2
+  printf '%s\n' "usage: run-publication.sh [--integration-smoke|--authority-smoke|--authority-rpc-smoke|--reader-smoke|--writer-smoke|--writer-f2-smoke|--lifecycle-smoke|--host-smoke]" >&2
   result_outcome="ENVIRONMENT_FAILURE"
   result_reason="INVALID_USAGE"
   result_exit=2
@@ -171,6 +172,7 @@ if [ "$#" -eq 1 ]; then
     --writer-smoke) mode="writer-smoke" ;;
     --writer-f2-smoke) mode="writer-f2-smoke" ;;
     --lifecycle-smoke) mode="lifecycle-smoke" ;;
+    --host-smoke) mode="host-smoke" ;;
     *)
       usage_fail
       ;;
@@ -269,6 +271,9 @@ case "$mode" in
   lifecycle-smoke)
     run_child_sanitized env -u CODEGRINDER_CHECK_ARTIFACT_DIR bash tests/rustfs/run-d04.sh --lifecycle-smoke || child_status=$?
     ;;
+  host-smoke)
+    run_child_sanitized env -u CODEGRINDER_CHECK_ARTIFACT_DIR bash tests/rustfs/run-d04.sh --host-smoke || child_status=$?
+    ;;
   *)
     run_child_sanitized env -u CODEGRINDER_CHECK_ARTIFACT_DIR bash tests/rustfs/run-d04.sh --publication || child_status=$?
     ;;
@@ -289,6 +294,26 @@ if [[ "$mode" == "publication" || "$mode" == "full" || "$mode" == "lifecycle-smo
     control::tests::lifecycle_rpc_real::lifecycle_rpc_real_g03_auth_replay_revocation_and_bounds; do
     record_case "${gcase}" PASS "" \
       "tests/distributed/run-publication.sh" "delegated lifecycle case"
+  done
+fi
+if [[ "$mode" == "publication" || "$mode" == "full" || "$mode" == "host-smoke" ]]; then
+  if [[ "$mode" == "host-smoke" ]]; then
+    host_cases=(
+      host::tests_real::host_real_r01_node_reader_empty_commit_and_probe
+    )
+  else
+    host_cases=(
+      host::tests_real::host_real_r01_node_reader_empty_commit_and_probe
+      host::tests_real::host_real_r02_root_contention_proof_loss_and_successor
+      host::tests_real::host_real_r03_revocation_closes_admission_and_releases_owned_cleanup
+      host::tests_real::host_real_r04_coordinator_restart_requires_fresh_probes
+      host::tests_real::host_real_r05_stable_cycles_and_coordinator_disconnection
+      host_process_r01_binaries_env_credentials_and_root_contention
+    )
+  fi
+  for gcase in "${host_cases[@]}"; do
+    record_case "${gcase}" PASS "" \
+      "tests/distributed/run-publication.sh" "delegated host case"
   done
 fi
 case "$mode" in
@@ -320,9 +345,14 @@ case "$mode" in
     echo "D05-G lifecycle smoke passed"
     pass_exit "LIFECYCLE_SMOKE_PASSED"
     ;;
+  host-smoke)
+    echo "D05-G2 host smoke passed"
+    pass_exit "HOST_SMOKE_PASSED"
+    ;;
   *)
     echo "D04-P2/D04-I/D05-C/D05-E/D05-F combined publication, reader and writer acceptance passed"
     echo "D05-G lifecycle RPC acceptance passed"
+    echo "D05-G2 host acceptance passed"
     pass_exit "PUBLICATION_ACCEPTANCE_PASSED"
     ;;
 esac

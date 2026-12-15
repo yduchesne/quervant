@@ -32,10 +32,13 @@ use tokio::time::Instant;
 use quervant_objectstore::ConditionalObjectStore;
 
 use crate::catalog::{ClusterId, LogicalShardId};
-use crate::control::{Connector, ControlError, CoordinatorDriver, CoordinatorTick};
+use crate::control::{
+    ChangeOutcome, Connector, ControlError, CoordinatorDriver, CoordinatorTick, Incarnation,
+    NodeId, OwnershipInstallation,
+};
 use crate::publication::{
-    PublicationCaller, PublicationIntent, PublicationVerifier, PublishAttempt, PublishError,
-    ReconcileOutcome,
+    GrantId, PublicationCaller, PublicationIntent, PublicationVerifier, PublishAttempt,
+    PublishError, ReconcileOutcome, WriterGrant,
 };
 
 use super::admission::{
@@ -485,6 +488,89 @@ impl<C: Connector, S: ConditionalObjectStore + 'static> PublicationService<C, S>
     /// Cancels admission. Admitted work retains its permits until it exits.
     pub(crate) fn close(&self) {
         self.admission.shutdown_token().cancel();
+    }
+
+    // -- Trusted local host instructions ----------------------------------
+    //
+    // These methods are crate-private and exclusively for the configured
+    // Coordinator host. They use the same single Coordinator turn as RPC
+    // publication and renewal, never expose the driver, and accept only exact
+    // operator-configured roster/shape identities. No request field, peer or
+    // node can invoke them.
+
+    /// Run the explicit local enrollment bootstrap instruction.
+    pub(crate) async fn trusted_bootstrap_enrollment(&self) -> Result<ChangeOutcome, ControlError> {
+        self.coordinator.lock().await.bootstrap_enrollment().await
+    }
+
+    /// Run one explicit local exact-roster enrollment instruction.
+    pub(crate) async fn trusted_enrol_node(
+        &self,
+        node: NodeId,
+        incarnation: Incarnation,
+    ) -> Result<ChangeOutcome, ControlError> {
+        self.coordinator
+            .lock()
+            .await
+            .enrol_node(node, incarnation)
+            .await
+    }
+
+    /// Run one explicit local append-only revocation instruction.
+    pub(crate) async fn trusted_revoke_node(
+        &self,
+        node: NodeId,
+        incarnation: Incarnation,
+    ) -> Result<ChangeOutcome, ControlError> {
+        self.coordinator
+            .lock()
+            .await
+            .revoke_node(node, incarnation)
+            .await
+    }
+
+    /// Run one explicit local writer-grant allocation instruction through the
+    /// same sole Coordinator turn and configured Authority store.
+    pub(crate) async fn trusted_allocate_writer_grant(
+        &self,
+        shard: LogicalShardId,
+    ) -> Result<WriterGrant, ControlError> {
+        let mut coordinator = self.coordinator.lock().await;
+        coordinator
+            .allocate_writer_grant(shard, self.objects.as_ref())
+            .await
+    }
+
+    /// Run one explicit local exact-grant installation instruction.
+    pub(crate) async fn trusted_install_owner(
+        &self,
+        shard: LogicalShardId,
+        grant_id: GrantId,
+    ) -> Result<OwnershipInstallation, ControlError> {
+        let mut coordinator = self.coordinator.lock().await;
+        coordinator
+            .install_owner(shard, grant_id, self.objects.as_ref())
+            .await
+    }
+
+    /// Allocate or replay the exact latest grant, then install its owner in one
+    /// trusted local Coordinator turn.
+    pub(crate) async fn trusted_allocate_and_install_owner(
+        &self,
+        shard: LogicalShardId,
+    ) -> Result<OwnershipInstallation, ControlError> {
+        let mut coordinator = self.coordinator.lock().await;
+        let grant = coordinator
+            .allocate_writer_grant(shard, self.objects.as_ref())
+            .await?;
+        coordinator
+            .install_owner(shard, grant.grant_id(), self.objects.as_ref())
+            .await
+    }
+
+    /// Withdraw this host's leader session during graceful shutdown.
+    pub(crate) async fn trusted_resign(&self) -> Result<ChangeOutcome, ControlError> {
+        self.coordinator.lock().await.resign().await
     }
 
     /// Runs one host renewal turn without waiting for the exclusive gate.

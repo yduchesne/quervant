@@ -1398,3 +1398,49 @@ evidence is limited to the pinned single-instance RustFS and owned three-member
 etcd fixture; no throughput or latency claim is made. An authenticated
 observation can become stale immediately, so D05-D2 still rechecks authority and
 D05-H2 owns activation evidence.
+
+## D05-G2 host supervision and process acceptance
+
+D05-G2 adds the production `quervant-search-node` and `quervant-coordinator`
+binaries over the typed `host` composition module. Each binary accepts one
+absolute operator-owned private JSON version-1 config path, rejects unknown
+fields and any unrecognized inherited environment name before reading config,
+validates identities, rosters, scoped credentials, TLS pins and resource limits
+before binding a listener, and then owns one bounded supervisor task set.
+
+Deterministic native host tests cover strict config and trust validation,
+private config/root paths, stable-inode nonblocking exclusive `flock` root
+ownership, symlink and replacement refusal, bounded residue accounting and the
+1/2/4/5-second capped retry backoff with reset. The Search Node refactor shares
+one guarded `NodeAgent` mutex and one completed proof source across the reader
+and writer authorities; only the dedicated membership task drives
+`NodeAgent::tick`, one second after each completed successful tick. Stable
+reconciliation reuses installed handles and channels without physical opens or
+hydration; capacity, queue and cleanup accounting remain in the local owner and
+never discount unresolved residue.
+
+Real host cases run in the existing combined runner
+(`tests/distributed/run-publication.sh`) through `tests/rustfs/run-d04.sh` with
+the owned three-member etcd fixture, pinned RustFS fixture, mTLS PKI and an
+independent Core document oracle. R1 starts both production binaries as separate
+OS processes and observes reader Empty, installed writer Empty, first commit and
+committed reader evidence over actual host mTLS, plus an independent scoped Core
+reader. R2 verifies concurrent-root refusal with no etcd side effect, proof-loss
+termination without silent re-registration, and a fresh successor principal,
+certificate and incarnation. R3 verifies enrollment revocation closes admission
+and settles owned local cleanup without touching remote data or QPUB. R4
+verifies a restarted Coordinator requires fresh probes before elective placement
+mutation. R5 verifies stable completed host cycles preserve live report, QPUB
+and workspace identity through a Coordinator disconnection/restart. The
+integration target `host_process` additionally launches both binaries with clean
+environments, proves privileged inherited environment rejection and root
+contention, and verifies both processes can share the authenticated etcd
+control plane. `--host-smoke` verifies all G2 discovery and executes R1 only.
+
+The combined runner fails closed on empty, missing, duplicate, skipped or failed
+G2 selections, preserves every inherited D04/D05 case and retains the private
+artifact protocol. This qualification is for the pinned single-instance RustFS
+and owned etcd fixture only; each Coordinator host serves one configured
+Authority shard scope, and no public mutation/query, enrollment, recovery,
+general administration, Active lifecycle, arbitrary S3 provider or throughput
+claim is included.

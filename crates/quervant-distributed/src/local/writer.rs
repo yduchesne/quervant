@@ -4891,25 +4891,44 @@ fn classify_writer_control_error(error: crate::control::ControlError) -> WriterA
 
 /// Production fresh writer evidence derived from an actual guarded NodeAgent.
 pub(crate) struct GuardedWriterAuthority {
-    agent: tokio::sync::Mutex<crate::control::NodeAgent>,
-    completed: Mutex<Option<ProofSnapshot>>,
+    shared: Arc<super::NodeProofShare>,
     enrollment: EnrollmentEntry,
+    tick_on_observe: bool,
 }
 
 impl GuardedWriterAuthority {
     pub(crate) fn new(agent: crate::control::NodeAgent, enrollment: EnrollmentEntry) -> Self {
-        Self {
-            agent: tokio::sync::Mutex::new(agent),
-            completed: Mutex::new(None),
+        Self::from_share(
+            Arc::new(super::NodeProofShare::new(agent)),
             enrollment,
+            true,
+        )
+    }
+
+    /// Bind one role adapter to the host-shared guarded node proof owner. The
+    /// dedicated host membership task owns all `NodeAgent::tick` calls.
+    pub(crate) fn shared(shared: Arc<super::NodeProofShare>, enrollment: EnrollmentEntry) -> Self {
+        Self::from_share(shared, enrollment, false)
+    }
+
+    fn from_share(
+        shared: Arc<super::NodeProofShare>,
+        enrollment: EnrollmentEntry,
+        tick_on_observe: bool,
+    ) -> Self {
+        Self {
+            shared,
+            enrollment,
+            tick_on_observe,
         }
     }
 
     /// Withdraw the guarded node live session for process-handoff tests.
     #[cfg(test)]
     pub(crate) async fn leave(&self) {
-        let mut agent = self.agent.lock().await;
+        let mut agent = self.shared.agent().lock_owned().await;
         let _ = agent.leave().await;
+        self.clear_completed();
     }
 
     #[cfg(test)]
@@ -4917,7 +4936,11 @@ impl GuardedWriterAuthority {
         &self,
         probe: Arc<crate::control::ControlReadProbe>,
     ) {
-        self.agent.lock().await.install_control_read_probe(probe);
+        self.shared
+            .agent
+            .lock()
+            .await
+            .install_control_read_probe(probe);
     }
 
     #[cfg(test)]
@@ -4926,7 +4949,7 @@ impl GuardedWriterAuthority {
         entered: tokio::sync::oneshot::Sender<()>,
         release: tokio::sync::oneshot::Receiver<()>,
     ) {
-        let _agent = self.agent.lock().await;
+        let _agent = self.shared.agent.lock().await;
         let _ = entered.send(());
         let _ = release.await;
     }
@@ -4937,7 +4960,8 @@ impl GuardedWriterAuthority {
         shard: LogicalShardId,
         enrollment: &EnrollmentEntry,
     ) -> Result<(), crate::control::ControlError> {
-        self.agent
+        self.shared
+            .agent
             .lock()
             .await
             .writer_observation(shard, enrollment)
@@ -4946,13 +4970,11 @@ impl GuardedWriterAuthority {
     }
 
     fn clear_completed(&self) {
-        if let Ok(mut completed) = self.completed.lock() {
-            *completed = None;
-        }
+        self.shared.clear_completed();
     }
 
     pub(crate) async fn refresh(&self) {
-        let mut agent = self.agent.lock().await;
+        let mut agent = self.shared.agent.lock().await;
         if !matches!(
             agent.tick().await,
             Ok(crate::control::NodeTick::Registered { .. }
@@ -4967,30 +4989,36 @@ impl GuardedWriterAuthority {
         assignment: Assignment,
     ) -> Result<WriterEvidence, WriterAuthorityFailure> {
         let shard = assignment.shard();
-        let mut agent = self.agent.lock().await;
-        match agent.tick().await {
-            Ok(
-                crate::control::NodeTick::Registered { .. }
-                | crate::control::NodeTick::Renewed { .. },
-            ) => {}
-            Err(error) => {
-                self.clear_completed();
-                return Err(classify_writer_control_error(error));
-            }
-            Ok(_) => {
-                self.clear_completed();
-                return Err(WriterAuthorityFailure::Uncertain(
-                    ProofFailure::SourceUnavailable,
-                ));
+        let mut agent = self.shared.agent.lock().await;
+        if self.tick_on_observe {
+            match agent.tick().await {
+                Ok(
+                    crate::control::NodeTick::Registered { .. }
+                    | crate::control::NodeTick::Renewed { .. },
+                ) => {}
+                Err(error) => {
+                    drop(agent);
+                    self.clear_completed();
+                    return Err(classify_writer_control_error(error));
+                }
+                Ok(_) => {
+                    drop(agent);
+                    self.clear_completed();
+                    return Err(WriterAuthorityFailure::Uncertain(
+                        ProofFailure::SourceUnavailable,
+                    ));
+                }
             }
         }
         let observation = match agent.writer_observation(shard, &self.enrollment).await {
             Ok(observation) => observation,
             Err(error) => {
+                drop(agent);
                 self.clear_completed();
                 return Err(classify_writer_control_error(error));
             }
         };
+        drop(agent);
         if self.enrollment.incarnation() != observation.incarnation {
             self.clear_completed();
             return Err(WriterAuthorityFailure::Uncertain(
@@ -5017,7 +5045,18 @@ impl GuardedWriterAuthority {
                 .view
                 .managed()
                 .iter()
-                .flat_map(|index| index.shards().iter().filter_map(|shard| shard.writer()))
+                .flat_map(|index| {
+                    index.shards().iter().flat_map(|shard| {
+                        shard
+                            .writer()
+                            .into_iter()
+                            .chain(shard.readers().iter().map(|reader| *reader.assignment()))
+                    })
+                })
+                .filter(|candidate| {
+                    candidate.node_id() == self.enrollment.node()
+                        && candidate.incarnation() == observation.incarnation
+                })
                 .collect::<Vec<Assignment>>()
                 .into_boxed_slice(),
         );
@@ -5036,11 +5075,9 @@ impl GuardedWriterAuthority {
             }
         };
         let snapshot = ProofSnapshot::new(Arc::new(observation.view), desired, Some(lease));
-        *self
-            .completed
-            .lock()
-            .map_err(|_| WriterAuthorityFailure::Uncertain(ProofFailure::SourceUnavailable))? =
-            Some(snapshot.clone());
+        self.shared
+            .store_completed(snapshot.clone())
+            .map_err(|_| WriterAuthorityFailure::Uncertain(ProofFailure::SourceUnavailable))?;
         Ok(WriterEvidence::new(
             snapshot,
             schema,
@@ -5057,11 +5094,7 @@ impl GuardedWriterAuthority {
 
 impl super::LocalProofSource for GuardedWriterAuthority {
     fn observe(&self) -> Result<ProofSnapshot, ProofFailure> {
-        let completed = self
-            .completed
-            .lock()
-            .map_err(|_| ProofFailure::SourceUnavailable)?;
-        completed.clone().ok_or(ProofFailure::SourceUnavailable)
+        self.shared.completed()
     }
 }
 

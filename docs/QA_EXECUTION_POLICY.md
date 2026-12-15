@@ -285,3 +285,20 @@ exercised etcd topology only. The deterministic model is a bounded supplement,
 not a proof about arbitrary S3 providers, multi-node RustFS, out-of-band
 rollback, D05 activation or D14 retention/GC/restore. Those residual risks keep
 their existing owners and gates, and D04 is not marked complete.
+
+## D05-G2 host runner evidence
+
+`bash tests/distributed/run-publication.sh` includes the D05-G2 production host
+cases (`host_real_r01`–`host_real_r05` from the crate-internal lib target and
+`host_process_r01` from the `host_process` integration target). `--host-smoke`
+verifies discovery of every G2 case and executes only R1. The runner builds the
+production binaries, keeps every inherited D04/D05 target and case, executes G2
+cases serially and fails closed on empty, missing, duplicate, skipped or failed
+cases. It preserves the Codegrinder artifact protocol and records each delegated
+G2 case exactly once. The affected-package coverage command remains
+`cargo llvm-cov --locked -p quervant-distributed --all-targets --all-features
+--no-cfg-coverage --fail-under-lines 85`; the real G2 service runner is separate
+evidence for the pinned single-instance RustFS and owned three-member etcd
+topology. Coordinator hosts are limited to the configured one-shard Authority
+scope, and G2 serves Provisioned indexes only with no public mutation/query,
+enrollment, recovery or general administration RPC.

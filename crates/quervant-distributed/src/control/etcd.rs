@@ -217,6 +217,7 @@ impl Drop for ControlReadProbeGuard {
 }
 
 /// 1..=3 explicit, unique, same-cluster endpoint configurations.
+#[derive(Clone)]
 pub struct ControlEndpoints {
     configs: Vec<EtcdCatalogConfig>,
 }

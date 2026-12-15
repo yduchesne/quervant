@@ -31,6 +31,7 @@
 #   tests/rustfs/run-d04.sh --writer-smoke      D05-F R01 writer acceptance only
 #   tests/rustfs/run-d04.sh --writer-f2-smoke   D05-F2 publication/writer acceptance only
 #   tests/rustfs/run-d04.sh --lifecycle-smoke   D05-G real lifecycle RPC smoke
+#   tests/rustfs/run-d04.sh --host-smoke        D05-G2 host R1 smoke (verifies full host discovery)
 set -euo pipefail
 
 readonly SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -80,6 +81,17 @@ readonly -a LIFECYCLE_REAL_LIB_TESTS=(
   control::tests::lifecycle_rpc_real::lifecycle_rpc_real_g01_reader_empty_commit_and_replacement
   control::tests::lifecycle_rpc_real::lifecycle_rpc_real_g02_writer_confirmation_handoff_and_release
   control::tests::lifecycle_rpc_real::lifecycle_rpc_real_g03_auth_replay_revocation_and_bounds
+)
+readonly -a HOST_REAL_LIB_TESTS=(
+  host::tests_real::host_real_r01_node_reader_empty_commit_and_probe
+  host::tests_real::host_real_r02_root_contention_proof_loss_and_successor
+  host::tests_real::host_real_r03_revocation_closes_admission_and_releases_owned_cleanup
+  host::tests_real::host_real_r04_coordinator_restart_requires_fresh_probes
+  host::tests_real::host_real_r05_stable_cycles_and_coordinator_disconnection
+)
+readonly HOST_PROCESS_TARGET="host_process"
+readonly -a HOST_PROCESS_TESTS=(
+  host_process_r01_binaries_env_credentials_and_root_contention
 )
 readonly -a READER_REAL_LIB_TESTS=(
   reader_real_r01_empty_first_commit_actual_docs
@@ -362,7 +374,7 @@ fi
 trap finish_exit EXIT
 
 if [[ "$#" -gt 1 ]]; then
-  usage_fail "usage: $0 [--credential-smoke|--credential-boundary-smoke|--core-preparation-smoke|--metadata-smoke|--standalone-counter-regression|--publication|--publication-smoke|--authority-smoke|--authority-rpc-smoke|--reader-smoke|--writer-smoke|--writer-f2-smoke|--lifecycle-smoke]"
+  usage_fail "usage: $0 [--credential-smoke|--credential-boundary-smoke|--core-preparation-smoke|--metadata-smoke|--standalone-counter-regression|--publication|--publication-smoke|--authority-smoke|--authority-rpc-smoke|--reader-smoke|--writer-smoke|--writer-f2-smoke|--lifecycle-smoke|--host-smoke]"
 fi
 case "${1:-}" in
   "")
@@ -407,8 +419,11 @@ case "${1:-}" in
   --lifecycle-smoke)
     mode="lifecycle-smoke"
     ;;
+  --host-smoke)
+    mode="host-smoke"
+    ;;
   *)
-    usage_fail "usage: $0 [--credential-smoke|--credential-boundary-smoke|--core-preparation-smoke|--metadata-smoke|--standalone-counter-regression|--publication|--publication-smoke|--authority-smoke|--authority-rpc-smoke|--reader-smoke|--writer-smoke|--writer-f2-smoke|--lifecycle-smoke]"
+    usage_fail "usage: $0 [--credential-smoke|--credential-boundary-smoke|--core-preparation-smoke|--metadata-smoke|--standalone-counter-regression|--publication|--publication-smoke|--authority-smoke|--authority-rpc-smoke|--reader-smoke|--writer-smoke|--writer-f2-smoke|--lifecycle-smoke|--host-smoke]"
     ;;
 esac
 
@@ -641,7 +656,37 @@ run_distributed_lib_exact() {
   record_case "$name" PASS "" "tests/rustfs/run-d04.sh" "$label"
 }
 
-if [[ "$mode" == "publication" || "$mode" == "publication-smoke" || "$mode" == "authority-smoke" || "$mode" == "authority-rpc-smoke" || "$mode" == "reader-smoke" || "$mode" == "writer-smoke" || "$mode" == "writer-f2-smoke" || "$mode" == "lifecycle-smoke" ]]; then
+run_distributed_test_exact() {
+  local label="$1"
+  local target="$2"
+  local name="$3"
+  local output status=0 passed failed
+  log "running ${label} ${name} serially"
+  if output="$(run_sanitized_capture cargo test --locked -p quervant-distributed --all-features --test "$target" -- \
+    --ignored --test-threads=1 --exact "$name")"; then
+    status=0
+  else
+    status=$?
+  fi
+  printf '%s\n' "$output"
+  if [[ "$status" -ne 0 ]]; then
+    record_case "$name" FAIL "EXIT_${status}" "tests/rustfs/run-d04.sh" "$label"
+    unknown_fail CASE_COMMAND_UNKNOWN "$status" "${label} ${name} failed with status ${status}"
+  fi
+  passed="$(printf '%s\n' "$output" \
+    | sed -n 's/^test result: ok\. \([0-9][0-9]*\) passed; \([0-9][0-9]*\) failed;.*/\1/p' \
+    | tail -n 1)"
+  failed="$(printf '%s\n' "$output" \
+    | sed -n 's/^test result: ok\. [0-9][0-9]* passed; \([0-9][0-9]*\) failed;.*/\1/p' \
+    | tail -n 1)"
+  if [[ "$passed" != 1 || "$failed" != 0 ]]; then
+    record_case "$name" FAIL "UNEXPECTED_CASE_COUNT" "tests/rustfs/run-d04.sh" "$label"
+    test_fail UNEXPECTED_CASE_COUNT "${label} ${name} executed ${passed:-0} passed / ${failed:-0} failed; expected exactly 1 passed and 0 failed"
+  fi
+  record_case "$name" PASS "" "tests/rustfs/run-d04.sh" "$label"
+}
+
+if [[ "$mode" == "publication" || "$mode" == "publication-smoke" || "$mode" == "authority-smoke" || "$mode" == "authority-rpc-smoke" || "$mode" == "reader-smoke" || "$mode" == "writer-smoke" || "$mode" == "writer-f2-smoke" || "$mode" == "lifecycle-smoke" || "$mode" == "host-smoke" ]]; then
   # The combined owned-etcd + real-provider target polls a large orchestration
   # future; keep a bounded, explicit test-thread stack rather than relying on
   # the harness default.
@@ -676,6 +721,45 @@ if [[ "$mode" == "publication" || "$mode" == "publication-smoke" || "$mode" == "
         test_fail MISSING_OR_DUPLICATE_CASE "D04-G2 lib target is missing executable test ${name}"
       fi
     done
+  fi
+  if [[ "$mode" == "publication" || "$mode" == "host-smoke" ]]; then
+    if [[ "$(printf '%s\n' "${HOST_REAL_LIB_TESTS[@]}" | sort | uniq -d)" != "" ]]; then
+      test_fail INVALID_CASE_SELECTION "D05-G2 host selection contains duplicate case names"
+    fi
+    if [[ "${#HOST_REAL_LIB_TESTS[@]}" -eq 0 ]]; then
+      test_fail INVALID_CASE_SELECTION "D05-G2 host selection is empty"
+    fi
+    for name in "${HOST_REAL_LIB_TESTS[@]}"; do
+      if [[ "$(grep -Fxc "${name}: test" <<< "$g2_list")" != "1" ]]; then
+        test_fail MISSING_OR_DUPLICATE_CASE "D05-G2 lib target is missing or duplicating executable test ${name}"
+      fi
+    done
+    if [[ "$(printf '%s\n' "${HOST_PROCESS_TESTS[@]}" | sort | uniq -d)" != "" ]]; then
+      test_fail INVALID_CASE_SELECTION "D05-G2 host process selection contains duplicate case names"
+    fi
+    if [[ "${#HOST_PROCESS_TESTS[@]}" -eq 0 ]]; then
+      test_fail INVALID_CASE_SELECTION "D05-G2 host process selection is empty"
+    fi
+    log "verifying ${HOST_PROCESS_TARGET} has every executable host case"
+    if host_process_list="$(run_sanitized_capture cargo test --locked -p quervant-distributed --all-features \
+      --test "$HOST_PROCESS_TARGET" -- --list --ignored)"; then
+      :
+    else
+      status=$?
+      unknown_fail DISCOVERY_FAILED "$status" "${HOST_PROCESS_TARGET} discovery failed with status ${status}"
+    fi
+    for name in "${HOST_PROCESS_TESTS[@]}"; do
+      if [[ "$(grep -Fxc "${name}: test" <<< "$host_process_list")" != "1" ]]; then
+        test_fail MISSING_OR_DUPLICATE_CASE "D05-G2 ${HOST_PROCESS_TARGET} target is missing or duplicating executable test ${name}"
+      fi
+    done
+    log "building production host binaries"
+    if run_sanitized cargo build --locked -p quervant-distributed --all-features --bins; then
+      :
+    else
+      status=$?
+      unknown_fail BUILD_FAILED "$status" "production host binary build failed with status ${status}"
+    fi
   fi
   log "verifying the crate-internal D04-I cross-component cases"
   for name in "${PUBLICATION_I_REAL_LIB_TESTS[@]}"; do
@@ -751,6 +835,11 @@ if [[ "$mode" == "publication" || "$mode" == "publication-smoke" || "$mode" == "
     done
     log "D05-G lifecycle smoke passed"
     pass_exit "LIFECYCLE_SMOKE_PASSED"
+  fi
+  if [[ "$mode" == "host-smoke" ]]; then
+    run_distributed_lib_exact "D05-G2 host smoke" "${HOST_REAL_LIB_TESTS[0]}" || exit $?
+    log "D05-G2 host smoke passed"
+    pass_exit "HOST_SMOKE_PASSED"
   fi
   if [[ "$mode" == "publication-smoke" ]]; then
     log "running the D04-I R2 integration smoke case serially"
@@ -899,8 +988,16 @@ if [[ "$mode" == "publication" || "$mode" == "publication-smoke" || "$mode" == "
   for name in "${LIFECYCLE_REAL_LIB_TESTS[@]}"; do
     run_distributed_lib_exact "D05-G lifecycle" "$name"
   done
+  log "running the D05-G2 host cases serially against ${QUERVANT_RUSTFS_ENDPOINT}"
+  for name in "${HOST_REAL_LIB_TESTS[@]}"; do
+    run_distributed_lib_exact "D05-G2 host" "$name"
+  done
+  for name in "${HOST_PROCESS_TESTS[@]}"; do
+    run_distributed_test_exact "D05-G2 host process" "$HOST_PROCESS_TARGET" "$name"
+  done
   log "D04-P2/D04-D/D04-E/D04-G2/D04-I/D05-C/D05-E/D05-F publication and writer acceptance passed"
   log "D05-G lifecycle RPC acceptance passed"
+  log "D05-G2 host acceptance passed"
   pass_exit "PUBLICATION_ACCEPTANCE_PASSED"
 fi
 

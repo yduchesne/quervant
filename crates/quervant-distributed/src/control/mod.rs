@@ -100,7 +100,6 @@ pub(crate) use codec::{decode_leader, decode_live, decode_state, encode_live, en
 pub use driver::{ControlReader, Coordinator, NodeAgent, bootstrap_control};
 pub(crate) use driver::{CoordinatorDriver, GuardedReportOutcome, lookup_enrollment_fresh};
 pub use etcd::ControlEndpoints;
-#[cfg(test)]
 pub(crate) use etcd::EtcdFactory;
 #[cfg(test)]
 pub(crate) use etcd::{CONTROL_READ_CATEGORIES, ControlReadCategory, ControlReadProbe};

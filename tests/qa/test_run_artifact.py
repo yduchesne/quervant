@@ -352,6 +352,10 @@ class SyntheticRunnerProtocolTests(unittest.TestCase):
             'if [[ "${1:-}" == "--version" ]]; then echo "cargo 1.98.1 (stub)"; exit 0; fi\n'
             'if [[ "${1:-}" == "fetch" ]]; then exit 0; fi\n'
             'if [[ "$*" == *" --list --ignored"* ]]; then\n'
+            '  if [[ "$*" == *"--test host_process"* ]]; then\n'
+            "    echo 'host_process_r01_binaries_env_credentials_and_root_contention: test'\n"
+            "    exit 0\n"
+            "  fi\n"
             '  if [[ "${QA_LIST_MISSING:-0}" != "1" ]]; then\n'
             "    printf '%s\\n' \\\n"
             "      'control::tests::publication_g2_real::publication_i_real_r01_initial_domains_precede_grants: test' \\\n"
@@ -370,6 +374,12 @@ class SyntheticRunnerProtocolTests(unittest.TestCase):
             "    [[ \"${QA_OMIT_LIFECYCLE_CASE:-}\" != lifecycle_rpc_real_g01_reader_empty_commit_and_replacement ]] && echo 'control::tests::lifecycle_rpc_real::lifecycle_rpc_real_g01_reader_empty_commit_and_replacement: test'\n"
             "    [[ \"${QA_OMIT_LIFECYCLE_CASE:-}\" != lifecycle_rpc_real_g02_writer_confirmation_handoff_and_release ]] && echo 'control::tests::lifecycle_rpc_real::lifecycle_rpc_real_g02_writer_confirmation_handoff_and_release: test'\n"
             "    [[ \"${QA_OMIT_LIFECYCLE_CASE:-}\" != lifecycle_rpc_real_g03_auth_replay_revocation_and_bounds ]] && echo 'control::tests::lifecycle_rpc_real::lifecycle_rpc_real_g03_auth_replay_revocation_and_bounds: test'\n"
+            "    [[ \"${QA_OMIT_HOST_CASE:-}\" != host_real_r01_node_reader_empty_commit_and_probe ]] && echo 'host::tests_real::host_real_r01_node_reader_empty_commit_and_probe: test'\n"
+            "    [[ \"${QA_OMIT_HOST_CASE:-}\" != host_real_r02_root_contention_proof_loss_and_successor ]] && echo 'host::tests_real::host_real_r02_root_contention_proof_loss_and_successor: test'\n"
+            "    [[ \"${QA_OMIT_HOST_CASE:-}\" != host_real_r03_revocation_closes_admission_and_releases_owned_cleanup ]] && echo 'host::tests_real::host_real_r03_revocation_closes_admission_and_releases_owned_cleanup: test'\n"
+            "    [[ \"${QA_OMIT_HOST_CASE:-}\" != host_real_r04_coordinator_restart_requires_fresh_probes ]] && echo 'host::tests_real::host_real_r04_coordinator_restart_requires_fresh_probes: test'\n"
+            "    [[ \"${QA_OMIT_HOST_CASE:-}\" != host_real_r05_stable_cycles_and_coordinator_disconnection ]] && echo 'host::tests_real::host_real_r05_stable_cycles_and_coordinator_disconnection: test'\n"
+            '    [[ "${QA_DUPLICATE_HOST_CASE:-0}" == "1" ]] && echo "host::tests_real::host_real_r01_node_reader_empty_commit_and_probe: test"\n'
             '    [[ "${QA_DUPLICATE_LIFECYCLE_CASE:-0}" == "1" ]] && echo "control::tests::lifecycle_rpc_real::lifecycle_rpc_real_g01_reader_empty_commit_and_replacement: test"\n'
             "  fi\n"
             "  exit 0\n"
@@ -379,6 +389,7 @@ class SyntheticRunnerProtocolTests(unittest.TestCase):
             '  printf "SECRET-MARKER=%s\\n" "$QA_SECRET_MARKER" >&2\n'
             "fi\n"
             'if [[ "${QA_FAIL_LIFECYCLE:-0}" == "1" && "$*" == *"lifecycle_rpc_real_"* ]]; then exit "${QA_FAIL_LIFECYCLE_STATUS:-42}"; fi\n'
+            'if [[ "${QA_FAIL_HOST:-0}" == "1" && ( "$*" == *"host::tests_real::"* || "$*" == *"host_process_"* ) && "$*" != *"--list"* && "$*" != *"--bins"* ]]; then exit "${QA_FAIL_HOST_STATUS:-42}"; fi\n'
             'if [[ "$*" == *" --ignored --test-threads=1 --exact "* ]]; then\n'
             '  if [[ "${QA_ZERO_LIFECYCLE:-0}" == "1" ]]; then\n'
             "    printf '%s\\n' 'test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s'\n"
@@ -552,6 +563,81 @@ class SyntheticRunnerProtocolTests(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
             self.assertEqual((preserved / "result.json").read_bytes(), sentinel)
             self.assertFalse((preserved / "cases.json").exists())
+
+    def test_run_d04_host_smoke_supplied_dir_selection_and_failure_controls(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            os.chmod(base, 0o700)
+            tmp = base / "tmp"
+            tmp.mkdir(mode=0o700)
+            env = self.lifecycle_runner_env(base, os.environ.copy())
+            env["TMPDIR"] = str(tmp)
+            artifact = private_dir(base, "host-smoke")
+            env["CODEGRINDER_CHECK_ARTIFACT_DIR"] = str(artifact)
+            log = base / "host-cargo.log"
+            env["QA_CARGO_LOG"] = str(log)
+            success = subprocess.run(
+                ["bash", str(RUN_D04), "--host-smoke"],
+                cwd=ROOT,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            self.assertEqual(success.returncode, 0, success.stderr)
+            assert_result_schema(self, artifact, "PASS", 0)
+            cases = json.loads((artifact / "cases.json").read_text(encoding="utf-8"))
+            ids = [case["id"] for case in cases["cases"]]
+            self.assertEqual(
+                ids.count("host::tests_real::host_real_r01_node_reader_empty_commit_and_probe"),
+                1,
+            )
+            calls = log.read_text(encoding="utf-8").splitlines()
+            self.assertTrue(any("--bins" in call for call in calls), calls)
+            self.assertTrue(
+                any(
+                    "--exact host::tests_real::host_real_r01_node_reader_empty_commit_and_probe" in call
+                    for call in calls
+                ),
+                calls,
+            )
+            self.assertEqual(list(tmp.iterdir()), [])
+
+            for key, value in (
+                ("QA_OMIT_HOST_CASE", "host_real_r01_node_reader_empty_commit_and_probe"),
+                ("QA_DUPLICATE_HOST_CASE", "1"),
+            ):
+                missing_env = dict(env, **{key: value})
+                missing_dir = private_dir(base, f"host-{key.lower()}")
+                missing_env["CODEGRINDER_CHECK_ARTIFACT_DIR"] = str(missing_dir)
+                result = subprocess.run(
+                    ["bash", str(RUN_D04), "--host-smoke"],
+                    cwd=ROOT,
+                    env=missing_env,
+                    capture_output=True,
+                    text=True,
+                    timeout=60,
+                )
+                self.assertNotEqual(result.returncode, 0)
+                assert_result_schema(self, missing_dir, "TEST_FAILURE", 1)
+                self.assertIn("missing or duplicating executable test", result.stderr)
+
+            fail_env = dict(env, QA_FAIL_HOST="1", QA_FAIL_HOST_STATUS="42")
+            fail_dir = private_dir(base, "host-fail")
+            fail_env["CODEGRINDER_CHECK_ARTIFACT_DIR"] = str(fail_dir)
+            result = subprocess.run(
+                ["bash", str(RUN_D04), "--host-smoke"],
+                cwd=ROOT,
+                env=fail_env,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            self.assertEqual(result.returncode, 42, result.stderr)
+            assert_result_schema(self, fail_dir, "UNKNOWN", 42)
+            self.assertIn("failed with status 42", result.stderr)
+            self.assertNotIn("D05-G2 host smoke passed", result.stdout)
+            self.assertEqual(list(tmp.iterdir()), [])
 
     def test_run_d04_zero_case_and_secret_output_controls(self) -> None:
         with tempfile.TemporaryDirectory() as raw:

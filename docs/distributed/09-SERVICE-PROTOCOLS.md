@@ -238,3 +238,36 @@ role matrix.
   mutates the pointer. This transport exposes no arbitrary-history, pointer-image,
   provider-token, credential, grant, enrollment or recovery RPC and does not close
   G2 host-supervision, arbitrary-provider or out-of-band rollback residual risks.
+
+## DS-001-12 — D05-G2 production host supervision (implemented)
+
+D05-G2 composes the delivered D01/D03/D04/D05 components into two separately
+launched production OS processes:
+
+- `quervant-search-node` locks one operator-owned private persistent root with a
+  nonblocking exclusive `flock` on a stable private inode, validates its strict
+  version-1 JSON configuration before binding the capability-5 lifecycle
+  listener, runs one guarded membership task, and reconciles only the current
+  bounded desired reader/writer assignments through one shared guarded node
+  authority and one local owner. It does not hold the agent mutex across Core or
+  ObjectStore I/O. Missing enrollment defers activation; verified revocation
+  closes admission and terminates the process identity. Reader `Released` is
+  submitted only for an exact `Drain` assignment after physical settlement.
+- `quervant-coordinator` builds one guarded `CoordinatorDriver` with the
+  immutable enrollment/capacity rosters, scoped authority pointer reader and
+  authenticated pinned lifecycle probes, and drives the sole
+  `PublicationService::renew` route with no parallel legacy scheduler. Explicit
+  local configuration instructions may call only the existing fenced enrollment,
+  grant and owner-installation methods through the exclusive Coordinator turn;
+  no enrollment, grant, recovery or administration RPC is added. Recoverable
+  host connection failures use 1, 2, 4, then 5-second capped backoff reset on
+  success without extending the original proof.
+- Node configuration carries only its scoped Reader/Writer S3 credentials,
+  node-control etcd identity and pinned Authority client material; Authority or
+  root credentials never enter the node process. Both binaries reject
+  unrecognized inherited environment names before config parsing or provider
+  work, and the Search Node test launcher uses an explicit clean environment.
+
+The G2 host serves Provisioned indexes only, each Coordinator host binds one
+configured Authority shard scope, and no public mutation/query, activation,
+retention, general administration or arbitrary-provider guarantee is introduced.

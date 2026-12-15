@@ -40,6 +40,7 @@ const MAX_ENCODING_BYTES: usize = 512 * 1024;
 const COMPACTED_MESSAGE: &str = "etcdserver: mvcc: required revision has been compacted";
 
 /// Trusted operator configuration for one logical catalog cluster.
+#[derive(Clone)]
 pub struct EtcdCatalogConfig {
     endpoint: String,
     tls: ClientTlsMaterial,
