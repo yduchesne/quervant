@@ -28,10 +28,10 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use quervant_core::analysis::{AnalyzerRegistry, NeverCancel};
+use quervant_core::analysis::{AnalyzerRegistry, Cancellation};
 use quervant_core::contract::mutation::MutationBatch;
 use quervant_core::contract::schema::Schema;
-use quervant_core::index::IndexLimits;
+use quervant_core::index::{IndexError, IndexLimits};
 use quervant_core::remote::{
     ExternalPublicationWriter, PreparationOutcome, PreparedGeneration, RemoteBaseGeneration,
     RemoteConfig, RemoteGeneration, RemoteTransferConfig,
@@ -1062,6 +1062,38 @@ impl<S: ObjectStore + 'static> WriterLifecycleState<S> {
             .retain(|pending| pending.intent != *intent);
     }
 
+    fn has_pending_publication_record(&self, pending: &PendingPublication) -> bool {
+        self.pending_publications.iter().any(|existing| {
+            existing.operation == pending.operation
+                && existing.assignment == pending.assignment
+                && existing.binding == pending.binding
+                && existing.intent == pending.intent
+        })
+    }
+
+    fn remove_pending_publication_record(&mut self, pending: &PendingPublication) {
+        self.pending_publications.retain(|existing| {
+            !(existing.operation == pending.operation
+                && existing.assignment == pending.assignment
+                && existing.binding == pending.binding
+                && existing.intent == pending.intent)
+        });
+    }
+
+    fn clear_blocked_if_unneeded(&mut self, binding: &WriterTargetBinding, assignment: Assignment) {
+        let blocked_matches = self
+            .blocked
+            .iter()
+            .any(|entry| entry.assignment == assignment && entry.binding == *binding);
+        let another_requires = self
+            .pending_publications
+            .iter()
+            .any(|pending| pending.assignment == assignment && pending.binding == *binding);
+        if blocked_matches && !another_requires {
+            self.clear_blocked(assignment);
+        }
+    }
+
     fn mark_drained(&mut self, assignment: Assignment, live: impl Fn(Assignment) -> bool) {
         if self.drained.contains(&assignment) {
             return;
@@ -1203,6 +1235,8 @@ pub(crate) struct WriterLifecycle<S: ObjectStore + 'static> {
     #[cfg(test)]
     cleanup_pause: Arc<Mutex<Option<WriterCleanupPause>>>,
     #[cfg(test)]
+    cancellation_poll_hook: Arc<CancellationPollHook>,
+    #[cfg(test)]
     barriers: Arc<WriterBarriers>,
 }
 
@@ -1216,6 +1250,67 @@ struct WriterPostOpenPause {
 struct WriterCleanupPause {
     arrived: std::sync::mpsc::Sender<()>,
     release: std::sync::mpsc::Receiver<()>,
+}
+
+#[cfg(test)]
+#[derive(Default)]
+struct CancellationPollHook {
+    armed: Mutex<Option<(CancellationToken, u64)>>,
+    polls: AtomicU64,
+}
+
+#[cfg(test)]
+impl CancellationPollHook {
+    fn poll(&self) {
+        let count = self.polls.fetch_add(1, Ordering::SeqCst).saturating_add(1);
+        let mut armed = self.armed.lock().expect("cancellation poll hook lock");
+        if let Some((target, fire_at)) = armed.as_ref()
+            && count >= *fire_at
+        {
+            target.cancel();
+            *armed = None;
+        }
+    }
+
+    fn arm(&self, token: CancellationToken, fire_at: u64) {
+        self.polls.store(0, Ordering::SeqCst);
+        *self.armed.lock().expect("cancellation poll hook lock") = Some((token, fire_at));
+    }
+}
+
+/// Lightweight allocation-free Distributed adapter over the operation's shared
+/// cancellation token. Core polls this at its existing bounded checkpoints.
+#[cfg(not(test))]
+struct OperationCancellation<'a> {
+    token: &'a CancellationToken,
+}
+
+#[cfg(not(test))]
+impl<'a> OperationCancellation<'a> {
+    fn new(token: &'a CancellationToken) -> Self {
+        Self { token }
+    }
+}
+
+#[cfg(test)]
+struct OperationCancellation<'a> {
+    token: &'a CancellationToken,
+    hook: &'a CancellationPollHook,
+}
+
+#[cfg(test)]
+impl<'a> OperationCancellation<'a> {
+    fn new(token: &'a CancellationToken, hook: &'a CancellationPollHook) -> Self {
+        Self { token, hook }
+    }
+}
+
+impl Cancellation for OperationCancellation<'_> {
+    fn is_cancelled(&self) -> bool {
+        #[cfg(test)]
+        self.hook.poll();
+        self.token.is_cancelled()
+    }
 }
 
 #[cfg(test)]
@@ -1452,6 +1547,8 @@ impl<S: ObjectStore + 'static> WriterLifecycle<S> {
             #[cfg(test)]
             cleanup_pause: Arc::new(Mutex::new(None)),
             #[cfg(test)]
+            cancellation_poll_hook: Arc::new(CancellationPollHook::default()),
+            #[cfg(test)]
             barriers: Arc::new(WriterBarriers::default()),
         }
     }
@@ -1502,6 +1599,36 @@ impl<S: ObjectStore + 'static> WriterLifecycle<S> {
     #[cfg(test)]
     pub(crate) fn fail_next_workspace_removal(&self) {
         self.fail_workspace_removal.store(true, Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn arm_cancellation_poll_cancel(&self, token: CancellationToken, fire_at: u64) {
+        self.cancellation_poll_hook.arm(token, fire_at);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cancellation_poll_count(&self) -> u64 {
+        self.cancellation_poll_hook.polls.load(Ordering::SeqCst)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_publication_count(&self) -> usize {
+        self.state
+            .lock()
+            .expect("writer state lock")
+            .pending_publications
+            .len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_publication_operations(&self) -> Vec<LocalOperationId> {
+        self.state
+            .lock()
+            .expect("writer state lock")
+            .pending_publications
+            .iter()
+            .map(|pending| pending.operation)
+            .collect()
     }
 
     /// Arm one bounded one-shot test barrier at a named writer await gap.
@@ -2476,18 +2603,32 @@ impl<S: ObjectStore + 'static> WriterLifecycle<S> {
             .map_err(|error| WriterOperationError::Writer(WriterError::from_local(error)))?;
         let mut guard = self.checkout_mutation(work, reservation)?;
 
-        if guard.renewal.cancellation().is_cancelled() {
+        let operation_cancel = guard.renewal.cancellation();
+        if operation_cancel.is_cancelled() {
             return Err(WriterOperationError::Writer(WriterError::Cancelled));
         }
+        #[cfg(test)]
+        let cancellation =
+            OperationCancellation::new(&operation_cancel, &self.cancellation_poll_hook);
+        #[cfg(not(test))]
+        let cancellation = OperationCancellation::new(&operation_cancel);
         let applied = match guard.writer.as_mut() {
-            Some(writer) => writer.apply_batch(&batch, &NeverCancel),
+            Some(writer) => writer.apply_batch(&batch, &cancellation),
             None => return Err(WriterOperationError::Writer(WriterError::NotReady)),
         };
-        if applied.is_err() {
-            guard
-                .restore_writer()
-                .map_err(WriterOperationError::Writer)?;
-            return Err(WriterOperationError::Core(CoreStage::Apply));
+        match applied {
+            Ok(_) => {}
+            Err(IndexError::Cancelled) => {
+                // Dropping the checked-out guard closes/fences the writer and
+                // settles its reservation; it is never restored as usable.
+                return Err(WriterOperationError::Writer(WriterError::Cancelled));
+            }
+            Err(_) => {
+                guard
+                    .restore_writer()
+                    .map_err(WriterOperationError::Writer)?;
+                return Err(WriterOperationError::Core(CoreStage::Apply));
+            }
         }
         let prepared = match guard.writer.as_mut() {
             Some(writer) => writer.prepare_commit().await,
@@ -2533,9 +2674,8 @@ impl<S: ObjectStore + 'static> WriterLifecycle<S> {
             ))?;
         let timeout = call_timeout(guard.renewal.deadline())?;
         let (header, expected_request_id) = publication_header(CAP_PUBLISH_GENERATION_V1, timeout)?;
-        let cancel = guard.renewal.cancellation();
         let call = publisher
-            .publish_generation(header, attempt.clone(), timeout, &cancel)
+            .publish_generation(header, attempt.clone(), timeout, &operation_cancel)
             .await;
 
         match call {
@@ -2744,12 +2884,7 @@ impl<S: ObjectStore + 'static> WriterLifecycle<S> {
     ) {
         let mut state = self.state.lock().expect("writer state lock");
         state.remove_pending_publication(intent);
-        if state
-            .blocked_binding(binding.assignment)
-            .is_some_and(|blocked| *blocked == *binding)
-        {
-            state.clear_blocked(binding.assignment);
-        }
+        state.clear_blocked_if_unneeded(binding, binding.assignment);
     }
 
     async fn rollover_for_change_locked(
@@ -3023,8 +3158,8 @@ impl<S: ObjectStore + 'static> WriterLifecycle<S> {
         {
             known.target = Some(binding.target);
         }
-        state.clear_blocked(assignment);
         state.remove_pending_publication(intent);
+        state.clear_blocked_if_unneeded(&guard.binding, assignment);
         state.clear_fenced(assignment);
         drop(state);
         if let Err(error) = self.advance_floor(binding, state_revision) {
@@ -3033,38 +3168,97 @@ impl<S: ObjectStore + 'static> WriterLifecycle<S> {
         Ok(())
     }
 
+    fn pending_installed_snapshot(
+        &self,
+        assignment: Assignment,
+        pending: &PendingPublication,
+    ) -> Option<(
+        WriterTargetBinding,
+        Option<WriterTargetBinding>,
+        LocalOperationId,
+        ScopedWriterCell<S>,
+    )> {
+        let installed = self.installed_snapshot(assignment)?;
+        if installed.2 == pending.operation && installed.0 == pending.binding {
+            Some(installed)
+        } else {
+            None
+        }
+    }
+
+    fn has_other_live_writer(&self, assignment: Assignment, operation: LocalOperationId) -> bool {
+        let state = self.state.lock().expect("writer state lock");
+        state.installed.iter().any(|installed| {
+            installed.binding.assignment == assignment && installed.operation != operation
+        }) || state
+            .pending
+            .iter()
+            .any(|pending| pending.assignment == assignment && pending.operation != operation)
+    }
+
+    fn settle_pending_terminal_locked(
+        &self,
+        assignment: Assignment,
+        pending: &PendingPublication,
+    ) -> Result<(), WriterOperationError> {
+        {
+            let state = self.state.lock().expect("writer state lock");
+            if pending.assignment != assignment || !state.has_pending_publication_record(pending) {
+                return Err(WriterOperationError::PendingPublication);
+            }
+        }
+        // Close only the matching original installed cell. A successor handle
+        // and its cell are never touched by an old terminal outcome.
+        if let Some((_opening, _confirmed, _operation, cell)) =
+            self.pending_installed_snapshot(assignment, pending)
+        {
+            let mut cell_lock = cell.lock().expect("writer cell lock");
+            if cell_lock.writer_checked_out {
+                return Err(WriterOperationError::Writer(WriterError::CleanupPending));
+            }
+            if let Some(writer) = cell_lock.writer.take() {
+                let _ = writer.close();
+            }
+            cell_lock.writer_checked_out = false;
+        }
+        if !self.has_other_live_writer(assignment, pending.operation) {
+            self.fence(assignment);
+        }
+        let cleanup = match self.owner.request_cancel(pending.operation) {
+            Ok(true) => self
+                .owner
+                .drive_release_after_cancel(pending.operation)
+                .map_err(WriterError::from_local),
+            Ok(false) => Ok(()),
+            Err(LocalError::UnknownOperation) => Ok(()),
+            Err(error) => Err(WriterError::from_local(error)),
+        };
+        if let Err(error) = cleanup {
+            return Err(WriterOperationError::Writer(error));
+        }
+        {
+            let mut state = self.state.lock().expect("writer state lock");
+            if !state.has_pending_publication_record(pending) {
+                return Err(WriterOperationError::PendingPublication);
+            }
+            state.remove_pending_publication_record(pending);
+            state.clear_blocked_if_unneeded(&pending.binding, assignment);
+        }
+        self.prune();
+        Ok(())
+    }
+
     async fn reconcile_pending_locked(
         &self,
         assignment: Assignment,
         pending: PendingPublication,
     ) -> Result<WriterOperationOutcome, WriterOperationError> {
-        let evidence = self
-            .observe_evidence(assignment)
-            .await
-            .map_err(|rejection| {
-                WriterOperationError::Writer(self.reject_evidence(assignment, rejection))
-            })?;
-        let _ = evidence;
-        let installed = self
-            .installed_snapshot(assignment)
-            .ok_or(WriterOperationError::PendingPublication)?;
-        let (_opening, _confirmed, operation, cell) = installed;
-        let renewal = cell
-            .lock()
-            .expect("writer cell lock")
-            .renewal
-            .clone()
-            .ok_or(WriterOperationError::PendingPublication)?;
-        let (pin, _scope) = self
-            .owner
-            .pin_with_scope(operation, &renewal)
-            .map_err(|error| match error {
-                LocalError::AdmissionClosed
-                | LocalError::Cancelled(_)
-                | LocalError::Stale(_)
-                | LocalError::Deadline(_) => WriterOperationError::PendingPublication,
-                other => WriterOperationError::Writer(WriterError::from_local(other)),
-            })?;
+        {
+            let state = self.state.lock().expect("writer state lock");
+            if pending.assignment != assignment || !state.has_pending_publication_record(&pending) {
+                return Err(WriterOperationError::PendingPublication);
+            }
+        }
         let publisher = self
             .config
             .publisher
@@ -3072,30 +3266,21 @@ impl<S: ObjectStore + 'static> WriterLifecycle<S> {
             .ok_or(WriterOperationError::Writer(
                 WriterError::InvalidConfiguration,
             ))?;
-        let timeout = match call_timeout(renewal.deadline()) {
-            Ok(timeout) => timeout,
-            Err(error) => {
-                drop(pin);
-                return Err(error);
-            }
-        };
+        // The read-only E2 exchange is independent of any old local writer
+        // renewal, pin, evidence observation or store-scope renewal. It is
+        // bounded by the approved call limit and a fresh per-call token.
+        let deadline = Instant::now()
+            .checked_add(E2_CALL_LIMIT)
+            .ok_or(WriterOperationError::E2Transport)?;
+        let timeout = call_timeout(deadline)?;
         let (header, expected_request_id) =
-            match publication_header(CAP_RECONCILE_PUBLICATION_V1, timeout) {
-                Ok(header) => header,
-                Err(error) => {
-                    drop(pin);
-                    return Err(error);
-                }
-            };
-        let cancel = renewal.cancellation();
+            publication_header(CAP_RECONCILE_PUBLICATION_V1, timeout)?;
+        let cancel = CancellationToken::new();
         let call = publisher
             .reconcile_publication(header, pending.intent.clone(), timeout, &cancel)
             .await;
         let outcome = match call {
-            Err(_) => {
-                drop(pin);
-                return Err(WriterOperationError::E2Transport);
-            }
+            Err(_) => return Err(WriterOperationError::E2Transport),
             Ok(AuthorityCallResult::Unknown(UnknownPublication::Reconcile {
                 request_id,
                 capability,
@@ -3104,14 +3289,12 @@ impl<S: ObjectStore + 'static> WriterLifecycle<S> {
                 let bound = capability == CAP_RECONCILE_PUBLICATION_V1
                     && request_id == expected_request_id
                     && intent == pending.intent;
-                drop(pin);
                 if bound {
                     return Ok(WriterOperationOutcome::OutcomeUnknown);
                 }
                 return Err(WriterOperationError::E2InvalidReply);
             }
             Ok(AuthorityCallResult::Unknown(UnknownPublication::Publish { .. })) => {
-                drop(pin);
                 return Err(WriterOperationError::E2InvalidReply);
             }
             Ok(AuthorityCallResult::Outcome(outcome)) => outcome,
@@ -3123,12 +3306,34 @@ impl<S: ObjectStore + 'static> WriterLifecycle<S> {
             CAP_RECONCILE_PUBLICATION_V1,
             expected_request_id,
         ) {
-            drop(pin);
             return Err(WriterOperationError::E2InvalidReply);
         }
         let result = outcome.result();
         match result {
             PublicationCallResult::Completed(ReconcileOutcome::CommittedCurrent) => {
+                let Some((opening, _confirmed, operation, cell)) =
+                    self.pending_installed_snapshot(assignment, &pending)
+                else {
+                    return Err(WriterOperationError::ConfirmationRefused);
+                };
+                let renewal = {
+                    let cell_lock = cell.lock().expect("writer cell lock");
+                    if cell_lock.binding.as_ref() != Some(&opening)
+                        || cell_lock.writer.is_none()
+                        || cell_lock.writer_checked_out
+                        || cell_lock.workspace.is_none()
+                    {
+                        return Err(WriterOperationError::ConfirmationRefused);
+                    }
+                    match cell_lock.renewal.clone() {
+                        Some(renewal) => renewal,
+                        None => return Err(WriterOperationError::ConfirmationRefused),
+                    }
+                };
+                let (pin, _scope) = match self.owner.pin_with_scope(operation, &renewal) {
+                    Ok(acquired) => acquired,
+                    Err(_) => return Err(WriterOperationError::ConfirmationRefused),
+                };
                 let selection = match self
                     .verify_current_commitment_locked(
                         assignment,
@@ -3140,28 +3345,32 @@ impl<S: ObjectStore + 'static> WriterLifecycle<S> {
                     .await
                 {
                     Ok(selection) => selection,
-                    Err(error) => {
+                    Err(_) => {
                         drop(pin);
-                        return Err(error);
+                        return Err(WriterOperationError::ConfirmationRefused);
                     }
                 };
-                if operation != pending.operation {
-                    drop(pin);
-                    return Err(WriterOperationError::ConfirmationRefused);
-                }
                 let installed_matches = self
                     .state
                     .lock()
                     .expect("writer state lock")
                     .installed(assignment)
                     .is_some_and(|installed| {
-                        installed.operation == operation
+                        installed.operation == pending.operation
                             && installed.binding == pending.binding
                             && Arc::ptr_eq(&installed.cell, &cell)
                     });
                 if !installed_matches {
                     drop(pin);
                     return Err(WriterOperationError::ConfirmationRefused);
+                }
+                {
+                    let state = self.state.lock().expect("writer state lock");
+                    if !state.has_pending_publication_record(&pending) {
+                        drop(state);
+                        drop(pin);
+                        return Err(WriterOperationError::PendingPublication);
+                    }
                 }
                 if let Err(error) = self.advance_floor(&selection.binding, selection.state_revision)
                 {
@@ -3204,24 +3413,32 @@ impl<S: ObjectStore + 'static> WriterLifecycle<S> {
                 let _transition = self.transition.lock().expect("writer transition lock");
                 {
                     let mut state = self.state.lock().expect("writer state lock");
-                    if let Some(installed) = state
-                        .installed
-                        .iter_mut()
-                        .find(|installed| installed.operation == operation)
-                    {
-                        installed.confirmed = Some(selection.binding.clone());
-                        installed.requires_reopen = true;
+                    if !state.has_pending_publication_record(&pending) {
+                        drop(state);
+                        drop(pin);
+                        return Err(WriterOperationError::PendingPublication);
                     }
+                    let Some(installed) = state.installed.iter_mut().find(|installed| {
+                        installed.binding.assignment == assignment
+                            && installed.operation == pending.operation
+                            && installed.binding == pending.binding
+                    }) else {
+                        drop(state);
+                        drop(pin);
+                        return Err(WriterOperationError::ConfirmationRefused);
+                    };
+                    installed.confirmed = Some(selection.binding.clone());
+                    installed.requires_reopen = true;
                     if let Some(known) = state
                         .known
                         .iter_mut()
                         .rev()
-                        .find(|known| known.operation == operation)
+                        .find(|known| known.operation == pending.operation)
                     {
                         known.target = Some(selection.binding.target);
                     }
-                    state.clear_blocked(assignment);
-                    state.remove_pending_publication(&pending.intent);
+                    state.remove_pending_publication_record(&pending);
+                    state.clear_blocked_if_unneeded(&pending.binding, assignment);
                     state.clear_fenced(assignment);
                 }
                 drop(pin);
@@ -3231,78 +3448,31 @@ impl<S: ObjectStore + 'static> WriterLifecycle<S> {
                 })
             }
             PublicationCallResult::Completed(ReconcileOutcome::CommittedHistorical) => {
-                let outcome = WriterOperationOutcome::ReconciledHistorical {
+                self.settle_pending_terminal_locked(assignment, &pending)?;
+                Ok(WriterOperationOutcome::ReconciledHistorical {
                     generation: pending.intent.generation(),
                     publication_id: pending.intent.publication_id(),
-                };
-                self.close_reconciled_operation_locked(assignment, &pending, operation, &cell);
-                {
-                    let mut state = self.state.lock().expect("writer state lock");
-                    state.remove_pending_publication(&pending.intent);
-                    state.clear_blocked(assignment);
-                }
-                drop(pin);
-                Ok(outcome)
+                })
             }
             PublicationCallResult::Completed(ReconcileOutcome::Conflict { winner }) => {
-                let outcome = WriterOperationOutcome::Conflict {
+                self.settle_pending_terminal_locked(assignment, &pending)?;
+                Ok(WriterOperationOutcome::Conflict {
                     winner_generation: winner.generation().get(),
-                };
-                self.close_reconciled_operation_locked(assignment, &pending, operation, &cell);
-                {
-                    let mut state = self.state.lock().expect("writer state lock");
-                    state.remove_pending_publication(&pending.intent);
-                }
-                drop(pin);
-                Ok(outcome)
+                })
             }
             PublicationCallResult::Completed(ReconcileOutcome::Rejected) => {
-                self.close_reconciled_operation_locked(assignment, &pending, operation, &cell);
-                {
-                    let mut state = self.state.lock().expect("writer state lock");
-                    state.remove_pending_publication(&pending.intent);
-                    state.clear_blocked(assignment);
-                }
-                drop(pin);
+                self.settle_pending_terminal_locked(assignment, &pending)?;
                 Ok(WriterOperationOutcome::Rejected)
             }
             PublicationCallResult::Completed(ReconcileOutcome::OutcomeUnknown)
-            | PublicationCallResult::Cancelled => {
-                drop(pin);
-                Ok(WriterOperationOutcome::OutcomeUnknown)
-            }
+            | PublicationCallResult::Cancelled => Ok(WriterOperationOutcome::OutcomeUnknown),
             PublicationCallResult::Failed(PublishError::OutcomeUnknown)
             | PublicationCallResult::Failed(PublishError::Deadline)
             | PublicationCallResult::Failed(PublishError::Unavailable) => {
-                drop(pin);
                 Ok(WriterOperationOutcome::OutcomeUnknown)
             }
-            PublicationCallResult::Failed(_) => {
-                drop(pin);
-                Err(WriterOperationError::D04Failed)
-            }
+            PublicationCallResult::Failed(_) => Err(WriterOperationError::D04Failed),
         }
-    }
-
-    fn close_reconciled_operation_locked(
-        &self,
-        assignment: Assignment,
-        pending: &PendingPublication,
-        operation: LocalOperationId,
-        cell: &ScopedWriterCell<S>,
-    ) {
-        if operation != pending.operation {
-            return;
-        }
-        {
-            let mut cell_lock = cell.lock().expect("writer cell lock");
-            if let Some(writer) = cell_lock.writer.take() {
-                let _ = writer.close();
-            }
-            cell_lock.writer_checked_out = false;
-        }
-        self.fence(assignment);
-        let _ = self.owner.request_cancel(operation);
     }
 
     /// Close new pins and begin the bounded graceful drain.

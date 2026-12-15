@@ -57,10 +57,10 @@ use quervant_distributed::control::{
 };
 use quervant_distributed::enrollment::{EnrollmentEntry, EnrollmentRoster};
 use quervant_distributed::publication::{
-    CommittedGenerationId, GrantId, InstalledOwner, NodeEnrollment, OwnerEpoch, PointerRevision,
-    PointerState, PublicationCaller, PublicationId, PublicationIntent, PublicationPointer,
-    PublicationVerifier, PublishAttempt, ReconcileOutcome, RecoveryGeneration, RecoveryOperationId,
-    Transition, WriterGrant, canonical_data_prefix,
+    AdmissionFailure, CommittedGenerationId, GrantId, InstalledOwner, NodeEnrollment, OwnerEpoch,
+    PointerRevision, PointerState, PublicationCaller, PublicationId, PublicationIntent,
+    PublicationPointer, PublicationVerifier, PublishAttempt, PublishError, ReconcileOutcome,
+    RecoveryGeneration, RecoveryOperationId, Transition, WriterGrant, canonical_data_prefix,
 };
 use quervant_distributed::rpc::authority::{
     AuthorityAdapter, AuthorityCallResult, AuthorityClient, AuthorityClientConfig, AuthorityServer,
@@ -82,6 +82,8 @@ use quervant_objectstore::{
 
 use crate::catalog::codec::{PHASE_FENCING, PHASE_NORMAL, RecoveryControl};
 use crate::catalog::store::{grant_key, recovery_key};
+use crate::rpc::authority::UnknownPublication;
+use crate::rpc::client::CallError;
 use cluster_fixture::{ClusterFixture, RawRecord};
 use support_publication::PublicationFixture;
 
@@ -3092,6 +3094,32 @@ async fn writer_real_f2_r11_missing_and_corrupt_qpub_refuse_then_restore_confirm
     rig.finish().await;
 }
 
+fn definitive_stale_publication_refusal(
+    result: &Result<AuthorityCallResult, CallError>,
+    expected_request_id: RequestId,
+    expected_attempt: &PublishAttempt,
+) -> bool {
+    match result {
+        Ok(AuthorityCallResult::Outcome(ApplicationOutcome::Publish {
+            request_id,
+            capability,
+            attempt,
+            result,
+        })) => {
+            *request_id == expected_request_id
+                && *capability == CAP_PUBLISH_GENERATION_V1
+                && attempt == expected_attempt
+                && matches!(
+                    result,
+                    PublicationCallResult::Failed(PublishError::NotAdmitted(
+                        AdmissionFailure::Assignment
+                    ))
+                )
+        }
+        _ => false,
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires owned three-member etcd and pinned RustFS; run tests/distributed/run-publication.sh"]
 async fn writer_real_f2_r12_takeover_owner_change_and_recovery_handoff() {
@@ -3303,37 +3331,135 @@ async fn writer_real_f2_r12_takeover_owner_change_and_recovery_handoff() {
         .unwrap();
     drop(guard);
 
-    // An old-grant publication submitted after successor installation is
-    // rejected with zero additional CAS and unchanged QPUB.
-    let swaps_before = rig.authority_store.counts().1;
+    // An old-grant publication submitted after successor installation must be
+    // a definitive correlated D04 Assignment refusal with zero additional CAS,
+    // immutable writes or QPUB/doc changes.
+    rig.renew_authority().await;
+    let pointer_before_stale = rig.writer.fixture.root_get(&pointer_path);
+    let etag_before_stale = rig
+        .writer
+        .fixture
+        .root_etag(&pointer_path)
+        .expect("stale QPUB ETag");
+    let counts_before = rig.authority_store.counts();
+    let stats_before = rig.service.stats();
     let stale_header = real_header(CAP_PUBLISH_GENERATION_V1, 0x42);
+    let stale_request_id = RequestId::new(&[0x42; 16]).unwrap();
     let stale_result = rig
         .client
         .publish_generation(
             stale_header,
-            stale_attempt,
+            stale_attempt.clone(),
             Duration::from_secs(10),
             &cancel,
         )
         .await;
     assert!(
-        stale_result.is_err()
-            || stale_result.is_ok_and(|result| match result {
-                AuthorityCallResult::Outcome(outcome) => !matches!(
-                    outcome.result(),
-                    PublicationCallResult::Completed(
-                        ReconcileOutcome::CommittedCurrent | ReconcileOutcome::CommittedHistorical
-                    )
-                ),
-                AuthorityCallResult::Unknown(_) => true,
-            }),
-        "old publication after installation must be rejected"
+        definitive_stale_publication_refusal(&stale_result, stale_request_id, &stale_attempt),
+        "old publication after installation must be a typed Assignment refusal, got {stale_result:?}"
     );
-    assert_eq!(rig.authority_store.counts().1, swaps_before);
+    let stats_after = rig.service.stats();
+    assert_eq!(
+        stats_after.publish_dispatched(),
+        stats_before.publish_dispatched() + 1,
+        "the stale attempt dispatches exactly one D04 admission turn"
+    );
+    assert_eq!(
+        stats_after.reconcile_dispatched(),
+        stats_before.reconcile_dispatched(),
+        "stale admission creates no reconciliation dispatch"
+    );
+    assert_eq!(
+        rig.authority_store.counts(),
+        counts_before,
+        "stale refusal performs no pointer CAS or immutable metadata/put write"
+    );
+    assert_eq!(
+        rig.writer.fixture.root_get(&pointer_path).body,
+        second_bytes,
+        "stale refusal leaves canonical QPUB bytes unchanged"
+    );
+    assert_eq!(
+        rig.writer.fixture.root_get(&pointer_path).body,
+        pointer_before_stale.body
+    );
+    assert_eq!(
+        rig.writer.fixture.root_etag(&pointer_path),
+        Some(etag_before_stale.clone()),
+        "stale refusal leaves the QPUB ETag unchanged"
+    );
+
+    // Withholding the reply to the same stale-attempt class after D04 returns
+    // produces an Unknown outcome, which the same definitive-refusal predicate
+    // must reject even though D04 was reached.
+    rig.fault
+        .withhold_publish_reply
+        .store(true, Ordering::SeqCst);
+    let dispatches_before_withheld = rig.service.stats().publish_dispatched();
+    let withheld_header = real_header(CAP_PUBLISH_GENERATION_V1, 0x43);
+    let withheld_request_id = RequestId::new(&[0x43; 16]).unwrap();
+    let withheld = rig
+        .client
+        .publish_generation(
+            withheld_header,
+            stale_attempt.clone(),
+            Duration::from_secs(10),
+            &cancel,
+        )
+        .await;
+    assert_eq!(
+        rig.service.stats().publish_dispatched(),
+        dispatches_before_withheld + 1,
+        "withheld stale reply still reached D04 admission"
+    );
+    match &withheld {
+        Ok(AuthorityCallResult::Unknown(UnknownPublication::Publish {
+            request_id,
+            capability,
+            attempt,
+        })) => {
+            assert_eq!(*request_id, withheld_request_id);
+            assert_eq!(*capability, CAP_PUBLISH_GENERATION_V1);
+            assert_eq!(attempt, &stale_attempt);
+        }
+        other => panic!("withheld stale reply must be Unknown, got {other:?}"),
+    }
+    assert!(
+        !definitive_stale_publication_refusal(&withheld, withheld_request_id, &stale_attempt),
+        "Unknown outcome must fail the definitive stale-refusal predicate"
+    );
+    rig.fault
+        .withhold_publish_reply
+        .store(false, Ordering::SeqCst);
+    rig.fault.reset();
+    assert_eq!(
+        rig.authority_store.counts(),
+        counts_before,
+        "withheld stale reply remains non-mutating"
+    );
     assert_eq!(
         rig.writer.fixture.root_get(&pointer_path).body,
         second_bytes
     );
+    assert_eq!(
+        rig.writer.fixture.root_etag(&pointer_path),
+        Some(etag_before_stale)
+    );
+    let stale_reader_workspace = temp_workspace("d05f2-r12-stale-reader");
+    std::fs::create_dir_all(&stale_reader_workspace).unwrap();
+    let stale_reader = rig
+        .open_reader(&stale_reader_workspace, &rig.pointer())
+        .await;
+    assert_eq!(
+        query(&stale_reader.snapshot(), "alpha"),
+        vec!["a".to_owned()]
+    );
+    assert_eq!(
+        query(&stale_reader.snapshot(), "beta"),
+        vec!["b".to_owned()]
+    );
+    drop(stale_reader);
+    let _ = std::fs::remove_dir_all(&stale_reader_workspace);
 
     rig.finish().await;
 }

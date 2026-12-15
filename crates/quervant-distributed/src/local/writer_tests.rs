@@ -175,6 +175,20 @@ fn insert_batch(key: &str, body: &str) -> MutationBatch {
     )])
 }
 
+fn insert_batch_of(count: usize) -> MutationBatch {
+    MutationBatch::new(
+        (0..count)
+            .map(|index| {
+                let key = format!("k{index:03}");
+                MutationCommand::new(
+                    MutationTarget::Key(DocumentKey::new(key.clone()).unwrap()),
+                    MutationAction::Insert(document(&key, &format!("value-{index}"))),
+                )
+            })
+            .collect(),
+    )
+}
+
 fn temp_workspace(label: &str) -> tempfile::TempDir {
     tempfile::Builder::new()
         .prefix(&format!("quervant-d05f-{label}-"))
@@ -420,6 +434,10 @@ impl CountingStore {
         self.puts.load(Ordering::SeqCst)
     }
 
+    fn gets_empty(&self) -> bool {
+        self.get_keys().is_empty()
+    }
+
     fn set_missing(&self, key: String) {
         *self.missing.lock().unwrap() = Some(key);
     }
@@ -531,6 +549,8 @@ enum FakePublishMode {
 enum FakeReconcileMode {
     Compute,
     Unknown,
+    WrongIntentEcho,
+    Forbidden,
     PredispatchError,
 }
 
@@ -544,6 +564,8 @@ struct FakeAuthority {
     shard: crate::catalog::LogicalShardId,
     publish_calls: AtomicU64,
     reconcile_calls: AtomicU64,
+    reconcile_dispatched: AtomicU64,
+    reconcile_failure: Mutex<Option<ErrorCode>>,
     cas_applied: AtomicU64,
     committed: Mutex<Vec<PublicationIntent>>,
     publish_mode: Mutex<FakePublishMode>,
@@ -561,6 +583,8 @@ impl FakeAuthority {
             shard,
             publish_calls: AtomicU64::new(0),
             reconcile_calls: AtomicU64::new(0),
+            reconcile_dispatched: AtomicU64::new(0),
+            reconcile_failure: Mutex::new(None),
             cas_applied: AtomicU64::new(0),
             committed: Mutex::new(Vec::new()),
             publish_mode: Mutex::new(FakePublishMode::Apply),
@@ -596,6 +620,14 @@ impl FakeAuthority {
 
     fn reconcile_calls(&self) -> u64 {
         self.reconcile_calls.load(Ordering::SeqCst)
+    }
+
+    fn reconcile_dispatched(&self) -> u64 {
+        self.reconcile_dispatched.load(Ordering::SeqCst)
+    }
+
+    fn reconcile_failure(&self) -> Option<ErrorCode> {
+        *self.reconcile_failure.lock().unwrap()
     }
 
     fn cas_applied(&self) -> u64 {
@@ -838,16 +870,26 @@ impl WriterPublicationTransport for FakeAuthority {
             let request_id = fake_header_request_id(&header);
             let capability = CAP_RECONCILE_PUBLICATION_V1;
             let mode = *self.reconcile_mode.lock().unwrap();
+            *self.reconcile_failure.lock().unwrap() = None;
+            if mode == FakeReconcileMode::Forbidden {
+                *self.reconcile_failure.lock().unwrap() = Some(ErrorCode::Forbidden);
+                return Err(CallError::Remote(ServiceError::new(
+                    ErrorCode::Forbidden,
+                    Some(request_id),
+                )));
+            }
             if mode == FakeReconcileMode::PredispatchError {
+                *self.reconcile_failure.lock().unwrap() = Some(ErrorCode::Unavailable);
                 return Err(CallError::Remote(ServiceError::new(
                     ErrorCode::Unavailable,
                     None,
                 )));
             }
-            let outcome = if mode == FakeReconcileMode::Unknown {
-                ReconcileOutcome::OutcomeUnknown
+            self.reconcile_dispatched.fetch_add(1, Ordering::SeqCst);
+            let (echoed_intent, outcome) = if mode == FakeReconcileMode::Unknown {
+                (intent.clone(), ReconcileOutcome::OutcomeUnknown)
             } else {
-                match self.reconcile_outcome(&intent) {
+                let outcome = match self.reconcile_outcome(&intent) {
                     Ok(outcome) => outcome,
                     Err(error) => {
                         return Ok(AuthorityCallResult::Outcome(
@@ -859,13 +901,29 @@ impl WriterPublicationTransport for FakeAuthority {
                             },
                         ));
                     }
+                };
+                if mode == FakeReconcileMode::WrongIntentEcho {
+                    let alternate = PublishAttempt::new(
+                        intent.shard(),
+                        intent.recovery_generation(),
+                        intent.grant_id(),
+                        intent.expected_revision(),
+                        intent.base().clone(),
+                        intent.candidate().clone(),
+                        PublicationId::from_bytes([0xef; 16]).unwrap(),
+                    )
+                    .unwrap();
+                    let alternate = PublicationIntent::new(alternate, intent.owner()).unwrap();
+                    (alternate, outcome)
+                } else {
+                    (intent.clone(), outcome)
                 }
             };
             Ok(AuthorityCallResult::Outcome(
                 ApplicationOutcome::Reconcile {
                     request_id,
                     capability,
-                    intent,
+                    intent: echoed_intent,
                     result: PublicationCallResult::Completed(outcome),
                 },
             ))
@@ -6447,4 +6505,1050 @@ async fn writer_pub_t9_delayed_first_mutation_after_opening_deadline_renews_scop
     let reader_ws = temp_workspace("pub-t9-idle-reader");
     let reader = open_reader_for_pointer(&world, reader_ws.path(), &world.pointer()).await;
     assert_eq!(query(&reader.snapshot(), "alpha"), vec!["a".to_owned()]);
+}
+
+// ---------------------------------------------------------------------------
+// D05-F2 review-2 fixups: F1 read-only reconciliation without local admission,
+// exact pending settlement, and F2 cooperative Core planning cancellation.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn writer_f1_stale_grant_and_retired_handle_reconcile_independently() {
+    let target = assignment(0);
+
+    // F1 stale grant: the original incarnation stays unrevoked and the exact
+    // original intent is still current, but its superseded grant no longer
+    // validates current writer evidence. The read-only E2 call must happen
+    // before any local admission check, while local confirmation stays refused.
+    let stale = World::new("f1-stale-grant-current", false, 2, 2).await;
+    assert_eq!(
+        stale.lifecycle.reconcile(target).await.unwrap(),
+        WriterObservation::Empty
+    );
+    stale
+        .authority
+        .set_publish_mode(FakePublishMode::ApplyThenUnknown);
+    assert_eq!(
+        stale
+            .lifecycle
+            .operate_write(target, Some(insert_batch("a", "alpha")))
+            .await
+            .unwrap(),
+        WriterOperationOutcome::OutcomeUnknown
+    );
+    let pointer_key_value = pointer_key(shard(0)).unwrap();
+    let pointer_before = stale.fake.object(&pointer_key_value).unwrap();
+    let old_operations = stale.lifecycle.owner().assignment_operations(target);
+    assert_eq!(old_operations.len(), 1);
+    assert_eq!(stale.lifecycle.pending_publication_count(), 1);
+    assert_eq!(
+        stale.lifecycle.pending_publication_operations(),
+        old_operations
+    );
+    assert_eq!(stale.authority.publish_calls(), 1);
+    assert_eq!(stale.authority.cas_applied(), 1);
+    let opens = stale.lifecycle.core_opens();
+    let qpub_reads = stale.lifecycle.qpub_reads();
+    let evidence = stale.lifecycle.evidence_observations();
+    stale.store.reset();
+    // A later assignment revision with a higher owner epoch supersedes the
+    // original grant; the node incarnation is still the original unrevoked one.
+    let replacement = assignment_at(0, 2);
+    stale.proof.set_grant(Some(grant_with_recovery(1, 2, 2)));
+    stale.proof.set_state_revision(2, vec![replacement]);
+    stale.proof.set_assignment_in_view(replacement);
+    let result = stale.lifecycle.operate_write(target, None).await;
+    assert_eq!(
+        result.unwrap_err(),
+        WriterOperationError::ConfirmationRefused
+    );
+    assert_eq!(stale.authority.reconcile_calls(), 1);
+    assert_eq!(stale.authority.reconcile_dispatched(), 1);
+    assert_eq!(stale.authority.publish_calls(), 1);
+    assert_eq!(stale.authority.cas_applied(), 1);
+    assert_eq!(stale.store.puts(), 0);
+    assert_eq!(stale.lifecycle.core_opens(), opens);
+    assert_eq!(stale.lifecycle.evidence_observations(), evidence);
+    assert_eq!(
+        stale.fake.object(&pointer_key_value).unwrap(),
+        pointer_before
+    );
+    assert_eq!(stale.lifecycle.pending_publication_count(), 1);
+    assert_ne!(
+        stale.lifecycle.status(target).observation,
+        WriterObservation::Ready
+    );
+    assert!(stale.lifecycle.begin_new_work(target).await.is_err());
+    assert_eq!(
+        stale
+            .lifecycle
+            .operate_write(target, Some(insert_batch("x", "xray")))
+            .await
+            .unwrap_err(),
+        WriterOperationError::PendingPublication
+    );
+    assert_eq!(stale.authority.publish_calls(), 1);
+    assert_eq!(stale.authority.cas_applied(), 1);
+    assert_eq!(stale.lifecycle.core_opens(), opens);
+    assert_eq!(stale.lifecycle.qpub_reads(), qpub_reads);
+
+    // F1 retired handle: retiring the original local operation leaves the
+    // exact pending intent without any installed handle. The E2 read still
+    // happens once and still refuses local confirmation without touching QPUB.
+    let retired = World::new("f1-retired-handle-current", false, 2, 2).await;
+    assert_eq!(
+        retired.lifecycle.reconcile(target).await.unwrap(),
+        WriterObservation::Empty
+    );
+    retired
+        .authority
+        .set_publish_mode(FakePublishMode::ApplyThenUnknown);
+    assert_eq!(
+        retired
+            .lifecycle
+            .operate_write(target, Some(insert_batch("a", "alpha")))
+            .await
+            .unwrap(),
+        WriterOperationOutcome::OutcomeUnknown
+    );
+    let pointer_before = retired.fake.object(&pointer_key_value).unwrap();
+    let opens = retired.lifecycle.core_opens();
+    let qpub_reads = retired.lifecycle.qpub_reads();
+    let evidence = retired.lifecycle.evidence_observations();
+    retired.lifecycle.cancel(target).unwrap();
+    wait_records(&retired, 0).await;
+    assert_eq!(workspace_entries(&retired.workspace), 0);
+    assert_eq!(retired.lifecycle.owner().snapshot().held.writer_slots(), 0);
+    assert_eq!(retired.lifecycle.pending_publication_count(), 1);
+    retired.store.reset();
+    let result = retired.lifecycle.operate_write(target, None).await;
+    assert_eq!(
+        result.unwrap_err(),
+        WriterOperationError::ConfirmationRefused
+    );
+    assert_eq!(retired.authority.reconcile_calls(), 1);
+    assert_eq!(retired.authority.reconcile_dispatched(), 1);
+    assert_eq!(retired.authority.publish_calls(), 1);
+    assert_eq!(retired.authority.cas_applied(), 1);
+    assert_eq!(retired.store.puts(), 0);
+    assert!(retired.store.gets_empty());
+    assert_eq!(retired.lifecycle.core_opens(), opens);
+    assert_eq!(retired.lifecycle.qpub_reads(), qpub_reads);
+    assert_eq!(retired.lifecycle.evidence_observations(), evidence);
+    assert_eq!(
+        retired.fake.object(&pointer_key_value).unwrap(),
+        pointer_before
+    );
+    assert_eq!(retired.lifecycle.pending_publication_count(), 1);
+    assert_ne!(
+        retired.lifecycle.status(target).observation,
+        WriterObservation::Ready
+    );
+    assert!(retired.lifecycle.begin_new_work(target).await.is_err());
+    assert_eq!(
+        retired
+            .lifecycle
+            .operate_write(target, Some(insert_batch("x", "xray")))
+            .await
+            .unwrap_err(),
+        WriterOperationError::PendingPublication
+    );
+    assert_eq!(retired.authority.publish_calls(), 1);
+    assert_eq!(retired.authority.cas_applied(), 1);
+    assert_eq!(retired.lifecycle.core_opens(), opens);
+
+    // Positive control: a live original owner still confirms exactly once with
+    // zero new upload/CAS and restores the committed document.
+    let live = World::new("f1-live-owner-control", false, 2, 2).await;
+    assert_eq!(
+        live.lifecycle.reconcile(target).await.unwrap(),
+        WriterObservation::Empty
+    );
+    live.authority
+        .set_publish_mode(FakePublishMode::ApplyThenUnknown);
+    assert_eq!(
+        live.lifecycle
+            .operate_write(target, Some(insert_batch("a", "alpha")))
+            .await
+            .unwrap(),
+        WriterOperationOutcome::OutcomeUnknown
+    );
+    let live_publication = live.authority.committed()[0].publication_id();
+    let pointer_before = live.fake.object(&pointer_key_value).unwrap();
+    let opens = live.lifecycle.core_opens();
+    live.store.reset();
+    assert_eq!(
+        live.lifecycle.operate_write(target, None).await.unwrap(),
+        WriterOperationOutcome::ReconciledCurrent {
+            generation: 1,
+            publication_id: live_publication,
+        }
+    );
+    assert_eq!(live.authority.reconcile_calls(), 1);
+    assert_eq!(live.authority.reconcile_dispatched(), 1);
+    assert_eq!(live.authority.publish_calls(), 1);
+    assert_eq!(live.authority.cas_applied(), 1);
+    assert_eq!(live.store.puts(), 0);
+    assert_eq!(live.lifecycle.core_opens(), opens);
+    assert_eq!(
+        live.fake.object(&pointer_key_value).unwrap(),
+        pointer_before
+    );
+    assert_eq!(live.lifecycle.pending_publication_count(), 0);
+    assert_eq!(
+        live.lifecycle.status(target).observation,
+        WriterObservation::Ready
+    );
+    let reader_ws = temp_workspace("f1-live-owner-reader");
+    let reader = open_reader_for_pointer(&live, reader_ws.path(), &live.pointer()).await;
+    assert_eq!(query(&reader.snapshot(), "alpha"), vec!["a".to_owned()]);
+    drop(reader);
+}
+
+#[tokio::test]
+async fn writer_f1_retired_handle_historical_reconciliation_preserves_successor() {
+    let target = assignment(0);
+    let fake = Arc::new(FakeObjectStore::immutable());
+    let seed_ws = temp_workspace("f1-hist-seed");
+    let prepared = prepare_generation(&fake, seed_ws.path(), &[("seed", "seed")], None).await;
+    let old_world = World::from_parts(
+        temp_workspace("f1-hist-old"),
+        Arc::clone(&fake),
+        prepared.clone(),
+        false,
+        2,
+        2,
+        false,
+    );
+    assert_eq!(
+        old_world.lifecycle.reconcile(target).await.unwrap(),
+        WriterObservation::Empty
+    );
+    old_world
+        .authority
+        .set_publish_mode(FakePublishMode::ApplyThenUnknown);
+    assert_eq!(
+        old_world
+            .lifecycle
+            .operate_write(target, Some(insert_batch("a", "alpha")))
+            .await
+            .unwrap(),
+        WriterOperationOutcome::OutcomeUnknown
+    );
+    let old_intent = old_world.authority.committed()[0].clone();
+    let old_publication = old_intent.publication_id();
+    let current = old_world.pointer();
+    let old_world_pointer_key = pointer_key(shard(0)).unwrap();
+
+    // Retire the old local handle completely before any reconciliation.
+    old_world.lifecycle.cancel(target).unwrap();
+    wait_records(&old_world, 0).await;
+    assert_eq!(workspace_entries(&old_world.workspace), 0);
+    assert_eq!(
+        old_world.lifecycle.owner().snapshot().held.writer_slots(),
+        0
+    );
+    assert_eq!(old_world.lifecycle.pending_publication_count(), 1);
+
+    // A new owner epoch installs over the preserved committed base and commits a
+    // later generation from an independently opened successor.
+    let successor_pointer = changed(current.install_owner(
+        current.revision(),
+        shard(0),
+        recovery(1),
+        owner_with_recovery(1, 2),
+    ));
+    let successor_world = World::from_parts(
+        temp_workspace("f1-hist-succ"),
+        Arc::clone(&fake),
+        prepared,
+        false,
+        2,
+        2,
+        false,
+    );
+    successor_world.set_pointer(&successor_pointer);
+    successor_world
+        .proof
+        .set_grant(Some(grant_with_recovery(1, 2, 1)));
+    assert_eq!(
+        successor_world.lifecycle.reconcile(target).await.unwrap(),
+        WriterObservation::Ready
+    );
+    let guard = successor_world
+        .lifecycle
+        .begin_new_work(target)
+        .await
+        .unwrap();
+    guard
+        .with_writer(|writer| {
+            assert_eq!(
+                query(&writer.reader().unwrap(), "alpha"),
+                vec!["a".to_owned()]
+            );
+        })
+        .unwrap();
+    drop(guard);
+    let later = successor_world
+        .lifecycle
+        .operate_write(target, Some(insert_batch("b", "beta")))
+        .await
+        .expect("successor generation two");
+    assert!(matches!(
+        later,
+        WriterOperationOutcome::Confirmed { generation: 2, .. }
+    ));
+    assert_eq!(
+        successor_world.pointer().committed().unwrap().generation(),
+        generation(2)
+    );
+
+    // Old retired-handle reconciliation still reaches E2 once, settles the old
+    // intent as historical and leaves every authoritative/successor artifact
+    // untouched.
+    let pointer_before = fake.object(&old_world_pointer_key).unwrap();
+    let opens = old_world.lifecycle.core_opens();
+    let qpub_reads = old_world.lifecycle.qpub_reads();
+    old_world.store.reset();
+    let historical = old_world
+        .lifecycle
+        .operate_write(target, None)
+        .await
+        .expect("historical old intent");
+    assert_eq!(
+        historical,
+        WriterOperationOutcome::ReconciledHistorical {
+            generation: 1,
+            publication_id: old_publication,
+        }
+    );
+    assert_eq!(old_world.authority.reconcile_calls(), 1);
+    assert_eq!(old_world.authority.reconcile_dispatched(), 1);
+    assert_eq!(old_world.authority.publish_calls(), 1);
+    assert_eq!(old_world.authority.cas_applied(), 1);
+    assert_eq!(old_world.store.puts(), 0);
+    assert!(old_world.store.gets_empty());
+    assert_eq!(old_world.lifecycle.core_opens(), opens);
+    assert_eq!(old_world.lifecycle.qpub_reads(), qpub_reads);
+    assert_eq!(fake.object(&old_world_pointer_key).unwrap(), pointer_before);
+    assert_eq!(old_world.lifecycle.pending_publication_count(), 0);
+    assert_eq!(old_world.lifecycle.owner().snapshot().records, 0);
+    assert_eq!(workspace_entries(&old_world.workspace), 0);
+    assert_ne!(
+        old_world.lifecycle.status(target).observation,
+        WriterObservation::Ready
+    );
+    assert!(old_world.lifecycle.begin_new_work(target).await.is_err());
+
+    // The successor and its independently materialized documents are intact.
+    let reader_ws = temp_workspace("f1-hist-successor-reader");
+    let reader = open_reader_for_pointer(
+        &successor_world,
+        reader_ws.path(),
+        &successor_world.pointer(),
+    )
+    .await;
+    assert_eq!(query(&reader.snapshot(), "alpha"), vec!["a".to_owned()]);
+    assert_eq!(query(&reader.snapshot(), "beta"), vec!["b".to_owned()]);
+    drop(reader);
+    assert_eq!(
+        successor_world.lifecycle.status(target).observation,
+        WriterObservation::Ready
+    );
+    let guard = successor_world
+        .lifecycle
+        .begin_new_work(target)
+        .await
+        .unwrap();
+    assert_eq!(guard.target().generation(), Some(generation(2)));
+    guard
+        .with_writer(|writer| {
+            assert_eq!(
+                query(&writer.reader().unwrap(), "alpha"),
+                vec!["a".to_owned()]
+            );
+            assert_eq!(
+                query(&writer.reader().unwrap(), "beta"),
+                vec!["b".to_owned()]
+            );
+        })
+        .unwrap();
+    drop(guard);
+    successor_world.lifecycle.cancel(target).unwrap();
+    wait_records(&successor_world, 0).await;
+}
+
+#[tokio::test]
+async fn writer_f1_pending_settlement_isolated_from_successor_handle_and_block() {
+    let target = assignment(0);
+    let world = World::new("f1-overlap-successor", false, 2, 2).await;
+    assert_eq!(
+        world.lifecycle.reconcile(target).await.unwrap(),
+        WriterObservation::Empty
+    );
+    let old_pin = world.lifecycle.begin_new_work(target).await.unwrap();
+    let old_operation = old_pin.operation();
+    let new_grant = grant_with_recovery(1, 2, 1);
+    let new_owner = owner_with_recovery(1, 2);
+    let fake = Arc::clone(&world.fake);
+    let proof = Arc::clone(&world.proof);
+    world.authority.set_post_apply_hook(move || {
+        let key = pointer_key(shard(0)).unwrap();
+        let current = PublicationPointer::decode(&fake.object(&key).unwrap(), shard(0)).unwrap();
+        let successor =
+            changed(current.install_owner(current.revision(), shard(0), recovery(1), new_owner));
+        fake.insert_raw(&key, &successor.encode().unwrap());
+        proof.set_grant(Some(new_grant));
+    });
+    let refused = world
+        .lifecycle
+        .operate_write(target, Some(insert_batch("a", "alpha")))
+        .await;
+    assert_eq!(
+        refused.unwrap_err(),
+        WriterOperationError::ConfirmationRefused
+    );
+    assert_eq!(world.lifecycle.pending_publication_count(), 1);
+    let old_publication = world.authority.committed()[0].publication_id();
+
+    // The independently admitted successor opens from the preserved committed
+    // base while the pinned old operation still retains its exact charge and
+    // workspace. The old pending record remains bounded and unchanged.
+    let opens = world.lifecycle.core_opens();
+    assert_eq!(
+        world.lifecycle.reconcile(target).await.unwrap(),
+        WriterObservation::Ready
+    );
+    assert_eq!(world.lifecycle.core_opens(), opens + 1);
+    let successor_operation = world
+        .lifecycle
+        .owner()
+        .assignment_operations(target)
+        .into_iter()
+        .find(|operation| *operation != old_operation)
+        .expect("successor operation");
+    assert_eq!(
+        world.lifecycle.owner().snapshot().held.writer_slots(),
+        2,
+        "old pinned charge and successor charge both retained during overlap"
+    );
+    assert_eq!(workspace_entries(&world.workspace), 2);
+    assert_eq!(
+        world.lifecycle.pending_publication_operations(),
+        vec![old_operation]
+    );
+
+    let confirmed = world
+        .lifecycle
+        .operate_write(target, Some(insert_batch("b", "beta")))
+        .await
+        .expect("successor publication");
+    assert!(matches!(
+        confirmed,
+        WriterOperationOutcome::Confirmed { generation: 2, .. }
+    ));
+    let pointer_before = world.fake.object(&pointer_key(shard(0)).unwrap()).unwrap();
+    let publish_calls = world.authority.publish_calls();
+    let cas = world.authority.cas_applied();
+    let opens = world.lifecycle.core_opens();
+    world.store.reset();
+    let historical = world
+        .lifecycle
+        .operate_write(target, None)
+        .await
+        .expect("old historical settlement");
+    assert_eq!(
+        historical,
+        WriterOperationOutcome::ReconciledHistorical {
+            generation: 1,
+            publication_id: old_publication,
+        }
+    );
+    assert_eq!(world.authority.reconcile_calls(), 1);
+    assert_eq!(world.authority.reconcile_dispatched(), 1);
+    assert_eq!(world.authority.publish_calls(), publish_calls);
+    assert_eq!(world.authority.cas_applied(), cas);
+    assert_eq!(world.store.puts(), 0);
+    assert_eq!(world.store.qpub_gets(), 0);
+    assert_eq!(world.lifecycle.core_opens(), opens);
+    assert_eq!(
+        world.fake.object(&pointer_key(shard(0)).unwrap()).unwrap(),
+        pointer_before
+    );
+    assert_eq!(world.lifecycle.pending_publication_count(), 0);
+    // The old operation is cancelled but its held pin retains its charge until
+    // actual release; the successor handle remains active and untouched.
+    let old_snapshot = world
+        .lifecycle
+        .owner()
+        .operation(old_operation)
+        .expect("old operation retained by pin");
+    assert_eq!(old_snapshot.phase, super::Phase::Retiring);
+    assert_eq!(world.lifecycle.owner().snapshot().held.writer_slots(), 2);
+    assert_eq!(workspace_entries(&world.workspace), 2);
+    assert_eq!(
+        world.lifecycle.status(target).observation,
+        WriterObservation::Ready
+    );
+    let guard = world.lifecycle.begin_new_work(target).await.unwrap();
+    assert_eq!(guard.operation(), successor_operation);
+    assert_eq!(guard.target().generation(), Some(generation(2)));
+    guard
+        .with_writer(|writer| {
+            assert_eq!(
+                query(&writer.reader().unwrap(), "alpha"),
+                vec!["a".to_owned()]
+            );
+            assert_eq!(
+                query(&writer.reader().unwrap(), "beta"),
+                vec!["b".to_owned()]
+            );
+        })
+        .unwrap();
+    drop(guard);
+    drop(old_pin);
+    wait_for("old pinned operation released", || {
+        world.lifecycle.owner().operation(old_operation).is_none()
+    })
+    .await;
+    assert_eq!(
+        world.lifecycle.owner().assignment_operations(target),
+        vec![successor_operation]
+    );
+    assert_eq!(world.lifecycle.owner().snapshot().held.writer_slots(), 1);
+    assert_eq!(workspace_entries(&world.workspace), 1);
+    let reader_ws = temp_workspace("f1-overlap-reader");
+    let reader = open_reader_for_pointer(&world, reader_ws.path(), &world.pointer()).await;
+    assert_eq!(query(&reader.snapshot(), "alpha"), vec!["a".to_owned()]);
+    assert_eq!(query(&reader.snapshot(), "beta"), vec!["b".to_owned()]);
+    drop(reader);
+    world.lifecycle.cancel(target).unwrap();
+    wait_records(&world, 0).await;
+}
+
+#[tokio::test]
+async fn writer_f1_successor_pending_at_same_assignment_settles_exactly() {
+    let target = assignment(0);
+    let world = World::new("f1-two-pending", false, 2, 2).await;
+    assert_eq!(
+        world.lifecycle.reconcile(target).await.unwrap(),
+        WriterObservation::Empty
+    );
+    let old_operation = world.lifecycle.owner().assignment_operations(target)[0];
+    world
+        .authority
+        .set_publish_mode(FakePublishMode::ApplyThenUnknown);
+    assert_eq!(
+        world
+            .lifecycle
+            .operate_write(target, Some(insert_batch("a", "alpha")))
+            .await
+            .unwrap(),
+        WriterOperationOutcome::OutcomeUnknown
+    );
+    let old_publication = world.authority.committed()[0].publication_id();
+    let current = world.pointer();
+    let successor_pointer = changed(current.install_owner(
+        current.revision(),
+        shard(0),
+        recovery(1),
+        owner_with_recovery(1, 2),
+    ));
+    world.set_pointer(&successor_pointer);
+    world.proof.set_grant(Some(grant_with_recovery(1, 2, 1)));
+    assert_eq!(
+        world.lifecycle.reconcile(target).await.unwrap(),
+        WriterObservation::Ready
+    );
+    assert_eq!(world.lifecycle.owner().operation(old_operation), None);
+    assert_eq!(
+        world.lifecycle.pending_publication_operations(),
+        vec![old_operation]
+    );
+
+    // A second lost acknowledgment under the successor creates a second exact
+    // pending record at the same assignment. Recovery selection targets the
+    // installed successor's pending record only.
+    world
+        .authority
+        .set_reconcile_mode(FakeReconcileMode::Compute);
+    world
+        .authority
+        .set_publish_mode(FakePublishMode::ApplyThenUnknown);
+    assert_eq!(
+        world
+            .lifecycle
+            .operate_write(target, Some(insert_batch("b", "beta")))
+            .await
+            .unwrap(),
+        WriterOperationOutcome::OutcomeUnknown
+    );
+    let successor_operation = world
+        .lifecycle
+        .owner()
+        .assignment_operations(target)
+        .into_iter()
+        .find(|operation| *operation != old_operation)
+        .expect("successor operation");
+    assert_eq!(world.lifecycle.pending_publication_count(), 2);
+    assert_eq!(
+        world.lifecycle.pending_publication_operations(),
+        vec![old_operation, successor_operation]
+    );
+    world.authority.set_publish_mode(FakePublishMode::Apply);
+    let successor_publication = world.authority.committed()[1].publication_id();
+    world.store.reset();
+    assert_eq!(
+        world.lifecycle.operate_write(target, None).await.unwrap(),
+        WriterOperationOutcome::ReconciledCurrent {
+            generation: 2,
+            publication_id: successor_publication,
+        }
+    );
+    assert_eq!(
+        world.lifecycle.pending_publication_operations(),
+        vec![old_operation],
+        "settling the successor pending record never removes the old exact intent"
+    );
+    assert_eq!(world.lifecycle.pending_publication_count(), 1);
+    assert_eq!(world.store.puts(), 0);
+    assert_eq!(
+        world.lifecycle.status(target).observation,
+        WriterObservation::Ready
+    );
+
+    world.store.reset();
+    assert_eq!(
+        world.lifecycle.operate_write(target, None).await.unwrap(),
+        WriterOperationOutcome::ReconciledHistorical {
+            generation: 1,
+            publication_id: old_publication,
+        }
+    );
+    assert_eq!(world.lifecycle.pending_publication_count(), 0);
+    assert_eq!(world.store.puts(), 0);
+    assert_eq!(world.authority.publish_calls(), 2);
+    assert_eq!(world.authority.cas_applied(), 2);
+    let guard = world.lifecycle.begin_new_work(target).await.unwrap();
+    assert_eq!(guard.operation(), successor_operation);
+    assert_eq!(guard.target().generation(), Some(generation(2)));
+    guard
+        .with_writer(|writer| {
+            assert_eq!(
+                query(&writer.reader().unwrap(), "alpha"),
+                vec!["a".to_owned()]
+            );
+            assert_eq!(
+                query(&writer.reader().unwrap(), "beta"),
+                vec!["b".to_owned()]
+            );
+        })
+        .unwrap();
+    drop(guard);
+    world.lifecycle.cancel(target).unwrap();
+    wait_records(&world, 0).await;
+}
+
+#[tokio::test]
+async fn writer_f1_reconcile_negative_modes_retain_pending_and_refuse_confirmation() {
+    let target = assignment(0);
+    for (label, mode) in [
+        ("revoked", FakeReconcileMode::Forbidden),
+        ("unknown", FakeReconcileMode::Unknown),
+        ("wrong-echo", FakeReconcileMode::WrongIntentEcho),
+    ] {
+        let world = World::new(&format!("f1-neg-{label}"), false, 2, 2).await;
+        assert_eq!(
+            world.lifecycle.reconcile(target).await.unwrap(),
+            WriterObservation::Empty
+        );
+        world
+            .authority
+            .set_publish_mode(FakePublishMode::ApplyThenUnknown);
+        assert_eq!(
+            world
+                .lifecycle
+                .operate_write(target, Some(insert_batch("a", "alpha")))
+                .await
+                .unwrap(),
+            WriterOperationOutcome::OutcomeUnknown
+        );
+        let pointer_before = world.fake.object(&pointer_key(shard(0)).unwrap()).unwrap();
+        let opens = world.lifecycle.core_opens();
+        let qpub_reads = world.lifecycle.qpub_reads();
+        let evidence = world.lifecycle.evidence_observations();
+        world.store.reset();
+        world.authority.set_reconcile_mode(mode);
+        let result = world.lifecycle.operate_write(target, None).await;
+        match mode {
+            FakeReconcileMode::Forbidden => {
+                assert_eq!(result.unwrap_err(), WriterOperationError::E2Transport);
+                assert_eq!(
+                    world.authority.reconcile_failure(),
+                    Some(ErrorCode::Forbidden)
+                );
+                assert_eq!(world.authority.reconcile_dispatched(), 0);
+            }
+            FakeReconcileMode::Unknown => {
+                assert_eq!(result.unwrap(), WriterOperationOutcome::OutcomeUnknown);
+                assert_eq!(world.authority.reconcile_dispatched(), 1);
+            }
+            FakeReconcileMode::WrongIntentEcho => {
+                assert_eq!(result.unwrap_err(), WriterOperationError::E2InvalidReply);
+                assert_eq!(world.authority.reconcile_dispatched(), 1);
+            }
+            _ => unreachable!(),
+        }
+        assert_eq!(world.authority.reconcile_calls(), 1);
+        assert_eq!(world.authority.publish_calls(), 1);
+        assert_eq!(world.authority.cas_applied(), 1);
+        assert_eq!(world.store.puts(), 0);
+        assert_eq!(world.lifecycle.core_opens(), opens);
+        assert_eq!(world.lifecycle.qpub_reads(), qpub_reads);
+        assert_eq!(world.lifecycle.evidence_observations(), evidence);
+        assert!(world.store.gets_empty());
+        assert_eq!(
+            world.fake.object(&pointer_key(shard(0)).unwrap()).unwrap(),
+            pointer_before
+        );
+        assert_eq!(world.lifecycle.pending_publication_count(), 1);
+        assert_ne!(
+            world.lifecycle.status(target).observation,
+            WriterObservation::Ready
+        );
+        assert_eq!(
+            world.lifecycle.begin_new_work(target).await.unwrap_err(),
+            WriterError::PublicationPending
+        );
+    }
+}
+
+#[tokio::test]
+async fn writer_f1_conflict_rejected_and_cleanup_failure_retain_or_settle_exactly() {
+    let target = assignment(0);
+
+    // Conflict settles the exact pending operation and releases its charge only
+    // after verified cleanup, with zero upload/CAS and unchanged QPUB.
+    let conflict = World::new("f1-conflict", false, 2, 2).await;
+    assert_eq!(
+        conflict.lifecycle.reconcile(target).await.unwrap(),
+        WriterObservation::Empty
+    );
+    conflict
+        .authority
+        .set_publish_mode(FakePublishMode::ApplyThenUnknown);
+    assert_eq!(
+        conflict
+            .lifecycle
+            .operate_write(target, Some(insert_batch("a", "alpha")))
+            .await
+            .unwrap(),
+        WriterOperationOutcome::OutcomeUnknown
+    );
+    let next = conflict.prepare_next("b", "beta").await;
+    let winner_pointer = successor_pointer(&conflict.pointer(), &next, 0xc3);
+    conflict.set_pointer(&winner_pointer);
+    conflict.authority.committed.lock().unwrap().clear();
+    let pointer_before = conflict
+        .fake
+        .object(&pointer_key(shard(0)).unwrap())
+        .unwrap();
+    let opens = conflict.lifecycle.core_opens();
+    let qpub_reads = conflict.lifecycle.qpub_reads();
+    conflict.store.reset();
+    assert_eq!(
+        conflict
+            .lifecycle
+            .operate_write(target, None)
+            .await
+            .unwrap(),
+        WriterOperationOutcome::Conflict {
+            winner_generation: 2,
+        }
+    );
+    assert_eq!(conflict.authority.reconcile_calls(), 1);
+    assert_eq!(conflict.authority.reconcile_dispatched(), 1);
+    assert_eq!(conflict.authority.publish_calls(), 1);
+    assert_eq!(conflict.authority.cas_applied(), 1);
+    assert_eq!(conflict.store.puts(), 0);
+    assert!(conflict.store.gets_empty());
+    assert_eq!(conflict.lifecycle.core_opens(), opens);
+    assert_eq!(conflict.lifecycle.qpub_reads(), qpub_reads);
+    assert_eq!(
+        conflict
+            .fake
+            .object(&pointer_key(shard(0)).unwrap())
+            .unwrap(),
+        pointer_before
+    );
+    assert_eq!(conflict.lifecycle.pending_publication_count(), 0);
+    assert_eq!(conflict.lifecycle.owner().snapshot().records, 0);
+    assert_eq!(conflict.lifecycle.owner().snapshot().held.writer_slots(), 0);
+    assert_eq!(workspace_entries(&conflict.workspace), 0);
+    assert!(conflict.lifecycle.begin_new_work(target).await.is_err());
+
+    // Rejected with a failed workspace cleanup keeps the pending intent and the
+    // exact charge/workspace quarantined until verified retry settles it.
+    let rejected = World::new("f1-rejected-cleanup", false, 2, 2).await;
+    assert_eq!(
+        rejected.lifecycle.reconcile(target).await.unwrap(),
+        WriterObservation::Empty
+    );
+    rejected
+        .authority
+        .set_publish_mode(FakePublishMode::ApplyThenUnknown);
+    assert_eq!(
+        rejected
+            .lifecycle
+            .operate_write(target, Some(insert_batch("a", "alpha")))
+            .await
+            .unwrap(),
+        WriterOperationOutcome::OutcomeUnknown
+    );
+    let old_expected = rejected.authority.committed()[0].expected_revision();
+    let owned = changed(PublicationPointer::initial(shard(0)).install_owner(
+        revision(1),
+        shard(0),
+        recovery(1),
+        owner_at(1),
+    ));
+    let rejected_pointer =
+        changed(owned.install_owner(owned.revision(), shard(0), recovery(1), owner_at(2)));
+    assert!(rejected_pointer.revision() > old_expected);
+    rejected.set_pointer(&rejected_pointer);
+    let pointer_before = rejected
+        .fake
+        .object(&pointer_key(shard(0)).unwrap())
+        .unwrap();
+    let opens = rejected.lifecycle.core_opens();
+    let qpub_reads = rejected.lifecycle.qpub_reads();
+    rejected.store.reset();
+    rejected.lifecycle.fail_next_workspace_removal();
+    assert_eq!(
+        rejected
+            .lifecycle
+            .operate_write(target, None)
+            .await
+            .unwrap_err(),
+        WriterOperationError::Writer(WriterError::CleanupPending)
+    );
+    assert_eq!(rejected.authority.reconcile_calls(), 1);
+    assert_eq!(rejected.authority.reconcile_dispatched(), 1);
+    assert_eq!(rejected.authority.publish_calls(), 1);
+    assert_eq!(rejected.authority.cas_applied(), 1);
+    assert_eq!(rejected.store.puts(), 0);
+    assert!(rejected.store.gets_empty());
+    assert_eq!(rejected.lifecycle.core_opens(), opens);
+    assert_eq!(rejected.lifecycle.qpub_reads(), qpub_reads);
+    assert_eq!(
+        rejected
+            .fake
+            .object(&pointer_key(shard(0)).unwrap())
+            .unwrap(),
+        pointer_before
+    );
+    assert_eq!(rejected.lifecycle.pending_publication_count(), 1);
+    assert!(rejected.lifecycle.owner().snapshot().cleanup_pending);
+    assert_eq!(workspace_entries(&rejected.workspace), 1);
+    assert_eq!(rejected.lifecycle.owner().snapshot().held.writer_slots(), 1);
+    rejected.lifecycle.fail_next_workspace_removal();
+    assert_eq!(
+        rejected.lifecycle.retry_cleanup(target).unwrap_err(),
+        WriterError::CleanupPending
+    );
+    assert_eq!(workspace_entries(&rejected.workspace), 1);
+    assert_eq!(rejected.lifecycle.pending_publication_count(), 1);
+    rejected.lifecycle.retry_cleanup(target).unwrap();
+    assert_eq!(workspace_entries(&rejected.workspace), 0);
+    assert!(!rejected.lifecycle.owner().snapshot().cleanup_pending);
+    assert_eq!(
+        rejected
+            .lifecycle
+            .operate_write(target, None)
+            .await
+            .unwrap(),
+        WriterOperationOutcome::Rejected
+    );
+    assert_eq!(rejected.authority.reconcile_calls(), 2);
+    assert_eq!(rejected.lifecycle.pending_publication_count(), 0);
+    assert_eq!(rejected.lifecycle.owner().snapshot().records, 0);
+    assert_eq!(rejected.lifecycle.owner().snapshot().held.writer_slots(), 0);
+}
+
+#[tokio::test]
+async fn writer_f2_operation_cancellation_interrupts_core_planning_atomically() {
+    let target = assignment(0);
+    let world = World::new("f2-plan-cancel", true, 2, 2).await;
+    assert_eq!(
+        world.lifecycle.reconcile(target).await.unwrap(),
+        WriterObservation::Ready
+    );
+    let pointer_before = world.fake.object(&pointer_key(shard(0)).unwrap()).unwrap();
+    let opens = world.lifecycle.core_opens();
+    let guard = world.lifecycle.begin_new_work(target).await.unwrap();
+    let token = guard.cancellation();
+    drop(guard);
+    world.lifecycle.arm_cancellation_poll_cancel(token, 6);
+    world.store.reset();
+    let result = world
+        .lifecycle
+        .operate_write(target, Some(insert_batch_of(16)))
+        .await;
+    assert!(
+        world.lifecycle.cancellation_poll_count() >= 6,
+        "Core planning cancellation poll was not reached"
+    );
+    assert_eq!(
+        result.unwrap_err(),
+        WriterOperationError::Writer(WriterError::Cancelled)
+    );
+    assert_eq!(world.authority.publish_calls(), 0);
+    assert_eq!(world.authority.cas_applied(), 0);
+    assert_eq!(world.store.puts(), 0);
+    assert_eq!(world.lifecycle.core_opens(), opens);
+    assert_eq!(world.lifecycle.pending_publication_count(), 0);
+    assert_eq!(
+        world.fake.object(&pointer_key(shard(0)).unwrap()).unwrap(),
+        pointer_before
+    );
+    wait_records(&world, 0).await;
+    assert_eq!(workspace_entries(&world.workspace), 0);
+    assert_eq!(world.lifecycle.owner().snapshot().held.writer_slots(), 0);
+    assert_eq!(
+        world
+            .lifecycle
+            .owner()
+            .snapshot()
+            .held
+            .materialization_slots(),
+        0
+    );
+    let reader_ws = temp_workspace("f2-plan-cancel-reader");
+    let reader = open_reader_for_pointer(&world, reader_ws.path(), &world.pointer()).await;
+    assert_eq!(query(&reader.snapshot(), "alpha"), vec!["a".to_owned()]);
+    assert!(query(&reader.snapshot(), "value-0").is_empty());
+    drop(reader);
+
+    // Cancellation on the very first planning poll also leaves zero effects.
+    assert_eq!(
+        world.lifecycle.reconcile(target).await.unwrap(),
+        WriterObservation::Ready
+    );
+    let guard = world.lifecycle.begin_new_work(target).await.unwrap();
+    let token = guard.cancellation();
+    drop(guard);
+    world.lifecycle.arm_cancellation_poll_cancel(token, 1);
+    let opens = world.lifecycle.core_opens();
+    let result = world
+        .lifecycle
+        .operate_write(target, Some(insert_batch_of(8)))
+        .await;
+    assert_eq!(world.lifecycle.cancellation_poll_count(), 1);
+    assert_eq!(
+        result.unwrap_err(),
+        WriterOperationError::Writer(WriterError::Cancelled)
+    );
+    assert_eq!(world.authority.publish_calls(), 0);
+    assert_eq!(world.authority.cas_applied(), 0);
+    assert_eq!(world.store.puts(), 0);
+    assert_eq!(world.lifecycle.core_opens(), opens);
+    assert_eq!(
+        world.fake.object(&pointer_key(shard(0)).unwrap()).unwrap(),
+        pointer_before
+    );
+    wait_records(&world, 0).await;
+    assert_eq!(workspace_entries(&world.workspace), 0);
+
+    // Failed cleanup after planning cancellation retains the exact charge,
+    // workspace and quarantine until verified retry releases it.
+    let quarantine = World::new("f2-plan-cancel-quarantine", true, 2, 2).await;
+    assert_eq!(
+        quarantine.lifecycle.reconcile(target).await.unwrap(),
+        WriterObservation::Ready
+    );
+    let opens = quarantine.lifecycle.core_opens();
+    let guard = quarantine.lifecycle.begin_new_work(target).await.unwrap();
+    let token = guard.cancellation();
+    drop(guard);
+    quarantine.lifecycle.arm_cancellation_poll_cancel(token, 5);
+    quarantine.lifecycle.fail_next_workspace_removal();
+    let result = quarantine
+        .lifecycle
+        .operate_write(target, Some(insert_batch_of(16)))
+        .await;
+    assert_eq!(
+        result.unwrap_err(),
+        WriterOperationError::Writer(WriterError::Cancelled)
+    );
+    assert!(quarantine.lifecycle.owner().snapshot().cleanup_pending);
+    assert_eq!(workspace_entries(&quarantine.workspace), 1);
+    assert_eq!(
+        quarantine.lifecycle.owner().snapshot().held.writer_slots(),
+        1
+    );
+    assert_eq!(
+        quarantine
+            .lifecycle
+            .owner()
+            .snapshot()
+            .held
+            .materialization_slots(),
+        1,
+        "deferred materialization charge retained through quarantine"
+    );
+    assert_eq!(quarantine.authority.publish_calls(), 0);
+    assert_eq!(quarantine.authority.cas_applied(), 0);
+    assert_eq!(quarantine.store.puts(), 0);
+    assert_eq!(quarantine.lifecycle.core_opens(), opens);
+    quarantine.lifecycle.retry_cleanup(target).unwrap();
+    assert!(!quarantine.lifecycle.owner().snapshot().cleanup_pending);
+    assert_eq!(workspace_entries(&quarantine.workspace), 0);
+    assert_eq!(
+        quarantine.lifecycle.owner().snapshot().held.writer_slots(),
+        0
+    );
+    assert_eq!(
+        quarantine
+            .lifecycle
+            .owner()
+            .snapshot()
+            .held
+            .materialization_slots(),
+        0
+    );
+
+    // Positive controls: uncancelled changed work still publishes normally and
+    // an idempotent replay still returns NoChange without publication work.
+    assert_eq!(
+        world.lifecycle.reconcile(target).await.unwrap(),
+        WriterObservation::Ready
+    );
+    let replay_batch = insert_batch_with_idempotency("b", "beta", "f2-plan-positive");
+    let confirmed = world
+        .lifecycle
+        .operate_write(target, Some(replay_batch.clone()))
+        .await
+        .expect("uncancelled changed work");
+    assert!(matches!(
+        confirmed,
+        WriterOperationOutcome::Confirmed { generation: 2, .. }
+    ));
+    assert_eq!(world.authority.publish_calls(), 1);
+    assert_eq!(world.authority.cas_applied(), 1);
+    let opens = world.lifecycle.core_opens();
+    world.store.reset();
+    assert_eq!(
+        world
+            .lifecycle
+            .operate_write(target, Some(replay_batch))
+            .await
+            .unwrap(),
+        WriterOperationOutcome::NoChange
+    );
+    assert_eq!(world.authority.publish_calls(), 1);
+    assert_eq!(world.authority.cas_applied(), 1);
+    assert_eq!(world.store.puts(), 0);
+    assert_eq!(world.lifecycle.core_opens(), opens + 1);
+    world.lifecycle.cancel(target).unwrap();
+    wait_records(&world, 0).await;
 }
