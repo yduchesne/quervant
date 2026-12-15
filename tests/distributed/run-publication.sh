@@ -15,6 +15,7 @@
 #   tests/distributed/run-publication.sh --authority-rpc-smoke
 #   tests/distributed/run-publication.sh --reader-smoke
 #   tests/distributed/run-publication.sh --writer-smoke
+#   tests/distributed/run-publication.sh --writer-f2-smoke
 #
 # The no-argument form is the mandatory combined runner. The optional
 # `--integration-smoke` form uses the same owned-service and toolchain setup but
@@ -24,7 +25,7 @@
 set -euo pipefail
 
 if [ "$#" -gt 1 ]; then
-  printf 'usage: run-publication.sh [--integration-smoke|--authority-smoke|--authority-rpc-smoke|--reader-smoke|--writer-smoke]\n' >&2
+  printf 'usage: run-publication.sh [--integration-smoke|--authority-smoke|--authority-rpc-smoke|--reader-smoke|--writer-smoke|--writer-f2-smoke]\n' >&2
   exit 2
 fi
 mode="full"
@@ -35,8 +36,9 @@ if [ "$#" -eq 1 ]; then
     --authority-rpc-smoke) mode="authority-rpc-smoke" ;;
     --reader-smoke) mode="reader-smoke" ;;
     --writer-smoke) mode="writer-smoke" ;;
+    --writer-f2-smoke) mode="writer-f2-smoke" ;;
     *)
-      printf 'usage: run-publication.sh [--integration-smoke|--authority-smoke|--authority-rpc-smoke|--reader-smoke|--writer-smoke]\n' >&2
+      printf 'usage: run-publication.sh [--integration-smoke|--authority-smoke|--authority-rpc-smoke|--reader-smoke|--writer-smoke|--writer-f2-smoke]\n' >&2
       exit 2
       ;;
   esac
@@ -127,6 +129,9 @@ elif [ "$mode" = "reader-smoke" ]; then
 elif [ "$mode" = "writer-smoke" ]; then
   bash tests/rustfs/run-d04.sh --writer-smoke
   echo "D05-F writer smoke passed"
+elif [ "$mode" = "writer-f2-smoke" ]; then
+  bash tests/rustfs/run-d04.sh --writer-f2-smoke
+  echo "D05-F2 writer smoke passed"
 else
   bash tests/rustfs/run-d04.sh --publication
   echo "D04-P2/D04-I/D05-C/D05-E/D05-F combined publication, reader and writer acceptance passed"

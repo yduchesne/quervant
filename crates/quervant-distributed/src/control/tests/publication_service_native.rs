@@ -449,6 +449,22 @@ impl NativeRig {
         }
     }
 
+    /// Replace the durable leader record value in place with a valid record
+    /// naming another coordinator while leaving the old leader key present.
+    pub(super) fn overwrite_leader_coordinator(&self, coordinator: u64) {
+        let key = leader_key();
+        let mut model = self.model.lock().unwrap();
+        let versions = model.data.get_mut(&key).expect("leader key");
+        let last = versions.last_mut().expect("leader version");
+        let record = crate::control::decode_leader(&last.value, &CID_BYTES, NATIVE)
+            .expect("decode leader record");
+        let changed = crate::control::types::LeaderRecord {
+            coordinator_id: crate::control::CoordinatorId::new(coordinator).unwrap(),
+            ..record
+        };
+        last.value = crate::control::codec::encode_leader(&CID_BYTES, NATIVE, changed);
+    }
+
     pub(super) async fn takeover_to_incarnation_two(&mut self) {
         let mut coordinator = self.service.coordinator_for_test().lock().await;
         self.node.leave().await.unwrap();
@@ -1107,6 +1123,1123 @@ fn rig_owner(rig: &NativeRig, node: u64, incarnation: u64, owner_epoch: u64) -> 
     owner_at(node, incarnation, owner_epoch)
 }
 
+async fn assert_historical_reconcile_after_failed_renewal(
+    rig: &NativeRig,
+    intent: &PublicationIntent,
+) {
+    let dispatch_before = rig.service.stats().reconcile_dispatched();
+    let pointer_before = rig.pointer_bytes();
+    let etcd_before = rig.etcd_image();
+    rig.objects.reset();
+    let outcome = match rig
+        .reconcile(
+            &rig.leaves[0].clone(),
+            &unchanged_header(CAP_RECONCILE_PUBLICATION_V1, 0x3a),
+            intent.clone(),
+        )
+        .await
+    {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            assert_eq!(
+                error.code(),
+                crate::service::ErrorCode::Unavailable,
+                "failed renewal must keep publication fenced with Unavailable"
+            );
+            assert_eq!(
+                rig.service.stats().reconcile_dispatched(),
+                dispatch_before,
+                "refusal must occur before D04 reconciliation dispatch"
+            );
+            assert_eq!(rig.pointer_bytes(), pointer_before, "QPUB bytes unchanged");
+            assert_eq!(rig.etcd_image(), etcd_before, "etcd image unchanged");
+            panic!(
+                "exact historical reconciliation after a completed failed renewal was refused before D04 dispatch: {error:?}"
+            );
+        }
+    };
+    assert!(matches!(
+        completed(&outcome),
+        PublicationCallResult::Completed(ReconcileOutcome::CommittedHistorical)
+    ));
+    assert_eq!(
+        rig.service.stats().reconcile_dispatched(),
+        dispatch_before + 1,
+        "one read-only reconciliation dispatch"
+    );
+    assert_eq!(
+        rig.objects.counts(),
+        (0, 0, 0),
+        "reconciliation writes nothing"
+    );
+    assert_eq!(
+        rig.objects.mutations(),
+        (0, 0, 0),
+        "zero immutable PUT, pointer CAS or delete"
+    );
+    assert_eq!(rig.pointer_bytes(), pointer_before, "QPUB bytes unchanged");
+    assert_eq!(rig.etcd_image(), etcd_before, "etcd image unchanged");
+    assert_eq!(rig.service.active_work(), 0, "admission permit released");
+}
+
+#[tokio::test]
+async fn publication_service_f1_failed_renewal_allows_exact_historical_reconcile() {
+    let mut rig = NativeRig::ready("f1-failed-renewal-history").await;
+    let prepared = rig.prepare(RemoteBaseGeneration::Empty, "a", 1).await;
+    let attempt_one = rig.attempt(
+        rig.pointer().revision().get(),
+        RemoteBaseGeneration::Empty,
+        &prepared,
+        0xa1,
+    );
+    let first = rig
+        .publish(
+            &rig.leaves[0].clone(),
+            &header(CAP_PUBLISH_GENERATION_V1, 0x38),
+            attempt_one.clone(),
+        )
+        .await
+        .expect("generation one");
+    assert!(matches!(
+        completed(&first),
+        PublicationCallResult::Completed(ReconcileOutcome::CommittedCurrent)
+    ));
+    let intent_one = PublicationIntent::new(attempt_one.clone(), rig_owner(&rig, 1, 1, 1)).unwrap();
+
+    // Install and publish a successor so the original intent is historical.
+    rig.takeover_to_incarnation_two().await;
+    let _gen2 = rig.gen2_publish().await;
+    let pointer_before = rig.pointer_bytes();
+    let etcd_before = rig.etcd_image();
+    rig.objects.reset();
+
+    // Healthy admission control: the exact original leaf and QINT reconcile
+    // read-only and produce CommittedHistorical before any renewal failure.
+    let healthy = rig
+        .reconcile(
+            &rig.leaves[0].clone(),
+            &unchanged_header(CAP_RECONCILE_PUBLICATION_V1, 0x39),
+            intent_one.clone(),
+        )
+        .await
+        .expect("healthy historical reconcile");
+    assert!(matches!(
+        completed(&healthy),
+        PublicationCallResult::Completed(ReconcileOutcome::CommittedHistorical)
+    ));
+    assert_eq!(rig.service.stats().reconcile_dispatched(), 1);
+    assert_eq!(rig.objects.counts(), (0, 0, 0));
+    assert_eq!(rig.objects.mutations(), (0, 0, 0));
+    assert_eq!(rig.pointer_bytes(), pointer_before);
+    assert_eq!(rig.etcd_image(), etcd_before);
+
+    // A completed typed LeaseLost renewal must not block exact historical
+    // reconciliation, while it must still refuse any new publication.
+    tokio::time::pause();
+    tokio::time::advance(std::time::Duration::from_secs(12) + std::time::Duration::from_nanos(1))
+        .await;
+    let renewal = rig.service.renew().await;
+    tokio::time::resume();
+    assert!(
+        matches!(&renewal, RenewalOutcome::Failed(ControlError::LeaseLost)),
+        "expired local proof must complete with exact LeaseLost, got {renewal:?}"
+    );
+    assert_eq!(rig.service.stats().renewals(), 0);
+
+    let publish_before = rig.service.stats().publish_dispatched();
+    let fresh_base = RemoteBaseGeneration::Committed(
+        RemoteGeneration::new(
+            rig.current_committed().generation().get(),
+            rig.current_committed().manifest(),
+        )
+        .unwrap(),
+    );
+    let prepared_successor = rig.prepare(fresh_base.clone(), "c", 3).await;
+    let attempt_two = PublishAttempt::new(
+        shard(),
+        recovery(1),
+        grant(2),
+        revision(rig.pointer().revision().get()),
+        fresh_base,
+        prepared_successor.candidate().clone(),
+        publication(0xc3),
+    )
+    .unwrap();
+    let refused = rig
+        .publish(
+            &rig.leaves[1].clone(),
+            &header(CAP_PUBLISH_GENERATION_V1, 0x3b),
+            attempt_two,
+        )
+        .await
+        .expect_err("failed renewal keeps publication fenced");
+    assert_eq!(refused.code(), crate::service::ErrorCode::Unavailable);
+    assert_eq!(
+        rig.service.stats().publish_dispatched(),
+        publish_before,
+        "publication refusal happens before D04 dispatch"
+    );
+    assert_eq!(rig.objects.counts(), (0, 0, 0));
+    assert_eq!(rig.pointer_bytes(), pointer_before);
+    assert_eq!(rig.etcd_image(), etcd_before);
+
+    assert_historical_reconcile_after_failed_renewal(&rig, &intent_one).await;
+}
+
+async fn historical_intent_rig(
+    name: &str,
+) -> (
+    NativeRig,
+    PublicationIntent,
+    PublicationIntent,
+    PublishAttempt,
+) {
+    let mut rig = NativeRig::ready(name).await;
+    let prepared_one = rig.prepare(RemoteBaseGeneration::Empty, "a", 1).await;
+    let attempt_one = rig.attempt(
+        rig.pointer().revision().get(),
+        RemoteBaseGeneration::Empty,
+        &prepared_one,
+        0xa1,
+    );
+    let first = rig
+        .publish(
+            &rig.leaves[0].clone(),
+            &header(CAP_PUBLISH_GENERATION_V1, 0x30),
+            attempt_one.clone(),
+        )
+        .await
+        .expect("generation one");
+    assert!(matches!(
+        completed(&first),
+        PublicationCallResult::Completed(ReconcileOutcome::CommittedCurrent)
+    ));
+    let intent_one = PublicationIntent::new(attempt_one, rig_owner(&rig, 1, 1, 1)).unwrap();
+
+    rig.takeover_to_incarnation_two().await;
+    let committed = rig.current_committed();
+    let base_generation =
+        RemoteGeneration::new(committed.generation().get(), committed.manifest()).unwrap();
+    let base = RemoteBaseGeneration::Committed(base_generation.clone());
+    let prepared_two = rig
+        .prepare(RemoteBaseGeneration::Committed(base_generation), "b", 2)
+        .await;
+    let attempt_two = PublishAttempt::new(
+        shard(),
+        recovery(1),
+        grant(2),
+        revision(rig.pointer().revision().get()),
+        base,
+        prepared_two.candidate().clone(),
+        publication(0xb2),
+    )
+    .unwrap();
+    let second = rig
+        .publish(
+            &rig.leaves[1].clone(),
+            &header(CAP_PUBLISH_GENERATION_V1, 0x31),
+            attempt_two.clone(),
+        )
+        .await
+        .expect("generation two");
+    assert!(matches!(
+        completed(&second),
+        PublicationCallResult::Completed(ReconcileOutcome::CommittedCurrent)
+    ));
+    let intent_two = PublicationIntent::new(attempt_two, rig_owner(&rig, 1, 2, 2)).unwrap();
+
+    let committed = rig.current_committed();
+    let base_generation =
+        RemoteGeneration::new(committed.generation().get(), committed.manifest()).unwrap();
+    let base = RemoteBaseGeneration::Committed(base_generation);
+    let prepared_three = rig.prepare(base.clone(), "c", 3).await;
+    let attempt_current = PublishAttempt::new(
+        shard(),
+        recovery(1),
+        grant(2),
+        revision(rig.pointer().revision().get()),
+        base,
+        prepared_three.candidate().clone(),
+        publication(0xc3),
+    )
+    .unwrap();
+    (rig, intent_one, intent_two, attempt_current)
+}
+
+async fn complete_lease_lost_renewal(rig: &NativeRig) {
+    tokio::time::pause();
+    tokio::time::advance(std::time::Duration::from_secs(12) + std::time::Duration::from_nanos(1))
+        .await;
+    let renewal = rig.service.renew().await;
+    tokio::time::resume();
+    assert!(
+        matches!(&renewal, RenewalOutcome::Failed(ControlError::LeaseLost)),
+        "expected completed exact LeaseLost renewal, got {renewal:?}"
+    );
+    assert_eq!(
+        rig.service.stats().renewals(),
+        0,
+        "a failed renewal does not count as established"
+    );
+}
+
+#[tokio::test]
+async fn publication_service_f1_failed_renewal_current_read_only_and_negative_controls() {
+    let (rig, intent_one, intent_two, _attempt_current) =
+        historical_intent_rig("f1-failed-matrix").await;
+    complete_lease_lost_renewal(&rig).await;
+    let pointer_before = rig.pointer_bytes();
+    let etcd_before = rig.etcd_image();
+
+    // A CURRENT result remains read-only during FailedAfterTurn; it never
+    // counts as a publication or local writer confirmation.
+    rig.objects.reset();
+    let outcome = rig
+        .reconcile(
+            &rig.leaves[1].clone(),
+            &unchanged_header(CAP_RECONCILE_PUBLICATION_V1, 0x40),
+            intent_two.clone(),
+        )
+        .await
+        .expect("current read-only reconciliation after failed renewal");
+    assert!(matches!(
+        completed(&outcome),
+        PublicationCallResult::Completed(ReconcileOutcome::CommittedCurrent)
+    ));
+    assert_eq!(rig.service.stats().reconcile_dispatched(), 1);
+    assert_eq!(rig.service.stats().publish_dispatched(), 2);
+    assert_eq!(rig.objects.counts(), (0, 0, 0));
+    assert_eq!(rig.objects.mutations(), (0, 0, 0));
+    assert_eq!(rig.pointer_bytes(), pointer_before);
+    assert_eq!(rig.etcd_image(), etcd_before);
+    assert_eq!(rig.service.active_work(), 0);
+
+    // Exact historical intent remains readable read-only during the same state.
+    rig.objects.reset();
+    let outcome = rig
+        .reconcile(
+            &rig.leaves[0].clone(),
+            &unchanged_header(CAP_RECONCILE_PUBLICATION_V1, 0x41),
+            intent_one.clone(),
+        )
+        .await
+        .expect("historical read-only reconciliation after failed renewal");
+    assert!(matches!(
+        completed(&outcome),
+        PublicationCallResult::Completed(ReconcileOutcome::CommittedHistorical)
+    ));
+    assert_eq!(rig.service.stats().reconcile_dispatched(), 2);
+    assert_eq!(rig.objects.counts(), (0, 0, 0));
+    assert_eq!(rig.objects.mutations(), (0, 0, 0));
+    assert_eq!(rig.pointer_bytes(), pointer_before);
+    assert_eq!(rig.etcd_image(), etcd_before);
+
+    // Negative controls in the same FailedAfterTurn state: authentication,
+    // role, exact scope and ownership are still enforced before D04.
+    let dispatch_before = rig.service.stats().reconcile_dispatched();
+    rig.objects.reset();
+    let unknown = rig
+        .reconcile(
+            b"unknown-leaf",
+            &unchanged_header(CAP_RECONCILE_PUBLICATION_V1, 0x42),
+            intent_one.clone(),
+        )
+        .await
+        .expect_err("unknown leaf");
+    assert_eq!(unknown.code(), crate::service::ErrorCode::Unauthenticated);
+    let wrong_role = rig
+        .reconcile(
+            &rig.leaves[2].clone(),
+            &unchanged_header(CAP_RECONCILE_PUBLICATION_V1, 0x43),
+            intent_one.clone(),
+        )
+        .await
+        .expect_err("wrong role");
+    assert_eq!(wrong_role.code(), crate::service::ErrorCode::Forbidden);
+    let foreign_owner =
+        PublicationIntent::new(intent_two.attempt().clone(), rig_owner(&rig, 2, 1, 2)).unwrap();
+    rig.objects.reset();
+    let foreign_error = rig
+        .reconcile(
+            &rig.leaves[1].clone(),
+            &unchanged_header(CAP_RECONCILE_PUBLICATION_V1, 0x44),
+            foreign_owner,
+        )
+        .await
+        .expect_err("foreign supplied owner");
+    assert_eq!(foreign_error.code(), crate::service::ErrorCode::Forbidden);
+    let wrong_shard_attempt = PublishAttempt::new(
+        other_shard(),
+        recovery(1),
+        grant(2),
+        intent_two.expected_revision(),
+        intent_two.base().clone(),
+        intent_two.candidate().clone(),
+        intent_two.publication_id(),
+    )
+    .unwrap();
+    let wrong_shard =
+        PublicationIntent::new(wrong_shard_attempt, rig_owner(&rig, 1, 2, 2)).unwrap();
+    rig.objects.reset();
+    let wrong_scope = rig
+        .reconcile(
+            &rig.leaves[1].clone(),
+            &unchanged_header(CAP_RECONCILE_PUBLICATION_V1, 0x45),
+            wrong_shard,
+        )
+        .await
+        .expect_err("wrong shard");
+    assert_eq!(wrong_scope.code(), crate::service::ErrorCode::Forbidden);
+    assert_eq!(
+        rig.service.stats().reconcile_dispatched(),
+        dispatch_before,
+        "pre-dispatch denials never invoke D04"
+    );
+    assert_eq!(rig.objects.counts(), (0, 0, 0));
+    assert_eq!(rig.objects.gets(), 0, "pre-dispatch denials make no GET");
+    assert_eq!(rig.pointer_bytes(), pointer_before);
+    assert_eq!(rig.etcd_image(), etcd_before);
+
+    // Persisted foreign owner, missing intent and conflicting intent retain
+    // their D04 typed outcomes with zero writes.
+    let intent_key =
+        crate::publication::intent_key(shard(), generation(2), intent_two.publication_id())
+            .unwrap();
+    let persisted_foreign =
+        PublicationIntent::new(intent_two.attempt().clone(), rig_owner(&rig, 2, 1, 2)).unwrap();
+    rig.raw
+        .insert_raw(&intent_key, &persisted_foreign.encode().unwrap());
+    rig.objects.reset();
+    let reads_before = rig.objects.versioned_reads();
+    let foreign = rig
+        .reconcile(
+            &rig.leaves[1].clone(),
+            &unchanged_header(CAP_RECONCILE_PUBLICATION_V1, 0x46),
+            intent_two.clone(),
+        )
+        .await
+        .expect("persisted foreign owner");
+    assert!(matches!(
+        completed(&foreign),
+        PublicationCallResult::Failed(PublishError::NotAuthorized(_))
+    ));
+    assert_eq!(rig.objects.versioned_reads(), reads_before);
+    assert_eq!(rig.objects.counts(), (0, 0, 0));
+    assert_eq!(rig.pointer_bytes(), pointer_before);
+
+    rig.raw.delete(&intent_key).await.unwrap();
+    rig.objects.reset();
+    let reads_before = rig.objects.versioned_reads();
+    let missing = rig
+        .reconcile(
+            &rig.leaves[1].clone(),
+            &unchanged_header(CAP_RECONCILE_PUBLICATION_V1, 0x47),
+            intent_two.clone(),
+        )
+        .await
+        .expect("missing intent");
+    assert!(matches!(
+        completed(&missing),
+        PublicationCallResult::Completed(ReconcileOutcome::OutcomeUnknown)
+    ));
+    assert_eq!(rig.objects.versioned_reads(), reads_before);
+    assert_eq!(rig.objects.counts(), (0, 0, 0));
+
+    let conflicting_attempt = PublishAttempt::new(
+        shard(),
+        recovery(1),
+        grant(2),
+        intent_two.expected_revision(),
+        intent_two.base().clone(),
+        intent_two.candidate().clone(),
+        publication(0xd4),
+    )
+    .unwrap();
+    let conflicting =
+        PublicationIntent::new(conflicting_attempt, rig_owner(&rig, 1, 2, 2)).unwrap();
+    rig.raw
+        .insert_raw(&intent_key, &conflicting.encode().unwrap());
+    rig.objects.reset();
+    let reads_before = rig.objects.versioned_reads();
+    let conflict = rig
+        .reconcile(
+            &rig.leaves[1].clone(),
+            &unchanged_header(CAP_RECONCILE_PUBLICATION_V1, 0x48),
+            intent_two,
+        )
+        .await
+        .expect("conflicting intent");
+    assert!(matches!(
+        completed(&conflict),
+        PublicationCallResult::Failed(PublishError::Metadata(
+            crate::publication::MetadataError::IdentityConflict
+        ))
+    ));
+    assert_eq!(rig.objects.versioned_reads(), reads_before);
+    assert_eq!(rig.objects.counts(), (0, 0, 0));
+    assert_eq!(rig.objects.mutations(), (0, 0, 0));
+    assert_eq!(rig.pointer_bytes(), pointer_before);
+    assert_eq!(rig.etcd_image(), etcd_before);
+    assert_eq!(rig.service.active_work(), 0);
+}
+
+#[tokio::test]
+async fn publication_service_f1_failed_renewal_revoked_binding_is_denied_before_d04() {
+    let (mut rig, intent_one, _intent_two, _attempt_current) =
+        historical_intent_rig("f1-failed-revoked").await;
+    rig.revoke_incarnation_one().await;
+    complete_lease_lost_renewal(&rig).await;
+    let dispatch_before = rig.service.stats().reconcile_dispatched();
+    let publish_before = rig.service.stats().publish_dispatched();
+    let pointer_before = rig.pointer_bytes();
+    let etcd_before = rig.etcd_image();
+    rig.objects.reset();
+    let error = rig
+        .reconcile(
+            &rig.leaves[0].clone(),
+            &unchanged_header(CAP_RECONCILE_PUBLICATION_V1, 0x49),
+            intent_one,
+        )
+        .await
+        .expect_err("revoked historical owner");
+    assert_eq!(error.code(), crate::service::ErrorCode::Forbidden);
+    assert_eq!(
+        rig.service.stats().reconcile_dispatched(),
+        dispatch_before,
+        "revoked binding is refused before D04"
+    );
+    assert_eq!(rig.service.stats().publish_dispatched(), publish_before);
+    assert_eq!(rig.objects.counts(), (0, 0, 0));
+    assert_eq!(rig.objects.gets(), 0);
+    assert_eq!(rig.pointer_bytes(), pointer_before);
+    assert_eq!(rig.etcd_image(), etcd_before);
+    assert_eq!(rig.service.active_work(), 0);
+}
+
+#[tokio::test]
+async fn publication_service_f1_not_leader_old_key_preserves_historical_and_recovers() {
+    let (rig, intent_one, _intent_two, attempt_current) =
+        historical_intent_rig("f1-notleader").await;
+    let leader_key = leader_key();
+    rig.overwrite_leader_coordinator(2);
+    assert!(
+        rig.model_value(&leader_key).is_some(),
+        "old leader key remains durable"
+    );
+    let renewal = rig.service.renew().await;
+    assert!(
+        matches!(&renewal, RenewalOutcome::Failed(ControlError::NotLeader)),
+        "expected exact NotLeader renewal, got {renewal:?}"
+    );
+    assert_eq!(rig.service.stats().renewals(), 0);
+    assert!(
+        rig.model_value(&leader_key).is_some(),
+        "old leader key remains after failed renewal"
+    );
+    rig.objects.reset();
+    let publish_before = rig.service.stats().publish_dispatched();
+    let pointer_before = rig.pointer_bytes();
+    let etcd_before = rig.etcd_image();
+    let refused = rig
+        .publish(
+            &rig.leaves[1].clone(),
+            &header(CAP_PUBLISH_GENERATION_V1, 0x4a),
+            attempt_current.clone(),
+        )
+        .await
+        .expect_err("NotLeader failed renewal keeps publication fenced");
+    assert_eq!(refused.code(), crate::service::ErrorCode::Unavailable);
+    assert_eq!(rig.service.stats().publish_dispatched(), publish_before);
+    assert_eq!(rig.objects.counts(), (0, 0, 0));
+    assert_eq!(rig.pointer_bytes(), pointer_before);
+    assert_eq!(rig.etcd_image(), etcd_before);
+
+    rig.objects.reset();
+    let outcome = rig
+        .reconcile(
+            &rig.leaves[0].clone(),
+            &unchanged_header(CAP_RECONCILE_PUBLICATION_V1, 0x4b),
+            intent_one,
+        )
+        .await
+        .expect("historical reconcile after exact NotLeader");
+    assert!(matches!(
+        completed(&outcome),
+        PublicationCallResult::Completed(ReconcileOutcome::CommittedHistorical)
+    ));
+    assert_eq!(rig.service.stats().reconcile_dispatched(), 1);
+    assert_eq!(rig.objects.counts(), (0, 0, 0));
+    assert_eq!(rig.objects.mutations(), (0, 0, 0));
+    assert_eq!(rig.pointer_bytes(), pointer_before);
+    assert_eq!(rig.etcd_image(), etcd_before);
+
+    // Fresh owned-lease acquisition is the positive control restoring normal
+    // publication admission.
+    rig.expire_leader_lease();
+    let recovered = rig.service.renew().await;
+    assert!(
+        matches!(
+            &recovered,
+            RenewalOutcome::Renewed(CoordinatorTick::Acquired { .. })
+        ),
+        "expected fresh Acquired proof, got {recovered:?}"
+    );
+    assert_eq!(rig.service.stats().renewals(), 1);
+    let outcome = rig
+        .publish(
+            &rig.leaves[1].clone(),
+            &header(CAP_PUBLISH_GENERATION_V1, 0x4c),
+            attempt_current.clone(),
+        )
+        .await
+        .expect("publication after fresh Acquired proof");
+    assert!(matches!(
+        completed(&outcome),
+        PublicationCallResult::Completed(ReconcileOutcome::CommittedCurrent)
+    ));
+    assert_eq!(rig.service.stats().publish_dispatched(), publish_before + 1);
+    assert_eq!(
+        rig.pointer()
+            .committed()
+            .expect("committed generation")
+            .publication_id(),
+        attempt_current.publication_id()
+    );
+    assert_eq!(rig.service.active_work(), 0);
+}
+
+#[tokio::test]
+async fn publication_service_f1_deferred_renewal_after_failure_closes_reconciliation() {
+    let (rig, intent_one, _intent_two, attempt_current) =
+        historical_intent_rig("f1-deferred-after-failure").await;
+    complete_lease_lost_renewal(&rig).await;
+    rig.objects.reset();
+
+    let guard = rig.service.coordinator_for_test().lock().await;
+    let deferred = rig.service.renew().await;
+    assert!(
+        matches!(deferred, RenewalOutcome::Deferred),
+        "renewal contended on held exclusive turn must defer, got {deferred:?}"
+    );
+    let dispatch_before = rig.service.stats().reconcile_dispatched();
+    let publish_before = rig.service.stats().publish_dispatched();
+    let pointer_before = rig.pointer_bytes();
+    let etcd_before = rig.etcd_image();
+    let reconcile_refused = rig
+        .reconcile(
+            &rig.leaves[0].clone(),
+            &unchanged_header(CAP_RECONCILE_PUBLICATION_V1, 0x4d),
+            intent_one.clone(),
+        )
+        .await
+        .expect_err("deferred renewal closes reconciliation");
+    assert_eq!(
+        reconcile_refused.code(),
+        crate::service::ErrorCode::Unavailable
+    );
+    let publish_refused = rig
+        .publish(
+            &rig.leaves[1].clone(),
+            &header(CAP_PUBLISH_GENERATION_V1, 0x4e),
+            attempt_current.clone(),
+        )
+        .await
+        .expect_err("deferred renewal closes publication");
+    assert_eq!(
+        publish_refused.code(),
+        crate::service::ErrorCode::Unavailable
+    );
+    assert_eq!(rig.service.stats().reconcile_dispatched(), dispatch_before);
+    assert_eq!(rig.service.stats().publish_dispatched(), publish_before);
+    assert_eq!(rig.objects.counts(), (0, 0, 0));
+    assert_eq!(rig.pointer_bytes(), pointer_before);
+    assert_eq!(rig.etcd_image(), etcd_before);
+    drop(guard);
+
+    // Release of the turn alone does not reopen: the newer due token remains
+    // closed until a fresh renewal turn actually completes.
+    let still_closed = rig
+        .reconcile(
+            &rig.leaves[0].clone(),
+            &unchanged_header(CAP_RECONCILE_PUBLICATION_V1, 0x4f),
+            intent_one.clone(),
+        )
+        .await
+        .expect_err("released turn keeps due state closed");
+    assert_eq!(still_closed.code(), crate::service::ErrorCode::Unavailable);
+    assert_eq!(rig.service.stats().reconcile_dispatched(), dispatch_before);
+
+    rig.expire_leader_lease();
+    let fresh = rig.service.renew().await;
+    assert!(
+        matches!(
+            &fresh,
+            RenewalOutcome::Renewed(CoordinatorTick::Acquired { .. })
+        ),
+        "fresh completed Acquired turn must reopen, got {fresh:?}"
+    );
+    assert_eq!(rig.service.stats().renewals(), 1);
+    let outcome = rig
+        .reconcile(
+            &rig.leaves[0].clone(),
+            &unchanged_header(CAP_RECONCILE_PUBLICATION_V1, 0x50),
+            intent_one,
+        )
+        .await
+        .expect("fresh proof restores historical reconciliation");
+    assert!(matches!(
+        completed(&outcome),
+        PublicationCallResult::Completed(ReconcileOutcome::CommittedHistorical)
+    ));
+    assert_eq!(
+        rig.service.stats().reconcile_dispatched(),
+        dispatch_before + 1
+    );
+    assert_eq!(rig.objects.counts(), (0, 0, 0));
+    assert_eq!(rig.pointer_bytes(), pointer_before);
+}
+
+#[tokio::test]
+async fn publication_service_f1_overlapping_renewal_cannot_reopen_newer_due() {
+    let (rig, intent) = published_intent_rig("f1-overlap").await;
+    rig.objects.reset();
+    let (arrived, release) = rig.connector.script().pause(ScriptInvocation::AnyRange);
+    let service = Arc::clone(&rig.service);
+    let first = tokio::spawn(async move { service.renew().await });
+    arrived.await.expect("first renewal paused in its turn");
+
+    let second = rig.service.renew().await;
+    assert!(
+        matches!(second, RenewalOutcome::Deferred),
+        "overlapping renewal is deferred, got {second:?}"
+    );
+    let _ = release.send(());
+    let first = first.await.expect("first renewal task");
+    assert!(
+        matches!(first, RenewalOutcome::Deferred),
+        "superseded live completion must not establish Ready, got {first:?}"
+    );
+    assert_eq!(
+        rig.service.stats().renewals(),
+        0,
+        "superseded completion is not counted as established"
+    );
+    let dispatch_before = rig.service.stats().reconcile_dispatched();
+    let publish_before = rig.service.stats().publish_dispatched();
+    let pointer_before = rig.pointer_bytes();
+    let etcd_before = rig.etcd_image();
+    let reconcile_refused = rig
+        .reconcile(
+            &rig.leaves[0].clone(),
+            &unchanged_header(CAP_RECONCILE_PUBLICATION_V1, 0x51),
+            intent.clone(),
+        )
+        .await
+        .expect_err("superseded completion leaves newer due state closed");
+    assert_eq!(
+        reconcile_refused.code(),
+        crate::service::ErrorCode::Unavailable
+    );
+    let publish_refused = rig
+        .publish(
+            &rig.leaves[0].clone(),
+            &header(CAP_PUBLISH_GENERATION_V1, 0x52),
+            intent.attempt().clone(),
+        )
+        .await
+        .expect_err("newer due state still fences publication");
+    assert_eq!(
+        publish_refused.code(),
+        crate::service::ErrorCode::Unavailable
+    );
+    assert_eq!(rig.service.stats().reconcile_dispatched(), dispatch_before);
+    assert_eq!(rig.service.stats().publish_dispatched(), publish_before);
+    assert_eq!(rig.objects.counts(), (0, 0, 0));
+    assert_eq!(rig.pointer_bytes(), pointer_before);
+    assert_eq!(rig.etcd_image(), etcd_before);
+
+    let fresh = rig.service.renew().await;
+    assert!(
+        matches!(
+            &fresh,
+            RenewalOutcome::Renewed(
+                CoordinatorTick::Stable { .. }
+                    | CoordinatorTick::Changed { .. }
+                    | CoordinatorTick::Acquired { .. }
+            )
+        ),
+        "fresh current renewal must establish proof, got {fresh:?}"
+    );
+    assert_eq!(rig.service.stats().renewals(), 1);
+    let outcome = rig
+        .reconcile(
+            &rig.leaves[0].clone(),
+            &unchanged_header(CAP_RECONCILE_PUBLICATION_V1, 0x53),
+            intent,
+        )
+        .await
+        .expect("fresh current renewal restores admission");
+    assert!(matches!(
+        completed(&outcome),
+        PublicationCallResult::Completed(ReconcileOutcome::CommittedCurrent)
+    ));
+    assert_eq!(rig.objects.counts(), (0, 0, 0));
+    assert_eq!(rig.pointer_bytes(), pointer_before);
+    assert_eq!(rig.etcd_image(), etcd_before);
+}
+
+#[tokio::test]
+async fn publication_service_f1_superseded_failure_cannot_open_reconciliation() {
+    let (rig, intent) = published_intent_rig("f1-superseded-failure").await;
+    rig.objects.reset();
+    let (arrived, release) = rig.connector.script().pause(ScriptInvocation::AnyRange);
+    let service = Arc::clone(&rig.service);
+    let first = tokio::spawn(async move { service.renew().await });
+    arrived.await.expect("first renewal paused in its turn");
+    let second = rig.service.renew().await;
+    assert!(matches!(second, RenewalOutcome::Deferred));
+    // Mutate the durable leader identity while the first snapshot is parked so
+    // its completed turn returns the typed NotLeader failure, not a live proof.
+    rig.overwrite_leader_coordinator(2);
+    let _ = release.send(());
+    let first = first.await.expect("first renewal task");
+    assert!(
+        matches!(&first, RenewalOutcome::Failed(ControlError::NotLeader)),
+        "superseded first turn observes typed NotLeader, got {first:?}"
+    );
+    let dispatch_before = rig.service.stats().reconcile_dispatched();
+    let publish_before = rig.service.stats().publish_dispatched();
+    let pointer_before = rig.pointer_bytes();
+    let reconcile_refused = rig
+        .reconcile(
+            &rig.leaves[0].clone(),
+            &unchanged_header(CAP_RECONCILE_PUBLICATION_V1, 0x5f),
+            intent.clone(),
+        )
+        .await
+        .expect_err("superseded failure cannot turn newer due into FailedAfterTurn");
+    assert_eq!(
+        reconcile_refused.code(),
+        crate::service::ErrorCode::Unavailable
+    );
+    let publish_refused = rig
+        .publish(
+            &rig.leaves[0].clone(),
+            &header(CAP_PUBLISH_GENERATION_V1, 0x60),
+            intent.attempt().clone(),
+        )
+        .await
+        .expect_err("superseded failure cannot open publication");
+    assert_eq!(
+        publish_refused.code(),
+        crate::service::ErrorCode::Unavailable
+    );
+    assert_eq!(rig.service.stats().reconcile_dispatched(), dispatch_before);
+    assert_eq!(rig.service.stats().publish_dispatched(), publish_before);
+    assert_eq!(rig.service.stats().renewals(), 0);
+    assert_eq!(rig.objects.counts(), (0, 0, 0));
+    assert_eq!(rig.pointer_bytes(), pointer_before);
+
+    rig.expire_leader_lease();
+    let fresh = rig.service.renew().await;
+    assert!(
+        matches!(
+            &fresh,
+            RenewalOutcome::Renewed(CoordinatorTick::Acquired { .. })
+        ),
+        "fresh Acquired turn restores admission, got {fresh:?}"
+    );
+    assert_eq!(rig.service.stats().renewals(), 1);
+    let outcome = rig
+        .reconcile(
+            &rig.leaves[0].clone(),
+            &unchanged_header(CAP_RECONCILE_PUBLICATION_V1, 0x61),
+            intent,
+        )
+        .await
+        .expect("fresh proof restores advisory admission");
+    assert!(matches!(
+        completed(&outcome),
+        PublicationCallResult::Completed(ReconcileOutcome::CommittedCurrent)
+    ));
+    assert_eq!(rig.objects.counts(), (0, 0, 0));
+    assert_eq!(rig.pointer_bytes(), pointer_before);
+}
+
+#[tokio::test]
+async fn publication_service_f1_dropped_renewal_stays_due_until_fresh_proof() {
+    let (rig, intent) = published_intent_rig("f1-dropped-renewal").await;
+    rig.objects.reset();
+    let (arrived, _release) = rig.connector.script().pause(ScriptInvocation::AnyRange);
+    let service = Arc::clone(&rig.service);
+    let task = tokio::spawn(async move { service.renew().await });
+    arrived.await.expect("renewal paused in its turn");
+    task.abort();
+    let _ = task.await;
+    assert!(
+        rig.service.coordinator_for_test().try_lock().is_ok(),
+        "dropping an in-progress renewal releases the exclusive turn"
+    );
+    let dispatch_before = rig.service.stats().reconcile_dispatched();
+    let publish_before = rig.service.stats().publish_dispatched();
+    let pointer_before = rig.pointer_bytes();
+    let reconcile_refused = rig
+        .reconcile(
+            &rig.leaves[0].clone(),
+            &unchanged_header(CAP_RECONCILE_PUBLICATION_V1, 0x54),
+            intent.clone(),
+        )
+        .await
+        .expect_err("dropped renewal remains due and closed");
+    assert_eq!(
+        reconcile_refused.code(),
+        crate::service::ErrorCode::Unavailable
+    );
+    let publish_refused = rig
+        .publish(
+            &rig.leaves[0].clone(),
+            &header(CAP_PUBLISH_GENERATION_V1, 0x55),
+            intent.attempt().clone(),
+        )
+        .await
+        .expect_err("dropped renewal keeps publication closed");
+    assert_eq!(
+        publish_refused.code(),
+        crate::service::ErrorCode::Unavailable
+    );
+    assert_eq!(rig.service.stats().reconcile_dispatched(), dispatch_before);
+    assert_eq!(rig.service.stats().publish_dispatched(), publish_before);
+    assert_eq!(rig.service.stats().renewals(), 0);
+    assert_eq!(rig.objects.counts(), (0, 0, 0));
+    assert_eq!(rig.pointer_bytes(), pointer_before);
+
+    rig.expire_leader_lease();
+    let fresh = rig.service.renew().await;
+    assert!(
+        matches!(
+            &fresh,
+            RenewalOutcome::Renewed(CoordinatorTick::Acquired { .. })
+        ),
+        "fresh Acquired renewal after drop must establish proof, got {fresh:?}"
+    );
+    assert_eq!(rig.service.stats().renewals(), 1);
+    let outcome = rig
+        .reconcile(
+            &rig.leaves[0].clone(),
+            &unchanged_header(CAP_RECONCILE_PUBLICATION_V1, 0x56),
+            intent,
+        )
+        .await
+        .expect("fresh proof after drop restores admission");
+    assert!(matches!(
+        completed(&outcome),
+        PublicationCallResult::Completed(ReconcileOutcome::CommittedCurrent)
+    ));
+    assert_eq!(rig.objects.counts(), (0, 0, 0));
+    assert_eq!(rig.pointer_bytes(), pointer_before);
+}
+
+#[tokio::test]
+async fn publication_service_f1_renewal_sequence_exhaustion_stays_closed() {
+    let (rig, intent) = published_intent_rig("f1-exhausted-sequence").await;
+    rig.objects.reset();
+    rig.service.exhaust_renewal_sequence_for_test();
+    let renewal = rig.service.renew().await;
+    assert!(
+        matches!(
+            &renewal,
+            RenewalOutcome::Failed(ControlError::LimitExceeded)
+        ),
+        "exhausted renewal sequence must return existing LimitExceeded, got {renewal:?}"
+    );
+    let dispatch_before = rig.service.stats().reconcile_dispatched();
+    let publish_before = rig.service.stats().publish_dispatched();
+    let pointer_before = rig.pointer_bytes();
+    let etcd_before = rig.etcd_image();
+    let reconcile_refused = rig
+        .reconcile(
+            &rig.leaves[0].clone(),
+            &unchanged_header(CAP_RECONCILE_PUBLICATION_V1, 0x57),
+            intent.clone(),
+        )
+        .await
+        .expect_err("exhausted renewal leaves reconciliation closed");
+    assert_eq!(
+        reconcile_refused.code(),
+        crate::service::ErrorCode::Unavailable
+    );
+    let publish_refused = rig
+        .publish(
+            &rig.leaves[0].clone(),
+            &header(CAP_PUBLISH_GENERATION_V1, 0x58),
+            intent.attempt().clone(),
+        )
+        .await
+        .expect_err("exhausted renewal leaves publication closed");
+    assert_eq!(
+        publish_refused.code(),
+        crate::service::ErrorCode::Unavailable
+    );
+    assert_eq!(rig.service.stats().reconcile_dispatched(), dispatch_before);
+    assert_eq!(rig.service.stats().publish_dispatched(), publish_before);
+    assert_eq!(rig.service.stats().renewals(), 0);
+    assert_eq!(rig.objects.counts(), (0, 0, 0));
+    assert_eq!(rig.pointer_bytes(), pointer_before);
+    assert_eq!(rig.etcd_image(), etcd_before);
+    let again = rig.service.renew().await;
+    assert!(matches!(
+        &again,
+        RenewalOutcome::Failed(ControlError::LimitExceeded)
+    ));
+    let still_closed = rig
+        .reconcile(
+            &rig.leaves[0].clone(),
+            &unchanged_header(CAP_RECONCILE_PUBLICATION_V1, 0x59),
+            intent,
+        )
+        .await
+        .expect_err("sequence exhaustion remains closed");
+    assert_eq!(still_closed.code(), crate::service::ErrorCode::Unavailable);
+    assert_eq!(rig.service.stats().reconcile_dispatched(), dispatch_before);
+    assert_eq!(rig.objects.counts(), (0, 0, 0));
+}
+
+#[tokio::test]
+async fn publication_service_f1_failed_renewal_reconcile_cancellation_deadline_and_closed() {
+    // Cancellation while the historical issuer is parked during FailedAfterTurn.
+    let (cancelled, _intent_one, intent_two, _attempt_current) =
+        historical_intent_rig("f1-failed-cancel").await;
+    complete_lease_lost_renewal(&cancelled).await;
+    let (arrived, _release) = cancelled
+        .connector
+        .script()
+        .pause(ScriptInvocation::AnyRange);
+    let drops_before = cancelled.connector.drops();
+    let dispatch_before = cancelled.service.stats().reconcile_dispatched();
+    let pointer_before = cancelled.pointer_bytes();
+    let etcd_before = cancelled.etcd_image();
+    cancelled.objects.reset();
+    let leaf_two = cancelled.leaves[1].clone();
+    let reconcile_header = unchanged_header(CAP_RECONCILE_PUBLICATION_V1, 0x5a);
+    let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        tokio::join!(
+            cancelled.reconcile(&leaf_two, &reconcile_header, intent_two.clone()),
+            async {
+                arrived.await.expect("historical issuer entered");
+                cancelled.service.close();
+            }
+        )
+    })
+    .await
+    .expect("cancelled historical issuer returns promptly");
+    let error = result.expect_err("cancelled historical issuer refused");
+    assert_eq!(error.code(), crate::service::ErrorCode::Cancelled);
+    assert_eq!(
+        cancelled.service.stats().reconcile_dispatched(),
+        dispatch_before
+    );
+    assert_eq!(cancelled.objects.counts(), (0, 0, 0));
+    assert_eq!(cancelled.objects.gets(), 0);
+    assert_eq!(cancelled.pointer_bytes(), pointer_before);
+    assert_eq!(cancelled.etcd_image(), etcd_before);
+    assert!(cancelled.connector.drops() > drops_before);
+    assert_eq!(cancelled.service.active_work(), 0);
+
+    // Deadline on the same parked issuer, then a positive control after fault
+    // removal, and closed-service refusal in FailedAfterTurn.
+    let (expired, intent_one, intent_two, attempt_current) =
+        historical_intent_rig("f1-failed-deadline").await;
+    complete_lease_lost_renewal(&expired).await;
+    let (arrived, _release) = expired.connector.script().pause(ScriptInvocation::AnyRange);
+    let drops_before = expired.connector.drops();
+    let dispatch_before = expired.service.stats().reconcile_dispatched();
+    let pointer_before = expired.pointer_bytes();
+    let etcd_before = expired.etcd_image();
+    expired.objects.reset();
+    let leaf_two = expired.leaves[1].clone();
+    let mut deadline_header = unchanged_header(CAP_RECONCILE_PUBLICATION_V1, 0x5b);
+    deadline_header.timeout_ms = 200;
+    let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        tokio::join!(
+            expired.reconcile(&leaf_two, &deadline_header, intent_two),
+            async {
+                arrived.await.expect("historical issuer entered");
+            }
+        )
+    })
+    .await
+    .expect("expired historical issuer returns promptly");
+    let error = result.expect_err("expired historical issuer refused");
+    assert_eq!(error.code(), crate::service::ErrorCode::DeadlineExceeded);
+    assert_eq!(
+        expired.service.stats().reconcile_dispatched(),
+        dispatch_before
+    );
+    assert_eq!(expired.objects.counts(), (0, 0, 0));
+    assert_eq!(expired.objects.gets(), 0);
+    assert_eq!(expired.pointer_bytes(), pointer_before);
+    assert_eq!(expired.etcd_image(), etcd_before);
+    assert!(expired.connector.drops() > drops_before);
+    assert_eq!(expired.service.active_work(), 0);
+
+    expired.objects.reset();
+    let outcome = expired
+        .reconcile(
+            &expired.leaves[0].clone(),
+            &unchanged_header(CAP_RECONCILE_PUBLICATION_V1, 0x5c),
+            intent_one.clone(),
+        )
+        .await
+        .expect("positive control after deadline refusal");
+    assert!(matches!(
+        completed(&outcome),
+        PublicationCallResult::Completed(ReconcileOutcome::CommittedHistorical)
+    ));
+    assert_eq!(
+        expired.service.stats().reconcile_dispatched(),
+        dispatch_before + 1
+    );
+    assert_eq!(expired.objects.counts(), (0, 0, 0));
+    assert_eq!(expired.pointer_bytes(), pointer_before);
+
+    // Closed service in FailedAfterTurn refuses both methods before dispatch.
+    let publish_before = expired.service.stats().publish_dispatched();
+    let reconcile_before = expired.service.stats().reconcile_dispatched();
+    expired.service.close();
+    let closed_reconcile = expired
+        .reconcile(
+            &expired.leaves[0].clone(),
+            &unchanged_header(CAP_RECONCILE_PUBLICATION_V1, 0x5d),
+            intent_one,
+        )
+        .await
+        .expect_err("closed service refuses reconciliation");
+    assert_eq!(
+        closed_reconcile.code(),
+        crate::service::ErrorCode::Unavailable
+    );
+    let closed_publish = expired
+        .publish(
+            &expired.leaves[1].clone(),
+            &header(CAP_PUBLISH_GENERATION_V1, 0x5e),
+            attempt_current,
+        )
+        .await
+        .expect_err("closed service refuses publication");
+    assert_eq!(
+        closed_publish.code(),
+        crate::service::ErrorCode::Unavailable
+    );
+    assert_eq!(expired.service.stats().publish_dispatched(), publish_before);
+    assert_eq!(
+        expired.service.stats().reconcile_dispatched(),
+        reconcile_before
+    );
+    assert_eq!(expired.objects.counts(), (0, 0, 0));
+    assert_eq!(expired.pointer_bytes(), pointer_before);
+    assert_eq!(expired.service.active_work(), 0);
+}
+
 // ---------------------------------------------------------------------------
 // N4 — submission outcomes remain distinct and typed.
 // ---------------------------------------------------------------------------
@@ -1414,6 +2547,131 @@ async fn publication_service_n5_exclusive_turn_renewal_and_cleanup() {
         0,
         "the refused call released its admission charge"
     );
+}
+
+#[tokio::test]
+async fn publication_service_n5_expired_proof_failed_renewal_keeps_admission_closed() {
+    let mut rig = NativeRig::ready("n5-expired-proof").await;
+    let live_before = {
+        let coordinator = rig.service.coordinator_for_test().lock().await;
+        coordinator.has_live_session()
+    };
+    assert!(live_before, "service must start with a live local proof");
+
+    let prepared = rig.prepare(RemoteBaseGeneration::Empty, "a", 1).await;
+    let prepared_before = prepared.clone();
+    let attempt = rig.attempt(
+        rig.pointer().revision().get(),
+        RemoteBaseGeneration::Empty,
+        &prepared,
+        0xa1,
+    );
+    let pointer_before = rig.pointer_bytes();
+    let etcd_before = rig.etcd_image();
+    rig.objects.reset();
+
+    tokio::time::pause();
+    tokio::time::advance(std::time::Duration::from_secs(12) + std::time::Duration::from_nanos(1))
+        .await;
+    let live_after_advance = {
+        let coordinator = rig.service.coordinator_for_test().lock().await;
+        coordinator.has_live_session()
+    };
+    assert!(
+        !live_after_advance,
+        "the 12-second local validity bound must have expired"
+    );
+
+    let renewal = rig.service.renew().await;
+    assert!(
+        matches!(&renewal, RenewalOutcome::Failed(ControlError::LeaseLost)),
+        "expired local proof must renew to exact LeaseLost, got {renewal:?}"
+    );
+    assert_eq!(
+        rig.service.stats().renewals(),
+        0,
+        "a failed renewal does not count as established proof"
+    );
+    let refusals_before = rig.service.stats().renewal_refusals();
+    let rejected_before = rig.service.stats().pre_dispatch_rejections();
+    let dispatch_before = rig.service.stats().publish_dispatched();
+
+    let refused = rig
+        .publish(
+            &rig.leaves[0].clone(),
+            &header(CAP_PUBLISH_GENERATION_V1, 0x55),
+            attempt.clone(),
+        )
+        .await
+        .expect_err("failed renewal keeps admission closed");
+    assert_eq!(
+        refused.code(),
+        crate::service::ErrorCode::Unavailable,
+        "due renewal refusal is Unavailable"
+    );
+    assert_eq!(
+        rig.service.stats().renewal_refusals(),
+        refusals_before + 1,
+        "refusal must come from the retained renewal-due gate"
+    );
+    assert_eq!(
+        rig.service.stats().pre_dispatch_rejections(),
+        rejected_before + 1,
+        "one pre-dispatch rejection is recorded"
+    );
+    assert_eq!(
+        rig.service.stats().publish_dispatched(),
+        dispatch_before,
+        "no D04 publication dispatch"
+    );
+    assert_eq!(rig.service.stats().reconcile_dispatched(), 0);
+    assert_eq!(rig.objects.counts(), (0, 0, 0));
+    assert_eq!(rig.objects.mutations(), (0, 0, 0));
+    assert_eq!(rig.pointer_bytes(), pointer_before, "QPUB bytes unchanged");
+    assert_eq!(rig.etcd_image(), etcd_before, "etcd image unchanged");
+    assert_eq!(prepared, prepared_before, "prepared candidate unchanged");
+    assert_eq!(rig.service.active_work(), 0);
+
+    // Fresh live proof control: expire only the residual leader lease, acquire
+    // a new proof, then publish the original prepared candidate exactly once.
+    rig.expire_leader_lease();
+    let renewed = rig.service.renew().await;
+    assert!(
+        matches!(
+            &renewed,
+            RenewalOutcome::Renewed(CoordinatorTick::Acquired { .. })
+        ),
+        "fresh leader lease must reacquire proof, got {renewed:?}"
+    );
+    assert_eq!(rig.service.stats().renewals(), 1);
+    // The live proof is established; resume normal time so unrelated core
+    // materialization work cannot be auto-advanced into the request deadline.
+    tokio::time::resume();
+    let outcome = rig
+        .publish(
+            &rig.leaves[0].clone(),
+            &header(CAP_PUBLISH_GENERATION_V1, 0x56),
+            attempt.clone(),
+        )
+        .await
+        .expect("successful renewal clears due admission");
+    assert!(
+        matches!(
+            completed(&outcome),
+            PublicationCallResult::Completed(ReconcileOutcome::CommittedCurrent)
+        ),
+        "post-renewal outcome: {outcome:?}"
+    );
+    assert_eq!(rig.service.stats().publish_dispatched(), 1);
+    assert_eq!(rig.objects.swaps.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        rig.pointer()
+            .committed()
+            .expect("committed generation")
+            .publication_id(),
+        attempt.publication_id()
+    );
+    assert_eq!(rig.service.active_work(), 0);
 }
 
 // ---------------------------------------------------------------------------

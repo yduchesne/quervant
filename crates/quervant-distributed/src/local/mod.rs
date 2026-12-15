@@ -117,7 +117,7 @@ use crate::control::{
 #[allow(unused_imports)]
 pub(crate) use reader::InProcessReaderProbe;
 pub(crate) use reader::RecoveryDomain;
-pub(crate) use store::{ScopedObjectStore, StoreGate, StoreScope};
+pub(crate) use store::{ScopeRenewal, ScopedObjectStore, StoreGate, StoreScope};
 
 /// Maximum retained reader records (matches the D05-B reader ceiling).
 pub(crate) const MAX_READER_RECORDS: usize = 16;
@@ -668,6 +668,19 @@ impl OperationScope {
         &self,
         inner: Arc<S>,
     ) -> ScopedObjectStore<S> {
+        self.store_scope().wrap(inner)
+    }
+
+    /// Wrap one supplied store with a renewable operation scope and its
+    /// private renewal handle.
+    pub(crate) fn store_renewable<S: quervant_objectstore::ObjectStore>(
+        &self,
+        inner: Arc<S>,
+    ) -> (ScopedObjectStore<S>, ScopeRenewal) {
+        self.store_scope().wrap_renewable(inner)
+    }
+
+    fn store_scope(&self) -> StoreScope {
         StoreScope::new(
             Arc::clone(&self.owner),
             self.id,
@@ -676,7 +689,6 @@ impl OperationScope {
             Arc::clone(&self.live),
             self.deadline,
         )
-        .wrap(inner)
     }
 }
 
@@ -732,6 +744,10 @@ struct OperationRecord {
     calls_active: u32,
     /// The provider outcome of a dropped or unwound dispatched call is unknown.
     uncertain: bool,
+    /// Active F2 materialization permit holders on this record.
+    materialization_reservations: u8,
+    /// A released permit held charged until calls settle or the record releases.
+    materialization_deferred: bool,
     cancellation: CancellationToken,
     live: Arc<AtomicBool>,
     opening_deadline: Instant,
@@ -774,6 +790,8 @@ impl OperationRecord {
             calls_waiting: 0,
             calls_active: 0,
             uncertain: false,
+            materialization_reservations: 0,
+            materialization_deferred: false,
             cancellation: CancellationToken::new(),
             live: Arc::new(AtomicBool::new(false)),
             opening_deadline: now,
@@ -793,13 +811,16 @@ impl OperationRecord {
             Phase::Opening | Phase::Active => ChargePhase::Active,
             Phase::Retiring => ChargePhase::Retiring,
         };
+        let materializing = self.materializing
+            || self.materialization_reservations > 0
+            || self.materialization_deferred;
         PhysicalCharge::new(
             node,
             self.role,
             self.policy,
             phase,
             self.bootstrapping,
-            self.materializing,
+            materializing,
         )
         .map_err(|_| LocalError::InvalidConfiguration)
     }
@@ -1206,6 +1227,40 @@ impl fmt::Debug for OwnerInner {
     }
 }
 
+/// One retained node-wide materialization permit for an active writer
+/// operation. Dropping it releases the permit only when no provider call is
+/// unsettled or uncertain; an uncertain record keeps the materialization
+/// charge until verified release.
+pub(crate) struct MaterializationGuard {
+    inner: Arc<OwnerInner>,
+    id: LocalOperationId,
+    active: bool,
+}
+
+impl MaterializationGuard {
+    pub(crate) const fn id(&self) -> LocalOperationId {
+        self.id
+    }
+}
+
+impl fmt::Debug for MaterializationGuard {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("MaterializationGuard")
+            .field("id", &self.id)
+            .finish()
+    }
+}
+
+impl Drop for MaterializationGuard {
+    fn drop(&mut self) {
+        if self.active {
+            self.active = false;
+            self.inner.release_materialization(self.id);
+        }
+    }
+}
+
 struct OwnerInner {
     cluster: ClusterId,
     native: u64,
@@ -1221,6 +1276,7 @@ struct OwnerInner {
     alive: AtomicBool,
     state: Mutex<OwnerState>,
     settled: Notify,
+    released: Notify,
     /// Wakes the retained supervision timer when deadlines change or the owner
     /// is dropped. `notify_one` stores a permit, so no wake can be lost.
     timer_wake: Notify,
@@ -1684,6 +1740,8 @@ impl OwnerInner {
                 None => {
                     record.cleanup_done = true;
                     state.release(id);
+                    drop(state);
+                    self.released.notify_waiters();
                     return Ok(());
                 }
             }
@@ -1701,6 +1759,8 @@ impl OwnerInner {
             Ok(Ok(())) => {
                 record.cleanup_done = true;
                 state.release(id);
+                drop(state);
+                self.released.notify_waiters();
                 Ok(())
             }
             Ok(Err(CleanupFailure)) => {
@@ -1834,6 +1894,7 @@ impl OwnerInner {
             state.predispatch_waiting = state.predispatch_waiting.saturating_sub(1);
             if let Some(record) = state.record_mut(id) {
                 record.calls_waiting = record.calls_waiting.saturating_sub(1);
+                Self::maybe_release_deferred_materialization(record);
             }
         }
         let _ = self.drive_release(id);
@@ -1846,6 +1907,7 @@ impl OwnerInner {
             let mut state = self.lock();
             if let Some(record) = state.record_mut(id) {
                 record.calls_active = record.calls_active.saturating_sub(1);
+                Self::maybe_release_deferred_materialization(record);
             }
         }
         let _ = self.drive_release(id);
@@ -1958,6 +2020,37 @@ impl OwnerInner {
             let _ = self.drive_release(*id);
         }
         self.settled.notify_waiters();
+    }
+
+    /// Clear a deferred materialization hold once the record has no unsettled
+    /// or uncertain provider call and is not retiring.
+    fn maybe_release_deferred_materialization(record: &mut OperationRecord) {
+        if record.materialization_deferred
+            && record.materialization_reservations == 0
+            && record.calls_waiting == 0
+            && record.calls_active == 0
+            && !record.uncertain
+            && record.phase != Phase::Retiring
+        {
+            record.materialization_deferred = false;
+        }
+    }
+
+    /// Release one active materialization permit guard. It never drives
+    /// cleanup or retries a failed cleanup; the owning pin/task settlement path
+    /// performs the single verified release or explicit retry.
+    fn release_materialization(&self, id: LocalOperationId) {
+        let mut state = self.lock();
+        if let Some(record) = state.record_mut(id) {
+            record.materialization_reservations =
+                record.materialization_reservations.saturating_sub(1);
+            if record.materialization_reservations == 0 {
+                record.materialization_deferred = !(record.calls_waiting == 0
+                    && record.calls_active == 0
+                    && !record.uncertain
+                    && record.phase != Phase::Retiring);
+            }
+        }
     }
 
     fn release_pin(&self, id: LocalOperationId) {
@@ -2157,6 +2250,7 @@ impl LocalOwner {
                     peak: Usage::default(),
                 }),
                 settled: Notify::new(),
+                released: Notify::new(),
                 timer_wake: Notify::new(),
                 #[cfg(test)]
                 reconcile_clock_offset: Mutex::new(Duration::ZERO),
@@ -2246,6 +2340,164 @@ impl LocalOwner {
     #[cfg(test)]
     pub(crate) fn gate(&self) -> &StoreGate {
         &self.inner.gate
+    }
+
+    /// Reserve one node-wide materialization slot for an already active writer
+    /// operation through one fresh exact proof and the existing B2 capacity
+    /// accounting. The target record's full writer workspace charge is part of
+    /// the prepared usage exactly once.
+    pub(crate) fn reserve_materialization(
+        &self,
+        id: LocalOperationId,
+    ) -> Result<MaterializationGuard, LocalError> {
+        let observed_at = Instant::now();
+        {
+            let mut state = self.inner.lock();
+            if let Err((error, retired)) =
+                self.inner
+                    .check_acquisition(&mut state, id, AcquisitionKind::Scope, Instant::now())
+            {
+                drop(state);
+                if retired {
+                    let _ = self.inner.drive_release(id);
+                }
+                return Err(error);
+            }
+        }
+        let proof = match self.inner.prove(id.assignment, true, observed_at) {
+            Ok(proof) => proof,
+            Err(refusal) => {
+                self.inner.apply_loss(refusal.loss, id.assignment);
+                return Err(refusal.into_error());
+            }
+        };
+        let mut state = self.inner.lock();
+        let committed_at = Instant::now();
+        if let Err((error, retired)) =
+            self.inner
+                .check_acquisition(&mut state, id, AcquisitionKind::Scope, committed_at)
+        {
+            drop(state);
+            if retired {
+                let _ = self.inner.drive_release(id);
+            }
+            return Err(error);
+        }
+        if committed_at >= proof.lease_until {
+            drop(state);
+            self.inner.apply_loss(ProofLoss::Node, id.assignment);
+            return Err(LocalError::Unproven(ProofFailure::LeaseExpired));
+        }
+        let (role, policy, reserved) = {
+            let record = state.record(id).ok_or(LocalError::UnknownOperation)?;
+            if record.phase != Phase::Active || record.role != PhysicalRole::Writer {
+                return Err(LocalError::AdmissionClosed);
+            }
+            (
+                record.role,
+                record.policy,
+                record.materialization_reservations > 0 || record.materialization_deferred,
+            )
+        };
+        if reserved {
+            return Err(LocalError::Capacity(CapacityDenial::Materialization));
+        }
+        let mut charges: [Option<PhysicalCharge>; MAX_LOCAL_RECORDS + 1] =
+            [None; MAX_LOCAL_RECORDS + 1];
+        let mut count = 0usize;
+        for record in &state.records {
+            if record.id == id || record.phase == Phase::Queued {
+                continue;
+            }
+            charges[count] = Some(record.charge(self.inner.node)?);
+            count += 1;
+        }
+        let candidate = PhysicalCharge::new(
+            self.inner.node,
+            role,
+            policy,
+            ChargePhase::Active,
+            false,
+            true,
+        )
+        .map_err(|_| LocalError::InvalidConfiguration)?;
+        let owned_count = count;
+        charges[count] = Some(candidate);
+        count += 1;
+        let usage = charge_usage(charges[..count].iter().flatten().copied())
+            .map_err(LocalError::CapacityConfig)?;
+        state.charge_scans = state.charge_scans.saturating_add(1);
+        let decision = {
+            let prepared = self
+                .inner
+                .roster
+                .prepare(
+                    proof.view.as_ref(),
+                    charges[..owned_count].iter().flatten().copied(),
+                )
+                .map_err(LocalError::CapacityConfig)?;
+            prepared
+                .open_eligibility(&candidate)
+                .map_err(LocalError::CapacityConfig)?
+        };
+        if let Some(denial) = decision.denial() {
+            return Err(LocalError::Capacity(denial));
+        }
+        let record = state.record_mut(id).ok_or(LocalError::UnknownOperation)?;
+        record.materialization_reservations = 1;
+        state.peak.max_with(Usage::from_node_usage(usage));
+        Ok(MaterializationGuard {
+            inner: Arc::clone(&self.inner),
+            id,
+            active: true,
+        })
+    }
+
+    /// Run one synchronous exact-operation confirmation decision while holding
+    /// the B2 owner-state lock.
+    ///
+    /// The closure runs only when the same record is still `Active`, live,
+    /// un-cancelled, non-uncertain, within its fresh proof scope deadline and
+    /// applicable phase/drain deadline, and under open owner admission. The
+    /// caller must perform only bounded local state mutation inside `action`:
+    /// no owner re-entry, await, Core close or cleanup runs while this lock is
+    /// held.
+    pub(crate) fn finalize_active_operation<R>(
+        &self,
+        id: LocalOperationId,
+        assignment: Assignment,
+        proof_deadline: Instant,
+        action: impl FnOnce() -> R,
+    ) -> Option<R> {
+        let state = self.inner.lock();
+        if !state.admission.is_open() {
+            return None;
+        }
+        let record = state.record(id)?;
+        if record.id.assignment != assignment
+            || record.phase != Phase::Active
+            || !record.live.load(Ordering::Acquire)
+            || record.cancellation.is_cancelled()
+            || record.uncertain
+            || record.blocks_admission()
+        {
+            return None;
+        }
+        let now = Instant::now();
+        if now >= proof_deadline {
+            return None;
+        }
+        let node_deadline = state.node_deadline;
+        if record.due_outcome(node_deadline, now).is_some() {
+            return None;
+        }
+        if record
+            .phase_deadline(node_deadline)
+            .is_some_and(|deadline| now >= deadline)
+        {
+            return None;
+        }
+        Some(action())
     }
 
     /// One explicit operation observation.
@@ -2950,6 +3202,14 @@ impl LocalOwner {
     /// refusal when the operation may no longer issue calls.
     pub(crate) fn store_scope(&self, id: LocalOperationId) -> Result<StoreScope, LocalError> {
         let acquired = self.acquire(id, AcquisitionKind::Scope)?;
+        self.store_scope_from_acquisition(id, acquired)
+    }
+
+    fn store_scope_from_acquisition(
+        &self,
+        id: LocalOperationId,
+        acquired: Acquisition,
+    ) -> Result<StoreScope, LocalError> {
         let deadline = match acquired.phase {
             Phase::Opening => acquired.opening_boundary.min(acquired.lease_until),
             Phase::Active => {
@@ -2979,6 +3239,81 @@ impl LocalOwner {
             acquired.live,
             deadline,
         ))
+    }
+
+    /// Renew one opening-issued writer scope from a fresh exact B2 acquisition
+    /// and return a fresh admitted scope bound to the same proof.
+    pub(crate) fn renew_store_scope(
+        &self,
+        id: LocalOperationId,
+        renewal: &ScopeRenewal,
+    ) -> Result<StoreScope, LocalError> {
+        if renewal.id() != id {
+            return Err(LocalError::Stale(id));
+        }
+        let acquired = self.acquire(id, AcquisitionKind::Scope)?;
+        let scope = self.store_scope_from_acquisition(id, acquired)?;
+        let live = self.scope_live(id)?;
+        renewal.renew(
+            id,
+            id.assignment(),
+            id.assignment().incarnation(),
+            scope.deadline(),
+            scope.cancellation(),
+            live,
+        )?;
+        Ok(scope)
+    }
+
+    /// Acquire one pin and one current store scope together from a single
+    /// fresh B2 proof acquisition, renewing the supplied opening scope.
+    pub(crate) fn pin_with_scope(
+        &self,
+        id: LocalOperationId,
+        renewal: &ScopeRenewal,
+    ) -> Result<(PinGuard, StoreScope), LocalError> {
+        if renewal.id() != id {
+            return Err(LocalError::Stale(id));
+        }
+        let acquired = self.acquire(id, AcquisitionKind::Pin)?;
+        let guard = PinGuard {
+            inner: Arc::clone(&self.inner),
+            id,
+        };
+        let scope = match self.store_scope_from_acquisition(id, acquired) {
+            Ok(scope) => scope,
+            Err(error) => {
+                drop(guard);
+                return Err(error);
+            }
+        };
+        let live = match self.scope_live(id) {
+            Ok(live) => live,
+            Err(error) => {
+                drop(guard);
+                return Err(error);
+            }
+        };
+        if let Err(error) = renewal.renew(
+            id,
+            id.assignment(),
+            id.assignment().incarnation(),
+            scope.deadline(),
+            scope.cancellation(),
+            live,
+        ) {
+            drop(guard);
+            return Err(error);
+        }
+        Ok((guard, scope))
+    }
+
+    fn scope_live(&self, id: LocalOperationId) -> Result<Arc<AtomicBool>, LocalError> {
+        let state = self.inner.lock();
+        state
+            .record(id)
+            .map(|record| Arc::clone(&record.live))
+            .ok_or(LocalError::UnknownOperation)
     }
 
     /// The one new-acquisition gate shared by [`Self::pin`] and explicit
@@ -3388,6 +3723,22 @@ impl LocalOwner {
         }
     }
 
+    /// Await actual record release after settlement, pins and verified cleanup.
+    pub(crate) async fn wait_released(&self, id: LocalOperationId) -> Result<(), LocalError> {
+        loop {
+            let notified = self.inner.released.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let state = self.inner.lock();
+                if state.record(id).is_none() {
+                    return Ok(());
+                }
+            }
+            notified.await;
+        }
+    }
+
     /// Test-only deterministic check/notify interleaving hook.
     #[cfg(test)]
     pub(crate) async fn wait_settled_hooked(
@@ -3423,6 +3774,17 @@ impl LocalOwner {
         if let Some(record) = self.inner.lock().record_mut(id) {
             record.opening_deadline = boundary;
         }
+    }
+
+    /// Advance only the supervision observation clock for deterministic
+    /// deadline retirement controls.
+    #[cfg(test)]
+    pub(crate) fn force_reconcile_clock_offset(&self, offset: Duration) {
+        *self
+            .inner
+            .reconcile_clock_offset
+            .lock()
+            .expect("reconcile clock lock") = offset;
     }
 
     /// Drive the real settlement path with an explicit identity so a stale

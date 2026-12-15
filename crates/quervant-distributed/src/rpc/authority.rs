@@ -435,7 +435,7 @@ impl<C: Connector + 'static, S: ConditionalObjectStore + 'static> AuthorityAdapt
             }
         };
         self.service
-            .check_scope(&context, attempt.shard())
+            .check_publish_scope(&context, attempt.shard())
             .map_err(status)?;
         let outcome = self
             .service
@@ -493,7 +493,9 @@ impl<C: Connector + 'static, S: ConditionalObjectStore + 'static> AuthorityAdapt
                 return Err(status(error));
             }
         };
-        self.service.check_scope(&context, shard).map_err(status)?;
+        self.service
+            .check_reconcile_scope(&context, shard)
+            .map_err(status)?;
         let intent = match authority_codec::decode_reconcile_intent(
             &message.canonical_intent,
             shard,

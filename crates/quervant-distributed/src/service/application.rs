@@ -296,14 +296,63 @@ impl ApplicationOutcome {
 /// The result of one host renewal contention attempt.
 #[derive(Debug)]
 pub(crate) enum RenewalOutcome {
-    /// A valid leader/lease proof was re-established and the due flag cleared.
+    /// A valid leader/lease proof was re-established and the current renewal
+    /// state transitioned to ready.
     Renewed(CoordinatorTick),
-    /// Another application call holds the exclusive Coordinator turn. The due
-    /// flag remains set, so new application dispatches are refused until a
-    /// later free turn runs the renewal.
+    /// Another application call holds the exclusive Coordinator turn, or a
+    /// newer renewal superseded this completed turn. The due state remains
+    /// closed until a later completed renewal establishes proof.
     Deferred,
-    /// The renewal turn ran but did not establish a valid proof.
+    /// The renewal turn ran but did not establish a valid proof, or the
+    /// renewal sequence was exhausted.
     Failed(ControlError),
+}
+
+/// One small sequence-tagged renewal admission state.
+///
+/// `Ready` admits publications and reconciliations. `Due` admits neither while
+/// a renewal is in progress, deferred, dropped or exhausted. `FailedAfterTurn`
+/// closes publication admission while still permitting read-only exact-intent
+/// reconciliation under the historical issuer. Only the same completed renewal
+/// turn may advance its own token out of `Due`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RenewalAdmission {
+    Ready,
+    Due,
+    FailedAfterTurn,
+}
+
+impl RenewalAdmission {
+    const MASK: u64 = 0b11;
+    const READY: u64 = 0;
+    const DUE: u64 = 1;
+    const FAILED_AFTER_TURN: u64 = 2;
+    const SEQUENCE_MAX: u64 = u64::MAX >> 2;
+
+    const fn encode(self) -> u64 {
+        match self {
+            Self::Ready => Self::READY,
+            Self::Due => Self::DUE,
+            Self::FailedAfterTurn => Self::FAILED_AFTER_TURN,
+        }
+    }
+
+    const fn decode(raw: u64) -> Self {
+        match raw & Self::MASK {
+            Self::READY => Self::Ready,
+            Self::DUE => Self::Due,
+            Self::FAILED_AFTER_TURN => Self::FailedAfterTurn,
+            _ => Self::Due,
+        }
+    }
+
+    const fn pack(sequence: u64, self_: Self) -> u64 {
+        (sequence << 2) | self_.encode()
+    }
+
+    const fn sequence(raw: u64) -> u64 {
+        raw >> 2
+    }
 }
 
 /// One bounded operation result that distinguishes pre- and post-dispatch
@@ -327,7 +376,7 @@ pub(crate) struct PublicationService<C: Connector, S: ConditionalObjectStore + '
     coordinator: Mutex<CoordinatorDriver<C>>,
     objects: Arc<S>,
     verifier: PublicationVerifier,
-    renewal_due: AtomicBool,
+    renewal_state: AtomicU64,
     publication_proof_uncertain: AtomicBool,
     stats: ApplicationStats,
     #[cfg(test)]
@@ -403,7 +452,7 @@ impl<C: Connector, S: ConditionalObjectStore + 'static> PublicationService<C, S>
             coordinator: Mutex::new(coordinator),
             objects,
             verifier,
-            renewal_due: AtomicBool::new(false),
+            renewal_state: AtomicU64::new(RenewalAdmission::pack(0, RenewalAdmission::Ready)),
             publication_proof_uncertain: AtomicBool::new(false),
             stats: ApplicationStats::default(),
             #[cfg(test)]
@@ -440,12 +489,17 @@ impl<C: Connector, S: ConditionalObjectStore + 'static> PublicationService<C, S>
 
     /// Runs one host renewal turn without waiting for the exclusive gate.
     ///
-    /// The due flag is set *before* contending. While it is set, new
-    /// application dispatches are refused. The flag is cleared only when this
-    /// turn actually runs `Coordinator::tick` and establishes a valid local
-    /// proof.
+    /// This invocation atomically advances the sequence-tagged renewal
+    /// admission state to `Due` before contending for the exclusive turn. A
+    /// deferred or dropped turn leaves that newer token due. Completion may
+    /// transition the admission state only while its own token is still
+    /// current: a live proof makes it `Ready`, while a typed failure makes it
+    /// `FailedAfterTurn` so only read-only exact-intent reconciliation remains
+    /// available. A superseded completion never reopens a newer due turn.
     pub(crate) async fn renew(&self) -> RenewalOutcome {
-        self.renewal_due.store(true, Ordering::SeqCst);
+        let Some(token) = self.advance_renewal_due() else {
+            return RenewalOutcome::Failed(ControlError::LimitExceeded);
+        };
         let mut coordinator = match self.coordinator.try_lock() {
             Ok(guard) => guard,
             Err(_) => return RenewalOutcome::Deferred,
@@ -457,20 +511,92 @@ impl<C: Connector, S: ConditionalObjectStore + 'static> PublicationService<C, S>
                 | CoordinatorTick::Stable { .. }
                 | CoordinatorTick::Changed { .. }),
             ) if coordinator.has_live_session() => {
-                self.publication_proof_uncertain
-                    .store(false, Ordering::SeqCst);
-                self.renewal_due.store(false, Ordering::SeqCst);
-                self.stats.renewals.fetch_add(1, Ordering::Relaxed);
-                RenewalOutcome::Renewed(tick)
+                if self.complete_renewal(token, RenewalAdmission::Ready) {
+                    self.publication_proof_uncertain
+                        .store(false, Ordering::SeqCst);
+                    self.stats.renewals.fetch_add(1, Ordering::Relaxed);
+                    RenewalOutcome::Renewed(tick)
+                } else {
+                    RenewalOutcome::Deferred
+                }
             }
             Ok(
                 CoordinatorTick::Acquired { .. }
                 | CoordinatorTick::Stable { .. }
                 | CoordinatorTick::Changed { .. },
-            ) => RenewalOutcome::Failed(ControlError::LeaseLost),
-            Ok(CoordinatorTick::Standby) => RenewalOutcome::Failed(ControlError::NotLeader),
-            Err(error) => RenewalOutcome::Failed(error),
+            ) => {
+                self.complete_renewal(token, RenewalAdmission::FailedAfterTurn);
+                RenewalOutcome::Failed(ControlError::LeaseLost)
+            }
+            Ok(CoordinatorTick::Standby) => {
+                self.complete_renewal(token, RenewalAdmission::FailedAfterTurn);
+                RenewalOutcome::Failed(ControlError::NotLeader)
+            }
+            Err(error) => {
+                self.complete_renewal(token, RenewalAdmission::FailedAfterTurn);
+                RenewalOutcome::Failed(error)
+            }
         }
+    }
+
+    /// Atomically advances the renewal sequence to `Due` before contending for
+    /// the exclusive turn. Returns `None` after setting the exhausted sequence
+    /// closed when no higher checked sequence can be represented.
+    fn advance_renewal_due(&self) -> Option<u64> {
+        let mut current = self.renewal_state.load(Ordering::SeqCst);
+        loop {
+            let sequence = RenewalAdmission::sequence(current);
+            if sequence >= RenewalAdmission::SEQUENCE_MAX {
+                let closed = RenewalAdmission::pack(sequence, RenewalAdmission::Due);
+                if current != closed {
+                    match self.renewal_state.compare_exchange(
+                        current,
+                        closed,
+                        Ordering::SeqCst,
+                        Ordering::SeqCst,
+                    ) {
+                        Ok(_) => return None,
+                        Err(actual) => {
+                            current = actual;
+                            continue;
+                        }
+                    }
+                }
+                return None;
+            }
+            let token = sequence + 1;
+            let due = RenewalAdmission::pack(token, RenewalAdmission::Due);
+            match self.renewal_state.compare_exchange(
+                current,
+                due,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => return Some(token),
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
+    /// Completes one still-current renewal token with its observed outcome.
+    /// Returns false for a superseded, deferred or exhausted turn.
+    fn complete_renewal(&self, token: u64, next: RenewalAdmission) -> bool {
+        let current = self.renewal_state.load(Ordering::SeqCst);
+        if RenewalAdmission::sequence(current) != token
+            || RenewalAdmission::decode(current) != RenewalAdmission::Due
+        {
+            return false;
+        }
+        let desired = RenewalAdmission::pack(token, next);
+        self.renewal_state
+            .compare_exchange(current, desired, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+    }
+
+    /// Reads the single renewal admission state for one ordinary admission
+    /// decision.
+    fn renewal_admission(&self) -> RenewalAdmission {
+        RenewalAdmission::decode(self.renewal_state.load(Ordering::SeqCst))
     }
 
     /// Returns the configured admission limits for the transport composition.
@@ -562,14 +688,9 @@ impl<C: Connector, S: ConditionalObjectStore + 'static> PublicationService<C, S>
         self.admit_authenticated_envelope(peer, method, header, grpc_timeout)
     }
 
-    /// Verifies that a decoded body targets exactly the configured scope and
-    /// that no host renewal is due, without taking the Coordinator turn.
-    ///
-    /// # Errors
-    ///
-    /// Returns `Forbidden` for a scope mismatch or `Unavailable` while a renewal
-    /// is due.
-    pub(crate) fn check_scope(
+    /// Verifies the exact configured shard before any method admission without
+    /// taking the Coordinator turn.
+    fn check_exact_scope(
         &self,
         context: &ApplicationContext,
         shard: LogicalShardId,
@@ -581,8 +702,39 @@ impl<C: Connector, S: ConditionalObjectStore + 'static> PublicationService<C, S>
                 Some(context.request_id()),
             ));
         }
-        self.refuse_if_renewal_due(context)?;
         Ok(())
+    }
+
+    /// Verifies exact scope and publication admission for a decoded body
+    /// before dispatch and without taking the Coordinator turn.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Forbidden` for a scope mismatch or `Unavailable` unless renewal
+    /// admission is `Ready`.
+    pub(crate) fn check_publish_scope(
+        &self,
+        context: &ApplicationContext,
+        shard: LogicalShardId,
+    ) -> Result<(), ServiceError> {
+        self.check_exact_scope(context, shard)?;
+        self.refuse_unless_publish_ready(context)
+    }
+
+    /// Verifies exact scope and read-only reconciliation admission for a
+    /// decoded body before dispatch and without taking the Coordinator turn.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Forbidden` for a scope mismatch or `Unavailable` while renewal
+    /// is due.
+    pub(crate) fn check_reconcile_scope(
+        &self,
+        context: &ApplicationContext,
+        shard: LogicalShardId,
+    ) -> Result<(), ServiceError> {
+        self.check_exact_scope(context, shard)?;
+        self.refuse_reconcile_if_due(context)
     }
 
     /// Admits and dispatches exactly one authorized publication generation.
@@ -606,7 +758,7 @@ impl<C: Connector, S: ConditionalObjectStore + 'static> PublicationService<C, S>
     ) -> Result<ApplicationOutcome, ServiceError> {
         let method = ApplicationMethod::PublishGeneration;
         let context = self.admit_envelope(leaf_der, method, header, grpc_timeout)?;
-        self.check_scope(&context, attempt.shard())?;
+        self.check_publish_scope(&context, attempt.shard())?;
         self.dispatch_publish_admitted(context, attempt).await
     }
 
@@ -632,7 +784,7 @@ impl<C: Connector, S: ConditionalObjectStore + 'static> PublicationService<C, S>
         let request_id = context.request_id();
 
         let mut coordinator = self.exclusive_turn(&context)?;
-        self.refuse_if_renewal_due(&context)?;
+        self.refuse_unless_publish_ready(&context)?;
         self.refuse_if_proof_uncertain(&context)?;
         context.check_live()?;
         let caller = match self.issue_current_caller(&mut coordinator, &context).await {
@@ -647,7 +799,7 @@ impl<C: Connector, S: ConditionalObjectStore + 'static> PublicationService<C, S>
             self.stats.reject();
             return Err(error);
         }
-        self.refuse_if_renewal_due(&context)?;
+        self.refuse_unless_publish_ready(&context)?;
         self.refuse_if_proof_uncertain(&context)?;
         context.check_live()?;
 
@@ -704,7 +856,7 @@ impl<C: Connector, S: ConditionalObjectStore + 'static> PublicationService<C, S>
     ) -> Result<ApplicationOutcome, ServiceError> {
         let method = ApplicationMethod::ReconcilePublication;
         let context = self.admit_envelope(leaf_der, method, header, grpc_timeout)?;
-        self.check_scope(&context, intent.shard())?;
+        self.check_reconcile_scope(&context, intent.shard())?;
         self.dispatch_reconcile_admitted(context, intent).await
     }
 
@@ -726,7 +878,7 @@ impl<C: Connector, S: ConditionalObjectStore + 'static> PublicationService<C, S>
         let request_id = context.request_id();
 
         let mut coordinator = self.exclusive_turn(&context)?;
-        self.refuse_if_renewal_due(&context)?;
+        self.refuse_reconcile_if_due(&context)?;
         context.check_live()?;
         // The historical issuer proves the same exact unrevoked binding but
         // deliberately does not require current epoch, live membership, grant
@@ -747,7 +899,7 @@ impl<C: Connector, S: ConditionalObjectStore + 'static> PublicationService<C, S>
             self.stats.reject();
             return Err(ServiceError::new(ErrorCode::Forbidden, Some(request_id)));
         }
-        self.refuse_if_renewal_due(&context)?;
+        self.refuse_reconcile_if_due(&context)?;
         context.check_live()?;
         #[cfg(test)]
         self.pause_reconcile_dispatch(&context).await;
@@ -794,17 +946,32 @@ impl<C: Connector, S: ConditionalObjectStore + 'static> PublicationService<C, S>
         Ok(())
     }
 
-    /// Refuses application dispatch while a host renewal is due.
-    fn refuse_if_renewal_due(&self, context: &ApplicationContext) -> Result<(), ServiceError> {
-        if self.renewal_due.load(Ordering::SeqCst) {
-            self.stats.reject();
-            self.stats.renewal_refusals.fetch_add(1, Ordering::Relaxed);
-            return Err(ServiceError::new(
-                ErrorCode::Unavailable,
-                Some(context.request_id()),
-            ));
+    /// Refuses new publication admission unless the renewal state is `Ready`.
+    /// A due or failed-after-turn state keeps publication fenced.
+    fn refuse_unless_publish_ready(
+        &self,
+        context: &ApplicationContext,
+    ) -> Result<(), ServiceError> {
+        if self.renewal_admission() == RenewalAdmission::Ready {
+            return Ok(());
         }
-        Ok(())
+        Err(self.renewal_unavailable(context))
+    }
+
+    /// Refuses reconciliation only while a renewal turn is due or unresolved.
+    /// `Ready` and `FailedAfterTurn` admit authenticated, scoped, read-only
+    /// exact-intent reconciliation.
+    fn refuse_reconcile_if_due(&self, context: &ApplicationContext) -> Result<(), ServiceError> {
+        if self.renewal_admission() != RenewalAdmission::Due {
+            return Ok(());
+        }
+        Err(self.renewal_unavailable(context))
+    }
+
+    fn renewal_unavailable(&self, context: &ApplicationContext) -> ServiceError {
+        self.stats.reject();
+        self.stats.renewal_refusals.fetch_add(1, Ordering::Relaxed);
+        ServiceError::new(ErrorCode::Unavailable, Some(context.request_id()))
     }
 
     /// Takes the single exclusive Coordinator turn without waiting.
@@ -1023,6 +1190,15 @@ fn map_issuer_error(error: ControlError, request_id: RequestId) -> ServiceError 
 impl<C: Connector, S: ConditionalObjectStore + 'static> PublicationService<C, S> {
     pub(crate) fn coordinator_for_test(&self) -> &Mutex<CoordinatorDriver<C>> {
         &self.coordinator
+    }
+
+    /// Places a ready service at the highest representable renewal sequence so
+    /// the next renewal observes exhaustion and keeps admission closed.
+    pub(crate) fn exhaust_renewal_sequence_for_test(&self) {
+        self.renewal_state.store(
+            RenewalAdmission::pack(RenewalAdmission::SEQUENCE_MAX, RenewalAdmission::Ready),
+            Ordering::SeqCst,
+        );
     }
 
     /// Arms one deterministic post-issuance/pre-dispatch barrier.

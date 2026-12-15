@@ -62,6 +62,7 @@ struct AuthorityRig {
     service: PublicationService<EtcdFactory, GuardedStore<S3ObjectStore>>,
     der_one: Vec<u8>,
     der_two: Vec<u8>,
+    proof_established: tokio::time::Instant,
 }
 
 impl AuthorityRig {
@@ -105,10 +106,10 @@ impl AuthorityRig {
         )
         .unwrap();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
-        loop {
+        let proof_established = loop {
             assert!(tokio::time::Instant::now() < deadline, "service election");
             match driver.tick().await {
-                Ok(CoordinatorTick::Acquired { .. }) => break,
+                Ok(CoordinatorTick::Acquired { .. }) => break tokio::time::Instant::now(),
                 Ok(_)
                 | Err(
                     ControlError::Conflict | ControlError::Unavailable | ControlError::Deadline,
@@ -116,7 +117,7 @@ impl AuthorityRig {
                 Err(error) => panic!("unexpected election failure: {error:?}"),
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
-        }
+        };
         let scope = AuthorityScope::new(cid(), rig.cluster.native(), rig.shard()).unwrap();
         let bindings = vec![
             PeerBinding::new(fingerprint_one, principal_one, ServiceRole::SearchNode).unwrap(),
@@ -164,6 +165,7 @@ impl AuthorityRig {
             service,
             der_one,
             der_two,
+            proof_established,
         }
     }
 
@@ -1028,7 +1030,7 @@ async fn publication_service_real_r3_uncertainty_conflict_and_corrupt_history() 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires owned three-member etcd and pinned RustFS; run tests/distributed/run-publication.sh"]
 async fn publication_service_real_r4_exclusive_turn_and_due_renewal() {
-    let rig = AuthorityRig::start("service-real-r4").await;
+    let mut rig = AuthorityRig::start("service-real-r4").await;
     let prepared = rig.rig.prepare(RemoteBaseGeneration::Empty, "a", 1).await;
     let attempt = rig.rig.attempt(
         rig.rig.pointer().revision().get(),
@@ -1037,6 +1039,7 @@ async fn publication_service_real_r4_exclusive_turn_and_due_renewal() {
         0xa1,
         1,
     );
+    let original_intent = PublicationIntent::new(attempt.clone(), owner(1)).unwrap();
     let (arrived, release) = rig.rig.store.arm_pre_cas();
     let leaf = rig.der_one.clone();
     let first_header = header(CAP_PUBLISH_GENERATION_V1, 0x31);
@@ -1071,15 +1074,535 @@ async fn publication_service_real_r4_exclusive_turn_and_due_renewal() {
         outcome.result(),
         PublicationCallResult::Completed(ReconcileOutcome::CommittedCurrent)
     ));
+    assert_eq!(
+        rig.rig.store.counts().1,
+        1,
+        "the original publication submits one pointer CAS"
+    );
     assert_eq!(rig.service.stats().publish_dispatched(), 1);
     assert_eq!(rig.service.stats().gate_busy(), 1);
     assert_eq!(rig.service.stats().renewal_refusals(), 1);
-    assert!(matches!(
-        rig.service.renew().await,
-        RenewalOutcome::Renewed(CoordinatorTick::Stable { .. })
-            | RenewalOutcome::Renewed(CoordinatorTick::Changed { .. })
-            | RenewalOutcome::Renewed(CoordinatorTick::Acquired { .. })
-    ));
+    let committed_pointer = root_object(&rig.rig, &rig.rig.pointer_path());
+    assert_eq!(committed_pointer.0, 200, "committed QPUB is present");
+    assert!(
+        committed_pointer.2.is_some(),
+        "committed QPUB exposes an ETag"
+    );
+    let candidate_manifest = rig.rig.manifest_bytes(prepared.candidate());
+    rig.rig.store.reset();
+
+    let renewal = rig.service.renew().await;
+    let renewal_elapsed = rig.proof_established.elapsed();
+    let renewal_leader = {
+        let image = rig.rig.etcd_image().await;
+        match image.get(&crate::control::leader_key()) {
+            Some(record) => format!(
+                "present(lease={},version={},mod_revision={})",
+                record.lease, record.version, record.mod_revision
+            ),
+            None => "absent".to_owned(),
+        }
+    };
+    match renewal {
+        RenewalOutcome::Renewed(
+            CoordinatorTick::Acquired { .. }
+            | CoordinatorTick::Stable { .. }
+            | CoordinatorTick::Changed { .. },
+        ) => {}
+        RenewalOutcome::Failed(ControlError::LeaseLost) => {
+            let live_proof = {
+                let coordinator = rig.service.coordinator_for_test().lock().await;
+                coordinator.has_live_session()
+            };
+            assert!(
+                !live_proof,
+                "LeaseLost renewal must leave no live local proof; elapsed={renewal_elapsed:?}; leader={renewal_leader}"
+            );
+            let dispatch_before = rig.service.stats().publish_dispatched();
+            let refusals_before = rig.service.stats().renewal_refusals();
+            let fresh_attempt = PublishAttempt::new(
+                rig.rig.shard(),
+                attempt.recovery_generation(),
+                attempt.grant_id(),
+                revision(rig.rig.pointer().revision().get()),
+                attempt.base().clone(),
+                prepared.candidate().clone(),
+                publication(0xa2),
+            )
+            .unwrap();
+            let refused = rig
+                .service
+                .publish_generation(
+                    Some(&leaf),
+                    &header(CAP_PUBLISH_GENERATION_V1, 0x34),
+                    None,
+                    fresh_attempt,
+                )
+                .await
+                .expect_err("LeaseLost leaves renewal due and admission closed");
+            assert_eq!(
+                refused.code(),
+                crate::service::ErrorCode::Unavailable,
+                "LeaseLost admission refusal is Unavailable; elapsed={renewal_elapsed:?}; leader={renewal_leader}"
+            );
+            assert_eq!(
+                rig.service.stats().publish_dispatched(),
+                dispatch_before,
+                "LeaseLost refusal reaches no D04 dispatch; elapsed={renewal_elapsed:?}; leader={renewal_leader}"
+            );
+            assert_eq!(
+                rig.service.stats().renewal_refusals(),
+                refusals_before + 1,
+                "LeaseLost refusal comes from the retained renewal-due gate; elapsed={renewal_elapsed:?}; leader={renewal_leader}"
+            );
+            assert_eq!(
+                rig.rig.store.counts(),
+                (0, 0, 0),
+                "LeaseLost refusal changes no publication object; elapsed={renewal_elapsed:?}; leader={renewal_leader}"
+            );
+            assert_eq!(
+                rig.rig.store.puts(),
+                0,
+                "LeaseLost refusal submits no immutable PUT; elapsed={renewal_elapsed:?}; leader={renewal_leader}"
+            );
+            assert_eq!(
+                root_object(&rig.rig, &rig.rig.pointer_path()),
+                committed_pointer,
+                "LeaseLost refusal leaves QPUB bytes and ETag unchanged"
+            );
+            assert_eq!(
+                rig.rig.manifest_bytes(prepared.candidate()),
+                candidate_manifest,
+                "LeaseLost refusal leaves the candidate manifest unchanged"
+            );
+
+            // Remove any residual old leader lease, then allow at most one
+            // LeaseLost turn to discard an expired retained local session.
+            revoke_leader(&mut rig.rig.cluster).await;
+            let mut reacquired = rig.service.renew().await;
+            if matches!(&reacquired, RenewalOutcome::Failed(ControlError::LeaseLost)) {
+                reacquired = rig.service.renew().await;
+            }
+            assert!(
+                matches!(
+                    &reacquired,
+                    RenewalOutcome::Renewed(CoordinatorTick::Acquired { .. })
+                ),
+                "expected Acquired renewal after lease revocation, got {reacquired:?}; elapsed={renewal_elapsed:?}; leader={renewal_leader}"
+            );
+        }
+        other => panic!(
+            "R4 first free renewal must renew or report LeaseLost, got {other:?}; elapsed={renewal_elapsed:?}; leader={renewal_leader}"
+        ),
+    }
+
+    // One exact read-only reconciliation is the positive admission control in
+    // either successful branch and performs no publication work.
+    let reconciled = rig
+        .reconcile(original_intent, 0x35)
+        .await
+        .expect("positive admission reconciliation");
+    assert!(
+        matches!(
+            reconciled.result(),
+            PublicationCallResult::Completed(ReconcileOutcome::CommittedCurrent)
+        ),
+        "outcome: {reconciled:?}"
+    );
+    assert_eq!(rig.service.stats().reconcile_dispatched(), 1);
+    assert_eq!(
+        rig.service.stats().publish_dispatched(),
+        1,
+        "reconciliation performs no extra publication dispatch"
+    );
+    assert_eq!(
+        rig.rig.store.counts(),
+        (0, 0, 0),
+        "reconciliation performs no extra pointer CAS or object creation"
+    );
+    assert_eq!(
+        rig.rig.store.puts(),
+        0,
+        "reconciliation performs no extra immutable PUT"
+    );
+    assert_eq!(
+        root_object(&rig.rig, &rig.rig.pointer_path()),
+        committed_pointer,
+        "reconciliation leaves QPUB bytes and ETag unchanged"
+    );
+    assert_eq!(
+        rig.rig.manifest_bytes(prepared.candidate()),
+        candidate_manifest,
+        "reconciliation leaves the candidate manifest unchanged"
+    );
+    let reader = rig.rig.open_reader(prepared.candidate()).await;
+    assert_match_all(&rig.rig, &reader, &["a"]);
+    drop(reader);
+    assert_eq!(rig.service.active_work(), 0);
+    rig.rig.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires owned three-member etcd and pinned RustFS; run tests/distributed/run-publication.sh"]
+async fn publication_service_real_r5_failed_renewal_reconciles_historical_before_reacquisition() {
+    let mut rig = AuthorityRig::start("service-real-r5").await;
+    let shard = rig.rig.shard();
+
+    // Commit and independently read generation one.
+    rig.rig.store.reset();
+    let (attempt_one, prepared_one) = rig.commit_generation_one("a").await;
+    assert_eq!(
+        rig.rig.store.counts().1,
+        1,
+        "generation one submits exactly one CAS"
+    );
+    let intent_one = PublicationIntent::new(attempt_one.clone(), owner(1)).unwrap();
+    let qint_one = oracle_intent_bytes(&intent_one);
+    let (status, qint_one_body, qint_one_etag) =
+        root_object(&rig.rig, &rig.rig.intent_path(&intent_one));
+    assert_eq!(status, 200, "generation one QINT exists");
+    assert_eq!(qint_one_body, qint_one, "exact independent QINT bytes");
+    assert!(qint_one_etag.is_some());
+    let manifest_one = rig.rig.manifest_bytes(prepared_one.candidate());
+    let expected_first = committed_owner_qpub(
+        shard,
+        3,
+        1,
+        1,
+        1,
+        1,
+        &manifest_one,
+        *intent_one.publication_id().as_bytes(),
+        &qint_one,
+    );
+    let (status, first_pointer, first_etag) = root_object(&rig.rig, &rig.rig.pointer_path());
+    assert_eq!(status, 200);
+    assert_eq!(
+        first_pointer, expected_first,
+        "exact independent QPUB bytes"
+    );
+    assert!(first_etag.is_some());
+    let reader_one = rig.rig.open_reader(prepared_one.candidate()).await;
+    assert_match_all(&rig.rig, &reader_one, &["a"]);
+
+    // Install and publish the successor while retaining the unrevoked original
+    // incarnation binding.
+    let installed = rig.takeover_to_incarnation_two().await;
+    assert_eq!(installed.owner(), owner_at(1, 2, 2));
+    rig.rig.store.reset();
+    let der_two = rig.der_two.clone();
+    let (attempt_two, prepared_two) = rig
+        .commit_generation_two(&der_two, &prepared_one, "b", 2)
+        .await;
+    assert_eq!(
+        rig.rig.store.counts().1,
+        1,
+        "generation two submits exactly one CAS"
+    );
+    let intent_two = PublicationIntent::new(attempt_two.clone(), owner_at(1, 2, 2)).unwrap();
+    let qint_two = oracle_intent_bytes(&intent_two);
+    let (status, qint_two_body, qint_two_etag) =
+        root_object(&rig.rig, &rig.rig.intent_path(&intent_two));
+    assert_eq!(status, 200, "generation two QINT exists");
+    assert_eq!(qint_two_body, qint_two, "exact independent QINT bytes");
+    assert!(qint_two_etag.is_some());
+    let manifest_two = rig.rig.manifest_bytes(prepared_two.candidate());
+    let expected_second = committed_owner_qpub(
+        shard,
+        5,
+        2,
+        1,
+        2,
+        2,
+        &manifest_two,
+        *intent_two.publication_id().as_bytes(),
+        &qint_two,
+    );
+    let (status, second_pointer, second_etag) = root_object(&rig.rig, &rig.rig.pointer_path());
+    assert_eq!(status, 200);
+    assert_eq!(
+        second_pointer, expected_second,
+        "exact successor QPUB bytes"
+    );
+    assert!(second_etag.is_some());
+    assert_ne!(first_pointer, second_pointer, "the successor advanced QPUB");
+    assert_ne!(first_etag, second_etag, "the successor changed the ETag");
+    let history = PublicationHistory::new(shard, intent_one.committed().unwrap()).unwrap();
+    let qhis_one = oracle_history_bytes(&history);
+    let (status, qhis_one_body, qhis_one_etag) = root_object(&rig.rig, &rig.rig.history_path(1));
+    assert_eq!(status, 200, "generation one QHIS was preserved");
+    assert_eq!(qhis_one_body, qhis_one, "exact independent QHIS bytes");
+    assert!(qhis_one_etag.is_some());
+    let reader_two = rig.rig.open_reader(prepared_two.candidate()).await;
+    assert_match_all(&rig.rig, &reader_two, &["a", "b"]);
+
+    let old_binding =
+        crate::enrollment::node_key(cid().as_bytes(), node(1), Incarnation::new(1).unwrap());
+    let old_denial =
+        crate::enrollment::denial_key(cid().as_bytes(), node(1), Incarnation::new(1).unwrap());
+    let binding_image = rig.rig.etcd_image().await;
+    assert!(
+        binding_image.contains_key(&old_binding),
+        "the original binding remains durable and unrevoked"
+    );
+    assert!(
+        !binding_image.contains_key(&old_denial),
+        "no denial exists for the original incarnation"
+    );
+
+    // Establish a fresh live local proof through one bounded controlled turn.
+    match rig.service.renew().await {
+        RenewalOutcome::Renewed(
+            CoordinatorTick::Acquired { .. }
+            | CoordinatorTick::Stable { .. }
+            | CoordinatorTick::Changed { .. },
+        ) => {}
+        RenewalOutcome::Failed(ControlError::LeaseLost) => {
+            revoke_leader(&mut rig.rig.cluster).await;
+            let reacquired = rig.service.renew().await;
+            assert!(
+                matches!(
+                    &reacquired,
+                    RenewalOutcome::Renewed(CoordinatorTick::Acquired { .. })
+                ),
+                "bounded fresh proof reacquisition failed: {reacquired:?}"
+            );
+        }
+        other => panic!("unexpected fresh proof turn: {other:?}"),
+    }
+    assert_eq!(
+        rig.service.stats().renewals(),
+        1,
+        "fresh live proof is counted once"
+    );
+    let live = {
+        let coordinator = rig.service.coordinator_for_test().lock().await;
+        coordinator.has_live_session()
+    };
+    assert!(live, "fresh proof must be locally live");
+
+    // Revoke the owned leader lease, wait for the local validity bound to
+    // expire, and require the exact completed typed LeaseLost failure.
+    revoke_leader(&mut rig.rig.cluster).await;
+    let expiry_deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let live = {
+            let coordinator = rig.service.coordinator_for_test().lock().await;
+            coordinator.has_live_session()
+        };
+        if !live {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < expiry_deadline,
+            "bounded local proof expiry"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let renewals_before_failure = rig.service.stats().renewals();
+    let renewal = rig.service.renew().await;
+    assert!(
+        matches!(&renewal, RenewalOutcome::Failed(ControlError::LeaseLost)),
+        "expected exact completed Failed(LeaseLost), got {renewal:?}"
+    );
+    assert_eq!(
+        rig.service.stats().renewals(),
+        renewals_before_failure,
+        "failed renewal is not counted as established"
+    );
+
+    // Reconcile the original QINT BEFORE any reacquisition. The exact outcome
+    // is historical, read-only, and leaves every authoritative root object
+    // byte-for-byte identical without any immutable PUT or pointer CAS.
+    let pointer_before = root_object(&rig.rig, &rig.rig.pointer_path());
+    let qint_one_before = root_object(&rig.rig, &rig.rig.intent_path(&intent_one));
+    let qint_two_before = root_object(&rig.rig, &rig.rig.intent_path(&intent_two));
+    let qhis_one_before = root_object(&rig.rig, &rig.rig.history_path(1));
+    let etcd_before = rig.rig.etcd_image().await;
+    let reconcile_dispatched_before = rig.service.stats().reconcile_dispatched();
+    let publish_dispatched_before = rig.service.stats().publish_dispatched();
+    rig.rig.store.reset();
+    let outcome = rig
+        .reconcile(intent_one.clone(), 0x05)
+        .await
+        .expect("exact historical reconciliation after failed renewal");
+    assert!(
+        matches!(
+            outcome.result(),
+            PublicationCallResult::Completed(ReconcileOutcome::CommittedHistorical)
+        ),
+        "outcome: {outcome:?}"
+    );
+    assert_eq!(
+        rig.service.stats().reconcile_dispatched(),
+        reconcile_dispatched_before + 1,
+        "one new read-only D04 reconciliation dispatch"
+    );
+    assert_eq!(
+        rig.service.stats().publish_dispatched(),
+        publish_dispatched_before,
+        "reconciliation performs no publication dispatch"
+    );
+    assert_eq!(
+        rig.rig.store.counts(),
+        (0, 0, 0),
+        "reconciliation creates no object and submits no pointer CAS"
+    );
+    assert_eq!(
+        rig.rig.store.puts(),
+        0,
+        "reconciliation submits no immutable PUT"
+    );
+    assert_eq!(
+        root_object(&rig.rig, &rig.rig.pointer_path()),
+        pointer_before,
+        "QPUB bytes and ETag are unchanged"
+    );
+    assert_eq!(
+        root_object(&rig.rig, &rig.rig.intent_path(&intent_one)),
+        qint_one_before,
+        "generation-one QINT bytes and ETag are unchanged"
+    );
+    assert_eq!(
+        root_object(&rig.rig, &rig.rig.intent_path(&intent_two)),
+        qint_two_before,
+        "generation-two QINT bytes and ETag are unchanged"
+    );
+    assert_eq!(
+        root_object(&rig.rig, &rig.rig.history_path(1)),
+        qhis_one_before,
+        "generation-one QHIS bytes and ETag are unchanged"
+    );
+    assert_eq!(
+        rig.rig.etcd_image().await,
+        etcd_before,
+        "historical reconciliation writes no etcd state"
+    );
+    assert_match_all(&rig.rig, &reader_one, &["a"]);
+    assert_match_all(&rig.rig, &reader_two, &["a", "b"]);
+
+    // A new publication under the current owner must still fail before any D04
+    // dispatch, immutable write or pointer CAS while renewal is not fresh.
+    let committed = rig.rig.pointer().committed().expect("committed");
+    let base_generation =
+        RemoteGeneration::new(committed.generation().get(), committed.manifest()).unwrap();
+    let base = RemoteBaseGeneration::Committed(base_generation);
+    let prepared_three = rig.rig.prepare(base.clone(), "c", 3).await;
+    let attempt_three = PublishAttempt::new(
+        shard,
+        recovery(1),
+        GrantId::from_parts(recovery(1), epoch(2)),
+        revision(rig.rig.pointer().revision().get()),
+        base,
+        prepared_three.candidate().clone(),
+        publication(0xc3),
+    )
+    .unwrap();
+    rig.rig.store.reset();
+    let refused = rig
+        .publish(
+            &der_two,
+            attempt_three.clone(),
+            CAP_PUBLISH_GENERATION_V1,
+            0x06,
+        )
+        .await
+        .expect_err("failed renewal keeps publication fenced");
+    assert_eq!(refused.code(), crate::service::ErrorCode::Unavailable);
+    assert_eq!(
+        rig.service.stats().publish_dispatched(),
+        publish_dispatched_before,
+        "refused publication reaches no D04 dispatch"
+    );
+    assert_eq!(
+        rig.rig.store.counts(),
+        (0, 0, 0),
+        "refused publication creates nothing and submits no pointer CAS"
+    );
+    assert_eq!(
+        rig.rig.store.puts(),
+        0,
+        "refused publication submits no immutable PUT"
+    );
+    assert_eq!(
+        root_object(&rig.rig, &rig.rig.pointer_path()),
+        pointer_before,
+        "refused publication leaves QPUB bytes and ETag unchanged"
+    );
+    assert_eq!(
+        root_object(&rig.rig, &rig.rig.intent_path(&intent_one)),
+        qint_one_before,
+        "refused publication leaves generation-one QINT unchanged"
+    );
+    assert_eq!(
+        root_object(&rig.rig, &rig.rig.intent_path(&intent_two)),
+        qint_two_before,
+        "refused publication leaves generation-two QINT unchanged"
+    );
+    assert_eq!(
+        root_object(&rig.rig, &rig.rig.history_path(1)),
+        qhis_one_before,
+        "refused publication leaves generation-one QHIS unchanged"
+    );
+    assert_eq!(
+        rig.rig.etcd_image().await,
+        etcd_before,
+        "refused publication writes no etcd state"
+    );
+
+    // Bounded owned-lease reacquisition is the positive control restoring
+    // normal current publication admission exactly once.
+    revoke_leader(&mut rig.rig.cluster).await;
+    let mut reacquired = rig.service.renew().await;
+    if matches!(&reacquired, RenewalOutcome::Failed(ControlError::LeaseLost)) {
+        reacquired = rig.service.renew().await;
+    }
+    assert!(
+        matches!(
+            &reacquired,
+            RenewalOutcome::Renewed(CoordinatorTick::Acquired { .. })
+        ),
+        "expected bounded Acquired reacquisition, got {reacquired:?}"
+    );
+    assert_eq!(
+        rig.service.stats().renewals(),
+        renewals_before_failure + 1,
+        "successful reacquisition is counted once"
+    );
+    rig.rig.store.reset();
+    let outcome = rig
+        .publish(
+            &der_two,
+            attempt_three.clone(),
+            CAP_PUBLISH_GENERATION_V1,
+            0x07,
+        )
+        .await
+        .expect("positive publication control after fresh Acquired proof");
+    assert!(
+        matches!(
+            outcome.result(),
+            PublicationCallResult::Completed(ReconcileOutcome::CommittedCurrent)
+        ),
+        "outcome: {outcome:?}"
+    );
+    assert_eq!(
+        rig.service.stats().publish_dispatched(),
+        publish_dispatched_before + 1
+    );
+    assert_eq!(
+        rig.rig.store.counts().1,
+        1,
+        "positive control submits exactly one pointer CAS"
+    );
+    assert_eq!(
+        rig.rig
+            .pointer()
+            .committed()
+            .expect("committed generation")
+            .publication_id(),
+        attempt_three.publication_id()
+    );
     assert_eq!(rig.service.active_work(), 0);
     rig.rig.finish().await;
 }
