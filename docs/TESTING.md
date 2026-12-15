@@ -1358,7 +1358,16 @@ rejected value. Parent startup diagnostics render only recognized fixed child
 codes and bounded process status; stdout/stderr lines are drained with bounded
 line lengths and never interpolated into diagnostics. Deterministic OS-child
 controls cover the inherited-privilege rejection (without a secret marker in
-output), the clean allowlist pass and secret-bearing failure summaries.
+output), the clean allowlist pass and secret-bearing failure summaries. Each
+parent fresh Core reader owns its disposable cache directory together with the
+reader: the cache exists while the reader is open, the reader drops before the
+directory is closed on normal completion or unwind, and the cache path is absent
+after each of the four G01/G02 opens. Test-child command responses use only
+fixed error categories (`INVALID_COMMAND`, `OWNER_FAILURE`, `RELEASE_TIMEOUT`),
+are bounded to 32 lines of at most 4,096 bytes each, discard response lines for
+`REFRESH`, fail closed on unknown error payloads as `MALFORMED_CHILD_ERROR` and
+on a 33rd line as `CHILD_RESPONSE_OVER_BUDGET`, and parent command/refresh
+diagnostics render only an allowlisted command verb and a fixed category.
 
 Directly journaled runners use `CODEGRINDER_CHECK_ARTIFACT_DIR` when supplied:
 they validate it as an owned private directory, write sanitized per-case

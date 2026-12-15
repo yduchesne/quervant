@@ -112,6 +112,243 @@ const ERROR_MARKER: &str = "GR_ERR ";
 const STOPPED_MARKER: &str = "GR_STOPPED ";
 const STATS_MARKER: &str = "GR_STATS ";
 const OBSERVATION_MARKER: &str = "GR_OBS ";
+const MALFORMED_CHILD_ERROR_CODE: &str = "MALFORMED_CHILD_ERROR";
+const CHILD_RESPONSE_OVER_BUDGET_CODE: &str = "CHILD_RESPONSE_OVER_BUDGET";
+const CHILD_COMMAND_TIMEOUT_CODE: &str = "CHILD_COMMAND_TIMEOUT";
+const CHILD_STDOUT_CLOSED_CODE: &str = "CHILD_STDOUT_CLOSED";
+const CHILD_STDIN_WRITE_FAILED_CODE: &str = "CHILD_STDIN_WRITE_FAILED";
+const MAX_CHILD_RESPONSE_LINES: usize = 32;
+
+/// Finite command-error categories emitted by the test child. Arbitrary child
+/// error text must never cross the test protocol boundary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ChildCommandError {
+    InvalidCommand,
+    OwnerFailure,
+    ReleaseTimeout,
+}
+
+impl ChildCommandError {
+    const fn code(self) -> &'static str {
+        match self {
+            Self::InvalidCommand => "INVALID_COMMAND",
+            Self::OwnerFailure => "OWNER_FAILURE",
+            Self::ReleaseTimeout => "RELEASE_TIMEOUT",
+        }
+    }
+
+    fn from_code(code: &str) -> Option<Self> {
+        match code {
+            "INVALID_COMMAND" => Some(Self::InvalidCommand),
+            "OWNER_FAILURE" => Some(Self::OwnerFailure),
+            "RELEASE_TIMEOUT" => Some(Self::ReleaseTimeout),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ChildResponseFailure {
+    MalformedChildError,
+    ResponseOverBudget,
+    Timeout,
+    StdoutClosed,
+    LineOverlong,
+    StdinWriteFailed,
+}
+
+impl ChildResponseFailure {
+    const fn code(self) -> &'static str {
+        match self {
+            Self::MalformedChildError => MALFORMED_CHILD_ERROR_CODE,
+            Self::ResponseOverBudget => CHILD_RESPONSE_OVER_BUDGET_CODE,
+            Self::Timeout => CHILD_COMMAND_TIMEOUT_CODE,
+            Self::StdoutClosed => CHILD_STDOUT_CLOSED_CODE,
+            Self::LineOverlong => CHILD_LINE_OVERLONG_CODE,
+            Self::StdinWriteFailed => CHILD_STDIN_WRITE_FAILED_CODE,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ChildCommandVerb {
+    Refresh,
+    ReconcileReader,
+    ReconcileWriter,
+    OperateWrite,
+    PinReader,
+    SearchPin,
+    DropReaderPin,
+    WriterPin,
+    DropWriterPin,
+    ReaderShutdown,
+    WriterShutdown,
+    WaitReleased,
+    LeaveNode,
+    SetFault,
+    PauseOn,
+    PauseRelease,
+    PauseOff,
+    Stats,
+    Stop,
+    Unknown,
+}
+
+impl ChildCommandVerb {
+    const fn code(self) -> &'static str {
+        match self {
+            Self::Refresh => "REFRESH",
+            Self::ReconcileReader => "RECONCILE_READER",
+            Self::ReconcileWriter => "RECONCILE_WRITER",
+            Self::OperateWrite => "OPERATE_WRITE",
+            Self::PinReader => "PIN_READER",
+            Self::SearchPin => "SEARCH_PIN",
+            Self::DropReaderPin => "DROP_READER_PIN",
+            Self::WriterPin => "WRITER_PIN",
+            Self::DropWriterPin => "DROP_WRITER_PIN",
+            Self::ReaderShutdown => "READER_SHUTDOWN",
+            Self::WriterShutdown => "WRITER_SHUTDOWN",
+            Self::WaitReleased => "WAIT_RELEASED",
+            Self::LeaveNode => "LEAVE_NODE",
+            Self::SetFault => "SET_FAULT",
+            Self::PauseOn => "PAUSE_ON",
+            Self::PauseRelease => "PAUSE_RELEASE",
+            Self::PauseOff => "PAUSE_OFF",
+            Self::Stats => "STATS",
+            Self::Stop => "STOP",
+            Self::Unknown => "UNKNOWN",
+        }
+    }
+
+    fn parse(command: &str) -> Self {
+        match command.split_whitespace().next().unwrap_or("") {
+            "REFRESH" => Self::Refresh,
+            "RECONCILE_READER" => Self::ReconcileReader,
+            "RECONCILE_WRITER" => Self::ReconcileWriter,
+            "OPERATE_WRITE" => Self::OperateWrite,
+            "PIN_READER" => Self::PinReader,
+            "SEARCH_PIN" => Self::SearchPin,
+            "DROP_READER_PIN" => Self::DropReaderPin,
+            "WRITER_PIN" => Self::WriterPin,
+            "DROP_WRITER_PIN" => Self::DropWriterPin,
+            "READER_SHUTDOWN" => Self::ReaderShutdown,
+            "WRITER_SHUTDOWN" => Self::WriterShutdown,
+            "WAIT_RELEASED" => Self::WaitReleased,
+            "LEAVE_NODE" => Self::LeaveNode,
+            "SET_FAULT" => Self::SetFault,
+            "PAUSE_ON" => Self::PauseOn,
+            "PAUSE_RELEASE" => Self::PauseRelease,
+            "PAUSE_OFF" => Self::PauseOff,
+            "STATS" => Self::Stats,
+            "STOP" => Self::Stop,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ChildDiagnosticReason {
+    ReadinessMarkerMissing,
+    ReadinessTimeout,
+    ReadinessStdoutTimeout,
+    ReadinessStdoutClosed,
+    ReadinessBadPid,
+    ReadinessBadPort,
+    ReadinessIdentityMismatch,
+    LineOverlong,
+    CommandFailed {
+        verb: ChildCommandVerb,
+        category: &'static str,
+    },
+}
+
+impl ChildDiagnosticReason {
+    fn label(self) -> String {
+        match self {
+            Self::ReadinessMarkerMissing => "readiness marker missing".to_owned(),
+            Self::ReadinessTimeout => "child readiness timeout".to_owned(),
+            Self::ReadinessStdoutTimeout => "stdout timeout".to_owned(),
+            Self::ReadinessStdoutClosed => "stdout closed before readiness".to_owned(),
+            Self::ReadinessBadPid => "bad pid".to_owned(),
+            Self::ReadinessBadPort => "bad port".to_owned(),
+            Self::ReadinessIdentityMismatch => "readiness identity mismatch".to_owned(),
+            Self::LineOverlong => CHILD_LINE_OVERLONG_CODE.to_owned(),
+            Self::CommandFailed { verb, category } => {
+                format!("command {} failed: {category}", verb.code())
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ChildLineFailure {
+    Overlong,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RefreshStatus {
+    Succeeded,
+    ChildError(ChildCommandError),
+}
+
+impl RefreshStatus {
+    const fn code(self) -> &'static str {
+        match self {
+            Self::Succeeded => "OK",
+            Self::ChildError(error) => error.code(),
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum CommandResponse {
+    Complete(Vec<String>),
+    ChildError(ChildCommandError),
+}
+
+enum ChildResponseStep {
+    Continue,
+    Complete(Vec<String>),
+    ChildError(ChildCommandError),
+    Failure(ChildResponseFailure),
+}
+
+struct ChildResponseParser {
+    collect: bool,
+    lines: Vec<String>,
+    line_count: usize,
+}
+
+impl ChildResponseParser {
+    fn new(collect: bool) -> Self {
+        Self {
+            collect,
+            lines: Vec::new(),
+            line_count: 0,
+        }
+    }
+
+    fn accept(&mut self, line: String) -> ChildResponseStep {
+        if self.line_count >= MAX_CHILD_RESPONSE_LINES {
+            return ChildResponseStep::Failure(ChildResponseFailure::ResponseOverBudget);
+        }
+        self.line_count += 1;
+        if line == OK_MARKER {
+            return ChildResponseStep::Complete(std::mem::take(&mut self.lines));
+        }
+        if line == "GR_ERR" || line.starts_with(ERROR_MARKER) {
+            let payload = line.strip_prefix(ERROR_MARKER).unwrap_or("");
+            return match ChildCommandError::from_code(payload) {
+                Some(error) => ChildResponseStep::ChildError(error),
+                None => ChildResponseStep::Failure(ChildResponseFailure::MalformedChildError),
+            };
+        }
+        if self.collect {
+            self.lines.push(line);
+        }
+        ChildResponseStep::Continue
+    }
+}
 
 const CID_BYTES: [u8; 16] = [0x21; 16];
 const NATIVE: u64 = 0x0102_0304_0506_0708;
@@ -249,11 +486,11 @@ fn parse_assignment_tokens(
     node_id: u64,
     incarnation: u64,
     assignment_rev: u64,
-) -> Result<Assignment, String> {
+) -> Result<Assignment, ChildCommandError> {
     let role = match role {
         "reader" => AssignmentRole::Reader,
         "writer" => AssignmentRole::WriterIntent,
-        _ => return Err("bad role".to_owned()),
+        _ => return Err(ChildCommandError::InvalidCommand),
     };
     let shard = RoutingTopology::new(shard_count)
         .and_then(|topology| {
@@ -263,15 +500,15 @@ fn parse_assignment_tokens(
                 shard,
             )
         })
-        .map_err(|_| "bad shard".to_owned())?;
+        .map_err(|_| ChildCommandError::InvalidCommand)?;
     Assignment::new(
         shard,
         role,
-        NodeId::new(node_id).map_err(|_| "bad node".to_owned())?,
-        Incarnation::new(incarnation).map_err(|_| "bad incarnation".to_owned())?,
-        AssignmentRevision::new(assignment_rev).map_err(|_| "bad revision".to_owned())?,
+        NodeId::new(node_id).map_err(|_| ChildCommandError::InvalidCommand)?,
+        Incarnation::new(incarnation).map_err(|_| ChildCommandError::InvalidCommand)?,
+        AssignmentRevision::new(assignment_rev).map_err(|_| ChildCommandError::InvalidCommand)?,
     )
-    .map_err(|_| "bad assignment".to_owned())
+    .map_err(|_| ChildCommandError::InvalidCommand)
 }
 
 fn assignment_tokens(assignment: Assignment) -> String {
@@ -490,13 +727,58 @@ fn read_qpub(rig: &ParentRig) -> (Vec<u8>, Option<String>, PublicationPointer) {
     (response.body, etag, pointer)
 }
 
-async fn open_fresh_reader(
-    rig: &ParentRig,
-    pointer: &PublicationPointer,
-) -> ExternalGenerationReader<S3ObjectStore> {
+/// Owns a disposable local cache directory together with the reader that uses
+/// it. The reader field is declared before its workspace so both normal close
+/// and unwind drop the reader before removing the directory.
+struct ScopedReaderCache<R> {
+    reader: Option<R>,
+    workspace: tempfile::TempDir,
+}
+
+impl<R> ScopedReaderCache<R> {
+    fn new(reader: R, workspace: tempfile::TempDir) -> Self {
+        Self {
+            reader: Some(reader),
+            workspace,
+        }
+    }
+
+    fn reader(&self) -> &R {
+        self.reader.as_ref().expect("scoped reader present")
+    }
+
+    fn workspace_path(&self) -> &Path {
+        self.workspace.path()
+    }
+
+    fn close(mut self) {
+        drop(self.reader.take());
+        self.workspace.close().expect("fresh reader cache cleanup");
+    }
+}
+
+struct FreshReader {
+    cache: ScopedReaderCache<ExternalGenerationReader<S3ObjectStore>>,
+}
+
+impl FreshReader {
+    fn cache_path(&self) -> &Path {
+        self.cache.workspace_path()
+    }
+
+    fn with_snapshot<T>(&self, read: impl FnOnce(&quervant_core::index::ReaderSnapshot) -> T) -> T {
+        let snapshot = self.cache.reader().snapshot();
+        read(&snapshot)
+    }
+
+    fn close(self) {
+        self.cache.close();
+    }
+}
+
+async fn open_fresh_reader(rig: &ParentRig, pointer: &PublicationPointer) -> FreshReader {
     let committed = pointer.committed().expect("committed descriptor");
     let workspace = temp_dir("fresh-reader");
-    std::fs::create_dir_all(workspace.path()).unwrap();
     let config = RemoteConfig::new(
         canonical_data_prefix(shard_id(0)).unwrap(),
         workspace.path(),
@@ -516,8 +798,12 @@ async fn open_fresh_reader(
     )
     .await
     .expect("parent independent fresh Core reader");
-    let _ = workspace.keep();
-    reader
+    let cache = ScopedReaderCache::new(reader, workspace);
+    assert!(
+        cache.workspace_path().is_dir(),
+        "fresh reader cache present while open"
+    );
+    FreshReader { cache }
 }
 
 fn search_keys(snapshot: &quervant_core::index::ReaderSnapshot, term: &str) -> Vec<String> {
@@ -657,6 +943,49 @@ async fn wait_node_live(rig: &ParentRig, node_id: NodeId, incarnation: Incarnati
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CoordinatorTickCategory {
+    Standby,
+    Acquired,
+    Stable,
+    Changed,
+    Conflict,
+    Unavailable,
+    Deadline,
+    AmbiguousWrite,
+    Other,
+}
+
+impl CoordinatorTickCategory {
+    fn from_result(result: &Result<CoordinatorTick, ControlError>) -> Self {
+        match result {
+            Ok(CoordinatorTick::Standby) => Self::Standby,
+            Ok(CoordinatorTick::Acquired { .. }) => Self::Acquired,
+            Ok(CoordinatorTick::Stable { .. }) => Self::Stable,
+            Ok(CoordinatorTick::Changed { .. }) => Self::Changed,
+            Err(ControlError::Conflict) => Self::Conflict,
+            Err(ControlError::Unavailable) => Self::Unavailable,
+            Err(ControlError::Deadline) => Self::Deadline,
+            Err(ControlError::AmbiguousWrite) => Self::AmbiguousWrite,
+            Err(_) => Self::Other,
+        }
+    }
+
+    const fn code(self) -> &'static str {
+        match self {
+            Self::Standby => "STANDBY",
+            Self::Acquired => "ACQUIRED",
+            Self::Stable => "STABLE",
+            Self::Changed => "CHANGED",
+            Self::Conflict => "CONFLICT",
+            Self::Unavailable => "UNAVAILABLE",
+            Self::Deadline => "DEADLINE",
+            Self::AmbiguousWrite => "AMBIGUOUS_WRITE",
+            Self::Other => "OTHER",
+        }
+    }
+}
+
 async fn wait_assignments(
     rig: &ParentRig,
     coord: &mut Coordinator,
@@ -666,8 +995,9 @@ async fn wait_assignments(
 ) -> (Assignment, Assignment) {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
     loop {
-        let refresh = child.command_result("REFRESH").await;
-        let last_tick = format!("refresh={refresh:?} tick={:?}", coord.tick().await);
+        let refresh = child.refresh_status().await;
+        let tick_result = coord.tick().await;
+        let tick = CoordinatorTickCategory::from_result(&tick_result);
         let view = ControlReader::new(rig.cluster().endpoints(&rig.cluster().pki.observer))
             .view()
             .await
@@ -692,28 +1022,18 @@ async fn wait_assignments(
             .find(|assignment| {
                 assignment.node_id() == node_id && assignment.incarnation() == incarnation
             });
+        let writer_present = writer.is_some();
+        let reader_present = reader.is_some();
         if let (Some(writer), Some(reader)) = (writer, reader) {
             return (writer, reader);
         }
         assert!(
             tokio::time::Instant::now() < deadline,
-            "desired assignments: {last_tick} nodes={:?} shards={:?}",
-            view.nodes()
-                .iter()
-                .map(|n| (n.profile().node_id(), n.live_incarnation()))
-                .collect::<Vec<_>>(),
-            view.managed()
-                .iter()
-                .flat_map(|m| m.shards())
-                .map(|s| (
-                    s.shard(),
-                    s.writer(),
-                    s.readers()
-                        .iter()
-                        .map(|r| (*r.assignment(), r.desired_mode()))
-                        .collect::<Vec<_>>()
-                ))
-                .collect::<Vec<_>>()
+            "desired assignments: refresh={} tick={} writer_present={} reader_present={}",
+            refresh.code(),
+            tick.code(),
+            writer_present,
+            reader_present
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
@@ -1146,7 +1466,7 @@ impl RealChild {
         match ready {
             Ok(Ok(())) => harness,
             Ok(Err(reason)) => harness.diag(reason).await,
-            Err(_) => harness.diag("child readiness timeout").await,
+            Err(_) => harness.diag(ChildDiagnosticReason::ReadinessTimeout).await,
         }
     }
 
@@ -1163,12 +1483,13 @@ impl RealChild {
         child_startup_failure_summary(reason, code, status)
     }
 
-    async fn diag(&mut self, reason: &str) -> ! {
-        let summary = self.startup_failure_summary(reason).await;
+    async fn diag(&mut self, reason: ChildDiagnosticReason) -> ! {
+        let label = reason.label();
+        let summary = self.startup_failure_summary(&label).await;
         panic!("{summary}");
     }
 
-    async fn next_line(&mut self) -> Result<Option<String>, &'static str> {
+    async fn next_line(&mut self) -> Result<Option<String>, ChildLineFailure> {
         match read_bounded_line(&mut self.stdout, MAX_CHILD_PROTOCOL_LINE_BYTES).await {
             Ok(BoundedLine::Line(line)) => {
                 let line = line.trim_end().to_owned();
@@ -1178,36 +1499,41 @@ impl RealChild {
                 Ok(Some(line))
             }
             Ok(BoundedLine::Closed) => Ok(None),
-            Ok(BoundedLine::Overlong) => Err(CHILD_LINE_OVERLONG_CODE),
+            Ok(BoundedLine::Overlong) => Err(ChildLineFailure::Overlong),
             Err(_) => Ok(None),
         }
     }
 
-    async fn await_ready(&mut self) -> Result<(), &'static str> {
+    async fn await_ready(&mut self) -> Result<(), ChildDiagnosticReason> {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
         loop {
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() {
-                return Err("readiness marker missing");
+                return Err(ChildDiagnosticReason::ReadinessMarkerMissing);
             }
             let line = tokio::time::timeout(remaining, self.next_line())
                 .await
-                .map_err(|_| "stdout timeout")??
-                .ok_or("stdout closed before readiness")?;
+                .map_err(|_| ChildDiagnosticReason::ReadinessStdoutTimeout)?
+                .map_err(|ChildLineFailure::Overlong| ChildDiagnosticReason::LineOverlong)?
+                .ok_or(ChildDiagnosticReason::ReadinessStdoutClosed)?;
             if let Some(index) = line.find(READY_MARKER) {
                 let rest = &line[index + READY_MARKER.len()..];
                 let mut reported_pid = 0u32;
                 let mut port = 0u16;
                 for token in rest.split_whitespace() {
                     if let Some(value) = token.strip_prefix("pid=") {
-                        reported_pid = value.parse().map_err(|_| "bad pid")?;
+                        reported_pid = value
+                            .parse()
+                            .map_err(|_| ChildDiagnosticReason::ReadinessBadPid)?;
                     }
                     if let Some(value) = token.strip_prefix("port=") {
-                        port = value.parse().map_err(|_| "bad port")?;
+                        port = value
+                            .parse()
+                            .map_err(|_| ChildDiagnosticReason::ReadinessBadPort)?;
                     }
                 }
                 if reported_pid != self.pid || reported_pid == 0 || port == 0 {
-                    return Err("readiness identity mismatch");
+                    return Err(ChildDiagnosticReason::ReadinessIdentityMismatch);
                 }
                 self.port = port;
                 return Ok(());
@@ -1215,61 +1541,83 @@ impl RealChild {
         }
     }
 
-    async fn command(&mut self, command: &str) -> Vec<String> {
-        self.stdin
-            .write_all(format!("{command}\n").as_bytes())
-            .await
-            .expect("write command");
-        self.stdin.flush().await.expect("flush command");
+    async fn send_command(&mut self, command: &str, verb: ChildCommandVerb) {
+        let failed = self.stdin.write_all(command.as_bytes()).await.is_err()
+            || self.stdin.write_all(b"\n").await.is_err()
+            || self.stdin.flush().await.is_err();
+        if failed {
+            self.diag(ChildDiagnosticReason::CommandFailed {
+                verb,
+                category: ChildResponseFailure::StdinWriteFailed.code(),
+            })
+            .await;
+        }
+    }
+
+    async fn read_response(
+        &mut self,
+        collect: bool,
+    ) -> Result<CommandResponse, ChildResponseFailure> {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
-        let mut lines = Vec::new();
+        let mut parser = ChildResponseParser::new(collect);
         loop {
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() {
-                self.diag("command timeout").await;
+                return Err(ChildResponseFailure::Timeout);
             }
             let line = match tokio::time::timeout(remaining, self.next_line()).await {
                 Ok(Ok(Some(line))) => line,
-                Ok(Ok(None)) => self.diag("stdout closed during command").await,
-                Ok(Err(code)) => self.diag(code).await,
-                Err(_) => self.diag("command timeout").await,
+                Ok(Ok(None)) => return Err(ChildResponseFailure::StdoutClosed),
+                Ok(Err(ChildLineFailure::Overlong)) => {
+                    return Err(ChildResponseFailure::LineOverlong);
+                }
+                Err(_) => return Err(ChildResponseFailure::Timeout),
             };
-            let is_ok = line == OK_MARKER;
-            let error = line.strip_prefix(ERROR_MARKER).map(str::to_owned);
-            lines.push(line);
-            if let Some(error) = error {
-                panic!("child command {command:?} failed: {error}");
-            }
-            if is_ok {
-                return lines;
+            match parser.accept(line) {
+                ChildResponseStep::Continue => {}
+                ChildResponseStep::Complete(lines) => return Ok(CommandResponse::Complete(lines)),
+                ChildResponseStep::ChildError(error) => {
+                    return Ok(CommandResponse::ChildError(error));
+                }
+                ChildResponseStep::Failure(failure) => return Err(failure),
             }
         }
     }
 
-    async fn command_result(&mut self, command: &str) -> Vec<String> {
-        self.stdin
-            .write_all(format!("{command}\n").as_bytes())
-            .await
-            .expect("write command");
-        self.stdin.flush().await.expect("flush command");
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
-        let mut lines = Vec::new();
-        loop {
-            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-            if remaining.is_zero() {
-                self.diag("command timeout").await;
+    async fn command(&mut self, command: &str) -> Vec<String> {
+        let verb = ChildCommandVerb::parse(command);
+        self.send_command(command, verb).await;
+        match self.read_response(true).await {
+            Ok(CommandResponse::Complete(lines)) => lines,
+            Ok(CommandResponse::ChildError(error)) => {
+                self.diag(ChildDiagnosticReason::CommandFailed {
+                    verb,
+                    category: error.code(),
+                })
+                .await
             }
-            let line = match tokio::time::timeout(remaining, self.next_line()).await {
-                Ok(Ok(Some(line))) => line,
-                Ok(Ok(None)) => self.diag("stdout closed during command").await,
-                Ok(Err(code)) => self.diag(code).await,
-                Err(_) => self.diag("command timeout").await,
-            };
-            let is_ok = line == OK_MARKER;
-            let starts_error = line.starts_with(ERROR_MARKER);
-            lines.push(line);
-            if is_ok || starts_error {
-                return lines;
+            Err(failure) => {
+                self.diag(ChildDiagnosticReason::CommandFailed {
+                    verb,
+                    category: failure.code(),
+                })
+                .await
+            }
+        }
+    }
+
+    async fn refresh_status(&mut self) -> RefreshStatus {
+        let verb = ChildCommandVerb::Refresh;
+        self.send_command("REFRESH", verb).await;
+        match self.read_response(false).await {
+            Ok(CommandResponse::Complete(_)) => RefreshStatus::Succeeded,
+            Ok(CommandResponse::ChildError(error)) => RefreshStatus::ChildError(error),
+            Err(failure) => {
+                self.diag(ChildDiagnosticReason::CommandFailed {
+                    verb,
+                    category: failure.code(),
+                })
+                .await
             }
         }
     }
@@ -1291,16 +1639,30 @@ impl RealChild {
     }
 
     async fn stop(mut self) -> BTreeMap<String, u64> {
-        self.stdin.write_all(b"STOP\n").await.expect("write stop");
-        self.stdin.flush().await.expect("flush stop");
+        self.send_command("STOP", ChildCommandVerb::Stop).await;
         let exchange = async {
             let mut final_stats = BTreeMap::new();
+            let mut response_lines = 0usize;
             loop {
                 let line = match self.next_line().await {
                     Ok(Some(line)) => line,
                     Ok(None) => break,
-                    Err(code) => self.diag(code).await,
+                    Err(ChildLineFailure::Overlong) => {
+                        self.diag(ChildDiagnosticReason::CommandFailed {
+                            verb: ChildCommandVerb::Stop,
+                            category: ChildResponseFailure::LineOverlong.code(),
+                        })
+                        .await
+                    }
                 };
+                if response_lines >= MAX_CHILD_RESPONSE_LINES {
+                    self.diag(ChildDiagnosticReason::CommandFailed {
+                        verb: ChildCommandVerb::Stop,
+                        category: ChildResponseFailure::ResponseOverBudget.code(),
+                    })
+                    .await;
+                }
+                response_lines += 1;
                 if let Some(rest) = line.strip_prefix(STOPPED_MARKER) {
                     for token in rest.split_whitespace() {
                         if let Some((key, value)) = token.split_once('=') {
@@ -1573,33 +1935,33 @@ fn child_store(config: &serde_json::Value) -> Arc<S3ObjectStore> {
 fn child_assignment(
     config: &serde_json::Value,
     parts: &mut std::str::SplitWhitespace<'_>,
-) -> Result<Assignment, String> {
+) -> Result<Assignment, ChildCommandError> {
     let index = parts
         .next()
-        .ok_or("missing index")?
+        .ok_or(ChildCommandError::InvalidCommand)?
         .parse::<u64>()
-        .map_err(|_| "bad index")?;
+        .map_err(|_| ChildCommandError::InvalidCommand)?;
     let shard = parts
         .next()
-        .ok_or("missing shard")?
+        .ok_or(ChildCommandError::InvalidCommand)?
         .parse::<u32>()
-        .map_err(|_| "bad shard")?;
-    let role = parts.next().ok_or("missing role")?;
+        .map_err(|_| ChildCommandError::InvalidCommand)?;
+    let role = parts.next().ok_or(ChildCommandError::InvalidCommand)?;
     let node_id = parts
         .next()
-        .ok_or("missing node")?
+        .ok_or(ChildCommandError::InvalidCommand)?
         .parse::<u64>()
-        .map_err(|_| "bad node")?;
+        .map_err(|_| ChildCommandError::InvalidCommand)?;
     let incarnation = parts
         .next()
-        .ok_or("missing incarnation")?
+        .ok_or(ChildCommandError::InvalidCommand)?
         .parse::<u64>()
-        .map_err(|_| "bad incarnation")?;
+        .map_err(|_| ChildCommandError::InvalidCommand)?;
     let assignment_rev = parts
         .next()
-        .ok_or("missing revision")?
+        .ok_or(ChildCommandError::InvalidCommand)?
         .parse::<u64>()
-        .map_err(|_| "bad revision")?;
+        .map_err(|_| ChildCommandError::InvalidCommand)?;
     let cluster = ClusterId::from_bytes(
         unhex(&child_string(config, "cluster"))
             .try_into()
@@ -1824,7 +2186,7 @@ fn lifecycle_rpc_real_child() {
         while let Ok(Some(line)) = lines.next_line().await {
             let mut parts = line.split_whitespace();
             let command = parts.next().unwrap_or("");
-            let mut response = Ok(());
+            let mut response: Result<(), ChildCommandError> = Ok(());
             match command {
                 "REFRESH" => match &authority_for_refresh {
                     RoleAuthority::Reader(authority) => authority.refresh().await,
@@ -1838,9 +2200,9 @@ fn lifecycle_rpc_real_child() {
                                     println!("{OBSERVATION_MARKER}{result:?}");
                                     Ok(())
                                 }
-                                Err(error) => Err(format!("{error:?}")),
+                                Err(_) => Err(ChildCommandError::OwnerFailure),
                             },
-                            None => Err("no reader owner".to_owned()),
+                            None => Err(ChildCommandError::OwnerFailure),
                         },
                         Err(error) => Err(error),
                     };
@@ -1853,9 +2215,9 @@ fn lifecycle_rpc_real_child() {
                                     println!("{OBSERVATION_MARKER}{result:?}");
                                     Ok(())
                                 }
-                                Err(error) => Err(format!("{error:?}")),
+                                Err(_) => Err(ChildCommandError::OwnerFailure),
                             },
-                            None => Err("no writer owner".to_owned()),
+                            None => Err(ChildCommandError::OwnerFailure),
                         },
                         Err(error) => Err(error),
                     };
@@ -1877,10 +2239,10 @@ fn lifecycle_rpc_real_child() {
                                             println!("{OBSERVATION_MARKER}{outcome:?}");
                                             Ok(())
                                         }
-                                        Err(error) => Err(format!("{error:?}")),
+                                        Err(_) => Err(ChildCommandError::OwnerFailure),
                                     }
                                 }
-                                None => Err("no writer owner".to_owned()),
+                                None => Err(ChildCommandError::OwnerFailure),
                             }
                         }
                         Err(error) => Err(error),
@@ -1898,40 +2260,43 @@ fn lifecycle_rpc_real_child() {
                                     println!("GR_PIN idx={index} gen={generation} empty={empty}");
                                     Ok(())
                                 }
-                                Err(error) => Err(format!("{error:?}")),
+                                Err(_) => Err(ChildCommandError::OwnerFailure),
                             },
-                            None => Err("no reader owner".to_owned()),
+                            None => Err(ChildCommandError::OwnerFailure),
                         },
                         Err(error) => Err(error),
                     };
                 }
                 "SEARCH_PIN" => {
-                    response = (|| {
+                    response = (|| -> Result<(), ChildCommandError> {
                         let index: usize = parts
                             .next()
-                            .ok_or("missing pin")?
+                            .ok_or(ChildCommandError::InvalidCommand)?
                             .parse()
-                            .map_err(|_| "bad pin")?;
+                            .map_err(|_| ChildCommandError::InvalidCommand)?;
                         let term = parts.next().unwrap_or("");
-                        let reader = reader.as_ref().ok_or("no reader owner")?;
+                        let reader = reader.as_ref().ok_or(ChildCommandError::OwnerFailure)?;
                         let pin = reader
                             .pins
                             .get(index)
                             .and_then(Option::as_ref)
-                            .ok_or("missing pin")?;
+                            .ok_or(ChildCommandError::InvalidCommand)?;
                         println!("GR_KEYS {}", child_search(pin, term));
                         Ok(())
                     })();
                 }
                 "DROP_READER_PIN" => {
-                    response = (|| {
+                    response = (|| -> Result<(), ChildCommandError> {
                         let index: usize = parts
                             .next()
-                            .ok_or("missing pin")?
+                            .ok_or(ChildCommandError::InvalidCommand)?
                             .parse()
-                            .map_err(|_| "bad pin")?;
-                        let reader = reader.as_mut().ok_or("no reader owner")?;
-                        let pin = reader.pins.get_mut(index).ok_or("missing pin")?;
+                            .map_err(|_| ChildCommandError::InvalidCommand)?;
+                        let reader = reader.as_mut().ok_or(ChildCommandError::OwnerFailure)?;
+                        let pin = reader
+                            .pins
+                            .get_mut(index)
+                            .ok_or(ChildCommandError::InvalidCommand)?;
                         *pin = None;
                         Ok(())
                     })();
@@ -1949,22 +2314,25 @@ fn lifecycle_rpc_real_child() {
                                     println!("GR_PIN idx={index} gen={generation} empty={empty}");
                                     Ok(())
                                 }
-                                Err(error) => Err(format!("{error:?}")),
+                                Err(_) => Err(ChildCommandError::OwnerFailure),
                             },
-                            None => Err("no writer owner".to_owned()),
+                            None => Err(ChildCommandError::OwnerFailure),
                         },
                         Err(error) => Err(error),
                     };
                 }
                 "DROP_WRITER_PIN" => {
-                    response = (|| {
+                    response = (|| -> Result<(), ChildCommandError> {
                         let index: usize = parts
                             .next()
-                            .ok_or("missing pin")?
+                            .ok_or(ChildCommandError::InvalidCommand)?
                             .parse()
-                            .map_err(|_| "bad pin")?;
-                        let writer = writer.as_mut().ok_or("no writer owner")?;
-                        let pin = writer.pins.get_mut(index).ok_or("missing pin")?;
+                            .map_err(|_| ChildCommandError::InvalidCommand)?;
+                        let writer = writer.as_mut().ok_or(ChildCommandError::OwnerFailure)?;
+                        let pin = writer
+                            .pins
+                            .get_mut(index)
+                            .ok_or(ChildCommandError::InvalidCommand)?;
                         *pin = None;
                         Ok(())
                     })();
@@ -1997,7 +2365,7 @@ fn lifecycle_rpc_real_child() {
                             break;
                         }
                         if tokio::time::Instant::now() >= deadline {
-                            response = Err("release timeout".to_owned());
+                            response = Err(ChildCommandError::ReleaseTimeout);
                             break;
                         }
                         tokio::time::sleep(Duration::from_millis(10)).await;
@@ -2012,7 +2380,7 @@ fn lifecycle_rpc_real_child() {
                     "stale_request_id" => fault_state.set_mode(ChildFaultMode::StaleRequestId),
                     "malformed_reply" => fault_state.set_mode(ChildFaultMode::MalformedReply),
                     "replay_previous" => fault_state.set_mode(ChildFaultMode::ReplayPrevious),
-                    other => response = Err(format!("unknown fault {other}")),
+                    _ => response = Err(ChildCommandError::InvalidCommand),
                 },
                 "PAUSE_ON" => {
                     fault_state.released.store(false, Ordering::SeqCst);
@@ -2042,10 +2410,10 @@ fn lifecycle_rpc_real_child() {
                     std::io::Write::flush(&mut std::io::stdout()).unwrap();
                     break;
                 }
-                _ => response = Err("unknown command".to_owned()),
+                _ => response = Err(ChildCommandError::InvalidCommand),
             }
             if command != "STOP" {
-                print_command_result(&line, &response, &service, &fault_state, &reader, &writer);
+                print_command_result(response);
             }
         }
     });
@@ -2066,20 +2434,11 @@ fn capacity_roster_for(cluster: ClusterId, native: u64) -> CapacityRoster {
     .unwrap()
 }
 
-fn print_command_result(
-    line: &str,
-    result: &Result<(), String>,
-    service: &LifecycleService,
-    state: &ChildFaultState,
-    reader: &Option<ChildReader>,
-    writer: &Option<ChildWriter>,
-) {
-    let _ = line;
+fn print_command_result(result: Result<(), ChildCommandError>) {
     match result {
         Ok(()) => println!("{OK_MARKER}"),
-        Err(error) => println!("{ERROR_MARKER}{error}"),
+        Err(error) => println!("{ERROR_MARKER}{}", error.code()),
     }
-    let _ = (service, state, reader, writer);
     std::io::Write::flush(&mut std::io::stdout()).unwrap();
 }
 
@@ -2215,6 +2574,7 @@ async fn spawn_real_child(config_path: &Path) -> RealChild {
 async fn spawn_shell_child(script: &str) -> RealChild {
     let mut command = Command::new("/bin/sh");
     command
+        .env_clear()
         .arg("-c")
         .arg(script)
         .stdin(Stdio::piped())
@@ -2428,6 +2788,200 @@ async fn lifecycle_rpc_real_child_bounded_lines_reject_overlong() {
     assert!(bounded_summary.len() <= MAX_CHILD_DIAGNOSTIC_SUMMARY_BYTES);
 }
 
+struct CacheDropProbe {
+    path: PathBuf,
+    dropped: Arc<AtomicBool>,
+}
+
+impl Drop for CacheDropProbe {
+    fn drop(&mut self) {
+        assert!(
+            self.path.is_dir(),
+            "reader must drop before its cache directory is removed"
+        );
+        self.dropped.store(true, Ordering::SeqCst);
+    }
+}
+
+#[test]
+fn lifecycle_rpc_real_scoped_fresh_reader_cache_controls() {
+    let workspace = temp_dir("guard-close");
+    let path = workspace.path().to_path_buf();
+    let dropped = Arc::new(AtomicBool::new(false));
+    let guard = ScopedReaderCache::new(
+        CacheDropProbe {
+            path: path.clone(),
+            dropped: Arc::clone(&dropped),
+        },
+        workspace,
+    );
+    assert!(guard.workspace_path().is_dir());
+    guard.close();
+    assert!(dropped.load(Ordering::SeqCst));
+    assert!(!path.exists(), "normal close removes the cache directory");
+
+    let workspace = temp_dir("guard-unwind");
+    let path = workspace.path().to_path_buf();
+    let probe_path = path.clone();
+    let dropped = Arc::new(AtomicBool::new(false));
+    let drop_flag = Arc::clone(&dropped);
+    let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        let guard = ScopedReaderCache::new(
+            CacheDropProbe {
+                path: probe_path,
+                dropped: drop_flag,
+            },
+            workspace,
+        );
+        assert!(guard.workspace_path().is_dir());
+        panic!("deliberate unwind");
+    }));
+    assert!(unwind.is_err(), "deliberate panic propagates");
+    assert!(dropped.load(Ordering::SeqCst));
+    assert!(!path.exists(), "unwind removes the cache directory");
+}
+
+#[test]
+fn lifecycle_rpc_real_child_response_parser_controls() {
+    let marker = "synthetic-child-secret-marker-parser-7a1c";
+
+    let mut parser = ChildResponseParser::new(true);
+    assert!(matches!(
+        parser.accept("GR_KEYS doc1".to_owned()),
+        ChildResponseStep::Continue
+    ));
+    match parser.accept(OK_MARKER.to_owned()) {
+        ChildResponseStep::Complete(lines) => assert_eq!(lines, vec!["GR_KEYS doc1"]),
+        _ => panic!("terminal GR_OK must complete with collected lines"),
+    }
+
+    let mut parser = ChildResponseParser::new(false);
+    assert!(matches!(
+        parser.accept("GR_KEYS hidden".to_owned()),
+        ChildResponseStep::Continue
+    ));
+    match parser.accept(OK_MARKER.to_owned()) {
+        ChildResponseStep::Complete(lines) => assert!(lines.is_empty()),
+        _ => panic!("non-collecting response must complete without retaining lines"),
+    }
+
+    for category in [
+        ChildCommandError::InvalidCommand,
+        ChildCommandError::OwnerFailure,
+        ChildCommandError::ReleaseTimeout,
+    ] {
+        let mut parser = ChildResponseParser::new(true);
+        match parser.accept(format!("{ERROR_MARKER}{}", category.code())) {
+            ChildResponseStep::ChildError(error) => assert_eq!(error, category),
+            _ => panic!("known child error category must be accepted"),
+        }
+    }
+
+    for line in [
+        format!("{ERROR_MARKER}{marker}"),
+        "GR_ERR".to_owned(),
+        ERROR_MARKER.to_owned(),
+        format!("{ERROR_MARKER}UNKNOWN_CATEGORY"),
+        format!("{ERROR_MARKER}INVALID_COMMAND extra"),
+    ] {
+        let mut parser = ChildResponseParser::new(true);
+        match parser.accept(line) {
+            ChildResponseStep::Failure(failure) => {
+                assert_eq!(failure, ChildResponseFailure::MalformedChildError);
+                assert_eq!(failure.code(), MALFORMED_CHILD_ERROR_CODE);
+            }
+            _ => panic!("unknown child error payload must fail closed"),
+        }
+        assert!(
+            parser.lines.is_empty(),
+            "malformed line must not be retained"
+        );
+    }
+
+    let mut parser = ChildResponseParser::new(true);
+    for index in 0..31 {
+        assert!(matches!(
+            parser.accept(format!("line-{index}")),
+            ChildResponseStep::Continue
+        ));
+    }
+    match parser.accept(OK_MARKER.to_owned()) {
+        ChildResponseStep::Complete(lines) => assert_eq!(lines.len(), 31),
+        _ => panic!("terminal OK on line 32 must complete"),
+    }
+
+    let mut parser = ChildResponseParser::new(true);
+    for index in 0..32 {
+        assert!(matches!(
+            parser.accept(format!("line-{index}")),
+            ChildResponseStep::Continue
+        ));
+    }
+    match parser.accept(OK_MARKER.to_owned()) {
+        ChildResponseStep::Failure(failure) => {
+            assert_eq!(failure, ChildResponseFailure::ResponseOverBudget);
+            assert_eq!(failure.code(), CHILD_RESPONSE_OVER_BUDGET_CODE);
+        }
+        _ => panic!("33rd response line must be rejected"),
+    }
+    assert_eq!(parser.lines.len(), 32, "33rd line must not be retained");
+    assert!(!parser.lines.iter().any(|line| line == OK_MARKER));
+}
+
+fn join_panic_message(error: tokio::task::JoinError) -> String {
+    assert!(error.is_panic(), "expected child command panic");
+    let payload = error.into_panic();
+    if let Some(message) = payload.downcast_ref::<String>() {
+        message.clone()
+    } else if let Some(message) = payload.downcast_ref::<&str>() {
+        (*message).to_owned()
+    } else {
+        "non-string panic payload".to_owned()
+    }
+}
+
+#[tokio::test]
+async fn lifecycle_rpc_real_child_command_parser_end_to_end_controls() {
+    let valid_script = "while IFS= read -r line; do printf '%s\\n' 'GR_KEYS doc1' 'GR_OK'; done";
+    let mut valid = spawn_shell_child(valid_script).await;
+    assert_eq!(
+        valid.command("SEARCH_PIN 0 alpha").await,
+        vec!["GR_KEYS doc1"]
+    );
+    assert_eq!(valid.refresh_status().await, RefreshStatus::Succeeded);
+    valid.command("DROP_READER_PIN 0").await;
+
+    let refresh_error_script = "IFS= read -r line; printf '%s\\n' 'GR_ERR OWNER_FAILURE'; sleep 2";
+    let mut refresh_error = spawn_shell_child(refresh_error_script).await;
+    assert_eq!(
+        refresh_error.refresh_status().await,
+        RefreshStatus::ChildError(ChildCommandError::OwnerFailure)
+    );
+
+    let marker = "synthetic-child-secret-marker-parser-e2e-9d21";
+    let malformed_script = format!("IFS= read -r line; printf '%s\\n' 'GR_ERR {marker}'; sleep 2");
+    let mut malformed = spawn_shell_child(&malformed_script).await;
+    let handle = tokio::spawn(async move {
+        let _ = malformed.command("REFRESH").await;
+    });
+    let message = join_panic_message(handle.await.expect_err("malformed error must panic"));
+    assert!(message.contains("REFRESH"), "{message}");
+    assert!(message.contains(MALFORMED_CHILD_ERROR_CODE), "{message}");
+    assert!(!message.contains(marker), "{message}");
+
+    let over_budget_script = "IFS= read -r line; i=0; while [ \"$i\" -lt 32 ]; do printf '%s\\n' 'data'; i=$((i+1)); done; printf '%s\\n' 'GR_OK'; sleep 2";
+    let mut over_budget = spawn_shell_child(over_budget_script).await;
+    let handle = tokio::spawn(async move {
+        let _ = over_budget.refresh_status().await;
+    });
+    let message = join_panic_message(handle.await.expect_err("over-budget response must panic"));
+    assert!(message.contains("REFRESH"), "{message}");
+    assert!(
+        message.contains(CHILD_RESPONSE_OVER_BUDGET_CODE),
+        "{message}"
+    );
+}
+
 async fn child_stats(child: &mut RealChild) -> BTreeMap<String, u64> {
     child.stats().await
 }
@@ -2592,12 +3146,25 @@ async fn lifecycle_rpc_real_g01_reader_empty_commit_and_replacement() {
     let search_one = child.command("SEARCH_PIN 1 alpha").await;
     assert!(search_one.iter().any(|line| line == "GR_KEYS doc1"));
     let parent_reader = open_fresh_reader(&rig, &pointer_one).await;
+    let cache_path = parent_reader.cache_path().to_path_buf();
+    assert!(
+        cache_path.is_dir(),
+        "fresh cache present while reader is open"
+    );
     assert_eq!(
-        search_keys(&parent_reader.snapshot(), "alpha"),
+        parent_reader.with_snapshot(|snapshot| search_keys(snapshot, "alpha")),
         vec!["doc1"]
     );
-    assert!(search_keys(&parent_reader.snapshot(), "beta").is_empty());
-    drop(parent_reader);
+    assert!(
+        parent_reader
+            .with_snapshot(|snapshot| search_keys(snapshot, "beta"))
+            .is_empty()
+    );
+    parent_reader.close();
+    assert!(
+        !cache_path.exists(),
+        "fresh reader cache removed after close"
+    );
 
     // A second production commit creates a distinct installed operation while
     // the old committed pin is still retained.
@@ -2654,12 +3221,24 @@ async fn lifecycle_rpc_real_g01_reader_empty_commit_and_replacement() {
     assert!(new_pin_alpha.iter().any(|line| line == "GR_KEYS doc1"));
     assert!(new_pin_beta.iter().any(|line| line == "GR_KEYS doc2"));
     let parent_reader = open_fresh_reader(&rig, &pointer_two).await;
+    let cache_path = parent_reader.cache_path().to_path_buf();
+    assert!(
+        cache_path.is_dir(),
+        "fresh cache present while reader is open"
+    );
     assert_eq!(
-        search_keys(&parent_reader.snapshot(), "alpha"),
+        parent_reader.with_snapshot(|snapshot| search_keys(snapshot, "alpha")),
         vec!["doc1"]
     );
-    assert_eq!(search_keys(&parent_reader.snapshot(), "beta"), vec!["doc2"]);
-    drop(parent_reader);
+    assert_eq!(
+        parent_reader.with_snapshot(|snapshot| search_keys(snapshot, "beta")),
+        vec!["doc2"]
+    );
+    parent_reader.close();
+    assert!(
+        !cache_path.exists(),
+        "fresh reader cache removed after close"
+    );
     let stats = child_stats(&mut child).await;
     assert_eq!(stats["core_opens"], 2, "empty + two committed generations");
     assert!(stats["records"] >= 2, "old pin and replacement coexist");
@@ -2920,11 +3499,20 @@ async fn lifecycle_rpc_real_g02_writer_confirmation_handoff_and_release() {
     );
     assert_eq!(raw_grant_allocation(&mut rig).await.highest_epoch, Some(1));
     let parent_reader = open_fresh_reader(&rig, &pointer1).await;
+    let cache_path = parent_reader.cache_path().to_path_buf();
+    assert!(
+        cache_path.is_dir(),
+        "fresh cache present while reader is open"
+    );
     assert_eq!(
-        search_keys(&parent_reader.snapshot(), "alpha"),
+        parent_reader.with_snapshot(|snapshot| search_keys(snapshot, "alpha")),
         vec!["docA"]
     );
-    drop(parent_reader);
+    parent_reader.close();
+    assert!(
+        !cache_path.exists(),
+        "fresh reader cache removed after close"
+    );
 
     // Gracefully leave and retire the first incarnation, then hand the live
     // node session to a distinct successor incarnation.
@@ -3027,11 +3615,20 @@ async fn lifecycle_rpc_real_g02_writer_confirmation_handoff_and_release() {
     };
     assert_ne!(operation2, operation_committed);
     let parent_reader = open_fresh_reader(&rig, &pointer2).await;
+    let cache_path = parent_reader.cache_path().to_path_buf();
+    assert!(
+        cache_path.is_dir(),
+        "fresh cache present while reader is open"
+    );
     assert_eq!(
-        search_keys(&parent_reader.snapshot(), "alpha"),
+        parent_reader.with_snapshot(|snapshot| search_keys(snapshot, "alpha")),
         vec!["docA"]
     );
-    drop(parent_reader);
+    parent_reader.close();
+    assert!(
+        !cache_path.exists(),
+        "fresh reader cache removed after close"
+    );
 
     // Hold a pin, close admission, and require Unavailable until physical
     // cleanup settles; only then may Released be returned.
