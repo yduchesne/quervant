@@ -62,6 +62,7 @@ struct AuthorityRig {
     service: PublicationService<EtcdFactory, GuardedStore<S3ObjectStore>>,
     der_one: Vec<u8>,
     der_two: Vec<u8>,
+    proof_established: tokio::time::Instant,
 }
 
 impl AuthorityRig {
@@ -105,10 +106,10 @@ impl AuthorityRig {
         )
         .unwrap();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
-        loop {
+        let proof_established = loop {
             assert!(tokio::time::Instant::now() < deadline, "service election");
             match driver.tick().await {
-                Ok(CoordinatorTick::Acquired { .. }) => break,
+                Ok(CoordinatorTick::Acquired { .. }) => break tokio::time::Instant::now(),
                 Ok(_)
                 | Err(
                     ControlError::Conflict | ControlError::Unavailable | ControlError::Deadline,
@@ -116,7 +117,7 @@ impl AuthorityRig {
                 Err(error) => panic!("unexpected election failure: {error:?}"),
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
-        }
+        };
         let scope = AuthorityScope::new(cid(), rig.cluster.native(), rig.shard()).unwrap();
         let bindings = vec![
             PeerBinding::new(fingerprint_one, principal_one, ServiceRole::SearchNode).unwrap(),
@@ -164,6 +165,7 @@ impl AuthorityRig {
             service,
             der_one,
             der_two,
+            proof_established,
         }
     }
 
@@ -1028,7 +1030,7 @@ async fn publication_service_real_r3_uncertainty_conflict_and_corrupt_history() 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires owned three-member etcd and pinned RustFS; run tests/distributed/run-publication.sh"]
 async fn publication_service_real_r4_exclusive_turn_and_due_renewal() {
-    let rig = AuthorityRig::start("service-real-r4").await;
+    let mut rig = AuthorityRig::start("service-real-r4").await;
     let prepared = rig.rig.prepare(RemoteBaseGeneration::Empty, "a", 1).await;
     let attempt = rig.rig.attempt(
         rig.rig.pointer().revision().get(),
@@ -1037,6 +1039,7 @@ async fn publication_service_real_r4_exclusive_turn_and_due_renewal() {
         0xa1,
         1,
     );
+    let original_intent = PublicationIntent::new(attempt.clone(), owner(1)).unwrap();
     let (arrived, release) = rig.rig.store.arm_pre_cas();
     let leaf = rig.der_one.clone();
     let first_header = header(CAP_PUBLISH_GENERATION_V1, 0x31);
@@ -1071,15 +1074,170 @@ async fn publication_service_real_r4_exclusive_turn_and_due_renewal() {
         outcome.result(),
         PublicationCallResult::Completed(ReconcileOutcome::CommittedCurrent)
     ));
+    assert_eq!(
+        rig.rig.store.counts().1,
+        1,
+        "the original publication submits one pointer CAS"
+    );
     assert_eq!(rig.service.stats().publish_dispatched(), 1);
     assert_eq!(rig.service.stats().gate_busy(), 1);
     assert_eq!(rig.service.stats().renewal_refusals(), 1);
-    assert!(matches!(
-        rig.service.renew().await,
-        RenewalOutcome::Renewed(CoordinatorTick::Stable { .. })
-            | RenewalOutcome::Renewed(CoordinatorTick::Changed { .. })
-            | RenewalOutcome::Renewed(CoordinatorTick::Acquired { .. })
-    ));
+    let committed_pointer = root_object(&rig.rig, &rig.rig.pointer_path());
+    assert_eq!(committed_pointer.0, 200, "committed QPUB is present");
+    assert!(
+        committed_pointer.2.is_some(),
+        "committed QPUB exposes an ETag"
+    );
+    let candidate_manifest = rig.rig.manifest_bytes(prepared.candidate());
+    rig.rig.store.reset();
+
+    let renewal = rig.service.renew().await;
+    let renewal_elapsed = rig.proof_established.elapsed();
+    let renewal_leader = {
+        let image = rig.rig.etcd_image().await;
+        match image.get(&crate::control::leader_key()) {
+            Some(record) => format!(
+                "present(lease={},version={},mod_revision={})",
+                record.lease, record.version, record.mod_revision
+            ),
+            None => "absent".to_owned(),
+        }
+    };
+    match renewal {
+        RenewalOutcome::Renewed(
+            CoordinatorTick::Acquired { .. }
+            | CoordinatorTick::Stable { .. }
+            | CoordinatorTick::Changed { .. },
+        ) => {}
+        RenewalOutcome::Failed(ControlError::LeaseLost) => {
+            let live_proof = {
+                let coordinator = rig.service.coordinator_for_test().lock().await;
+                coordinator.has_live_session()
+            };
+            assert!(
+                !live_proof,
+                "LeaseLost renewal must leave no live local proof; elapsed={renewal_elapsed:?}; leader={renewal_leader}"
+            );
+            let dispatch_before = rig.service.stats().publish_dispatched();
+            let refusals_before = rig.service.stats().renewal_refusals();
+            let fresh_attempt = PublishAttempt::new(
+                rig.rig.shard(),
+                attempt.recovery_generation(),
+                attempt.grant_id(),
+                revision(rig.rig.pointer().revision().get()),
+                attempt.base().clone(),
+                prepared.candidate().clone(),
+                publication(0xa2),
+            )
+            .unwrap();
+            let refused = rig
+                .service
+                .publish_generation(
+                    Some(&leaf),
+                    &header(CAP_PUBLISH_GENERATION_V1, 0x34),
+                    None,
+                    fresh_attempt,
+                )
+                .await
+                .expect_err("LeaseLost leaves renewal due and admission closed");
+            assert_eq!(
+                refused.code(),
+                crate::service::ErrorCode::Unavailable,
+                "LeaseLost admission refusal is Unavailable; elapsed={renewal_elapsed:?}; leader={renewal_leader}"
+            );
+            assert_eq!(
+                rig.service.stats().publish_dispatched(),
+                dispatch_before,
+                "LeaseLost refusal reaches no D04 dispatch; elapsed={renewal_elapsed:?}; leader={renewal_leader}"
+            );
+            assert_eq!(
+                rig.service.stats().renewal_refusals(),
+                refusals_before + 1,
+                "LeaseLost refusal comes from the retained renewal-due gate; elapsed={renewal_elapsed:?}; leader={renewal_leader}"
+            );
+            assert_eq!(
+                rig.rig.store.counts(),
+                (0, 0, 0),
+                "LeaseLost refusal changes no publication object; elapsed={renewal_elapsed:?}; leader={renewal_leader}"
+            );
+            assert_eq!(
+                rig.rig.store.puts(),
+                0,
+                "LeaseLost refusal submits no immutable PUT; elapsed={renewal_elapsed:?}; leader={renewal_leader}"
+            );
+            assert_eq!(
+                root_object(&rig.rig, &rig.rig.pointer_path()),
+                committed_pointer,
+                "LeaseLost refusal leaves QPUB bytes and ETag unchanged"
+            );
+            assert_eq!(
+                rig.rig.manifest_bytes(prepared.candidate()),
+                candidate_manifest,
+                "LeaseLost refusal leaves the candidate manifest unchanged"
+            );
+
+            // Remove any residual old leader lease, then allow at most one
+            // LeaseLost turn to discard an expired retained local session.
+            revoke_leader(&mut rig.rig.cluster).await;
+            let mut reacquired = rig.service.renew().await;
+            if matches!(&reacquired, RenewalOutcome::Failed(ControlError::LeaseLost)) {
+                reacquired = rig.service.renew().await;
+            }
+            assert!(
+                matches!(
+                    &reacquired,
+                    RenewalOutcome::Renewed(CoordinatorTick::Acquired { .. })
+                ),
+                "expected Acquired renewal after lease revocation, got {reacquired:?}; elapsed={renewal_elapsed:?}; leader={renewal_leader}"
+            );
+        }
+        other => panic!(
+            "R4 first free renewal must renew or report LeaseLost, got {other:?}; elapsed={renewal_elapsed:?}; leader={renewal_leader}"
+        ),
+    }
+
+    // One exact read-only reconciliation is the positive admission control in
+    // either successful branch and performs no publication work.
+    let reconciled = rig
+        .reconcile(original_intent, 0x35)
+        .await
+        .expect("positive admission reconciliation");
+    assert!(
+        matches!(
+            reconciled.result(),
+            PublicationCallResult::Completed(ReconcileOutcome::CommittedCurrent)
+        ),
+        "outcome: {reconciled:?}"
+    );
+    assert_eq!(rig.service.stats().reconcile_dispatched(), 1);
+    assert_eq!(
+        rig.service.stats().publish_dispatched(),
+        1,
+        "reconciliation performs no extra publication dispatch"
+    );
+    assert_eq!(
+        rig.rig.store.counts(),
+        (0, 0, 0),
+        "reconciliation performs no extra pointer CAS or object creation"
+    );
+    assert_eq!(
+        rig.rig.store.puts(),
+        0,
+        "reconciliation performs no extra immutable PUT"
+    );
+    assert_eq!(
+        root_object(&rig.rig, &rig.rig.pointer_path()),
+        committed_pointer,
+        "reconciliation leaves QPUB bytes and ETag unchanged"
+    );
+    assert_eq!(
+        rig.rig.manifest_bytes(prepared.candidate()),
+        candidate_manifest,
+        "reconciliation leaves the candidate manifest unchanged"
+    );
+    let reader = rig.rig.open_reader(prepared.candidate()).await;
+    assert_match_all(&rig.rig, &reader, &["a"]);
+    drop(reader);
     assert_eq!(rig.service.active_work(), 0);
     rig.rig.finish().await;
 }

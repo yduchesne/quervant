@@ -8245,3 +8245,564 @@ async fn writer_f1_reconciled_core_confirmation_error_poisons_exact_writer_and_r
     assert_eq!(query(&reader.snapshot(), "alpha"), vec!["a".to_owned()]);
     drop(reader);
 }
+
+// ---------------------------------------------------------------------------
+// D05-F2 review-4 F1: the fresh CURRENT proof scope deadline is part of the
+// shared serialized local finalization decision for both direct and E2 paths.
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum CurrentConfirmationPath {
+    Direct,
+    Reconcile,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum CurrentScopeLimit {
+    Lease,
+    OpenCap,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum CurrentDeadlineOutcome {
+    Live,
+    AtBoundary,
+    AfterBoundary,
+}
+
+async fn pending_current_world_for_paused_race(
+    label: &str,
+) -> (World, Assignment, super::LocalOperationId, PublicationId) {
+    let target = assignment(0);
+    let world = World::new(label, false, 2, 2).await;
+    assert_eq!(
+        world.lifecycle.reconcile(target).await.unwrap(),
+        WriterObservation::Empty
+    );
+    // Flush the reconcile opening timer before beginning the publication so
+    // the paused clock cannot auto-advance to that stale timer during the
+    // initial operation. Active operations have no phase deadline.
+    tokio::time::advance(Duration::from_secs(121)).await;
+    tokio::task::yield_now().await;
+    world
+        .authority
+        .set_publish_mode(FakePublishMode::ApplyThenUnknown);
+    assert_eq!(
+        world
+            .lifecycle
+            .operate_write(target, Some(insert_batch("a", "alpha")))
+            .await
+            .unwrap(),
+        WriterOperationOutcome::OutcomeUnknown
+    );
+    let operation = world.lifecycle.owner().assignment_operations(target)[0];
+    let publication = world.authority.committed()[0].publication_id();
+    (world, target, operation, publication)
+}
+
+async fn run_current_deadline_case(
+    path: CurrentConfirmationPath,
+    limit: CurrentScopeLimit,
+    outcome: CurrentDeadlineOutcome,
+    paused: bool,
+    label: &str,
+) {
+    let target = assignment(0);
+    let (world, operation, expected_publication) = match path {
+        CurrentConfirmationPath::Direct => {
+            let world = World::new(label, false, 2, 2).await;
+            assert_eq!(
+                world.lifecycle.reconcile(target).await.unwrap(),
+                WriterObservation::Empty
+            );
+            let operation = world.lifecycle.owner().assignment_operations(target)[0];
+            (world, operation, None)
+        }
+        CurrentConfirmationPath::Reconcile => {
+            let (world, target, operation, publication) = if paused {
+                pending_current_world_for_paused_race(label).await
+            } else {
+                pending_current_world(label).await
+            };
+            assert_eq!(target, assignment(0));
+            (world, operation, Some(publication))
+        }
+    };
+    if paused {
+        // Flush the reconcile opening timer, which may still be sleeping until
+        // its original 120-second boundary after the operation became Active.
+        // A leftover paused-clock timer would otherwise auto-advance during the
+        // parked proof race. Active operations have no phase deadline.
+        tokio::time::advance(Duration::from_secs(121)).await;
+        tokio::task::yield_now().await;
+    }
+    let core_opens_before = world.lifecycle.core_opens();
+    let core_confirmations_before = world.lifecycle.core_confirmation_calls();
+    assert_eq!(core_confirmations_before, 0);
+
+    let invocation_now = tokio::time::Instant::now();
+    let lease_until = match limit {
+        CurrentScopeLimit::Lease => invocation_now + Duration::from_secs(30),
+        CurrentScopeLimit::OpenCap => invocation_now + Duration::from_secs(3600),
+    };
+    world
+        .proof
+        .set_lease(Some(LocalLeaseProof::fixture(nid(1), inc(1), lease_until)));
+    let pointer_key_value = pointer_key(shard(0)).unwrap();
+    let (arrived, release) = world
+        .lifecycle
+        .arm_barrier(WriterBarrierPoint::AfterCurrentProof, target);
+    let worker = Arc::clone(&world.lifecycle);
+    let task = tokio::spawn(async move {
+        match path {
+            CurrentConfirmationPath::Direct => {
+                worker
+                    .operate_write(target, Some(insert_batch("a", "alpha")))
+                    .await
+            }
+            CurrentConfirmationPath::Reconcile => worker.operate_write(target, None).await,
+        }
+    });
+    arrived.await.expect("CURRENT proof boundary arrival");
+
+    // The invocation reached the post-verification barrier with authoritative
+    // CURRENT for the exact original intent and zero local Core confirmation.
+    let intents = world.authority.committed();
+    assert_eq!(intents.len(), 1, "{label}: one original publication intent");
+    let publication = intents[0].publication_id();
+    if let Some(expected) = expected_publication {
+        assert_eq!(publication, expected, "{label}: original intent identity");
+    }
+    let pointer_at_boundary = world.pointer();
+    assert_eq!(
+        intents[0].committed().unwrap(),
+        pointer_at_boundary
+            .committed()
+            .expect("authoritative QPUB committed target"),
+        "{label}: QPUB matches the original intent"
+    );
+    match path {
+        CurrentConfirmationPath::Direct => {
+            assert_eq!(world.authority.publish_calls(), 1, "{label}");
+            assert_eq!(world.authority.cas_applied(), 1, "{label}");
+            assert_eq!(world.authority.reconcile_calls(), 0, "{label}");
+            assert_eq!(world.authority.reconcile_dispatched(), 0, "{label}");
+        }
+        CurrentConfirmationPath::Reconcile => {
+            assert_eq!(
+                world.authority.publish_calls(),
+                1,
+                "{label}: only the original publication call"
+            );
+            assert_eq!(
+                world.authority.cas_applied(),
+                1,
+                "{label}: only the original publication CAS"
+            );
+            assert_eq!(
+                world.authority.reconcile_calls(),
+                1,
+                "{label}: one read-only E2 reconcile"
+            );
+            assert_eq!(
+                world.authority.reconcile_dispatched(),
+                1,
+                "{label}: one read-only E2 dispatch"
+            );
+        }
+    }
+    assert_eq!(
+        world.lifecycle.core_confirmation_calls(),
+        core_confirmations_before,
+        "{label}: Core confirmation is still zero at the barrier"
+    );
+    assert_eq!(
+        world.lifecycle.core_opens(),
+        core_opens_before,
+        "{label}: no new physical Core open"
+    );
+    assert_eq!(world.lifecycle.pending_publication_count(), 1, "{label}");
+    assert_eq!(
+        world.lifecycle.pending_publication_identities(),
+        vec![(operation, publication)],
+        "{label}: exact original pending intent retained"
+    );
+    assert_eq!(
+        world
+            .lifecycle
+            .owner()
+            .operation(operation)
+            .expect("exact B2 record")
+            .phase,
+        super::Phase::Active,
+        "{label}: original B2 record remains Active at the barrier"
+    );
+    assert!(
+        !world.lifecycle.owner().snapshot().admission_closed,
+        "{label}: admission was not explicitly retired"
+    );
+    let pointer_bytes_at_boundary = world.fake.object(&pointer_key_value).unwrap();
+    let puts_at_boundary = world.store.puts();
+    let publish_calls_at_boundary = world.authority.publish_calls();
+    let cas_applied_at_boundary = world.authority.cas_applied();
+    let reconcile_calls_at_boundary = world.authority.reconcile_calls();
+    let reconcile_dispatched_at_boundary = world.authority.reconcile_dispatched();
+
+    let reader_ws = temp_workspace(&format!("{label}-barrier-reader"));
+    let reader = open_reader_for_pointer(&world, reader_ws.path(), &pointer_at_boundary).await;
+    assert_eq!(
+        query(&reader.snapshot(), "alpha"),
+        vec!["a".to_owned()],
+        "{label}: committed document materializes through an independent reader"
+    );
+    drop(reader);
+
+    let deadline = world
+        .lifecycle
+        .current_scope_deadline(target)
+        .expect("fresh verification scope deadline");
+    let now = tokio::time::Instant::now();
+    assert!(
+        deadline > now,
+        "{label}: fresh proof scope is live at barrier"
+    );
+    match limit {
+        CurrentScopeLimit::Lease => assert_eq!(
+            deadline, lease_until,
+            "{label}: lease bounds the fresh proof scope"
+        ),
+        CurrentScopeLimit::OpenCap => {
+            assert!(
+                deadline < lease_until,
+                "{label}: the 120-second cap bounds the fresh proof scope"
+            );
+            assert!(
+                deadline <= now + Duration::from_secs(120),
+                "{label}: captured scope deadline is bounded by the open cap"
+            );
+        }
+    }
+
+    match outcome {
+        CurrentDeadlineOutcome::Live => {
+            if paused {
+                let advance = Duration::from_secs(1);
+                assert!(
+                    tokio::time::Instant::now() + advance < deadline,
+                    "{label}: positive control remains strictly before the deadline"
+                );
+                tokio::time::advance(advance).await;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "{label}: positive control releases before the deadline"
+            );
+            release
+                .send(())
+                .expect("release live CURRENT proof barrier");
+            let result = task
+                .await
+                .expect("live task join")
+                .expect("live before-deadline confirmation succeeds");
+            match path {
+                CurrentConfirmationPath::Direct => assert_eq!(
+                    result,
+                    WriterOperationOutcome::Confirmed {
+                        generation: 1,
+                        publication_id: publication,
+                    }
+                ),
+                CurrentConfirmationPath::Reconcile => assert_eq!(
+                    result,
+                    WriterOperationOutcome::ReconciledCurrent {
+                        generation: 1,
+                        publication_id: publication,
+                    }
+                ),
+            }
+            assert_eq!(world.lifecycle.core_confirmation_calls(), 1, "{label}");
+            assert_eq!(world.lifecycle.pending_publication_count(), 0, "{label}");
+            assert_eq!(world.lifecycle.core_opens(), core_opens_before, "{label}");
+            assert_eq!(
+                world.lifecycle.status(target).observation,
+                WriterObservation::Ready,
+                "{label}: live confirmation readies the old writer"
+            );
+            assert_eq!(
+                world.authority.publish_calls(),
+                publish_calls_at_boundary,
+                "{label}: confirmation performs no extra publish"
+            );
+            assert_eq!(
+                world.authority.cas_applied(),
+                cas_applied_at_boundary,
+                "{label}: confirmation performs no extra CAS"
+            );
+            assert_eq!(
+                world.authority.reconcile_calls(),
+                reconcile_calls_at_boundary,
+                "{label}: confirmation performs no extra E2 call"
+            );
+            assert_eq!(
+                world.authority.reconcile_dispatched(),
+                reconcile_dispatched_at_boundary,
+                "{label}: confirmation performs no extra E2 dispatch"
+            );
+            assert_eq!(
+                world.store.puts(),
+                puts_at_boundary,
+                "{label}: confirmation performs no extra immutable PUT"
+            );
+            assert_eq!(
+                world.fake.object(&pointer_key_value).unwrap(),
+                pointer_bytes_at_boundary,
+                "{label}: authoritative QPUB unchanged by confirmation"
+            );
+
+            world.authority.set_publish_mode(FakePublishMode::Apply);
+            let opens_before_reopen = world.lifecycle.core_opens();
+            let confirmations_before_reopen = world.lifecycle.core_confirmation_calls();
+            let reopen = world
+                .lifecycle
+                .operate_write(target, Some(insert_batch("b", "beta")))
+                .await
+                .expect("changed-work reopen from authoritative base");
+            assert!(
+                matches!(
+                    reopen,
+                    WriterOperationOutcome::Confirmed { generation: 2, .. }
+                ),
+                "{label}: changed-work reopen confirms one successor generation, got {reopen:?}"
+            );
+            assert_eq!(
+                world.lifecycle.core_opens(),
+                opens_before_reopen + 1,
+                "{label}: changed-work reopen performs one physical Core open"
+            );
+            assert_eq!(
+                world.lifecycle.core_confirmation_calls(),
+                confirmations_before_reopen + 1,
+                "{label}: changed-work reopen confirms once"
+            );
+            assert_eq!(
+                world.authority.publish_calls(),
+                publish_calls_at_boundary + 1,
+                "{label}"
+            );
+            assert_eq!(
+                world.authority.cas_applied(),
+                cas_applied_at_boundary + 1,
+                "{label}"
+            );
+            let reopen_ws = temp_workspace(&format!("{label}-reopen-reader"));
+            let reopen_reader =
+                open_reader_for_pointer(&world, reopen_ws.path(), &world.pointer()).await;
+            assert_eq!(
+                query(&reopen_reader.snapshot(), "alpha"),
+                vec!["a".to_owned()],
+                "{label}"
+            );
+            assert_eq!(
+                query(&reopen_reader.snapshot(), "beta"),
+                vec!["b".to_owned()],
+                "{label}"
+            );
+            drop(reopen_reader);
+            world.lifecycle.cancel(target).unwrap();
+            wait_records(&world, 0).await;
+            assert_eq!(workspace_entries(&world.workspace), 0, "{label}");
+            assert_eq!(
+                world.lifecycle.owner().snapshot().held.writer_slots(),
+                0,
+                "{label}: charge released only after verified cleanup"
+            );
+        }
+        CurrentDeadlineOutcome::AtBoundary | CurrentDeadlineOutcome::AfterBoundary => {
+            let now = tokio::time::Instant::now();
+            let to_deadline = deadline.saturating_duration_since(now);
+            tokio::time::advance(to_deadline).await;
+            if outcome == CurrentDeadlineOutcome::AfterBoundary {
+                tokio::time::advance(Duration::from_nanos(1)).await;
+            }
+            assert!(
+                tokio::time::Instant::now() >= deadline,
+                "{label}: reached the captured proof deadline"
+            );
+            assert_eq!(
+                world
+                    .lifecycle
+                    .owner()
+                    .operation(operation)
+                    .expect("still-Active B2 record")
+                    .phase,
+                super::Phase::Active,
+                "{label}: expiry alone leaves the exact B2 record Active"
+            );
+            assert!(
+                !world.lifecycle.owner().snapshot().admission_closed,
+                "{label}: expiry alone does not explicitly retire admission"
+            );
+            release
+                .send(())
+                .expect("release expired CURRENT proof barrier");
+            let result = task.await.expect("expired task join");
+            assert_eq!(
+                result,
+                Err(WriterOperationError::ConfirmationRefused),
+                "{label}: expired fresh proof must refuse local confirmation"
+            );
+            assert_eq!(
+                world.lifecycle.core_confirmation_calls(),
+                0,
+                "{label}: expired proof never confirms Core"
+            );
+            assert_eq!(
+                world.lifecycle.core_opens(),
+                core_opens_before,
+                "{label}: refusal performs no physical Core open"
+            );
+            assert_eq!(
+                world.lifecycle.pending_publication_count(),
+                1,
+                "{label}: exact original pending intent retained"
+            );
+            assert_eq!(
+                world.lifecycle.pending_publication_identities(),
+                vec![(operation, publication)],
+                "{label}: original pending operation and PublicationId retained"
+            );
+            assert_eq!(
+                world.authority.publish_calls(),
+                publish_calls_at_boundary,
+                "{label}: no second publication attempt"
+            );
+            assert_eq!(
+                world.authority.cas_applied(),
+                cas_applied_at_boundary,
+                "{label}: no second pointer CAS"
+            );
+            assert_eq!(
+                world.authority.reconcile_calls(),
+                reconcile_calls_at_boundary,
+                "{label}: no extra E2 call"
+            );
+            assert_eq!(
+                world.authority.reconcile_dispatched(),
+                reconcile_dispatched_at_boundary,
+                "{label}: no extra E2 dispatch"
+            );
+            assert_eq!(
+                world.store.puts(),
+                puts_at_boundary,
+                "{label}: no extra immutable PUT"
+            );
+            assert_eq!(
+                world.fake.object(&pointer_key_value).unwrap(),
+                pointer_bytes_at_boundary,
+                "{label}: authoritative QPUB bytes unchanged"
+            );
+            assert_ne!(
+                world.lifecycle.status(target).observation,
+                WriterObservation::Ready,
+                "{label}: refused old writer is never Ready"
+            );
+            assert!(
+                world.lifecycle.begin_new_work(target).await.is_err(),
+                "{label}: old admission is closed"
+            );
+            wait_records(&world, 0).await;
+            assert!(
+                world.lifecycle.owner().operation(operation).is_none(),
+                "{label}: refused exact B2 operation retired"
+            );
+            assert_eq!(
+                world.lifecycle.owner().snapshot().held.writer_slots(),
+                0,
+                "{label}: B2 writer charge released only after verified cleanup"
+            );
+            assert_eq!(
+                world
+                    .lifecycle
+                    .owner()
+                    .snapshot()
+                    .held
+                    .materialization_slots(),
+                0,
+                "{label}: materialization charge released only after cleanup"
+            );
+            assert_eq!(workspace_entries(&world.workspace), 0, "{label}");
+            let refused_ws = temp_workspace(&format!("{label}-refused-reader"));
+            let refused_reader =
+                open_reader_for_pointer(&world, refused_ws.path(), &world.pointer()).await;
+            assert_eq!(
+                query(&refused_reader.snapshot(), "alpha"),
+                vec!["a".to_owned()],
+                "{label}: committed document remains independently readable"
+            );
+            drop(refused_reader);
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn writer_f1_current_confirmation_refuses_expired_lease_bounded_proof() {
+    for (path, label) in [
+        (CurrentConfirmationPath::Direct, "r4-lease-direct"),
+        (CurrentConfirmationPath::Reconcile, "r4-lease-reconcile"),
+    ] {
+        for outcome in [
+            CurrentDeadlineOutcome::AtBoundary,
+            CurrentDeadlineOutcome::AfterBoundary,
+        ] {
+            run_current_deadline_case(
+                path,
+                CurrentScopeLimit::Lease,
+                outcome,
+                true,
+                &format!("{label}-{outcome:?}"),
+            )
+            .await;
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn writer_f1_current_confirmation_refuses_expired_open_cap_bounded_proof() {
+    for (path, label) in [
+        (CurrentConfirmationPath::Direct, "r4-cap-direct"),
+        (CurrentConfirmationPath::Reconcile, "r4-cap-reconcile"),
+    ] {
+        for outcome in [
+            CurrentDeadlineOutcome::AtBoundary,
+            CurrentDeadlineOutcome::AfterBoundary,
+        ] {
+            run_current_deadline_case(
+                path,
+                CurrentScopeLimit::OpenCap,
+                outcome,
+                true,
+                &format!("{label}-{outcome:?}"),
+            )
+            .await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn writer_f1_current_confirmation_before_deadline_positive_controls() {
+    for (path, label) in [
+        (CurrentConfirmationPath::Direct, "r4-live-direct"),
+        (CurrentConfirmationPath::Reconcile, "r4-live-reconcile"),
+    ] {
+        for limit in [CurrentScopeLimit::Lease, CurrentScopeLimit::OpenCap] {
+            run_current_deadline_case(
+                path,
+                limit,
+                CurrentDeadlineOutcome::Live,
+                false,
+                &format!("{label}-{limit:?}"),
+            )
+            .await;
+        }
+    }
+}

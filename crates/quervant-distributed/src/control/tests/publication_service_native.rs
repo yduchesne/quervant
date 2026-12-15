@@ -1416,6 +1416,131 @@ async fn publication_service_n5_exclusive_turn_renewal_and_cleanup() {
     );
 }
 
+#[tokio::test]
+async fn publication_service_n5_expired_proof_failed_renewal_keeps_admission_closed() {
+    let mut rig = NativeRig::ready("n5-expired-proof").await;
+    let live_before = {
+        let coordinator = rig.service.coordinator_for_test().lock().await;
+        coordinator.has_live_session()
+    };
+    assert!(live_before, "service must start with a live local proof");
+
+    let prepared = rig.prepare(RemoteBaseGeneration::Empty, "a", 1).await;
+    let prepared_before = prepared.clone();
+    let attempt = rig.attempt(
+        rig.pointer().revision().get(),
+        RemoteBaseGeneration::Empty,
+        &prepared,
+        0xa1,
+    );
+    let pointer_before = rig.pointer_bytes();
+    let etcd_before = rig.etcd_image();
+    rig.objects.reset();
+
+    tokio::time::pause();
+    tokio::time::advance(std::time::Duration::from_secs(12) + std::time::Duration::from_nanos(1))
+        .await;
+    let live_after_advance = {
+        let coordinator = rig.service.coordinator_for_test().lock().await;
+        coordinator.has_live_session()
+    };
+    assert!(
+        !live_after_advance,
+        "the 12-second local validity bound must have expired"
+    );
+
+    let renewal = rig.service.renew().await;
+    assert!(
+        matches!(&renewal, RenewalOutcome::Failed(ControlError::LeaseLost)),
+        "expired local proof must renew to exact LeaseLost, got {renewal:?}"
+    );
+    assert_eq!(
+        rig.service.stats().renewals(),
+        0,
+        "a failed renewal does not count as established proof"
+    );
+    let refusals_before = rig.service.stats().renewal_refusals();
+    let rejected_before = rig.service.stats().pre_dispatch_rejections();
+    let dispatch_before = rig.service.stats().publish_dispatched();
+
+    let refused = rig
+        .publish(
+            &rig.leaves[0].clone(),
+            &header(CAP_PUBLISH_GENERATION_V1, 0x55),
+            attempt.clone(),
+        )
+        .await
+        .expect_err("failed renewal keeps admission closed");
+    assert_eq!(
+        refused.code(),
+        crate::service::ErrorCode::Unavailable,
+        "due renewal refusal is Unavailable"
+    );
+    assert_eq!(
+        rig.service.stats().renewal_refusals(),
+        refusals_before + 1,
+        "refusal must come from the retained renewal-due gate"
+    );
+    assert_eq!(
+        rig.service.stats().pre_dispatch_rejections(),
+        rejected_before + 1,
+        "one pre-dispatch rejection is recorded"
+    );
+    assert_eq!(
+        rig.service.stats().publish_dispatched(),
+        dispatch_before,
+        "no D04 publication dispatch"
+    );
+    assert_eq!(rig.service.stats().reconcile_dispatched(), 0);
+    assert_eq!(rig.objects.counts(), (0, 0, 0));
+    assert_eq!(rig.objects.mutations(), (0, 0, 0));
+    assert_eq!(rig.pointer_bytes(), pointer_before, "QPUB bytes unchanged");
+    assert_eq!(rig.etcd_image(), etcd_before, "etcd image unchanged");
+    assert_eq!(prepared, prepared_before, "prepared candidate unchanged");
+    assert_eq!(rig.service.active_work(), 0);
+
+    // Fresh live proof control: expire only the residual leader lease, acquire
+    // a new proof, then publish the original prepared candidate exactly once.
+    rig.expire_leader_lease();
+    let renewed = rig.service.renew().await;
+    assert!(
+        matches!(
+            &renewed,
+            RenewalOutcome::Renewed(CoordinatorTick::Acquired { .. })
+        ),
+        "fresh leader lease must reacquire proof, got {renewed:?}"
+    );
+    assert_eq!(rig.service.stats().renewals(), 1);
+    // The live proof is established; resume normal time so unrelated core
+    // materialization work cannot be auto-advanced into the request deadline.
+    tokio::time::resume();
+    let outcome = rig
+        .publish(
+            &rig.leaves[0].clone(),
+            &header(CAP_PUBLISH_GENERATION_V1, 0x56),
+            attempt.clone(),
+        )
+        .await
+        .expect("successful renewal clears due admission");
+    assert!(
+        matches!(
+            completed(&outcome),
+            PublicationCallResult::Completed(ReconcileOutcome::CommittedCurrent)
+        ),
+        "post-renewal outcome: {outcome:?}"
+    );
+    assert_eq!(rig.service.stats().publish_dispatched(), 1);
+    assert_eq!(rig.objects.swaps.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        rig.pointer()
+            .committed()
+            .expect("committed generation")
+            .publication_id(),
+        attempt.publication_id()
+    );
+    assert_eq!(rig.service.active_work(), 0);
+}
+
 // ---------------------------------------------------------------------------
 // Five-identity capacity fixture (F4/N5).
 // ---------------------------------------------------------------------------

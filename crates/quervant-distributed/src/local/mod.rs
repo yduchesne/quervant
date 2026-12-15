@@ -2457,14 +2457,16 @@ impl LocalOwner {
     /// the B2 owner-state lock.
     ///
     /// The closure runs only when the same record is still `Active`, live,
-    /// un-cancelled, non-uncertain, within its applicable phase deadline and
-    /// under open owner admission. The caller must perform only bounded local
-    /// state mutation inside `action`: no owner re-entry, await, Core close or
-    /// cleanup runs while this lock is held.
+    /// un-cancelled, non-uncertain, within its fresh proof scope deadline and
+    /// applicable phase/drain deadline, and under open owner admission. The
+    /// caller must perform only bounded local state mutation inside `action`:
+    /// no owner re-entry, await, Core close or cleanup runs while this lock is
+    /// held.
     pub(crate) fn finalize_active_operation<R>(
         &self,
         id: LocalOperationId,
         assignment: Assignment,
+        proof_deadline: Instant,
         action: impl FnOnce() -> R,
     ) -> Option<R> {
         let state = self.inner.lock();
@@ -2482,6 +2484,9 @@ impl LocalOwner {
             return None;
         }
         let now = Instant::now();
+        if now >= proof_deadline {
+            return None;
+        }
         let node_deadline = state.node_deadline;
         if record.due_outcome(node_deadline, now).is_some() {
             return None;

@@ -736,6 +736,13 @@ struct WriterSelection {
     state_revision: u64,
 }
 
+/// One validated CURRENT commitment together with the absolute deadline of
+/// the fresh store scope that proved it.
+struct VerifiedCurrent {
+    selection: WriterSelection,
+    deadline: Instant,
+}
+
 enum OpenPlan {
     Known(WriterSelection),
     Provisional(WriterPlanFields),
@@ -1685,6 +1692,29 @@ impl<S: ObjectStore + 'static> WriterLifecycle<S> {
             .iter()
             .map(|pending| pending.operation)
             .collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_publication_identities(&self) -> Vec<(LocalOperationId, PublicationId)> {
+        self.state
+            .lock()
+            .expect("writer state lock")
+            .pending_publications
+            .iter()
+            .map(|pending| (pending.operation, pending.intent.publication_id()))
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn current_scope_deadline(&self, assignment: Assignment) -> Option<Instant> {
+        let cell = {
+            let state = self.state.lock().expect("writer state lock");
+            state
+                .installed(assignment)
+                .map(|installed| Arc::clone(&installed.cell))
+        }?;
+        let cell = cell.lock().expect("writer cell lock");
+        cell.renewal.as_ref().map(ScopeRenewal::deadline)
     }
 
     /// Arm one bounded one-shot test barrier at a named writer await gap.
@@ -2784,7 +2814,7 @@ impl<S: ObjectStore + 'static> WriterLifecycle<S> {
                 let result = outcome.result();
                 match result {
                     PublicationCallResult::Completed(ReconcileOutcome::CommittedCurrent) => {
-                        let selection = match self
+                        let verified = match self
                             .verify_current_commitment_locked(
                                 assignment,
                                 guard.operation,
@@ -2794,7 +2824,7 @@ impl<S: ObjectStore + 'static> WriterLifecycle<S> {
                             )
                             .await
                         {
-                            Ok(selection) => selection,
+                            Ok(verified) => verified,
                             Err(_) => {
                                 guard
                                     .restore_writer()
@@ -2809,8 +2839,9 @@ impl<S: ObjectStore + 'static> WriterLifecycle<S> {
                             assignment,
                             guard.operation,
                             &guard.binding,
-                            &selection.binding,
-                            selection.state_revision,
+                            &verified.selection.binding,
+                            verified.selection.state_revision,
+                            verified.deadline,
                             &intent,
                             &prepared,
                             &guard.cell,
@@ -3083,7 +3114,7 @@ impl<S: ObjectStore + 'static> WriterLifecycle<S> {
         renewal: &ScopeRenewal,
         original_binding: &WriterTargetBinding,
         intent: &PublicationIntent,
-    ) -> Result<WriterSelection, WriterOperationError> {
+    ) -> Result<VerifiedCurrent, WriterOperationError> {
         let evidence = self
             .observe_evidence(assignment)
             .await
@@ -3118,6 +3149,7 @@ impl<S: ObjectStore + 'static> WriterLifecycle<S> {
             .owner
             .renew_store_scope(operation, renewal)
             .map_err(|_| WriterOperationError::ConfirmationRefused)?;
+        let deadline = scope.deadline();
         let selection = match self.select_with_scope(assignment, &fields, scope).await {
             Ok(selection) => selection,
             Err(SelectionFailure::Failed(error)) => {
@@ -3143,7 +3175,10 @@ impl<S: ObjectStore + 'static> WriterLifecycle<S> {
             self.fence(assignment);
             return Err(WriterOperationError::ConfirmationRefused);
         }
-        Ok(selection)
+        Ok(VerifiedCurrent {
+            selection,
+            deadline,
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3154,6 +3189,7 @@ impl<S: ObjectStore + 'static> WriterLifecycle<S> {
         opening_binding: &WriterTargetBinding,
         confirmed_binding: &WriterTargetBinding,
         state_revision: u64,
+        proof_deadline: Instant,
         intent: &PublicationIntent,
         prepared: &PreparedGeneration,
         cell: &ScopedWriterCell<S>,
@@ -3202,62 +3238,62 @@ impl<S: ObjectStore + 'static> WriterLifecycle<S> {
         let mut checked_out_writer = checked_out_writer;
         #[cfg(test)]
         let confirmations = Arc::clone(&self.counters.core_confirmations);
-        let decision = self
-            .owner
-            .finalize_active_operation(operation, assignment, || {
-                let core = {
-                    let writer = if checked_out {
-                        checked_out_writer
+        let decision =
+            self.owner
+                .finalize_active_operation(operation, assignment, proof_deadline, || {
+                    let core = {
+                        let writer = if checked_out {
+                            checked_out_writer
+                                .as_mut()
+                                .expect("checked-out writer slot")
+                                .as_mut()
+                                .expect("checked-out writer")
+                        } else {
+                            cell_lock.writer.as_mut().expect("installed writer")
+                        };
+                        #[cfg(test)]
+                        confirmations.fetch_add(1, Ordering::SeqCst);
+                        writer.confirm_publication(prepared)
+                    };
+                    if core.is_err() {
+                        return FinalizationOutcome::CoreFailed;
+                    }
+                    if checked_out {
+                        let writer = checked_out_writer
                             .as_mut()
                             .expect("checked-out writer slot")
-                            .as_mut()
-                            .expect("checked-out writer")
-                    } else {
-                        cell_lock.writer.as_mut().expect("installed writer")
-                    };
-                    #[cfg(test)]
-                    confirmations.fetch_add(1, Ordering::SeqCst);
-                    writer.confirm_publication(prepared)
-                };
-                if core.is_err() {
-                    return FinalizationOutcome::CoreFailed;
-                }
-                if checked_out {
-                    let writer = checked_out_writer
-                        .as_mut()
-                        .expect("checked-out writer slot")
-                        .take()
-                        .expect("checked-out writer");
-                    cell_lock.writer = Some(writer);
-                    cell_lock.writer_checked_out = false;
-                }
-                let installed = &mut state.installed[installed_index];
-                installed.confirmed = Some(confirmed_binding.clone());
-                installed.requires_reopen = true;
-                if let Some(known) = state
-                    .known
-                    .iter_mut()
-                    .rev()
-                    .find(|known| known.operation == operation)
-                {
-                    known.target = Some(confirmed_binding.target);
-                }
-                state.remove_pending_publication_exact(
-                    assignment,
-                    operation,
-                    opening_binding,
-                    intent,
-                );
-                state.clear_blocked_if_unneeded(opening_binding, assignment);
-                if !state
-                    .pending_publications
-                    .iter()
-                    .any(|pending| pending.assignment == assignment)
-                {
-                    state.clear_fenced(assignment);
-                }
-                FinalizationOutcome::Confirmed
-            });
+                            .take()
+                            .expect("checked-out writer");
+                        cell_lock.writer = Some(writer);
+                        cell_lock.writer_checked_out = false;
+                    }
+                    let installed = &mut state.installed[installed_index];
+                    installed.confirmed = Some(confirmed_binding.clone());
+                    installed.requires_reopen = true;
+                    if let Some(known) = state
+                        .known
+                        .iter_mut()
+                        .rev()
+                        .find(|known| known.operation == operation)
+                    {
+                        known.target = Some(confirmed_binding.target);
+                    }
+                    state.remove_pending_publication_exact(
+                        assignment,
+                        operation,
+                        opening_binding,
+                        intent,
+                    );
+                    state.clear_blocked_if_unneeded(opening_binding, assignment);
+                    if !state
+                        .pending_publications
+                        .iter()
+                        .any(|pending| pending.assignment == assignment)
+                    {
+                        state.clear_fenced(assignment);
+                    }
+                    FinalizationOutcome::Confirmed
+                });
         decision.unwrap_or(FinalizationOutcome::Refused)
     }
 
@@ -3481,7 +3517,7 @@ impl<S: ObjectStore + 'static> WriterLifecycle<S> {
                     Ok(acquired) => acquired,
                     Err(_) => return Err(WriterOperationError::ConfirmationRefused),
                 };
-                let selection = match self
+                let verified = match self
                     .verify_current_commitment_locked(
                         assignment,
                         operation,
@@ -3491,7 +3527,7 @@ impl<S: ObjectStore + 'static> WriterLifecycle<S> {
                     )
                     .await
                 {
-                    Ok(selection) => selection,
+                    Ok(verified) => verified,
                     Err(_) => {
                         drop(pin);
                         return Err(WriterOperationError::ConfirmationRefused);
@@ -3504,8 +3540,9 @@ impl<S: ObjectStore + 'static> WriterLifecycle<S> {
                     assignment,
                     operation,
                     &pending.binding,
-                    &selection.binding,
-                    selection.state_revision,
+                    &verified.selection.binding,
+                    verified.selection.state_revision,
+                    verified.deadline,
                     &pending.intent,
                     &pending.prepared,
                     &cell,
