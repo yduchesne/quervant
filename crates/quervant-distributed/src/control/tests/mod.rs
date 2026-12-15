@@ -2790,6 +2790,7 @@ mod publication_i_model;
 
 mod enrollment;
 mod enrollment_real;
+mod lifecycle_rpc_real;
 
 // ---------------------------------------------------------------------------
 // D05-D2 guarded placement fixtures.

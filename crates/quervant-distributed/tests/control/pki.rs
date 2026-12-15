@@ -152,6 +152,16 @@ pub fn generate(dir: &Path) -> ControlPki {
         let key = KeyPair::generate().expect("client key");
         write_leaf(dir, name, &leaf_params(cn, &[], serial), &key, &issuer)
     };
+    let server_and_client = |name: &str, cn: &str, serial: u8| {
+        let key = KeyPair::generate().expect("node key");
+        write_leaf(
+            dir,
+            name,
+            &leaf_params(cn, &["localhost", "127.0.0.1"], serial),
+            &key,
+            &issuer,
+        )
+    };
     let root = client("root", "root", 20);
     let catalog_bootstrap = client("catalog-bootstrap", "d03-catalog-bootstrap", 21);
     let catalog_writer = client("catalog-writer", "d03-catalog-writer", 22);
@@ -160,10 +170,10 @@ pub fn generate(dir: &Path) -> ControlPki {
     let coord_b = client("coord-b", "d03-coord-b", 25);
     let observer = client("observer", "d03-observer", 26);
     let nodes = [
-        client("node-1", "d03-node-0000000000000001", 27),
-        client("node-2", "d03-node-0000000000000002", 28),
-        client("node-3", "d03-node-0000000000000003", 29),
-        client("node-4", "d03-node-0000000000000004", 30),
+        server_and_client("node-1", "d03-node-0000000000000001", 27),
+        server_and_client("node-2", "d03-node-0000000000000002", 28),
+        server_and_client("node-3", "d03-node-0000000000000003", 29),
+        server_and_client("node-4", "d03-node-0000000000000004", 30),
     ];
     let outsider = client("outsider", "d03-outsider", 31);
 

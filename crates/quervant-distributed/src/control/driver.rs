@@ -1021,6 +1021,39 @@ impl<C: Connector> ControlDriver<C> {
     }
 }
 
+/// One bounded fresh D05-A enrollment lookup for an exact roster entry.
+///
+/// The observation uses the existing pinned five-key lookup and validates the
+/// complete binding, cluster identities, reverse indexes and absence of an
+/// append-only denial. It grants no historical permission when absent, revoked,
+/// malformed or unavailable.
+pub(crate) async fn lookup_enrollment_fresh<C: Connector>(
+    connector: &C,
+    entry: &EnrollmentEntry,
+    deadline: Instant,
+) -> ControlResult<()> {
+    check_deadline(deadline)?;
+    let deadline = bounded(
+        deadline,
+        Instant::now()
+            .checked_add(OPERATION_BUDGET)
+            .ok_or(ControlError::Deadline)?,
+    );
+    check_deadline(deadline)?;
+    let mut store = connect_store(connector, 0, deadline).await?;
+    let snapshot = store.snapshot(deadline, None, Some(entry.node())).await?;
+    let record = store.lookup_enrollment(deadline, &snapshot, entry).await?;
+    if record.node != entry.node()
+        || record.incarnation != entry.incarnation()
+        || record.fingerprint != *entry.fingerprint()
+        || record.principal != entry.principal_bytes()
+    {
+        return Err(ControlError::Conflict);
+    }
+    check_deadline(deadline)?;
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Coordinator.
 // ---------------------------------------------------------------------------

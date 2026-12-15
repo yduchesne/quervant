@@ -1593,61 +1593,90 @@ impl<S: ObjectStore + 'static> ReaderLifecycle<S> {
         {
             return SlotProbeResult::Unavailable;
         }
-        let status = self.status(assignment);
-        match status.observation {
-            ReaderObservation::Ready | ReaderObservation::Empty => {
-                let state = self.state.lock().expect("reader state lock");
-                let Some(installed) = state.installed(assignment) else {
-                    return SlotProbeResult::Unavailable;
-                };
-                if status.operation != Some(installed.operation)
-                    || request
-                        .operation
-                        .is_some_and(|expected| expected != installed.operation)
-                {
-                    return SlotProbeResult::Unavailable;
-                }
-                let binding = &installed.binding;
-                let target = match binding.target {
-                    LocalReaderTarget::Empty => SlotTarget::Empty,
-                    LocalReaderTarget::Committed(descriptor) => {
-                        match CommittedGeneration::new(
-                            descriptor.generation(),
-                            descriptor.manifest(),
-                            descriptor.publication_id(),
-                            descriptor.intent(),
-                        ) {
-                            Ok(committed) => SlotTarget::Committed(committed),
-                            Err(_) => return SlotProbeResult::Unavailable,
-                        }
-                    }
-                };
-                let slot = SlotBinding {
-                    assignment: binding.assignment(),
-                    operation: installed.operation,
-                    schema_version: binding.schema_version,
-                    schema_sha: binding.schema_sha,
-                    routing: binding.routing,
-                    target,
-                };
-                match (status.observation, target) {
-                    (ReaderObservation::Empty, SlotTarget::Empty) => SlotProbeResult::Empty(slot),
-                    (ReaderObservation::Ready, SlotTarget::Committed(_)) => {
-                        SlotProbeResult::Ready(slot)
-                    }
-                    _ => SlotProbeResult::Unavailable,
-                }
+        // One coherent observation under the established state -> cell -> owner
+        // lock order. The state lock is retained through the cell/owner checks
+        // so a concurrent drain, replacement or cleanup cannot make this
+        // positive result describe an operation that is no longer current.
+        let state = self.state.lock().expect("reader state lock");
+        let operations = self.owner.assignment_operations(assignment);
+        let mut retained = 0usize;
+        for operation in &operations {
+            if self.owner.operation(*operation).is_some() {
+                retained += 1;
             }
-            ReaderObservation::Released
-                if status.operation.is_none() && request.operation.is_none() =>
-            {
-                SlotProbeResult::Released { assignment }
-            }
-            ReaderObservation::Unavailable
-            | ReaderObservation::Opening
-            | ReaderObservation::Draining
-            | ReaderObservation::Released => SlotProbeResult::Unavailable,
         }
+        if retained == 0 {
+            if request.operation.is_some()
+                || !state.is_drained(assignment)
+                || self.owner.pending_cleanup(assignment).is_some()
+            {
+                return SlotProbeResult::Unavailable;
+            }
+            drop(state);
+            return SlotProbeResult::Released { assignment };
+        }
+        if state.draining || state.is_fenced(assignment) {
+            return SlotProbeResult::Unavailable;
+        }
+        let Some(installed) = state.installed(assignment) else {
+            return SlotProbeResult::Unavailable;
+        };
+        if request
+            .operation
+            .is_some_and(|expected| expected != installed.operation)
+        {
+            return SlotProbeResult::Unavailable;
+        }
+        let binding = &installed.binding;
+        let ready = {
+            let cell = match installed.cell.lock() {
+                Ok(cell) => cell,
+                Err(_) => return SlotProbeResult::Unavailable,
+            };
+            cell.failure.is_none()
+                && cell.opened.is_some()
+                && cell.binding.as_ref() == Some(binding)
+                && self
+                    .owner
+                    .operation(installed.operation)
+                    .is_some_and(|snapshot| {
+                        snapshot.phase == Phase::Active && !snapshot.uncertain && snapshot.settled
+                    })
+        };
+        if !ready {
+            return SlotProbeResult::Unavailable;
+        }
+        let target = match binding.target {
+            LocalReaderTarget::Empty => SlotTarget::Empty,
+            LocalReaderTarget::Committed(descriptor) => {
+                match CommittedGeneration::new(
+                    descriptor.generation(),
+                    descriptor.manifest(),
+                    descriptor.publication_id(),
+                    descriptor.intent(),
+                ) {
+                    Ok(committed) => SlotTarget::Committed(committed),
+                    Err(_) => return SlotProbeResult::Unavailable,
+                }
+            }
+        };
+        let slot = SlotBinding {
+            assignment: binding.assignment(),
+            operation: installed.operation,
+            schema_version: binding.schema_version,
+            schema_sha: binding.schema_sha,
+            routing: binding.routing,
+            target,
+        };
+        let result = match (binding.target, target) {
+            (LocalReaderTarget::Empty, SlotTarget::Empty) => SlotProbeResult::Empty(slot),
+            (LocalReaderTarget::Committed(_), SlotTarget::Committed(_)) => {
+                SlotProbeResult::Ready(slot)
+            }
+            _ => SlotProbeResult::Unavailable,
+        };
+        drop(state);
+        result
     }
 
     /// Reconcile one assignment against fresh guarded evidence and the QPUB.
@@ -2640,6 +2669,13 @@ impl GuardedReaderAuthority {
             completed: Mutex::new(None),
             enrollment,
         }
+    }
+
+    /// Withdraw the guarded node live session for process-handoff tests.
+    #[cfg(test)]
+    pub(crate) async fn leave(&self) {
+        let mut agent = self.agent.lock().await;
+        let _ = agent.leave().await;
     }
 
     /// Attach the test-only control exact-read probe to the owned agent.

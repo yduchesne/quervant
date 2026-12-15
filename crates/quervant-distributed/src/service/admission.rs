@@ -18,7 +18,7 @@ use super::ServiceStats;
 use super::error::{ErrorCode, ServiceError};
 use super::negotiation::{self, ValidatedHeader};
 use super::types::{
-    ApplicationMethod, HARD_MAX_TIMEOUT_MS, MAX_INTERVAL_MS, MAX_MESSAGE_BYTES,
+    ApplicationMethod, HARD_MAX_TIMEOUT_MS, LifecycleMethod, MAX_INTERVAL_MS, MAX_MESSAGE_BYTES,
     MAX_PROBE_PAYLOAD_BYTES, MAX_PROBE_SAMPLES, MAX_SAMPLE_BYTES, Method, Negotiated, Principal,
     ProbeInput, ProbeSpec, RequestContext, RequestId, ServiceRole, TransportLimits,
 };
@@ -469,6 +469,86 @@ impl ApplicationContext {
     }
 }
 
+/// An admitted Search Node lifecycle observation call and everything it owns.
+///
+/// It mirrors [`ApplicationContext`] for the separate lifecycle endpoint: the
+/// verified peer is retained for authorization provenance and the per-call
+/// cancellation token and global/per-principal work permits are released only
+/// when the context is dropped after the observation exits.
+#[allow(dead_code)]
+pub(crate) struct LifecycleContext {
+    peer: AuthenticatedPeer,
+    request_id: RequestId,
+    method: LifecycleMethod,
+    negotiated: Negotiated,
+    deadline: Instant,
+    cancel: CancellationToken,
+    _permits: WorkPermits,
+}
+
+#[allow(dead_code)]
+impl LifecycleContext {
+    /// Returns the verified peer that invoked this call.
+    pub(crate) fn peer(&self) -> &AuthenticatedPeer {
+        &self.peer
+    }
+
+    /// Returns the validated correlation identifier.
+    pub(crate) const fn request_id(&self) -> RequestId {
+        self.request_id
+    }
+
+    /// Returns the invoked lifecycle method.
+    pub(crate) const fn method(&self) -> LifecycleMethod {
+        self.method
+    }
+
+    /// Returns the method capability the caller was required to present.
+    pub(crate) const fn capability(&self) -> u32 {
+        self.method.required_capability()
+    }
+
+    /// Returns the negotiated version and enabled capabilities.
+    pub(crate) fn negotiated(&self) -> &Negotiated {
+        &self.negotiated
+    }
+
+    /// Returns the monotonic application deadline.
+    pub(crate) const fn deadline(&self) -> Instant {
+        self.deadline
+    }
+
+    /// Returns true when the per-call cancellation token is cancelled.
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.cancel.is_cancelled()
+    }
+
+    /// Returns a clone of the per-call cancellation token.
+    pub(crate) fn cancellation_token(&self) -> CancellationToken {
+        self.cancel.clone()
+    }
+
+    /// Checks that the call may still make progress.
+    ///
+    /// The deadline is checked before cancellation so an expired call is never
+    /// reported as an ordinary cancellation.
+    pub(crate) fn check_live(&self) -> Result<(), ServiceError> {
+        if Instant::now() >= self.deadline {
+            return Err(ServiceError::new(
+                ErrorCode::DeadlineExceeded,
+                Some(self.request_id),
+            ));
+        }
+        if self.cancel.is_cancelled() {
+            return Err(ServiceError::new(
+                ErrorCode::Cancelled,
+                Some(self.request_id),
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Immutable static identity configuration.
 pub(crate) struct AuthRegistry {
     entries: Vec<AuthEntry>,
@@ -550,6 +630,20 @@ pub(crate) fn application_role_allows(role: ServiceRole, method: ApplicationMeth
         ApplicationMethod::PublishGeneration | ApplicationMethod::ReconcilePublication => {
             matches!(role, ServiceRole::SearchNode)
         }
+    }
+}
+
+/// Returns whether the lifecycle observation role policy allows `role` to
+/// invoke one lifecycle method.
+///
+/// Only the authenticated Coordinator control-plane role may observe a Search
+/// Node slot. SearchNode, Authority, Aggregator and IndexingCoordinator roles
+/// are refused before body dispatch; the D01 and Authority role tables are
+/// unchanged.
+#[must_use]
+pub(crate) fn lifecycle_role_allows(role: ServiceRole, method: LifecycleMethod) -> bool {
+    match method {
+        LifecycleMethod::ObserveSlot => matches!(role, ServiceRole::Coordinator),
     }
 }
 
@@ -847,6 +941,70 @@ impl Admission {
         } else {
             Err(ServiceError::early(ErrorCode::Forbidden))
         }
+    }
+
+    /// Applies the lifecycle observation role policy.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorCode::Forbidden`] when the authenticated role is not the
+    /// Coordinator control-plane role.
+    pub(crate) fn authorize_lifecycle(
+        &self,
+        peer: &AuthenticatedPeer,
+        method: LifecycleMethod,
+    ) -> Result<(), ServiceError> {
+        if lifecycle_role_allows(peer.principal().role(), method) {
+            Ok(())
+        } else {
+            Err(ServiceError::early(ErrorCode::Forbidden))
+        }
+    }
+
+    /// Admits one Search Node lifecycle observation call.
+    ///
+    /// The order matches the D01 envelope path: lifecycle negotiation for the
+    /// exact method, effective deadline, shutdown and nonblocking permits. No
+    /// permit is consumed and no observation is dispatched on failure.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed error for version/capability, deadline, shutdown or
+    /// overload rejection.
+    pub(crate) fn admit_lifecycle(
+        &self,
+        peer: AuthenticatedPeer,
+        method: LifecycleMethod,
+        header: &ValidatedHeader,
+        grpc_timeout: Option<&str>,
+    ) -> Result<LifecycleContext, ServiceError> {
+        let request_id = header.request_id;
+        let negotiated = negotiation::negotiate_lifecycle(header, method)?;
+        let deadline = deadline_from(Instant::now(), request_id, header.timeout_ms, grpc_timeout)?;
+
+        if Instant::now() >= deadline {
+            return Err(ServiceError::new(
+                ErrorCode::DeadlineExceeded,
+                Some(request_id),
+            ));
+        }
+        if self.shutdown.is_cancelled() {
+            return Err(ServiceError::new(ErrorCode::Unavailable, Some(request_id)));
+        }
+
+        let permits =
+            WorkPermits::try_acquire(&self.global, &peer.permits, Arc::clone(&self.stats))
+                .ok_or_else(|| ServiceError::new(ErrorCode::ResourceExhausted, Some(request_id)))?;
+
+        Ok(LifecycleContext {
+            peer,
+            request_id,
+            method,
+            negotiated,
+            deadline,
+            cancel: self.shutdown.child_token(),
+            _permits: permits,
+        })
     }
 
     /// Admits one publication-authority application call.

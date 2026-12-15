@@ -1,0 +1,143 @@
+syntax = "proto3";
+
+package quervant.internal.lifecycle.v1;
+
+// Separate authenticated Search Node lifecycle observation surface (D05-G).
+//
+// This endpoint exposes exactly one read-only unary observation method:
+// ObserveSlot. It is distinct from the D01 InternalNodeControl service
+// (capabilities [1, 2]) and the D05-E2 PublicationAuthority service
+// (capabilities [3, 4]); every call independently negotiates protocol v1 with
+// required capability 5. No mutation, activation, drain, query or arbitrary
+// history operation exists here.
+
+service SearchNodeLifecycle {
+  rpc ObserveSlot(ObserveSlotRequest) returns (ObserveSlotReply);
+}
+
+message CallHeader {
+  bytes request_id = 1;
+  repeated uint32 supported_versions = 2;
+  repeated uint32 required_capabilities = 3;
+  repeated uint32 optional_capabilities = 4;
+  uint32 timeout_ms = 5;
+}
+
+// SHA-256 v1 content descriptor. Algorithm tag 1 is the only supported value.
+message Descriptor {
+  uint32 algorithm = 1;
+  uint64 length = 2;
+  bytes digest = 3;
+}
+
+message ShardIdentity {
+  bytes cluster = 1;
+  uint64 index = 2;
+  uint32 shard = 3;
+}
+
+enum AssignmentRole {
+  ASSIGNMENT_ROLE_UNSPECIFIED = 0;
+  ASSIGNMENT_ROLE_READER = 1;
+  ASSIGNMENT_ROLE_WRITER_INTENT = 2;
+}
+
+message SlotIdentity {
+  bytes cluster = 1;
+  uint64 native = 2;
+  ShardIdentity shard = 3;
+  AssignmentRole role = 4;
+  uint64 node_id = 5;
+  uint64 incarnation = 6;
+  uint64 assignment_revision = 7;
+}
+
+message ExpectedOperation {
+  uint64 generation = 1;
+}
+
+message ObserveSlotRequest {
+  CallHeader header = 1;
+  SlotIdentity slot = 2;
+  ExpectedOperation expected_operation = 3;
+}
+
+message RoutingIdentity {
+  uint32 shard_count = 1;
+  uint32 hash_tag = 2;
+  uint64 routing_version = 3;
+}
+
+message EmptyBase {}
+
+message CommittedGeneration {
+  uint64 generation = 1;
+  Descriptor manifest = 2;
+  bytes publication_id = 3;
+  Descriptor intent = 4;
+}
+
+message BaseGeneration {
+  oneof kind {
+    EmptyBase empty = 1;
+    CommittedGeneration committed = 2;
+  }
+}
+
+message ReaderBinding {
+  SlotIdentity slot = 1;
+  uint64 operation_generation = 2;
+  uint64 schema_version = 3;
+  bytes schema_sha = 4;
+  RoutingIdentity routing = 5;
+  BaseGeneration base = 6;
+}
+
+message WriterGrantIdentity {
+  bytes grant_id = 1;
+  uint64 recovery_generation = 2;
+  uint64 owner_epoch = 3;
+  uint64 node_id = 4;
+  uint64 incarnation = 5;
+  uint64 assignment_revision = 6;
+  uint64 schema_version = 7;
+  bytes schema_sha = 8;
+  RoutingIdentity routing = 9;
+}
+
+message InstalledOwnerIdentity {
+  uint64 node_id = 1;
+  uint64 incarnation = 2;
+  uint64 owner_epoch = 3;
+  bytes grant_id = 4;
+}
+
+message WriterBinding {
+  SlotIdentity slot = 1;
+  uint64 operation_generation = 2;
+  WriterGrantIdentity grant = 3;
+  InstalledOwnerIdentity owner = 4;
+  BaseGeneration base = 5;
+}
+
+message ReleasedSlot {}
+message UnavailableSlot {}
+
+message SlotResult {
+  oneof kind {
+    ReaderBinding reader_empty = 1;
+    ReaderBinding reader_committed = 2;
+    WriterBinding writer_empty = 3;
+    WriterBinding writer_committed = 4;
+    ReleasedSlot released = 5;
+    UnavailableSlot unavailable = 6;
+  }
+}
+
+message ObserveSlotReply {
+  bytes request_id = 1;
+  uint32 selected_version = 2;
+  uint32 capability = 3;
+  SlotIdentity slot = 4;
+  SlotResult result = 5;
+}

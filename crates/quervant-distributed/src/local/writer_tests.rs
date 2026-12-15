@@ -8806,3 +8806,228 @@ async fn writer_f1_current_confirmation_before_deadline_positive_controls() {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// D05-G — actual writer owner observation (T2).
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn writer_probe_slot_observes_active_owner_rejects_diagnostic_targets_and_release() {
+    use crate::control::lifecycle::{LifecycleRequest, LifecycleResult};
+    use crate::control::placement::SlotTarget;
+
+    let world = World::new("probe-slot-owner", false, 2, 2).await;
+    let target = assignment(0);
+    assert_eq!(
+        world.lifecycle.reconcile(target).await.unwrap(),
+        WriterObservation::Empty
+    );
+    let operation = world.lifecycle.owner().assignment_operations(target)[0];
+    let request = LifecycleRequest::new(NATIVE, target, None).unwrap();
+    let observed = world.lifecycle.probe_slot(&request);
+    match &observed {
+        LifecycleResult::WriterEmpty(binding) => {
+            assert_eq!(binding.assignment, target);
+            assert_eq!(binding.operation, operation);
+            assert_eq!(binding.target, SlotTarget::Empty);
+            assert_eq!(binding.schema_version(), SchemaVersion::INITIAL);
+            assert_eq!(binding.schema_sha(), &SCHEMA_SHA);
+            assert_eq!(binding.routing(), RoutingTopology::new(2).unwrap());
+            assert_eq!(binding.grant, grant_at(1));
+            assert_eq!(binding.owner, owner_at(1));
+        }
+        other => panic!("expected active WriterEmpty, got {other:?}"),
+    }
+    assert!(observed.is_positive());
+    assert_eq!(observed.operation(), Some(operation));
+
+    // Exact expected operation passes; a different generation, native or
+    // cluster, a foreign role or an unowned assignment cannot.
+    let expected = LifecycleRequest::new(NATIVE, target, Some(operation)).unwrap();
+    assert!(matches!(
+        world.lifecycle.probe_slot(&expected),
+        LifecycleResult::WriterEmpty(_)
+    ));
+    let other_operation =
+        crate::local::LocalOperationId::for_assignment(target, operation.generation() + 1).unwrap();
+    assert_eq!(
+        world
+            .lifecycle
+            .probe_slot(&LifecycleRequest::new(NATIVE, target, Some(other_operation)).unwrap()),
+        LifecycleResult::Unavailable
+    );
+    let zero_native = LifecycleRequest {
+        native: 0,
+        ..request
+    };
+    assert_eq!(
+        world.lifecycle.probe_slot(&zero_native),
+        LifecycleResult::Unavailable
+    );
+    let reader_role = Assignment::new(
+        target.shard(),
+        AssignmentRole::Reader,
+        target.node_id(),
+        target.incarnation(),
+        target.assignment_revision(),
+    )
+    .unwrap();
+    assert_eq!(
+        world
+            .lifecycle
+            .probe_slot(&LifecycleRequest::new(NATIVE, reader_role, None).unwrap()),
+        LifecycleResult::Unavailable
+    );
+    let idle = World::new("probe-slot-never", false, 2, 2).await;
+    assert_eq!(
+        idle.lifecycle.probe_slot(&request),
+        LifecycleResult::Unavailable
+    );
+
+    // A held pin followed by drain leaves a plausible diagnostic target
+    // (Empty) in status, but the operation is draining and no positive
+    // observation may be returned.
+    let pin = world.lifecycle.begin_new_work(target).await.unwrap();
+    assert_eq!(world.lifecycle.owner().snapshot().pins, 1);
+    world.lifecycle.begin_drain();
+    let draining = world.lifecycle.status(target);
+    assert_eq!(draining.observation, WriterObservation::Draining);
+    assert_eq!(
+        draining.target,
+        Some(super::writer::LocalWriterTarget::Empty)
+    );
+    // A status-target-derived probe would falsely accept this diagnostic.
+    assert!(draining.target.is_some());
+    assert_eq!(
+        world.lifecycle.probe_slot(&request),
+        LifecycleResult::Unavailable
+    );
+    assert_eq!(
+        world.lifecycle.probe_slot(&expected),
+        LifecycleResult::Unavailable
+    );
+
+    // Settled physical release is the only source of Released; the diagnostic
+    // target may remain in status but carries no active installed cell.
+    drop(pin);
+    world.lifecycle.shutdown();
+    wait_records(&world, 0).await;
+    let released = world.lifecycle.status(target);
+    assert_eq!(released.observation, WriterObservation::Released);
+    assert!(released.target.is_some());
+    assert_eq!(released.operation, None);
+    assert_eq!(
+        world.lifecycle.probe_slot(&request),
+        LifecycleResult::Released { assignment: target }
+    );
+    assert_eq!(
+        world.lifecycle.probe_slot(&expected),
+        LifecycleResult::Unavailable
+    );
+    assert_eq!(world.lifecycle.probe_slot(&request).operation(), None);
+    assert!(!world.lifecycle.probe_slot(&request).is_positive());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn writer_probe_slot_revalidates_during_replacement_cleanup_pause() {
+    use crate::control::lifecycle::{LifecycleRequest, LifecycleResult};
+    use crate::control::placement::SlotTarget;
+
+    let fixture = TwoShardFixture::new("probe-slot-replacement").await;
+    let target_a = fixture.target_a;
+    let target_c = fixture.target_b;
+    let world = &fixture.world;
+    fixture.activate_second_shard();
+    assert_eq!(
+        world.lifecycle.reconcile(target_a).await.unwrap(),
+        WriterObservation::Empty
+    );
+    assert_eq!(
+        world.lifecycle.reconcile(target_c).await.unwrap(),
+        WriterObservation::Ready
+    );
+    let old_operation = world.lifecycle.owner().assignment_operations(target_a)[0];
+    let old_request = LifecycleRequest::new(NATIVE, target_a, Some(old_operation)).unwrap();
+
+    let (cleanup_arrived, cleanup_release) = world.lifecycle.arm_cleanup_pause();
+    let new_assignment = assignment_at(0, 2);
+    let key = pointer_key(shard(0)).unwrap();
+    let current = PublicationPointer::decode(&world.fake.object(&key).unwrap(), shard(0)).unwrap();
+    let replacement = changed(current.install_owner(
+        current.revision(),
+        shard(0),
+        recovery(1),
+        owner_with_recovery(1, 2),
+    ));
+    world.proof.set_assignment_in_view(new_assignment);
+    world.proof.set_grant(Some(grant_with_recovery(1, 2, 2)));
+    world
+        .proof
+        .set_state_revision(3, vec![new_assignment, target_c]);
+    world.fake.insert_raw(&key, &replacement.encode().unwrap());
+    world.store.reset();
+    let lifecycle_b = Arc::clone(&world.lifecycle);
+    let b_task = tokio::spawn(async move { lifecycle_b.reconcile(new_assignment).await });
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        wait_cleanup_barrier(&cleanup_arrived),
+    )
+    .await
+    .expect("A cleanup reaches its bounded pause");
+
+    // The old operation is retiring and cleanup-pending. Neither a probe of
+    // the retiring assignment nor one of the not-yet-installed successor can
+    // produce positive readiness while cleanup is stalled.
+    let retiring = world.lifecycle.owner().operation(old_operation).unwrap();
+    assert_eq!(retiring.phase, super::Phase::Retiring);
+    assert_eq!(
+        world.lifecycle.probe_slot(&old_request),
+        LifecycleResult::Unavailable
+    );
+    let new_request = LifecycleRequest::new(NATIVE, new_assignment, None).unwrap();
+    assert_eq!(
+        world.lifecycle.probe_slot(&new_request),
+        LifecycleResult::Unavailable
+    );
+    assert!(
+        world
+            .lifecycle
+            .probe_slot(&LifecycleRequest::new(NATIVE, target_c, None).unwrap())
+            .is_positive(),
+        "unrelated installed slot remains observable"
+    );
+
+    cleanup_release.send(()).expect("release A cleanup pause");
+    let b_result = tokio::time::timeout(Duration::from_secs(30), b_task)
+        .await
+        .expect("B reconcile joins")
+        .unwrap();
+    assert_eq!(b_result, Ok(WriterObservation::Empty));
+    let new_operation = world
+        .lifecycle
+        .owner()
+        .assignment_operations(new_assignment)[0];
+    assert_ne!(new_operation, old_operation);
+    let observed = world.lifecycle.probe_slot(&new_request);
+    match observed {
+        LifecycleResult::WriterEmpty(binding) => {
+            assert_eq!(binding.assignment, new_assignment);
+            assert_eq!(binding.operation, new_operation);
+            assert_eq!(binding.target, SlotTarget::Empty);
+            assert_eq!(binding.owner, owner_with_recovery(1, 2));
+        }
+        other => panic!("expected successor WriterEmpty, got {other:?}"),
+    }
+    assert_eq!(
+        world.lifecycle.probe_slot(&old_request),
+        LifecycleResult::Unavailable,
+        "Released rejects an expected operation generation"
+    );
+    let old_release_request = LifecycleRequest::new(NATIVE, target_a, None).unwrap();
+    assert_eq!(
+        world.lifecycle.probe_slot(&old_release_request),
+        LifecycleResult::Released {
+            assignment: target_a
+        }
+    );
+}

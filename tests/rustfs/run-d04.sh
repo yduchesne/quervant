@@ -30,9 +30,11 @@
 #   tests/rustfs/run-d04.sh --reader-smoke      D05-C R01, R05b, R07-R11 and D05-D T7-T8
 #   tests/rustfs/run-d04.sh --writer-smoke      D05-F R01 writer acceptance only
 #   tests/rustfs/run-d04.sh --writer-f2-smoke   D05-F2 publication/writer acceptance only
+#   tests/rustfs/run-d04.sh --lifecycle-smoke   D05-G real lifecycle RPC smoke
 set -euo pipefail
 
 readonly SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+readonly REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 readonly COMPOSE_FILE="${SCRIPT_DIR}/compose.yaml"
 readonly CONDITIONAL_TARGET="d04_conditional_rustfs"
 readonly PUBLICATION_TARGET="publication_etcd_rustfs"
@@ -73,6 +75,11 @@ readonly -a PUBLICATION_SERVICE_REAL_LIB_TESTS=(
 readonly PUBLICATION_SERVICE_SMOKE_TEST="control::tests::publication_g2_real::publication_service_real::publication_service_real_r1_publishes_and_historically_reconciles"
 readonly -a AUTHORITY_RPC_REAL_LIB_TESTS=(
   control::tests::publication_g2::authority_rpc_real::authority_rpc_real_t7_cross_process_publish_takeover_and_reconcile
+)
+readonly -a LIFECYCLE_REAL_LIB_TESTS=(
+  control::tests::lifecycle_rpc_real::lifecycle_rpc_real_g01_reader_empty_commit_and_replacement
+  control::tests::lifecycle_rpc_real::lifecycle_rpc_real_g02_writer_confirmation_handoff_and_release
+  control::tests::lifecycle_rpc_real::lifecycle_rpc_real_g03_auth_replay_revocation_and_bounds
 )
 readonly -a READER_REAL_LIB_TESTS=(
   reader_real_r01_empty_first_commit_actual_docs
@@ -190,13 +197,172 @@ readonly IAM_FILTER="r06_iam_administration_denied"
 readonly BYPASS_FILTER="r07_bypass_routes_denied"
 
 log() { printf '[rustfs-d04] %s\n' "$*"; }
+result_outcome="UNSET"
+result_reason="UNSET"
+result_exit=0
+case_log=""
+artifact_dir=""
+standalone_artifact_dir=""
+readiness_config=""
+owned_project=0
+runtime=""
+project=""
+
+record_case() {
+  local case_id="$1" status="$2" error_code="${3:-}" source="$4" context="${5:-}"
+  [[ -n "$case_log" ]] || return 0
+  printf '%s\t%s\t%s\t%s\t%s\n' \
+    "$case_id" "$status" "$error_code" "$source" "$context" >> "$case_log"
+}
+result_failure() {
+  local kind="$1" reason="$2" code="$3"
+  result_outcome="$kind"
+  result_reason="$reason"
+  result_exit="$code"
+  exit "$code"
+}
 fail() {
   printf '[rustfs-d04] ERROR: %s\n' "$*" >&2
-  exit 1
+  if [[ "$result_outcome" == "UNSET" ]]; then
+    result_outcome="UNKNOWN"
+    result_reason="${RESULT_REASON:-UNCLASSIFIED_FAILURE}"
+    result_exit=1
+  fi
+  exit "${result_exit:-1}"
 }
+test_fail() {
+  local reason="$1"
+  shift
+  result_outcome="TEST_FAILURE"
+  result_reason="$reason"
+  result_exit=1
+  fail "$@"
+}
+unknown_fail() {
+  local reason="$1" code="$2"
+  shift 2
+  result_outcome="UNKNOWN"
+  result_reason="$reason"
+  result_exit="$code"
+  fail "$@"
+}
+env_fail() {
+  printf '[rustfs-d04] ERROR: %s\n' "$*" >&2
+  result_outcome="ENVIRONMENT_FAILURE"
+  result_reason="${RESULT_REASON:-ENVIRONMENT_PREREQUISITE}"
+  result_exit=2
+  exit 2
+}
+usage_fail() {
+  printf '[rustfs-d04] ERROR: %s\n' "$*" >&2
+  result_outcome="ENVIRONMENT_FAILURE"
+  result_reason="INVALID_USAGE"
+  result_exit=2
+  exit 2
+}
+pass_exit() {
+  result_outcome="PASS"
+  result_reason="${1:-PASSED}"
+  result_exit=0
+  exit 0
+}
+cleanup_artifact_temp() {
+  if [[ -n "$case_log" ]]; then
+    rm -f -- "$case_log" || true
+  fi
+  if [[ -n "$standalone_artifact_dir" ]]; then
+    rm -rf -- "$standalone_artifact_dir" || true
+  fi
+}
+finish_exit() {
+  local status=$?
+  trap - EXIT
+  set +e
+  if declare -F cleanup >/dev/null 2>&1; then
+    cleanup
+  fi
+  local outcome="${result_outcome:-UNSET}"
+  local reason="${result_reason:-UNSET}"
+  local exit_code="${result_exit:-$status}"
+  if [[ "$outcome" == "UNSET" ]]; then
+    if [[ "$status" -eq 0 ]]; then
+      outcome="UNKNOWN"
+      reason="UNMARKED_SUCCESS"
+      exit_code=3
+    elif [[ "$status" -ge 1 && "$status" -le 123 ]]; then
+      outcome="UNKNOWN"
+      reason="UNCLASSIFIED_FAILURE"
+      exit_code="$status"
+    else
+      cleanup_artifact_temp
+      exit "$status"
+    fi
+  fi
+  local write_status=0
+  if [[ -s "$case_log" ]]; then
+    python3 "${REPO_ROOT}/tests/qa/run_artifact.py" write-result \
+      --dir "$artifact_dir" --outcome "$outcome" --exit-code "$exit_code" \
+      --reason-code "$reason" --cases "$case_log" || write_status=$?
+  else
+    python3 "${REPO_ROOT}/tests/qa/run_artifact.py" write-result \
+      --dir "$artifact_dir" --outcome "$outcome" --exit-code "$exit_code" \
+      --reason-code "$reason" || write_status=$?
+  fi
+  if [[ "$write_status" -ne 0 ]]; then
+    printf '[rustfs-d04] ERROR: failed to write sanitized result artifact\n' >&2
+    if [[ "$exit_code" -eq 0 ]]; then
+      exit_code=1
+    fi
+  fi
+  cleanup_artifact_temp
+  exit "$exit_code"
+}
+run_sanitized() {
+  local -a pipeline_status
+  set +e
+  "$@" 2>&1 | python3 "${REPO_ROOT}/tests/qa/run_artifact.py" filter-output
+  pipeline_status=("${PIPESTATUS[@]}")
+  set -e
+  if [[ "${pipeline_status[1]:-1}" -ne 0 ]]; then
+    printf '[rustfs-d04] ERROR: sanitized output filter failed\n' >&2
+    return "${pipeline_status[1]:-1}"
+  fi
+  return "${pipeline_status[0]:-1}"
+}
+run_sanitized_capture() {
+  local output status
+  set +e
+  output="$("$@" 2>&1 | python3 "${REPO_ROOT}/tests/qa/run_artifact.py" filter-output)"
+  status=$?
+  set -e
+  printf '%s\n' "$output"
+  return "$status"
+}
+if ! case_log="$(umask 077 && mktemp "${TMPDIR:-/tmp}/quervant-d04-cases.XXXXXX")"; then
+  printf '[rustfs-d04] ERROR: could not create private case evidence file\n' >&2
+  exit 2
+fi
+chmod 600 "$case_log" || true
+if [[ -n "${CODEGRINDER_CHECK_ARTIFACT_DIR:-}" ]]; then
+  artifact_dir="${CODEGRINDER_CHECK_ARTIFACT_DIR}"
+  if ! python3 "${REPO_ROOT}/tests/qa/run_artifact.py" validate-dir "$artifact_dir"; then
+    rm -f -- "$case_log" || true
+    printf '[rustfs-d04] ERROR: CODEGRINDER_CHECK_ARTIFACT_DIR is not an owned private directory\n' >&2
+    exit 2
+  fi
+else
+  if ! standalone_artifact_dir="$(umask 077 && mktemp -d "${TMPDIR:-/tmp}/quervant-d04-artifact.XXXXXX")"; then
+    rm -f -- "$case_log" || true
+    printf '[rustfs-d04] ERROR: could not create private standalone artifact directory\n' >&2
+    exit 2
+  fi
+  chmod 700 "$standalone_artifact_dir"
+  artifact_dir="$standalone_artifact_dir"
+fi
+trap finish_exit EXIT
 
 if [[ "$#" -gt 1 ]]; then
-  fail "usage: $0 [--credential-smoke|--credential-boundary-smoke|--core-preparation-smoke|--metadata-smoke|--standalone-counter-regression|--publication|--publication-smoke|--authority-smoke|--authority-rpc-smoke|--reader-smoke|--writer-smoke|--writer-f2-smoke]"
+  usage_fail "usage: $0 [--credential-smoke|--credential-boundary-smoke|--core-preparation-smoke|--metadata-smoke|--standalone-counter-regression|--publication|--publication-smoke|--authority-smoke|--authority-rpc-smoke|--reader-smoke|--writer-smoke|--writer-f2-smoke|--lifecycle-smoke]"
 fi
 case "${1:-}" in
   "")
@@ -238,8 +404,11 @@ case "${1:-}" in
   --writer-f2-smoke)
     mode="writer-f2-smoke"
     ;;
+  --lifecycle-smoke)
+    mode="lifecycle-smoke"
+    ;;
   *)
-    fail "usage: $0 [--credential-smoke|--credential-boundary-smoke|--core-preparation-smoke|--metadata-smoke|--standalone-counter-regression|--publication|--publication-smoke|--authority-smoke|--authority-rpc-smoke|--reader-smoke|--writer-smoke|--writer-f2-smoke]"
+    usage_fail "usage: $0 [--credential-smoke|--credential-boundary-smoke|--core-preparation-smoke|--metadata-smoke|--standalone-counter-regression|--publication|--publication-smoke|--authority-smoke|--authority-rpc-smoke|--reader-smoke|--writer-smoke|--writer-f2-smoke|--lifecycle-smoke]"
     ;;
 esac
 
@@ -275,10 +444,10 @@ cleanup() {
     "$runtime" compose -p "$project" -f "$COMPOSE_FILE" down -v --remove-orphans >/dev/null 2>&1 || true
   fi
 }
-trap cleanup EXIT
+# cleanup is invoked from finish_exit (sanitized result protocol)
 
 if [[ "$present" -gt 0 && "$missing" -gt 0 ]]; then
-  fail "partial QUERVANT_RUSTFS_* configuration: supply all five variables or none"
+  RESULT_REASON=PARTIAL_RUSTFS_CONFIGURATION env_fail "partial QUERVANT_RUSTFS_* configuration: supply all five variables or none"
 fi
 
 if [[ "$present" -eq 0 ]]; then
@@ -287,7 +456,7 @@ if [[ "$present" -eq 0 ]]; then
   elif command -v docker >/dev/null 2>&1; then
     runtime=docker
   else
-    fail "no container runtime (podman/docker) available for the owned RustFS fixture"
+    RESULT_REASON=NO_CONTAINER_RUNTIME env_fail "no container runtime (podman/docker) available for the owned RustFS fixture"
   fi
 
   project="quervant-d04-rustfs-$$-$(date +%s)"
@@ -298,11 +467,11 @@ if [[ "$present" -eq 0 ]]; then
   export RUSTFS_ACCESS_KEY="quervant-d04-access-$$"
   # A fresh 256-bit secret from Python's standard library; never derived from
   # a timestamp/PID/counter and never placed on a command line or in a log.
-  if ! fixture_secret="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"; then
-    fail "could not generate a private owned-fixture secret"
+  if ! fixture_secret="$(python3 -c 'import secrets; print(secrets.token_hex(32))' 2>/dev/null)"; then
+    RESULT_REASON=FIXTURE_SECRET_UNAVAILABLE env_fail "could not generate a private owned-fixture secret"
   fi
   if [[ ! "$fixture_secret" =~ ^[0-9a-f]{64}$ ]]; then
-    fail "could not generate a private owned-fixture secret"
+    RESULT_REASON=FIXTURE_SECRET_UNAVAILABLE env_fail "could not generate a private owned-fixture secret"
   fi
   export RUSTFS_SECRET_KEY="$fixture_secret"
   export QUERVANT_RUSTFS_ENDPOINT="http://127.0.0.1:${port}"
@@ -317,7 +486,7 @@ if [[ "$present" -eq 0 ]]; then
   # stream, so a failed startup is reported only as a fixed credential-free
   # error and the owned-project cleanup trap still runs.
   if ! "$runtime" compose -p "$project" -f "$COMPOSE_FILE" up -d >/dev/null 2>&1; then
-    fail "owned RustFS fixture compose startup failed"
+    RESULT_REASON=COMPOSE_STARTUP_FAILED env_fail "owned RustFS fixture compose startup failed"
   fi
 else
   log "using the supplied external RustFS service without owning or deleting it"
@@ -350,18 +519,18 @@ for _ in $(seq 1 90); do
   sleep 1
 done
 if [[ "$ready" != "1" ]]; then
-  fail "RustFS did not reach authenticated readiness at ${QUERVANT_RUSTFS_ENDPOINT}"
+  RESULT_REASON=RUSTFS_NOT_READY env_fail "RustFS did not reach authenticated readiness at ${QUERVANT_RUSTFS_ENDPOINT}"
 fi
 
 if [[ ! -d "${SCRIPT_DIR}/../../crates/quervant-objectstore" ]]; then
-  fail "objectstore test sources are unavailable"
+  test_fail SOURCE_UNAVAILABLE "objectstore test sources are unavailable"
 fi
 
 run_target() {
   local target="$1"
   shift
   log "running ${target} serially against ${QUERVANT_RUSTFS_ENDPOINT}"
-  cargo test --locked -p quervant-objectstore --features s3 --test "$target" -- \
+  run_sanitized cargo test --locked -p quervant-objectstore --features s3 --test "$target" -- \
     --ignored --test-threads=1 "$@"
 }
 
@@ -369,7 +538,7 @@ run_core_target() {
   local target="$1"
   shift
   log "running core ${target} serially against ${QUERVANT_RUSTFS_ENDPOINT}"
-  cargo test --locked -p quervant-core --all-features --test "$target" -- \
+  run_sanitized cargo test --locked -p quervant-core --all-features --test "$target" -- \
     --ignored --test-threads=1 "$@"
 }
 
@@ -378,13 +547,16 @@ run_core_target() {
 require_core_case() {
   local target="$1"
   local name="$2"
-  local listing
+  local listing status
   log "verifying ${target} has executable test ${name}"
-  if ! listing="$(cargo test --locked -p quervant-core --all-features --test "$target" -- --list --ignored)"; then
-    fail "${target} discovery failed"
+  if listing="$(run_sanitized_capture cargo test --locked -p quervant-core --all-features --test "$target" -- --list --ignored)"; then
+    status=0
+  else
+    status=$?
+    unknown_fail DISCOVERY_FAILED "$status" "${target} discovery failed with status ${status}"
   fi
-  if ! grep -Fxq "${name}: test" <<< "$listing"; then
-    fail "${target} is missing executable test ${name}"
+  if [[ "$(grep -Fxc "${name}: test" <<< "$listing")" != "1" ]]; then
+    test_fail MISSING_MANDATORY_CASE "${target} is missing executable test ${name}"
   fi
 }
 
@@ -395,7 +567,7 @@ run_distributed_target() {
   # instead of relying on the harness default. This is a harness resource bound.
   export RUST_MIN_STACK="${RUST_MIN_STACK:-33554432}"
   log "running distributed ${target} serially against ${QUERVANT_RUSTFS_ENDPOINT}"
-  cargo test --locked -p quervant-distributed --all-features --test "$target" -- \
+  run_sanitized cargo test --locked -p quervant-distributed --all-features --test "$target" -- \
     --ignored --test-threads=1 "$@"
 }
 
@@ -404,13 +576,16 @@ run_distributed_target() {
 require_distributed_case() {
   local target="$1"
   local name="$2"
-  local listing
+  local listing status
   log "verifying ${target} has executable test ${name}"
-  if ! listing="$(cargo test --locked -p quervant-distributed --all-features --test "$target" -- --list --ignored)"; then
-    fail "${target} discovery failed"
+  if listing="$(run_sanitized_capture cargo test --locked -p quervant-distributed --all-features --test "$target" -- --list --ignored)"; then
+    status=0
+  else
+    status=$?
+    unknown_fail DISCOVERY_FAILED "$status" "${target} discovery failed with status ${status}"
   fi
-  if ! grep -Fxq "${name}: test" <<< "$listing"; then
-    fail "${target} is missing executable test ${name}"
+  if [[ "$(grep -Fxc "${name}: test" <<< "$listing")" != "1" ]]; then
+    test_fail MISSING_MANDATORY_CASE "${target} is missing executable test ${name}"
   fi
 }
 
@@ -418,18 +593,18 @@ require_distributed_case() {
 require_pinned_protoc() {
   local resolved
   log "resolving and checking the pinned vendored protoc"
-  if ! cargo fetch --locked >/dev/null 2>&1; then
-    fail "cargo fetch --locked failed while resolving the pinned vendored protoc"
+  if ! run_sanitized cargo fetch --locked >/dev/null 2>&1; then
+    RESULT_REASON=CARGO_FETCH_FAILED env_fail "cargo fetch --locked failed while resolving the pinned vendored protoc"
   fi
-  if ! resolved="$(python3 tests/etcd/protoc-path.py)"; then
-    fail "could not resolve the pinned vendored protoc"
+  if ! resolved="$(python3 tests/etcd/protoc-path.py 2>/dev/null)"; then
+    RESULT_REASON=PROTOC_UNAVAILABLE env_fail "could not resolve the pinned vendored protoc"
   fi
   if [[ -n "${PROTOC:-}" ]] && [[ "$(realpath "$PROTOC")" != "$(realpath "$resolved")" ]]; then
-    fail "ambient PROTOC is not the pinned vendored binary"
+    RESULT_REASON=PROTOC_MISMATCH env_fail "ambient PROTOC is not the pinned vendored binary"
   fi
   export PROTOC="$resolved"
-  if [[ "$("$PROTOC" --version)" != "libprotoc 31.1" ]]; then
-    fail "unexpected pinned protoc version"
+  if [[ "$("$PROTOC" --version 2>/dev/null)" != "libprotoc 31.1" ]]; then
+    RESULT_REASON=PROTOC_VERSION env_fail "unexpected pinned protoc version"
   fi
 }
 
@@ -442,11 +617,16 @@ run_distributed_lib_exact() {
   local name="$2"
   local output status=0 passed failed
   log "running ${label} ${name} serially"
-  output="$(cargo test --locked -p quervant-distributed --all-features --lib -- \
-    --ignored --test-threads=1 --exact "$name" 2>&1)" || status=$?
+  if output="$(run_sanitized_capture cargo test --locked -p quervant-distributed --all-features --lib -- \
+    --ignored --test-threads=1 --exact "$name")"; then
+    status=0
+  else
+    status=$?
+  fi
   printf '%s\n' "$output"
   if [[ "$status" -ne 0 ]]; then
-    fail "${label} ${name} failed with status ${status}"
+    record_case "$name" FAIL "EXIT_${status}" "tests/rustfs/run-d04.sh" "$label"
+    unknown_fail CASE_COMMAND_UNKNOWN "$status" "${label} ${name} failed with status ${status}"
   fi
   passed="$(printf '%s\n' "$output" \
     | sed -n 's/^test result: ok\. \([0-9][0-9]*\) passed; \([0-9][0-9]*\) failed;.*/\1/p' \
@@ -455,11 +635,13 @@ run_distributed_lib_exact() {
     | sed -n 's/^test result: ok\. [0-9][0-9]* passed; \([0-9][0-9]*\) failed;.*/\1/p' \
     | tail -n 1)"
   if [[ "$passed" != 1 || "$failed" != 0 ]]; then
-    fail "${label} ${name} executed ${passed:-0} passed / ${failed:-0} failed; expected exactly 1 passed and 0 failed"
+    record_case "$name" FAIL "UNEXPECTED_CASE_COUNT" "tests/rustfs/run-d04.sh" "$label"
+    test_fail UNEXPECTED_CASE_COUNT "${label} ${name} executed ${passed:-0} passed / ${failed:-0} failed; expected exactly 1 passed and 0 failed"
   fi
+  record_case "$name" PASS "" "tests/rustfs/run-d04.sh" "$label"
 }
 
-if [[ "$mode" == "publication" || "$mode" == "publication-smoke" || "$mode" == "authority-smoke" || "$mode" == "authority-rpc-smoke" || "$mode" == "reader-smoke" || "$mode" == "writer-smoke" || "$mode" == "writer-f2-smoke" ]]; then
+if [[ "$mode" == "publication" || "$mode" == "publication-smoke" || "$mode" == "authority-smoke" || "$mode" == "authority-rpc-smoke" || "$mode" == "reader-smoke" || "$mode" == "writer-smoke" || "$mode" == "writer-f2-smoke" || "$mode" == "lifecycle-smoke" ]]; then
   # The combined owned-etcd + real-provider target polls a large orchestration
   # future; keep a bounded, explicit test-thread stack rather than relying on
   # the harness default.
@@ -467,112 +649,152 @@ if [[ "$mode" == "publication" || "$mode" == "publication-smoke" || "$mode" == "
   require_pinned_protoc
   if [[ "$mode" == "publication" ]]; then
     log "verifying ${PUBLICATION_TARGET} has every executable case"
-    if ! publication_list="$(cargo test --locked -p quervant-distributed --all-features \
+    if publication_list="$(run_sanitized_capture cargo test --locked -p quervant-distributed --all-features \
       --test "$PUBLICATION_TARGET" -- --list --ignored)"; then
-      fail "${PUBLICATION_TARGET} discovery failed"
+      :
+    else
+      status=$?
+      unknown_fail DISCOVERY_FAILED "$status" "${PUBLICATION_TARGET} discovery failed with status ${status}"
     fi
     for name in "${PUBLICATION_TESTS[@]}"; do
-      if ! grep -Fq "${name}: test" <<< "$publication_list"; then
-        fail "${PUBLICATION_TARGET} is missing executable test ${name}"
+      if [[ "$(grep -Fxc "${name}: test" <<< "$publication_list")" != "1" ]]; then
+        test_fail MISSING_MANDATORY_CASE "${PUBLICATION_TARGET} is missing executable test ${name}"
       fi
     done
   fi
   log "verifying the crate-internal publication cases"
-  if ! g2_list="$(cargo test --locked -p quervant-distributed --all-features \
+  if g2_list="$(run_sanitized_capture cargo test --locked -p quervant-distributed --all-features \
     --lib -- --list --ignored)"; then
-    fail "publication lib discovery failed"
+    :
+  else
+    status=$?
+    unknown_fail DISCOVERY_FAILED "$status" "publication lib discovery failed with status ${status}"
   fi
   if [[ "$mode" == "publication" ]]; then
     for name in "${PUBLICATION_G2_LIB_TESTS[@]}"; do
-      if ! grep -Fq "${name}: test" <<< "$g2_list"; then
-        fail "D04-G2 lib target is missing executable test ${name}"
+      if [[ "$(grep -Fc -- "${name}: test" <<< "$g2_list")" != "1" ]]; then
+        test_fail MISSING_OR_DUPLICATE_CASE "D04-G2 lib target is missing executable test ${name}"
       fi
     done
   fi
   log "verifying the crate-internal D04-I cross-component cases"
   for name in "${PUBLICATION_I_REAL_LIB_TESTS[@]}"; do
-    if ! grep -Fq "${name}: test" <<< "$g2_list"; then
-      fail "D04-I lib target is missing executable test ${name}"
+    if [[ "$(grep -Fc -- "${name}: test" <<< "$g2_list")" != "1" ]]; then
+      test_fail MISSING_OR_DUPLICATE_CASE "D04-I lib target is missing executable test ${name}"
     fi
   done
-  if ! grep -Fq "${PUBLICATION_I_SMOKE_TEST}: test" <<< "$g2_list"; then
-    fail "D04-I lib target is missing the integration smoke case"
+  if [[ "$(grep -Fxc "${PUBLICATION_I_SMOKE_TEST}: test" <<< "$g2_list")" != "1" ]]; then
+    test_fail MISSING_OR_DUPLICATE_CASE "D04-I lib target is missing the integration smoke case"
   fi
   if [[ "$mode" == "reader-smoke" ]]; then
     if [[ "$(printf '%s\n' "${READER_SMOKE_TESTS[@]}" | sort | uniq -d)" != "" ]]; then
-      fail "D05-C reader smoke selection contains duplicate case names"
+      test_fail INVALID_CASE_SELECTION "D05-C reader smoke selection contains duplicate case names"
     fi
     if [[ "${#READER_SMOKE_TESTS[@]}" -eq 0 ]]; then
-      fail "D05-C reader smoke selection is empty"
+      test_fail INVALID_CASE_SELECTION "D05-C reader smoke selection is empty"
     fi
     for name in "${READER_SMOKE_TESTS[@]}"; do
       if [[ "$(grep -Fxc "${name}: test" <<< "$g2_list")" != "1" ]]; then
-        fail "D05-C lib target is missing or duplicating reader smoke case ${name}"
+        test_fail MISSING_OR_DUPLICATE_CASE "D05-C lib target is missing or duplicating reader smoke case ${name}"
       fi
       run_distributed_lib_exact "D05-C reader smoke" "$name"
     done
     log "D05-C reader smoke passed"
-    exit 0
+    pass_exit "MODE_PASSED"
   fi
   if [[ "$mode" == "writer-smoke" ]]; then
     if [[ "$(printf '%s\n' "${WRITER_SMOKE_TESTS[@]}" | sort | uniq -d)" != "" ]]; then
-      fail "D05-F writer smoke selection contains duplicate case names"
+      test_fail INVALID_CASE_SELECTION "D05-F writer smoke selection contains duplicate case names"
     fi
     if [[ "${#WRITER_SMOKE_TESTS[@]}" -eq 0 ]]; then
-      fail "D05-F writer smoke selection is empty"
+      test_fail INVALID_CASE_SELECTION "D05-F writer smoke selection is empty"
     fi
     for name in "${WRITER_SMOKE_TESTS[@]}"; do
       if [[ "$(grep -Fxc "${name}: test" <<< "$g2_list")" != "1" ]]; then
-        fail "D05-F lib target is missing or duplicating writer smoke case ${name}"
+        test_fail MISSING_OR_DUPLICATE_CASE "D05-F lib target is missing or duplicating writer smoke case ${name}"
       fi
       run_distributed_lib_exact "D05-F writer smoke" "$name"
     done
     log "D05-F writer smoke passed"
-    exit 0
+    pass_exit "MODE_PASSED"
   fi
   if [[ "$mode" == "writer-f2-smoke" ]]; then
     if [[ "$(printf '%s\n' "${WRITER_F2_SMOKE_TESTS[@]}" | sort | uniq -d)" != "" ]]; then
-      fail "D05-F2 writer smoke selection contains duplicate case names"
+      test_fail INVALID_CASE_SELECTION "D05-F2 writer smoke selection contains duplicate case names"
     fi
     if [[ "${#WRITER_F2_SMOKE_TESTS[@]}" -eq 0 ]]; then
-      fail "D05-F2 writer smoke selection is empty"
+      test_fail INVALID_CASE_SELECTION "D05-F2 writer smoke selection is empty"
     fi
     for name in "${WRITER_F2_SMOKE_TESTS[@]}"; do
       if [[ "$(grep -Fxc "${name}: test" <<< "$g2_list")" != "1" ]]; then
-        fail "D05-F2 lib target is missing or duplicating writer smoke case ${name}"
+        test_fail MISSING_OR_DUPLICATE_CASE "D05-F2 lib target is missing or duplicating writer smoke case ${name}"
       fi
       run_distributed_lib_exact "D05-F2 writer smoke" "$name"
     done
     log "D05-F2 writer smoke passed"
-    exit 0
+    pass_exit "MODE_PASSED"
+  fi
+  if [[ "$mode" == "lifecycle-smoke" ]]; then
+    if [[ "$(printf '%s\n' "${LIFECYCLE_REAL_LIB_TESTS[@]}" | sort | uniq -d)" != "" ]]; then
+      test_fail INVALID_CASE_SELECTION "D05-G lifecycle selection contains duplicate case names"
+    fi
+    if [[ "${#LIFECYCLE_REAL_LIB_TESTS[@]}" -eq 0 ]]; then
+      test_fail INVALID_CASE_SELECTION "D05-G lifecycle selection is empty"
+    fi
+    for name in "${LIFECYCLE_REAL_LIB_TESTS[@]}"; do
+      if [[ "$(grep -Fxc "${name}: test" <<< "$g2_list")" != "1" ]]; then
+        test_fail MISSING_OR_DUPLICATE_CASE "D05-G lib target is missing or duplicating executable test ${name}"
+      fi
+    done
+    for name in "${LIFECYCLE_REAL_LIB_TESTS[@]}"; do
+      run_distributed_lib_exact "D05-G lifecycle smoke" "$name"
+    done
+    log "D05-G lifecycle smoke passed"
+    pass_exit "LIFECYCLE_SMOKE_PASSED"
   fi
   if [[ "$mode" == "publication-smoke" ]]; then
     log "running the D04-I R2 integration smoke case serially"
-    if ! cargo test --locked -p quervant-distributed --all-features --lib -- \
+    if run_sanitized cargo test --locked -p quervant-distributed --all-features --lib -- \
       --ignored --test-threads=1 --exact "$PUBLICATION_I_SMOKE_TEST"; then
-      fail "D04-I integration smoke case failed"
+      :
+    else
+      status=$?
+      unknown_fail CASE_COMMAND_UNKNOWN "$status" "D04-I integration smoke case failed with status ${status}"
     fi
     log "D04-I integration smoke passed"
-    exit 0
+    pass_exit "MODE_PASSED"
   fi
   if [[ "$mode" == "authority-smoke" ]]; then
     if [[ "$(grep -Fxc "${PUBLICATION_SERVICE_SMOKE_TEST}: test" <<< "$g2_list")" != "1" ]]; then
-      fail "D05-E lib target is missing or duplicating ${PUBLICATION_SERVICE_SMOKE_TEST}"
+      test_fail MISSING_OR_DUPLICATE_CASE "D05-E lib target is missing or duplicating ${PUBLICATION_SERVICE_SMOKE_TEST}"
     fi
     run_distributed_lib_exact "D05-E authority smoke" "$PUBLICATION_SERVICE_SMOKE_TEST" || exit $?
     log "D05-E authority smoke passed"
-    exit 0
+    pass_exit "MODE_PASSED"
   fi
   if [[ "$mode" == "authority-rpc-smoke" || "$mode" == "publication" ]]; then
     if [[ "$(printf '%s\n' "${AUTHORITY_RPC_REAL_LIB_TESTS[@]}" | sort | uniq -d)" != "" ]]; then
-      fail "D05-E2 Authority RPC selection contains duplicate case names"
+      test_fail INVALID_CASE_SELECTION "D05-E2 Authority RPC selection contains duplicate case names"
     fi
     if [[ "${#AUTHORITY_RPC_REAL_LIB_TESTS[@]}" -eq 0 ]]; then
-      fail "D05-E2 Authority RPC selection is empty"
+      test_fail INVALID_CASE_SELECTION "D05-E2 Authority RPC selection is empty"
     fi
     for name in "${AUTHORITY_RPC_REAL_LIB_TESTS[@]}"; do
       if [[ "$(grep -Fxc "${name}: test" <<< "$g2_list")" != "1" ]]; then
-        fail "D05-E2 lib target is missing or duplicating executable test ${name}"
+        test_fail MISSING_OR_DUPLICATE_CASE "D05-E2 lib target is missing or duplicating executable test ${name}"
+      fi
+    done
+  fi
+  if [[ "$mode" == "publication" || "$mode" == "lifecycle-smoke" ]]; then
+    if [[ "$(printf '%s\n' "${LIFECYCLE_REAL_LIB_TESTS[@]}" | sort | uniq -d)" != "" ]]; then
+      test_fail INVALID_CASE_SELECTION "D05-G lifecycle selection contains duplicate case names"
+    fi
+    if [[ "${#LIFECYCLE_REAL_LIB_TESTS[@]}" -eq 0 ]]; then
+      test_fail INVALID_CASE_SELECTION "D05-G lifecycle selection is empty"
+    fi
+    for name in "${LIFECYCLE_REAL_LIB_TESTS[@]}"; do
+      if [[ "$(grep -Fxc "${name}: test" <<< "$g2_list")" != "1" ]]; then
+        test_fail MISSING_OR_DUPLICATE_CASE "D05-G lib target is missing or duplicating executable test ${name}"
       fi
     done
   fi
@@ -581,56 +803,65 @@ if [[ "$mode" == "publication" || "$mode" == "publication-smoke" || "$mode" == "
       run_distributed_lib_exact "D05-E2 Authority RPC smoke" "$name" || exit $?
     done
     log "D05-E2 Authority RPC smoke passed"
-    exit 0
+    pass_exit "MODE_PASSED"
   fi
   # D05-C reader cases are discovered from the same crate-internal lib binary.
   # An empty, missing or duplicated selection is a failure, never a skip.
   if [[ "$(printf '%s\n' "${READER_REAL_LIB_TESTS[@]}" | sort | uniq -d)" != "" ]]; then
-    fail "D05-C reader selection contains duplicate case names"
+    test_fail INVALID_CASE_SELECTION "D05-C reader selection contains duplicate case names"
   fi
   if [[ "${#READER_REAL_LIB_TESTS[@]}" -eq 0 ]]; then
-    fail "D05-C reader selection is empty"
+    test_fail INVALID_CASE_SELECTION "D05-C reader selection is empty"
   fi
   for name in "${READER_REAL_LIB_TESTS[@]}"; do
     if [[ "$(grep -Fxc "local::reader_real::${name}: test" <<< "$g2_list")" != "1" ]]; then
-      fail "D05-C lib target is missing or duplicating executable test ${name}"
+      test_fail MISSING_OR_DUPLICATE_CASE "D05-C lib target is missing or duplicating executable test ${name}"
     fi
   done
   if [[ "$(printf '%s\n' "${WRITER_REAL_LIB_TESTS[@]}" | sort | uniq -d)" != "" ]]; then
-    fail "D05-F writer selection contains duplicate case names"
+    test_fail INVALID_CASE_SELECTION "D05-F writer selection contains duplicate case names"
   fi
   if [[ "${#WRITER_REAL_LIB_TESTS[@]}" -eq 0 ]]; then
-    fail "D05-F writer selection is empty"
+    test_fail INVALID_CASE_SELECTION "D05-F writer selection is empty"
   fi
   for name in "${WRITER_REAL_LIB_TESTS[@]}"; do
     if [[ "$(grep -Fxc "local::writer_real::${name}: test" <<< "$g2_list")" != "1" ]]; then
-      fail "D05-F lib target is missing or duplicating executable test ${name}"
+      test_fail MISSING_OR_DUPLICATE_CASE "D05-F lib target is missing or duplicating executable test ${name}"
     fi
   done
   log "running ${PUBLICATION_TARGET} serially against ${QUERVANT_RUSTFS_ENDPOINT}"
-  if ! cargo test --locked -p quervant-distributed --all-features --test "$PUBLICATION_TARGET" -- \
+  if run_sanitized cargo test --locked -p quervant-distributed --all-features --test "$PUBLICATION_TARGET" -- \
     --ignored --test-threads=1; then
-    fail "${PUBLICATION_TARGET} failed"
+    :
+  else
+    status=$?
+    unknown_fail TARGET_COMMAND_UNKNOWN "$status" "${PUBLICATION_TARGET} failed with status ${status}"
   fi
   log "running the D04-G2 publication cases serially against ${QUERVANT_RUSTFS_ENDPOINT}"
-  if ! cargo test --locked -p quervant-distributed --all-features --lib -- \
+  if run_sanitized cargo test --locked -p quervant-distributed --all-features --lib -- \
     --ignored --test-threads=1 publication_g2_real_; then
-    fail "D04-G2 publication cases failed"
+    :
+  else
+    status=$?
+    unknown_fail TARGET_COMMAND_UNKNOWN "$status" "D04-G2 publication cases failed with status ${status}"
   fi
   log "running the D04-I cross-component cases serially against ${QUERVANT_RUSTFS_ENDPOINT}"
-  if ! cargo test --locked -p quervant-distributed --all-features --lib -- \
+  if run_sanitized cargo test --locked -p quervant-distributed --all-features --lib -- \
     --ignored --test-threads=1 publication_i_real_; then
-    fail "D04-I cross-component cases failed"
+    :
+  else
+    status=$?
+    unknown_fail TARGET_COMMAND_UNKNOWN "$status" "D04-I cross-component cases failed with status ${status}"
   fi
   if [[ "$(printf '%s\n' "${PUBLICATION_SERVICE_REAL_LIB_TESTS[@]}" | sort | uniq -d)" != "" ]]; then
-    fail "D05-E selection contains duplicate case names"
+    test_fail INVALID_CASE_SELECTION "D05-E selection contains duplicate case names"
   fi
   if [[ "${#PUBLICATION_SERVICE_REAL_LIB_TESTS[@]}" -eq 0 ]]; then
-    fail "D05-E selection is empty"
+    test_fail INVALID_CASE_SELECTION "D05-E selection is empty"
   fi
   for name in "${PUBLICATION_SERVICE_REAL_LIB_TESTS[@]}"; do
     if [[ "$(grep -Fxc "${name}: test" <<< "$g2_list")" != "1" ]]; then
-      fail "D05-E lib target is missing or duplicating executable test ${name}"
+      test_fail MISSING_OR_DUPLICATE_CASE "D05-E lib target is missing or duplicating executable test ${name}"
     fi
   done
   log "running the D05-E publication-service cases serially against ${QUERVANT_RUSTFS_ENDPOINT}"
@@ -650,60 +881,80 @@ if [[ "$mode" == "publication" || "$mode" == "publication-smoke" || "$mode" == "
     run_distributed_lib_exact "D05-F writer" "local::writer_real::${name}"
   done
   if [[ "$(printf '%s\n' "${WRITER_F2_REAL_LIB_TESTS[@]}" | sort | uniq -d)" != "" ]]; then
-    fail "D05-F2 writer selection contains duplicate case names"
+    test_fail INVALID_CASE_SELECTION "D05-F2 writer selection contains duplicate case names"
   fi
   if [[ "${#WRITER_F2_REAL_LIB_TESTS[@]}" -eq 0 ]]; then
-    fail "D05-F2 writer selection is empty"
+    test_fail INVALID_CASE_SELECTION "D05-F2 writer selection is empty"
   fi
   for name in "${WRITER_F2_REAL_LIB_TESTS[@]}"; do
     if [[ "$(grep -Fxc "local::writer_real::${name}: test" <<< "$g2_list")" != "1" ]]; then
-      fail "D05-F2 lib target is missing or duplicating executable test ${name}"
+      test_fail MISSING_OR_DUPLICATE_CASE "D05-F2 lib target is missing or duplicating executable test ${name}"
     fi
   done
   log "running the D05-F2 writer cases serially against ${QUERVANT_RUSTFS_ENDPOINT}"
   for name in "${WRITER_F2_REAL_LIB_TESTS[@]}"; do
     run_distributed_lib_exact "D05-F2 writer" "local::writer_real::${name}"
   done
+  log "running the D05-G lifecycle RPC cases serially against ${QUERVANT_RUSTFS_ENDPOINT}"
+  for name in "${LIFECYCLE_REAL_LIB_TESTS[@]}"; do
+    run_distributed_lib_exact "D05-G lifecycle" "$name"
+  done
   log "D04-P2/D04-D/D04-E/D04-G2/D04-I/D05-C/D05-E/D05-F publication and writer acceptance passed"
-  exit 0
+  log "D05-G lifecycle RPC acceptance passed"
+  pass_exit "PUBLICATION_ACCEPTANCE_PASSED"
 fi
 
 if [[ "$mode" == "credential-smoke" ]]; then
-  if ! run_target "$CREDENTIAL_TARGET" "$SMOKE_FILTER"; then
-    fail "${CREDENTIAL_TARGET} ${SMOKE_FILTER} failed"
+  if run_target "$CREDENTIAL_TARGET" "$SMOKE_FILTER"; then
+    :
+  else
+    status=$?
+    unknown_fail TARGET_COMMAND_UNKNOWN "$status" "${CREDENTIAL_TARGET} ${SMOKE_FILTER} failed with status ${status}"
   fi
   log "D04-B credential smoke passed"
-  exit 0
+  pass_exit "MODE_PASSED"
 fi
 
 if [[ "$mode" == "credential-boundary-smoke" ]]; then
-  if ! run_target "$CREDENTIAL_TARGET" --exact "$IAM_FILTER"; then
-    fail "${CREDENTIAL_TARGET} ${IAM_FILTER} failed"
+  if run_target "$CREDENTIAL_TARGET" --exact "$IAM_FILTER"; then
+    :
+  else
+    status=$?
+    unknown_fail TARGET_COMMAND_UNKNOWN "$status" "${CREDENTIAL_TARGET} ${IAM_FILTER} failed with status ${status}"
   fi
-  if ! run_target "$CREDENTIAL_TARGET" --exact "$BYPASS_FILTER"; then
-    fail "${CREDENTIAL_TARGET} ${BYPASS_FILTER} failed"
+  if run_target "$CREDENTIAL_TARGET" --exact "$BYPASS_FILTER"; then
+    :
+  else
+    status=$?
+    unknown_fail TARGET_COMMAND_UNKNOWN "$status" "${CREDENTIAL_TARGET} ${BYPASS_FILTER} failed with status ${status}"
   fi
   log "D04-B credential boundary smoke passed"
-  exit 0
+  pass_exit "MODE_PASSED"
 fi
 
 if [[ "$mode" == "core-preparation-smoke" ]]; then
   require_core_case "$CORE_PREPARATION_TARGET" "$CORE_SMOKE_FILTER"
-  if ! run_core_target "$CORE_PREPARATION_TARGET" --exact "$CORE_SMOKE_FILTER"; then
-    fail "${CORE_PREPARATION_TARGET} ${CORE_SMOKE_FILTER} failed"
+  if run_core_target "$CORE_PREPARATION_TARGET" --exact "$CORE_SMOKE_FILTER"; then
+    :
+  else
+    status=$?
+    unknown_fail TARGET_COMMAND_UNKNOWN "$status" "${CORE_PREPARATION_TARGET} ${CORE_SMOKE_FILTER} failed with status ${status}"
   fi
   log "D04-F core preparation smoke passed"
-  exit 0
+  pass_exit "MODE_PASSED"
 fi
 
 if [[ "$mode" == "metadata-smoke" ]]; then
   require_pinned_protoc
   require_distributed_case "$METADATA_TARGET" "$METADATA_SMOKE_FILTER"
-  if ! run_distributed_target "$METADATA_TARGET" --exact "$METADATA_SMOKE_FILTER"; then
-    fail "${METADATA_TARGET} ${METADATA_SMOKE_FILTER} failed"
+  if run_distributed_target "$METADATA_TARGET" --exact "$METADATA_SMOKE_FILTER"; then
+    :
+  else
+    status=$?
+    unknown_fail TARGET_COMMAND_UNKNOWN "$status" "${METADATA_TARGET} ${METADATA_SMOKE_FILTER} failed with status ${status}"
   fi
   log "D04-G1 publication metadata smoke passed"
-  exit 0
+  pass_exit "MODE_PASSED"
 fi
 
 if [[ "$mode" == "standalone-counter-regression" ]]; then
@@ -712,30 +963,49 @@ if [[ "$mode" == "standalone-counter-regression" ]]; then
   for name in "${STANDALONE_COUNTER_TESTS[@]}"; do
     require_core_case "$STANDALONE_COUNTER_TARGET" "$name"
   done
-  if ! run_core_target "$STANDALONE_COUNTER_TARGET"; then
-    fail "${STANDALONE_COUNTER_TARGET} failed"
+  if run_core_target "$STANDALONE_COUNTER_TARGET"; then
+    :
+  else
+    status=$?
+    unknown_fail TARGET_COMMAND_UNKNOWN "$status" "${STANDALONE_COUNTER_TARGET} failed with status ${status}"
   fi
   log "PERF-07-E/F/H standalone transfer-counter regression passed"
-  exit 0
+  pass_exit "MODE_PASSED"
 fi
 
-if ! run_target "$CONDITIONAL_TARGET"; then
-  fail "${CONDITIONAL_TARGET} failed"
+if run_target "$CONDITIONAL_TARGET"; then
+  :
+else
+  status=$?
+  unknown_fail TARGET_COMMAND_UNKNOWN "$status" "${CONDITIONAL_TARGET} failed with status ${status}"
 fi
-if ! run_target "$CREDENTIAL_TARGET"; then
-  fail "${CREDENTIAL_TARGET} failed"
+if run_target "$CREDENTIAL_TARGET"; then
+  :
+else
+  status=$?
+  unknown_fail TARGET_COMMAND_UNKNOWN "$status" "${CREDENTIAL_TARGET} failed with status ${status}"
 fi
-if ! run_core_target "$CORE_PREPARATION_TARGET"; then
-  fail "${CORE_PREPARATION_TARGET} failed"
+if run_core_target "$CORE_PREPARATION_TARGET"; then
+  :
+else
+  status=$?
+  unknown_fail TARGET_COMMAND_UNKNOWN "$status" "${CORE_PREPARATION_TARGET} failed with status ${status}"
 fi
 require_pinned_protoc
 for name in "${METADATA_TESTS[@]}"; do
   require_distributed_case "$METADATA_TARGET" "$name"
 done
-if ! run_distributed_target "$METADATA_TARGET"; then
-  fail "${METADATA_TARGET} failed"
+if run_distributed_target "$METADATA_TARGET"; then
+  :
+else
+  status=$?
+  unknown_fail TARGET_COMMAND_UNKNOWN "$status" "${METADATA_TARGET} failed with status ${status}"
 fi
-if ! run_core_target "$STANDALONE_REMOTE_TARGET"; then
-  fail "${STANDALONE_REMOTE_TARGET} failed"
+if run_core_target "$STANDALONE_REMOTE_TARGET"; then
+  :
+else
+  status=$?
+  unknown_fail TARGET_COMMAND_UNKNOWN "$status" "${STANDALONE_REMOTE_TARGET} failed with status ${status}"
 fi
 log "D04 conditional-update, credential-isolation, core external-preparation, publication-metadata and standalone remote real-RustFS acceptance passed"
+pass_exit "D04_ACCEPTANCE_PASSED"

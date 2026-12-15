@@ -1308,3 +1308,93 @@ real cases and treats a missing case, missing prerequisite or failed Cargo
 result as non-zero. D05-E does not claim E2's cross-process mTLS endpoint,
 writer activation, recovery/restore, GC or provider behaviour beyond the pinned
 RustFS fixture.
+
+
+## D05-G authenticated Search Node lifecycle observation evidence
+
+D05-G adds the separate read-only `SearchNodeLifecycle/ObserveSlot` mTLS surface
+(protocol v1, required capability 5), the closed reader/writer/released/
+unavailable observation contract, actual-owner observation over the installed
+reader and writer cells, a Coordinator transport with fresh D05-A enrollment,
+pinned server leaf, one shared four-permit bound, bounded channel reuse and
+mandatory Coordinator-only admission. Same-key concurrent misses coalesce
+through the per-key lock held across TLS connect, post-connect checks and
+cache publication, so one physical connection serves the overlapping calls;
+late RPC failures evict only the exact cached entry they used and never remove
+a newer healthy publication.
+
+| Evidence | Command |
+|---|---|
+| Focused owner, codec, TLS, role, reply-validation, revocation and resource-bound unit/socket cases | `cargo test --locked -p quervant-distributed --all-features --lib lifecycle` |
+| Real cross-process G01–G03 cases | `control::tests::lifecycle_rpc_real::lifecycle_rpc_real_g01_reader_empty_commit_and_replacement`, `..._g02_writer_confirmation_handoff_and_release`, `..._g03_auth_replay_revocation_and_bounds` |
+| Combined real etcd + pinned RustFS acceptance | `bash tests/distributed/run-publication.sh` |
+| Incremental real lifecycle smoke | `bash tests/distributed/run-publication.sh --lifecycle-smoke` |
+| Sanitized runner result protocol tests | `python3 -m unittest discover -s tests/qa -p 'test_*.py'` |
+| Affected-package coverage | `cargo llvm-cov --locked -p quervant-distributed --all-targets --all-features --no-cfg-coverage --fail-under-lines 85` |
+
+The combined runner discovers each G01–G03 complete test name from the ignored
+Distributed lib inventory, rejects empty, missing or duplicate discovery, and
+executes each case exactly once serially with the inherited D04/D05 real cases.
+`--lifecycle-smoke` uses the same owned three-member etcd and owned-or-external
+pinned RustFS service setup but selects only the three lifecycle real cases.
+G01 exercises a real Empty reader, production first commit, exact committed
+reopen, replacement while an old pin remains, physical Core-open/QPUB counters,
+root QPUB bytes/ETag and a fresh searchable Core document. G02 exercises an
+installed writer grant/owner on an Empty base, real publish plus separate Core
+confirmation through the production Authority service, effective committed base,
+successor incarnation grant/owner handoff, delayed release while a pin remains
+and independent raw grant/QPUB/Core document observations. G03 exercises real
+Coordinator mTLS success, wrong-role and wrong-pin denial, repeated negotiation,
+faulted stale/malformed replies after a received request, cancellation,
+four-call saturation, fresh enrollment revocation on an established channel,
+checked child drain and unchanged QPUB/object/etcd state across probe paths.
+Each real Search Node OS child is launched from the absolute test executable with
+an explicit clean environment containing only `QUERVANT_G_REAL_CONFIG` (an
+absolute mode-0600 config with the selected Reader or Writer scoped S3
+credential, node/etcd TLS identity, public CA and endpoints) and the fixed
+`RUST_MIN_STACK=33554432`. The child compares environment names only (also
+tolerating the nonsecret `__LLVM_PROFILE_RT_INIT_ONCE` marker that the LLVM
+coverage runtime injects inside the instrumented test child itself, never
+forwarded by the parent) and emits
+the fixed nonsecret `GR_ENV_REJECTED` code before reading config, creating a
+runtime or binding a socket on any extra entry, without reading or printing a
+rejected value. Parent startup diagnostics render only recognized fixed child
+codes and bounded process status; stdout/stderr lines are drained with bounded
+line lengths and never interpolated into diagnostics. Deterministic OS-child
+controls cover the inherited-privilege rejection (without a secret marker in
+output), the clean allowlist pass and secret-bearing failure summaries. Each
+parent fresh Core reader owns its disposable cache directory together with the
+reader: the cache exists while the reader is open, the reader drops before the
+directory is closed on normal completion or unwind, and the cache path is absent
+after each of the four G01/G02 opens. Test-child command responses use only
+fixed error categories (`INVALID_COMMAND`, `OWNER_FAILURE`, `RELEASE_TIMEOUT`),
+are bounded to 32 lines of at most 4,096 bytes each, discard response lines for
+`REFRESH`, fail closed on unknown error payloads as `MALFORMED_CHILD_ERROR` and
+on a 33rd line as `CHILD_RESPONSE_OVER_BUDGET`, and parent command/refresh
+diagnostics render only an allowlisted command verb and a fixed category.
+
+Directly journaled runners use `CODEGRINDER_CHECK_ARTIFACT_DIR` when supplied:
+they validate it as an owned private directory, write sanitized per-case
+evidence to `cases.json` and an exact four-field `result.json` through a
+mode-0600 temporary regular file with `fsync`, atomic no-replace link, temporary
+unlink and final single-link regular-file/schema verification. Earlier evidence
+is never overwritten. Without the variable the runners retain a private
+temporary workspace/result and remove it on exit. Synthetic QA children construct
+a private environment copy with `CODEGRINDER_CHECK_ARTIFACT_DIR` removed rather
+than forwarding the parent check's directory. The combined publication runner
+invokes its RustFS child without forwarding that variable, so the child uses its
+own private standalone output and cannot overwrite the parent result; its
+no-argument full mode, like `--lifecycle-smoke`, records the delegated G01–G03
+cases individually once after a successful child and never infers G PASS after
+child failure. Child output is drained incrementally through a bounded
+allowlisted sanitizer, so raw credential-bearing output is absent from retained
+stdout/stderr and artifacts while safe case IDs, outcome counts and fixed
+failure summaries remain. Outcomes distinguish `PASS`, explicit source/harness
+`TEST_FAILURE` (missing, duplicate or zero mandatory cases or a wrong selected
+case count), explicit prerequisite `ENVIRONMENT_FAILURE` (including invalid CLI
+usage) and `UNKNOWN` for unmarked ordinary exits or a child failure without
+independent cause evidence, with the actual process exit preserved. Real
+evidence is limited to the pinned single-instance RustFS and owned three-member
+etcd fixture; no throughput or latency claim is made. An authenticated
+observation can become stale immediately, so D05-D2 still rechecks authority and
+D05-H2 owns activation evidence.

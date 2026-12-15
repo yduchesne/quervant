@@ -6,9 +6,10 @@
 
 use super::error::{ErrorCode, ServiceError};
 use super::types::{
-    ApplicationMethod, HeaderInput, MAX_CAPABILITY_ENTRIES, MAX_OPTIONAL_CAPABILITIES,
-    MAX_REQUIRED_CAPABILITIES, MAX_SUPPORTED_VERSIONS, Method, Negotiated, PROTOCOL_V1, RequestId,
-    SUPPORTED_APPLICATION_CAPABILITIES, SUPPORTED_CAPABILITIES, SUPPORTED_VERSIONS,
+    ApplicationMethod, HeaderInput, LifecycleMethod, MAX_CAPABILITY_ENTRIES,
+    MAX_OPTIONAL_CAPABILITIES, MAX_REQUIRED_CAPABILITIES, MAX_SUPPORTED_VERSIONS, Method,
+    Negotiated, PROTOCOL_V1, RequestId, SUPPORTED_APPLICATION_CAPABILITIES, SUPPORTED_CAPABILITIES,
+    SUPPORTED_LIFECYCLE_CAPABILITIES, SUPPORTED_VERSIONS,
 };
 
 /// A structurally validated call envelope.
@@ -153,6 +154,63 @@ pub(crate) fn negotiate(
     enabled.sort_unstable();
     enabled.dedup();
 
+    Ok(Negotiated::new(version, enabled))
+}
+
+/// Negotiates one Search Node lifecycle observation call.
+///
+/// Only protocol version 1 and capability 5 are accepted; the method's own
+/// capability must be explicitly required. Negotiation is independent on every
+/// call with no session or cached grant.
+///
+/// # Errors
+///
+/// Returns [`ErrorCode::IncompatibleProtocol`] when version 1 was not offered
+/// and [`ErrorCode::UnsupportedRequiredCapability`] for an unknown required
+/// capability or a missing method capability.
+#[allow(dead_code)]
+pub(crate) fn negotiate_lifecycle(
+    header: &ValidatedHeader,
+    method: LifecycleMethod,
+) -> Result<Negotiated, ServiceError> {
+    let request_id = header.request_id;
+
+    let version = header
+        .supported_versions
+        .iter()
+        .copied()
+        .filter(|offered| SUPPORTED_VERSIONS.contains(offered))
+        .max()
+        .ok_or_else(|| structural(request_id, ErrorCode::IncompatibleProtocol))?;
+    debug_assert_eq!(version, PROTOCOL_V1);
+
+    for required in &header.required_capabilities {
+        if !SUPPORTED_LIFECYCLE_CAPABILITIES.contains(required) {
+            return Err(structural(
+                request_id,
+                ErrorCode::UnsupportedRequiredCapability,
+            ));
+        }
+    }
+    if !header
+        .required_capabilities
+        .contains(&method.required_capability())
+    {
+        return Err(structural(
+            request_id,
+            ErrorCode::UnsupportedRequiredCapability,
+        ));
+    }
+    let mut enabled: Vec<u32> = SUPPORTED_LIFECYCLE_CAPABILITIES
+        .iter()
+        .copied()
+        .filter(|supported| {
+            header.required_capabilities.contains(supported)
+                || header.optional_capabilities.contains(supported)
+        })
+        .collect();
+    enabled.sort_unstable();
+    enabled.dedup();
     Ok(Negotiated::new(version, enabled))
 }
 

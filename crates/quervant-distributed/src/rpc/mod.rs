@@ -14,6 +14,12 @@ pub(crate) mod authority_wire;
 pub mod client;
 mod codec;
 mod incoming;
+#[allow(dead_code)]
+pub(crate) mod lifecycle;
+#[allow(dead_code)]
+pub(crate) mod lifecycle_codec;
+#[allow(dead_code)]
+pub(crate) mod lifecycle_wire;
 pub mod server;
 pub mod tls;
 pub mod wire;

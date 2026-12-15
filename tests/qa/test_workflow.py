@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import subprocess
@@ -68,6 +69,14 @@ def job_names(workflow: str) -> list[str]:
     marker = "\njobs:\n"
     start = workflow.index(marker) + len(marker)
     return re.findall(r"(?m)^  ([A-Za-z0-9_-]+):$", workflow[start:])
+
+
+def isolated_runner_env(base_env: dict | None = None, **updates: str) -> dict:
+    """Construct a synthetic runner child environment without ambient artifacts."""
+    env = (os.environ if base_env is None else base_env).copy()
+    env.pop("CODEGRINDER_CHECK_ARTIFACT_DIR", None)
+    env.update(updates)
+    return env
 
 
 def job_block(workflow: str, name: str) -> str:
@@ -388,7 +397,7 @@ class StandardWorkflowContractTests(unittest.TestCase):
         self.assertIn('"rustc 1.98.1 "*', runner)
         self.assertIn('"cargo 1.98.1 "*', runner)
         self.assertIn(
-            "usage: run-publication.sh [--integration-smoke|--authority-smoke|--authority-rpc-smoke|--reader-smoke|--writer-smoke|--writer-f2-smoke]",
+            "usage: run-publication.sh [--integration-smoke|--authority-smoke|--authority-rpc-smoke|--reader-smoke|--writer-smoke|--writer-f2-smoke|--lifecycle-smoke]",
             runner,
         )
         self.assertIn("--integration-smoke)", runner)
@@ -402,6 +411,8 @@ class StandardWorkflowContractTests(unittest.TestCase):
         self.assertIn("bash tests/rustfs/run-d04.sh --reader-smoke", runner)
         self.assertIn("bash tests/rustfs/run-d04.sh --writer-smoke", runner)
         self.assertIn("bash tests/rustfs/run-d04.sh --writer-f2-smoke", runner)
+        self.assertIn("--lifecycle-smoke)", runner)
+        self.assertIn("bash tests/rustfs/run-d04.sh --lifecycle-smoke", runner)
         self.assertIn("tests/etcd/install-fixture.sh", runner)
         self.assertIn("export QUERVANT_D02_REAL_ETCD=1", runner)
         self.assertIn("export QUERVANT_D03_REAL_ETCD=1", runner)
@@ -658,7 +669,7 @@ class StandardWorkflowContractTests(unittest.TestCase):
                 encoding="utf-8",
             )
             cargo.chmod(0o755)
-            env = os.environ.copy()
+            env = isolated_runner_env()
             env.pop("PROTOC", None)
             env.update({
                 "PATH": f"{bin_dir}{os.pathsep}{env.get('PATH', '')}",
@@ -711,7 +722,7 @@ class StandardWorkflowContractTests(unittest.TestCase):
         )
         # The exact filter must be the module-qualified test path; otherwise a
         # smoke run silently executes zero tests.
-        self.assertIn('grep -Fxq "${name}: test"', runner_source)
+        self.assertIn('grep -Fxc "${name}: test"', runner_source)
         self.assertIn('run_core_target "$CORE_PREPARATION_TARGET"', runner_source)
         self.assertIn('run_core_target "$STANDALONE_REMOTE_TARGET"', runner_source)
         self.assertIn("--core-preparation-smoke)", runner_source)
@@ -752,7 +763,7 @@ class StandardWorkflowContractTests(unittest.TestCase):
                 encoding="utf-8",
             )
             cargo.chmod(0o755)
-            base_env = os.environ.copy()
+            base_env = isolated_runner_env()
             base_env.pop("PROTOC", None)
             base_env.update({
                 "PATH": f"{bin_dir}{os.pathsep}{base_env.get('PATH', '')}",
@@ -859,6 +870,10 @@ class StandardWorkflowContractTests(unittest.TestCase):
             "      'control::tests::publication_g2_real::publication_service_real::publication_service_real_r3_uncertainty_conflict_and_corrupt_history: test' \\\n"
             "      'control::tests::publication_g2_real::publication_service_real::publication_service_real_r4_exclusive_turn_and_due_renewal: test' \\\n"
             "      'control::tests::publication_g2_real::publication_service_real::publication_service_real_r5_failed_renewal_reconciles_historical_before_reacquisition: test'\n"
+            "    for gcase in lifecycle_rpc_real_g01_reader_empty_commit_and_replacement lifecycle_rpc_real_g02_writer_confirmation_handoff_and_release lifecycle_rpc_real_g03_auth_replay_revocation_and_bounds; do\n"
+            "      if [[ \"${QA_OMIT_LIFECYCLE_CASE:-}\" != \"$gcase\" ]]; then echo \"control::tests::lifecycle_rpc_real::${gcase}: test\"; fi\n"
+            "    done\n"
+            "    if [[ \"${QA_DUPLICATE_LIFECYCLE_CASE:-0}\" == \"1\" ]]; then echo 'control::tests::lifecycle_rpc_real::lifecycle_rpc_real_g01_reader_empty_commit_and_replacement: test'; fi\n"
             "    if [[ \"${QA_OMIT_AUTHORITY_RPC:-0}\" != \"1\" ]]; then\n"
             "      echo 'control::tests::publication_g2::authority_rpc_real::authority_rpc_real_t7_cross_process_publish_takeover_and_reconcile: test'\n"
             "    fi\n"
@@ -870,6 +885,10 @@ class StandardWorkflowContractTests(unittest.TestCase):
             'if [[ "${QA_FAIL_I:-0}" == "1" && "$*" == *"publication_i_real"* ]]; then exit 42; fi\n'
             'if [[ "${QA_FAIL_AUTHORITY:-0}" == "1" && "$*" == *"publication_service_real"* ]]; then exit 42; fi\n'
             'if [[ "${QA_FAIL_AUTHORITY_RPC:-0}" == "1" && "$*" == *"authority_rpc_real"* && "$*" != *"--list"* ]]; then exit 42; fi\n'
+            'if [[ "${QA_FAIL_LIFECYCLE:-0}" == "1" && "$*" == *"lifecycle_rpc_real"* && "$*" != *"--list"* ]]; then exit 42; fi\n'
+            'if [[ "$*" == *" --exact control::tests::lifecycle_rpc_real::"* && "$*" != *"--list"* ]]; then\n'
+            "  printf '%s\n' 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s'\n"
+            "fi\n"
             'if [[ ( "$*" == *"publication_service_real"* || "$*" == *"authority_rpc_real"* ) && "$*" != *"--list"* ]]; then\n'
             "  printf '%s\\n' 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s'\n"
             "fi\n"
@@ -877,7 +896,7 @@ class StandardWorkflowContractTests(unittest.TestCase):
             encoding="utf-8",
         )
         cargo.chmod(0o755)
-        env = base_env.copy()
+        env = isolated_runner_env(base_env)
         # The runner contract is exercised with an isolated protoc stub; an
         # ambient PROTOC from another verification step must not leak in.
         env.pop("PROTOC", None)
@@ -948,10 +967,11 @@ class StandardWorkflowContractTests(unittest.TestCase):
             )
 
         # Unknown or extra arguments are rejected before any service setup.
+        invalid_env = isolated_runner_env()
         for invalid in (("--bogus",), ("--integration-smoke", "extra")):
             rejected = subprocess.run(
                 ["bash", str(ROOT / "tests" / "distributed" / "run-publication.sh"), *invalid],
-                cwd=ROOT, capture_output=True, text=True, timeout=30,
+                cwd=ROOT, env=invalid_env, capture_output=True, text=True, timeout=30,
             )
             self.assertEqual(rejected.returncode, 2)
             self.assertIn("usage:", rejected.stderr)
@@ -1260,7 +1280,7 @@ class StandardWorkflowContractTests(unittest.TestCase):
                 encoding="utf-8",
             )
             cargo.chmod(0o755)
-            base_env = os.environ.copy()
+            base_env = isolated_runner_env()
             base_env.pop("PROTOC", None)
             base_env.update({
                 "PATH": f"{bin_dir}{os.pathsep}{base_env.get('PATH', '')}",
@@ -1316,6 +1336,250 @@ class StandardWorkflowContractTests(unittest.TestCase):
             self.assertIn("is missing executable test", result.stderr)
             self.assertNotIn("standalone transfer-counter regression passed", result.stdout)
 
+    def test_d05_g_lifecycle_runner_contract_and_protocol(self) -> None:
+        rustfs = (ROOT / "tests" / "rustfs" / "run-d04.sh").read_text(encoding="utf-8")
+        publication = (
+            ROOT / "tests" / "distributed" / "run-publication.sh"
+        ).read_text(encoding="utf-8")
+        helper = (ROOT / "tests" / "qa" / "run_artifact.py").read_text(
+            encoding="utf-8"
+        )
+        names = (
+            "control::tests::lifecycle_rpc_real::lifecycle_rpc_real_g01_reader_empty_commit_and_replacement",
+            "control::tests::lifecycle_rpc_real::lifecycle_rpc_real_g02_writer_confirmation_handoff_and_release",
+            "control::tests::lifecycle_rpc_real::lifecycle_rpc_real_g03_auth_replay_revocation_and_bounds",
+        )
+        for name in names:
+            self.assertIn(name, rustfs)
+            self.assertIn(name, publication)
+        self.assertIn("--lifecycle-smoke)", rustfs)
+        self.assertIn("--lifecycle-smoke)", publication)
+        self.assertIn("D05-G lifecycle selection is empty", rustfs)
+        self.assertIn("D05-G lifecycle selection contains duplicate case names", rustfs)
+        self.assertIn("D05-G lib target is missing or duplicating executable test", rustfs)
+        self.assertIn("D05-G lifecycle smoke passed", rustfs)
+        self.assertIn("env -u CODEGRINDER_CHECK_ARTIFACT_DIR bash tests/rustfs/run-d04.sh --lifecycle-smoke", publication)
+        self.assertIn("CODEGRINDER_CHECK_ARTIFACT_DIR", rustfs)
+        self.assertIn("CODEGRINDER_CHECK_ARTIFACT_DIR", publication)
+        self.assertIn("tests/qa/run_artifact.py", rustfs)
+        self.assertIn("tests/qa/run_artifact.py", publication)
+        self.assertIn("run_artifact.py", rustfs)
+        self.assertIn("validate-dir", rustfs)
+        self.assertIn("run_artifact.py", publication)
+        self.assertIn("write-result", publication)
+        self.assertIn("os.link(", helper)
+        self.assertIn("O_NOFOLLOW", helper)
+        self.assertIn("MAX_RESULT_BYTES = 16384", helper)
+        self.assertEqual(text().count("tests/distributed/run-publication.sh"), 1)
+        self.assertEqual(job_names(text()), list(JOB_ORDER))
+
+    def test_synthetic_runner_environment_isolation_probe(self) -> None:
+        runner = ROOT / "tests" / "rustfs" / "run-d04.sh"
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            os.chmod(base, 0o700)
+            scratch = base / "scratch"
+            scratch.mkdir(mode=0o700)
+            env = self._metadata_runner_env(scratch, os.environ.copy())
+            self.assertNotIn("CODEGRINDER_CHECK_ARTIFACT_DIR", env)
+
+            # Positive selection runs and reaches the runner's own PASS output.
+            log = scratch / "cargo-ok.log"
+            positive = subprocess.run(
+                ["bash", str(runner), "--metadata-smoke"],
+                cwd=ROOT,
+                env=dict(env, QA_CARGO_LOG=str(log)),
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            self.assertEqual(positive.returncode, 0, positive.stderr)
+            self.assertIn("D04-G1 publication metadata smoke passed", positive.stdout)
+            self.assertNotIn("failed to write sanitized result artifact", positive.stderr)
+
+            # An injected selected-case failure remains nonzero and never PASS.
+            fail_log = scratch / "cargo-fail.log"
+            failed = subprocess.run(
+                ["bash", str(runner), "--metadata-smoke"],
+                cwd=ROOT,
+                env=dict(env, QA_CARGO_LOG=str(fail_log), QA_FAIL_RUN="1"),
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            self.assertEqual(failed.returncode, 42, failed.stderr)
+            self.assertIn("failed with status 42", failed.stderr)
+            self.assertNotIn("D04-G1 publication metadata smoke passed", failed.stdout)
+            self.assertNotIn("failed to write sanitized result artifact", failed.stderr)
+
+            # Missing-case discovery fails closed at discovery, not artifact setup.
+            missing_log = scratch / "cargo-missing.log"
+            missing = subprocess.run(
+                ["bash", str(runner), "--metadata-smoke"],
+                cwd=ROOT,
+                env=dict(env, QA_CARGO_LOG=str(missing_log), QA_LIST_MISSING="1"),
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            self.assertNotEqual(missing.returncode, 0)
+            self.assertIn("is missing executable test", missing.stderr)
+            self.assertNotIn("result already exists", missing.stderr)
+            self.assertNotIn("failed to write sanitized result artifact", missing.stderr)
+            missing_calls = missing_log.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(
+                missing_calls,
+                [
+                    "fetch --locked",
+                    "test --locked -p quervant-distributed --all-features --test "
+                    "publication_metadata_rustfs -- --list --ignored",
+                ],
+            )
+
+            # Combined runner positive, failed-case and missing-case behavior.
+            publication = ROOT / "tests" / "distributed" / "run-publication.sh"
+            tmp = scratch / "tmp"
+            tmp.mkdir(mode=0o700)
+            bin_dir = scratch / "bin"
+            rustc = bin_dir / "rustc"
+            rustc.write_text(
+                "#!/usr/bin/env bash\necho 'rustc 1.98.1 (stub)'\n",
+                encoding="utf-8",
+            )
+            rustc.chmod(0o755)
+            curl = bin_dir / "curl"
+            curl.write_text(
+                "#!/usr/bin/env bash\n"
+                'out=""\nwhile [[ $# -gt 0 ]]; do if [[ "$1" == "--output" ]]; then out="$2"; shift 2; continue; fi; shift; done\n'
+                '[[ -n "$out" ]] && printf archive > "$out"\nexit 0\n',
+                encoding="utf-8",
+            )
+            curl.chmod(0o755)
+            sha = bin_dir / "sha256sum"
+            sha.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+            sha.chmod(0o755)
+            stat_stub = bin_dir / "stat"
+            stat_stub.write_text(
+                "#!/usr/bin/env bash\n"
+                'if [[ "$*" == *"-c %s"* ]]; then echo 25282039; else /usr/bin/stat "$@"; fi\n',
+                encoding="utf-8",
+            )
+            stat_stub.chmod(0o755)
+            tar = bin_dir / "tar"
+            tar.write_text(
+                "#!/usr/bin/env bash\n"
+                'dest=""\nwhile [[ $# -gt 0 ]]; do if [[ "$1" == "-C" ]]; then dest="$2"; shift 2; continue; fi; shift; done\n'
+                'dir="$dest/etcd-v3.6.17-linux-amd64"\nmkdir -p "$dir"\n'
+                'printf \'#!/usr/bin/env bash\\nif [[ "${1:-}" == "--version" ]]; then echo "etcd Version: 3.6.17"; fi\\n\' > "$dir/etcd"\n'
+                'printf \'#!/usr/bin/env bash\\nif [[ "${1:-}" == "version" ]]; then echo "etcdctl version: 3.6.17"; fi\\n\' > "$dir/etcdctl"\n'
+                'chmod +x "$dir/etcd" "$dir/etcdctl"\n',
+                encoding="utf-8",
+            )
+            tar.chmod(0o755)
+            cargo_stub = bin_dir / "cargo"
+            cargo_lines = cargo_stub.read_text(encoding="utf-8").splitlines()
+            list_indexes = [
+                index
+                for index, line in enumerate(cargo_lines)
+                if line.startswith("if [[")
+                and " --list --ignored" in line
+            ]
+            self.assertEqual(len(list_indexes), 1, cargo_lines[:8])
+            list_index = list_indexes[0]
+            cargo_lines[list_index:list_index] = [
+                'if [[ "${1:-}" == "--version" ]]; then echo "cargo 1.98.1 (stub)"; exit 0; fi'
+            ]
+            cargo_stub.write_text("\n".join(cargo_lines) + "\n", encoding="utf-8")
+            cargo_stub.chmod(0o755)
+            pub_env = dict(env, TMPDIR=str(tmp), RUNNER_TEMP=str(tmp))
+
+            pub_positive = subprocess.run(
+                ["bash", str(publication), "--lifecycle-smoke"],
+                cwd=ROOT,
+                env=dict(pub_env, QA_CARGO_LOG=str(scratch / "pub-ok.log")),
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            self.assertEqual(pub_positive.returncode, 0, pub_positive.stderr)
+            self.assertIn("D05-G lifecycle smoke passed", pub_positive.stdout)
+            self.assertNotIn("failed to write sanitized result artifact", pub_positive.stderr)
+            self.assertEqual(list(tmp.iterdir()), [])
+
+            pub_failed = subprocess.run(
+                ["bash", str(publication), "--lifecycle-smoke"],
+                cwd=ROOT,
+                env=dict(
+                    pub_env,
+                    QA_CARGO_LOG=str(scratch / "pub-fail.log"),
+                    QA_FAIL_LIFECYCLE="1",
+                ),
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            self.assertEqual(pub_failed.returncode, 42, pub_failed.stderr)
+            self.assertIn("failed with status 42", pub_failed.stderr)
+            self.assertNotIn("D05-G lifecycle smoke passed", pub_failed.stdout)
+            self.assertNotIn("failed to write sanitized result artifact", pub_failed.stderr)
+            self.assertEqual(list(tmp.iterdir()), [])
+
+            pub_missing = subprocess.run(
+                ["bash", str(publication), "--lifecycle-smoke"],
+                cwd=ROOT,
+                env=dict(
+                    pub_env,
+                    QA_CARGO_LOG=str(scratch / "pub-missing.log"),
+                    QA_OMIT_LIFECYCLE_CASE=(
+                        "lifecycle_rpc_real_g01_reader_empty_commit_and_replacement"
+                    ),
+                ),
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            self.assertEqual(pub_missing.returncode, 1, pub_missing.stderr)
+            self.assertIn("failed with status 1", pub_missing.stderr)
+            self.assertNotIn("D05-G lifecycle smoke passed", pub_missing.stdout)
+            self.assertNotIn("failed to write sanitized result artifact", pub_missing.stderr)
+            self.assertEqual(list(tmp.iterdir()), [])
+
+    def test_synthetic_runners_ignore_ambient_parent_artifact_directory(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            os.chmod(base, 0o700)
+            ambient = base / "ambient"
+            ambient.mkdir(mode=0o700)
+            os.chmod(ambient, 0o700)
+            sentinel = (
+                b'{"version":1,"outcome":"PASS","exit_code":0,'
+                b'"reason_code":"SENTINEL"}\n'
+            )
+            result_path = ambient / "result.json"
+            result_path.write_bytes(sentinel)
+            os.chmod(result_path, 0o600)
+            env = isolated_runner_env()
+            env["CODEGRINDER_CHECK_ARTIFACT_DIR"] = str(ambient)
+            nested = subprocess.run(
+                [
+                    "python3",
+                    "-m",
+                    "unittest",
+                    "tests.qa.test_workflow.StandardWorkflowContractTests."
+                    "test_synthetic_runner_environment_isolation_probe",
+                ],
+                cwd=ROOT,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=180,
+            )
+            self.assertEqual(nested.returncode, 0, nested.stderr + nested.stdout)
+            self.assertEqual(result_path.read_bytes(), sentinel)
+            self.assertEqual(
+                sorted(path.name for path in ambient.iterdir()), ["result.json"]
+            )
+
     def test_d04_owned_fixture_startup_failure_is_credential_free(self) -> None:
         runner = ROOT / "tests" / "rustfs" / "run-d04.sh"
         with tempfile.TemporaryDirectory() as scratch:
@@ -1334,7 +1598,7 @@ class StandardWorkflowContractTests(unittest.TestCase):
                 encoding="utf-8",
             )
             stub.chmod(0o755)
-            env = os.environ.copy()
+            env = isolated_runner_env()
             env.pop("PROTOC", None)
             for name in (
                 "QUERVANT_RUSTFS_ENDPOINT",
@@ -1639,7 +1903,7 @@ printf '#!/usr/bin/env bash\nif [[ "${1:-}" == "--version" ]]; then echo "etcd V
 printf '#!/usr/bin/env bash\nif [[ "${1:-}" == "version" ]]; then echo "etcdctl version: 3.6.17"; fi\n' > "$dir/etcdctl"
 chmod +x "$dir/etcd" "$dir/etcdctl"
 ''')
-            env = os.environ.copy()
+            env = isolated_runner_env()
             env.pop("PROTOC", None)
             env.update({
                 "PATH": f"{bin_dir}{os.pathsep}{env.get('PATH', '')}",
@@ -1942,6 +2206,10 @@ chmod +x "$dir/etcd" "$dir/etcdctl"
                     for name in service_tests
                 )
                 + "    echo 'control::tests::publication_g2::authority_rpc_real::authority_rpc_real_t7_cross_process_publish_takeover_and_reconcile: test'\n"
+                + "    for gcase in lifecycle_rpc_real_g01_reader_empty_commit_and_replacement lifecycle_rpc_real_g02_writer_confirmation_handoff_and_release lifecycle_rpc_real_g03_auth_replay_revocation_and_bounds; do\n"
+                + "      if [[ \"${QA_OMIT_LIFECYCLE_CASE:-}\" != \"$gcase\" ]]; then echo \"control::tests::lifecycle_rpc_real::${gcase}: test\"; fi\n"
+                + "    done\n"
+                + "    if [[ \"${QA_DUPLICATE_LIFECYCLE_CASE:-0}\" == \"1\" ]]; then echo 'control::tests::lifecycle_rpc_real::lifecycle_rpc_real_g01_reader_empty_commit_and_replacement: test'; fi\n"
                 + "    if [[ \"${QA_ZERO_READERS:-0}\" != \"1\" && \"${QA_ORDINARY_ONLY_READERS:-0}\" != \"1\" ]]; then\n"
                 + "".join(
                     f'      if [[ "${{QA_OMIT_READER_CASE:-}}" != "{name}" ]]; then '
@@ -1983,6 +2251,10 @@ chmod +x "$dir/etcd" "$dir/etcdctl"
                 "  fi\n"
                 "  printf '%s\\n' 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s'\n"
                 "fi\n"
+                'if [[ "${QA_FAIL_LIFECYCLE:-0}" == "1" && "$*" == *"lifecycle_rpc_real_"* && "$*" != *"--list"* ]]; then exit 42; fi\n'
+                'if [[ "$*" == *" --exact control::tests::lifecycle_rpc_real::"* ]]; then\n'
+                "  printf '%s\\n' 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s'\n"
+                "fi\n"
                 'if [[ "$*" == *" --exact local::writer_real::"* ]]; then\n'
                 "  printf '%s\\n' 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s'\n"
                 "fi\n"
@@ -1990,7 +2262,7 @@ chmod +x "$dir/etcd" "$dir/etcdctl"
                 encoding="utf-8",
             )
             cargo.chmod(0o755)
-            env = os.environ.copy()
+            env = isolated_runner_env()
             env.pop("PROTOC", None)
             env.update({
                 "PATH": f"{bin_dir}{os.pathsep}{env.get('PATH', '')}",
@@ -2022,10 +2294,28 @@ chmod +x "$dir/etcd" "$dir/etcdctl"
             self.assertEqual(len(writer_runs), len(expected_writer_runs), calls)
             for name, call in zip(expected_writer_runs, writer_runs):
                 self.assertIn(f"--exact local::writer_real::{name}", call)
+            lifecycle_runs = [
+                call
+                for call in calls
+                if "control::tests::lifecycle_rpc_real::" in call and "--list" not in call
+            ]
+            self.assertEqual(len(lifecycle_runs), 3, calls)
+            for name, call in zip(
+                (
+                    "lifecycle_rpc_real_g01_reader_empty_commit_and_replacement",
+                    "lifecycle_rpc_real_g02_writer_confirmation_handoff_and_release",
+                    "lifecycle_rpc_real_g03_auth_replay_revocation_and_bounds",
+                ),
+                lifecycle_runs,
+            ):
+                self.assertIn(
+                    f"--exact control::tests::lifecycle_rpc_real::{name}", call
+                )
             self.assertIn(
                 "D04-P2/D04-D/D04-E/D04-G2/D04-I/D05-C/D05-E/D05-F publication and writer acceptance passed",
                 result.stdout,
             )
+            self.assertIn("D05-G lifecycle RPC acceptance passed", result.stdout)
 
             # Omitting one D05 case fails at D05 discovery, after all inherited
             # D04 cases were found, and never runs a partial reader selection.
@@ -2239,6 +2529,214 @@ chmod +x "$dir/etcd" "$dir/etcdctl"
             )
             self.assertNotEqual(result.returncode, 0)
             self.assertNotIn("D05-C reader smoke passed", result.stdout)
+
+            # The combined publication runner's no-argument full mode records
+            # each delegated D05-G case once, executes selected Cargo cases
+            # exactly once and never turns a child failure into inferred PASS.
+            tmp = root / "tmp"
+            tmp.mkdir(mode=0o700)
+            rustc = bin_dir / "rustc"
+            rustc.write_text(
+                "#!/usr/bin/env bash\necho 'rustc 1.98.1 (stub)'\n",
+                encoding="utf-8",
+            )
+            rustc.chmod(0o755)
+            curl = bin_dir / "curl"
+            curl.write_text(
+                "#!/usr/bin/env bash\n"
+                'out=""\nwhile [[ $# -gt 0 ]]; do if [[ "$1" == "--output" ]]; then out="$2"; shift 2; continue; fi; shift; done\n'
+                '[[ -n "$out" ]] && printf archive > "$out"\nexit 0\n',
+                encoding="utf-8",
+            )
+            curl.chmod(0o755)
+            sha = bin_dir / "sha256sum"
+            sha.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+            sha.chmod(0o755)
+            stat_stub = bin_dir / "stat"
+            stat_stub.write_text(
+                "#!/usr/bin/env bash\n"
+                'if [[ "$*" == *"-c %s"* ]]; then echo 25282039; else /usr/bin/stat "$@"; fi\n',
+                encoding="utf-8",
+            )
+            stat_stub.chmod(0o755)
+            tar = bin_dir / "tar"
+            tar.write_text(
+                "#!/usr/bin/env bash\n"
+                'dest=""\nwhile [[ $# -gt 0 ]]; do if [[ "$1" == "-C" ]]; then dest="$2"; shift 2; continue; fi; shift; done\n'
+                'dir="$dest/etcd-v3.6.17-linux-amd64"\nmkdir -p "$dir"\n'
+                'printf \'#!/usr/bin/env bash\\nif [[ "${1:-}" == "--version" ]]; then echo "etcd Version: 3.6.17"; fi\\n\' > "$dir/etcd"\n'
+                'printf \'#!/usr/bin/env bash\\nif [[ "${1:-}" == "version" ]]; then echo "etcdctl version: 3.6.17"; fi\\n\' > "$dir/etcdctl"\n'
+                'chmod +x "$dir/etcd" "$dir/etcdctl"\n',
+                encoding="utf-8",
+            )
+            tar.chmod(0o755)
+            cargo_stub = bin_dir / "cargo"
+            cargo_lines = cargo_stub.read_text(encoding="utf-8").splitlines()
+            list_indexes = [
+                index
+                for index, line in enumerate(cargo_lines)
+                if line.startswith("if [[")
+                and " --list --ignored" in line
+            ]
+            self.assertEqual(len(list_indexes), 1, cargo_lines[:8])
+            list_index = list_indexes[0]
+            insert = [
+                'if [[ "${1:-}" == "--version" ]]; then echo "cargo 1.98.1 (stub)"; exit 0; fi',
+                'if [[ -n "${QA_SECRET_MARKER:-}" ]]; then',
+                '  printf "SECRET-MARKER=%s\\n" "$QA_SECRET_MARKER"',
+                '  printf "SECRET-MARKER=%s\\n" "$QA_SECRET_MARKER" >&2',
+                'fi',
+            ]
+            cargo_lines[list_index:list_index] = insert
+            cargo_stub.write_text("\n".join(cargo_lines) + "\n", encoding="utf-8")
+            cargo_stub.chmod(0o755)
+
+            publication = ROOT / "tests" / "distributed" / "run-publication.sh"
+            g_cases = (
+                "lifecycle_rpc_real_g01_reader_empty_commit_and_replacement",
+                "lifecycle_rpc_real_g02_writer_confirmation_handoff_and_release",
+                "lifecycle_rpc_real_g03_auth_replay_revocation_and_bounds",
+            )
+            pub_env = {
+                key: value
+                for key, value in env.items()
+                if not key.startswith("QA_")
+                or key in ("QA_PROTOC_PATH", "QA_CARGO_LOG")
+            }
+            pub_env.update({"TMPDIR": str(tmp), "RUNNER_TEMP": str(tmp)})
+
+            # --lifecycle-smoke is also exercised here through the parent layer.
+            smoke_artifact = root / "publication-smoke"
+            smoke_artifact.mkdir(mode=0o700)
+            os.chmod(smoke_artifact, 0o700)
+            smoke_result = subprocess.run(
+                ["bash", str(publication), "--lifecycle-smoke"],
+                cwd=ROOT,
+                env=dict(
+                    pub_env,
+                    CODEGRINDER_CHECK_ARTIFACT_DIR=str(smoke_artifact),
+                    QA_CARGO_LOG=str(root / "smoke-cargo.log"),
+                ),
+                capture_output=True,
+                text=True,
+                timeout=180,
+            )
+            self.assertEqual(smoke_result.returncode, 0, smoke_result.stderr)
+            smoke_cases = json.loads(
+                (smoke_artifact / "cases.json").read_text(encoding="utf-8")
+            )["cases"]
+            smoke_ids = [case["id"] for case in smoke_cases]
+            self.assertEqual(smoke_ids.count("rustfs_child_lifecycle-smoke"), 1)
+            for name in g_cases:
+                self.assertEqual(
+                    smoke_ids.count(f"control::tests::lifecycle_rpc_real::{name}"), 1
+                )
+
+            full_artifact = root / "publication-full"
+            full_artifact.mkdir(mode=0o700)
+            os.chmod(full_artifact, 0o700)
+            full_log = root / "full-cargo.log"
+            full_result = subprocess.run(
+                ["bash", str(publication)],
+                cwd=ROOT,
+                env=dict(
+                    pub_env,
+                    CODEGRINDER_CHECK_ARTIFACT_DIR=str(full_artifact),
+                    QA_CARGO_LOG=str(full_log),
+                ),
+                capture_output=True,
+                text=True,
+                timeout=180,
+            )
+            self.assertEqual(full_result.returncode, 0, full_result.stderr)
+            full_payload = json.loads(
+                (full_artifact / "cases.json").read_text(encoding="utf-8")
+            )
+            full_ids = [case["id"] for case in full_payload["cases"]]
+            self.assertEqual(full_ids.count("rustfs_child_full"), 1)
+            for name in g_cases:
+                full_id = f"control::tests::lifecycle_rpc_real::{name}"
+                self.assertEqual(full_ids.count(full_id), 1)
+                self.assertEqual(
+                    [c["status"] for c in full_payload["cases"] if c["id"] == full_id],
+                    ["PASS"],
+                )
+            calls = full_log.read_text(encoding="utf-8").splitlines()
+            lifecycle_runs = [
+                call
+                for call in calls
+                if "control::tests::lifecycle_rpc_real::" in call
+                and "--list" not in call
+            ]
+            self.assertEqual(len(lifecycle_runs), 3, calls)
+            for name, call in zip(g_cases, lifecycle_runs):
+                self.assertIn(
+                    f"--exact control::tests::lifecycle_rpc_real::{name}", call
+                )
+            publication_target_runs = [
+                call
+                for call in calls
+                if " --test publication_etcd_rustfs " in f" {call} "
+                and "--list" not in call
+            ]
+            self.assertEqual(len(publication_target_runs), 1, calls)
+            self.assertEqual(list(tmp.iterdir()), [])
+
+            fail_artifact = root / "publication-full-fail"
+            fail_artifact.mkdir(mode=0o700)
+            os.chmod(fail_artifact, 0o700)
+            fail_env = dict(
+                pub_env,
+                CODEGRINDER_CHECK_ARTIFACT_DIR=str(fail_artifact),
+                QA_CARGO_LOG=str(root / "full-fail-cargo.log"),
+                QA_FAIL_LIFECYCLE="1",
+                QA_SECRET_MARKER="parent-secret-marker",
+            )
+            failed = subprocess.run(
+                ["bash", str(publication)],
+                cwd=ROOT,
+                env=fail_env,
+                capture_output=True,
+                text=True,
+                timeout=180,
+            )
+            self.assertEqual(failed.returncode, 42, failed.stderr)
+            result_payload = json.loads(
+                (fail_artifact / "result.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(
+                set(result_payload),
+                {"version", "outcome", "exit_code", "reason_code"},
+            )
+            self.assertEqual(result_payload["outcome"], "UNKNOWN")
+            self.assertEqual(result_payload["exit_code"], 42)
+            self.assertEqual(result_payload["reason_code"], "CHILD_UNKNOWN_FAILURE")
+            fail_cases = json.loads(
+                (fail_artifact / "cases.json").read_text(encoding="utf-8")
+            )["cases"]
+            self.assertEqual(
+                [
+                    case
+                    for case in fail_cases
+                    if "lifecycle_rpc_real" in case["id"]
+                    and case["status"] == "PASS"
+                ],
+                [],
+            )
+            child_failures = [
+                case
+                for case in fail_cases
+                if case["id"] == "rustfs_child_full"
+            ]
+            self.assertEqual(len(child_failures), 1)
+            self.assertEqual(child_failures[0]["status"], "FAIL")
+            self.assertEqual(child_failures[0]["error_code"], "CHILD_EXIT_42")
+            persisted = failed.stdout + failed.stderr
+            for path in fail_artifact.iterdir():
+                persisted += path.read_text(encoding="utf-8")
+            self.assertNotIn("SECRET-MARKER", persisted)
+            self.assertIn("failed with status 42", failed.stderr)
+            self.assertEqual(list(tmp.iterdir()), [])
 
 
 

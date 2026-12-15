@@ -187,6 +187,25 @@ impl ClientTlsMaterial {
             .domain_name(self.expected_dns_name.clone())
     }
 
+    /// Computes the bounded configuration identity used only to decide whether
+    /// a cached client channel may be reused for the same CA, DNS name and
+    /// client certificate/key material. This is a SHA-256 digest over
+    /// length-prefixed configuration bytes, never a credential or pin proof.
+    pub(crate) fn identity_digest(&self) -> [u8; 32] {
+        let mut hasher = Sha256::new();
+        for part in [&self.cert_chain_pem, &self.key_pem, &self.server_ca_pem] {
+            hasher.update((part.len() as u64).to_be_bytes());
+            hasher.update(part);
+        }
+        let dns = self.expected_dns_name.as_bytes();
+        hasher.update((dns.len() as u64).to_be_bytes());
+        hasher.update(dns);
+        let digest = hasher.finalize();
+        let mut out = [0u8; 32];
+        out.copy_from_slice(digest.as_slice());
+        out
+    }
+
     /// Builds the pinned Authority server-leaf verifier from this material's
     /// configured CA.
     ///
