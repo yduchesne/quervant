@@ -86,8 +86,9 @@ impl Snapshot {
     }
 
     /// Whether the stored managed binding still matches a placement-valid D02
-    /// entry (`Creating`, `Provisioning` or `Provisioned`) with the same schema
-    /// and routing. A lifecycle change alone never invalidates placement.
+    /// entry (`Creating`, `Provisioning`, `Provisioned` or `Active`) with the
+    /// same schema and routing. A lifecycle change alone never invalidates
+    /// placement.
     pub(crate) fn catalog_current(&self, managed: &super::types::ManagedRecord) -> bool {
         self.matched_catalog_entry(managed).is_some()
     }

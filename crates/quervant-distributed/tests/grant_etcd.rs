@@ -16,8 +16,8 @@ use quervant_core::contract::schema::{FieldDefinition, FieldOptions, Schema};
 use quervant_core::contract::value::FieldType;
 
 use quervant_distributed::catalog::{
-    ClusterId, EntryVersion, EtcdCatalog, IndexId, IndexName, LogicalShardId, OperationId,
-    ProvisioningOperationId, RoutingTopology, SchemaDescriptor,
+    ClusterId, EntryVersion, EtcdCatalog, IndexId, IndexLifecycle, IndexName, LogicalShardId,
+    OperationId, ProvisioningOperationId, RoutingTopology, SchemaDescriptor,
 };
 use quervant_distributed::control::{
     Advertisement, BeginOutcome, ConfirmOutcome, ControlError, ControlReader, ControlView,
@@ -657,5 +657,203 @@ async fn allocation_contention_never_corrupts_the_high_water_mark_on_real_etcd()
     assert_eq!(parsed.generation, 1);
     assert_eq!(parsed.grant_id, expected_grant_id(1, parsed.highest_epoch));
     assert!(parsed.highest_epoch >= 1);
+    fixture.finish().await;
+}
+
+// ===========================================================================
+// D05-H — format-1 Active grant allocation parity and missing-domain refusals.
+// ===========================================================================
+
+fn index_lifecycle_offset(value: &[u8]) -> usize {
+    let name_len = usize::from(value[12 + 16 + 8]);
+    12 + 16 + 8 + 1 + name_len
+}
+
+fn reseal_qcat(mut value: Vec<u8>) -> Vec<u8> {
+    let body_len = value.len() - 32;
+    let mut hasher = Sha256::new();
+    hasher.update(b"quervant-catalog-record-v1\0");
+    hasher.update(&value[..body_len]);
+    value.truncate(body_len);
+    value.extend_from_slice(&hasher.finalize());
+    value
+}
+
+/// Copy only the validated Provisioned index body, change lifecycle to tag 6,
+/// reseal the format-1 QCAT checksum and write through the fixture root client.
+async fn seed_active_fixture(fixture: &mut ClusterFixture, index: IndexId) -> Vec<u8> {
+    let key = format!("/quervant/v1/catalog/indexes/{:016x}", index.get()).into_bytes();
+    let before = fixture.root().snapshot(b"/quervant/v1/").await;
+    let provisioned = record(&before, &key).value.clone();
+    let offset = index_lifecycle_offset(&provisioned);
+    assert_eq!(provisioned[offset], 5, "fixture starts Provisioned");
+    let mut active = provisioned.clone();
+    active[offset] = 6;
+    let active = reseal_qcat(active);
+    fixture
+        .root()
+        .try_put(&key, &active)
+        .await
+        .expect("root Active seed put");
+    let after = fixture.root().snapshot(b"/quervant/v1/").await;
+    assert_eq!(after.revision, before.revision + 1);
+    for (other_key, before_record) in &before.records {
+        if *other_key != key {
+            assert_eq!(
+                record(&after, other_key),
+                before_record,
+                "Active seed changed unrelated {other_key:?}"
+            );
+        }
+    }
+    assert_eq!(after.records.len(), before.records.len());
+    assert_eq!(record(&after, &key).value, active);
+    assert_eq!(
+        fixture
+            .root()
+            .exact(&key)
+            .await
+            .expect("raw read back")
+            .value,
+        active
+    );
+    let mut catalog = EtcdCatalog::open(fixture.config(&fixture.pki.catalog_writer))
+        .await
+        .expect("catalog open");
+    let view = catalog.view().await.expect("catalog view");
+    assert_eq!(
+        catalog
+            .get_by_id(&view, index)
+            .await
+            .expect("Active entry")
+            .expect("present")
+            .metadata()
+            .lifecycle(),
+        IndexLifecycle::Active
+    );
+    active
+}
+
+#[tokio::test]
+#[ignore = "requires owned three-member etcd v3.6.17; run tests/etcd/run.sh"]
+async fn active_real_grant_allocation_and_missing_domain() {
+    // Provisioned positive control: record its exact durable grant bytes and
+    // provider call counts for paired comparison.
+    let mut provisioned_fixture = ClusterFixture::start().await;
+    let mut provisioned = ready(&mut provisioned_fixture).await;
+    let provisioned_shard = logical_shard(provisioned.index, 0);
+    let provisioned_key = grant_key(provisioned.index, 0);
+    let provisioned_before = provisioned_fixture.root().snapshot(b"/quervant/v1/").await;
+    let provisioned_gets = provisioned.objects.get_calls();
+    let provisioned_grant = provisioned
+        .coord
+        .allocate_writer_grant(provisioned_shard, &provisioned.objects)
+        .await
+        .expect("Provisioned allocation");
+    let provisioned_get_delta = provisioned.objects.get_calls() - provisioned_gets;
+    let provisioned_after = provisioned_fixture.root().snapshot(b"/quervant/v1/").await;
+    assert_eq!(
+        changed_keys(&provisioned_before, &provisioned_after),
+        vec![provisioned_key.clone()]
+    );
+    let provisioned_grant_bytes = record(&provisioned_after, &provisioned_key).value.clone();
+    assert_eq!(provisioned_grant.epoch().get(), 1);
+    provisioned_fixture.finish().await;
+
+    // Active fixture: seed after a real completed Provisioned fixture.
+    let mut fixture = ClusterFixture::start().await;
+    let mut ready = ready(&mut fixture).await;
+    let index = ready.index;
+    let shard0 = logical_shard(index, 0);
+    let shard1 = logical_shard(index, 1);
+    let active_bytes = seed_active_fixture(&mut fixture, index).await;
+    let before = fixture.root().snapshot(b"/quervant/v1/").await;
+    let gets = ready.objects.get_calls();
+    let grant = ready
+        .coord
+        .allocate_writer_grant(shard0, &ready.objects)
+        .await
+        .expect("Active allocation");
+    assert_eq!(grant, provisioned_grant);
+    assert_eq!(
+        ready.objects.get_calls() - gets,
+        provisioned_get_delta,
+        "Active makes the same provider GET count as Provisioned"
+    );
+    assert_eq!(ready.objects.put_calls(), 0);
+    assert_eq!(ready.objects.delete_calls(), 0);
+    assert_eq!(ready.objects.conditional_write_calls(), 0);
+    let after = fixture.root().snapshot(b"/quervant/v1/").await;
+    assert_eq!(
+        changed_keys(&before, &after),
+        vec![grant_key(index, 0)],
+        "only the canonical grant key changes"
+    );
+    let key0 = grant_key(index, 0);
+    let stored = record(&after, &key0);
+    assert_eq!(stored.value, provisioned_grant_bytes);
+    assert_eq!(stored.version, record(&before, &key0).version + 1);
+    assert_eq!(stored.mod_revision, after.revision);
+    assert_eq!(
+        record(&after, &progress_key(index)).value,
+        record(&before, &progress_key(index)).value
+    );
+    assert_eq!(
+        record(
+            &after,
+            &format!("/quervant/v1/catalog/indexes/{:016x}", index.get()).into_bytes()
+        )
+        .value,
+        active_bytes,
+        "allocation never rewrites Active"
+    );
+
+    // Missing allocation domain on the unallocated second shard: refuse with
+    // no repair or new grant record.
+    let key1 = grant_key(index, 1);
+    fixture
+        .root()
+        .try_delete(&key1)
+        .await
+        .expect("root delete grant");
+    let before_missing = fixture.root().snapshot(b"/quervant/v1/").await;
+    assert_eq!(
+        ready
+            .coord
+            .allocate_writer_grant(shard1, &ready.objects)
+            .await
+            .unwrap_err(),
+        ControlError::MissingAuthority
+    );
+    let after_missing = fixture.root().snapshot(b"/quervant/v1/").await;
+    assert_eq!(
+        after_missing.records, before_missing.records,
+        "missing grant triggers no write"
+    );
+    assert!(fixture.root().exact(&key1).await.is_none());
+
+    // Missing recovery domain on an already granted shard also refuses and
+    // never recreates the domain or rewrites the grant.
+    let gate0 = recovery_key(index, 0);
+    fixture
+        .root()
+        .try_delete(&gate0)
+        .await
+        .expect("root delete recovery gate");
+    let before_gate = fixture.root().snapshot(b"/quervant/v1/").await;
+    assert_eq!(
+        ready
+            .coord
+            .allocate_writer_grant(shard0, &ready.objects)
+            .await
+            .unwrap_err(),
+        ControlError::MissingAuthority
+    );
+    let after_gate = fixture.root().snapshot(b"/quervant/v1/").await;
+    assert_eq!(
+        after_gate.records, before_gate.records,
+        "missing recovery gate triggers no write"
+    );
+    assert!(fixture.root().exact(&gate0).await.is_none());
     fixture.finish().await;
 }

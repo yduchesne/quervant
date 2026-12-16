@@ -24,15 +24,15 @@ use quervant_core::contract::schema::{FieldDefinition, FieldOptions, Schema};
 use quervant_core::contract::value::FieldType;
 
 use quervant_distributed::catalog::{
-    ClusterId, EntryVersion, EtcdCatalog, IndexId, IndexName, LogicalShardId, OperationId,
-    ProvisioningOperationId, RoutingTopology,
+    ClusterId, EntryVersion, EtcdCatalog, IndexId, IndexLifecycle, IndexName, LogicalShardId,
+    OperationId, ProvisioningOperationId, RoutingTopology,
 };
 use quervant_distributed::control::{
     Advertisement, BeginOutcome, ConfirmOutcome, ControlError, ControlReader, Coordinator,
     CoordinatorId, CoordinatorTick, FailureDomain, FinishOutcome, NodeAgent, NodeCapacity, NodeId,
     NodeProfile, NodeTick, PlacementPolicy, RoleMask, bootstrap_control,
 };
-use quervant_distributed::publication::WriterGrant;
+use quervant_distributed::publication::{GrantId, OwnerEpoch, RecoveryGeneration, WriterGrant};
 use quervant_objectstore::{
     ConditionalObjectStore, ConditionalWriteError, ContentDescriptor, ObjectKey, ObjectMetadata,
     ObjectStore, ObjectStoreCapabilities, ObjectStoreError, PutOutcome, PutPrecondition, S3Config,
@@ -2988,5 +2988,289 @@ async fn publication_owner_installation_lost_ack_is_reconciled_once_on_real_serv
     assert_eq!(confirmed.revision().get(), 2);
     assert_eq!(confirm_store.counts(), (0, 0, 0));
     assert_eq!(rig.fixture.root_get(&path).body, applied);
+    rig.cluster.finish().await;
+}
+
+// ===========================================================================
+// D05-H — format-1 Active owner installation, transfer and durable history.
+// ===========================================================================
+
+fn reseal_qcat_lifecycle(mut value: Vec<u8>) -> Vec<u8> {
+    let body_len = value.len() - 32;
+    let mut hasher = Sha256::new();
+    hasher.update(b"quervant-catalog-record-v1\0");
+    hasher.update(&value[..body_len]);
+    value.truncate(body_len);
+    value.extend_from_slice(&hasher.finalize());
+    value
+}
+
+async fn seed_active_fixture(cluster: &mut ClusterFixture, index: IndexId) -> Vec<u8> {
+    let key = index_key(index);
+    let before = cluster.root().snapshot(b"/quervant/v1/").await;
+    let provisioned = record(&before, &key).value.clone();
+    let offset = index_lifecycle_offset(&provisioned);
+    assert_eq!(lifecycle_tag(&provisioned), 5);
+    assert_eq!(provisioned[offset], 5);
+    let mut active = provisioned.clone();
+    active[offset] = 6;
+    let active = reseal_qcat_lifecycle(active);
+    cluster
+        .root()
+        .try_put(&key, &active)
+        .await
+        .expect("Active seed put");
+    let after = cluster.root().snapshot(b"/quervant/v1/").await;
+    assert_eq!(after.revision, before.revision + 1);
+    assert_eq!(after.records.len(), before.records.len());
+    for (other_key, before_record) in &before.records {
+        let after_record = record(&after, other_key);
+        if *other_key == key {
+            assert_eq!(before_record.value, provisioned);
+            assert_eq!(after_record.value, active);
+        } else {
+            assert_eq!(
+                before_record, after_record,
+                "Active seed changed unrelated {other_key:?}"
+            );
+        }
+    }
+    assert_eq!(
+        record(&after, &key).value,
+        active,
+        "independent raw Active bytes"
+    );
+    assert_eq!(
+        cluster
+            .root()
+            .try_exact(&key)
+            .await
+            .expect("raw Active read")
+            .expect("present")
+            .value,
+        active
+    );
+    let mut catalog = EtcdCatalog::open(cluster.config(&cluster.pki.catalog_writer))
+        .await
+        .expect("catalog open");
+    let view = catalog.view().await.expect("catalog view");
+    assert_eq!(
+        catalog
+            .get_by_id(&view, index)
+            .await
+            .expect("Active entry")
+            .expect("present")
+            .metadata()
+            .lifecycle(),
+        IndexLifecycle::Active
+    );
+    active
+}
+
+fn closed_recovery_record(index: IndexId, shard: u32) -> Vec<u8> {
+    let mut body = CID_BYTES.to_vec();
+    body.extend_from_slice(&index.get().to_be_bytes());
+    body.extend_from_slice(&shard.to_be_bytes());
+    body.extend_from_slice(&1u64.to_be_bytes());
+    body.push(2); // FENCING
+    body.push(1); // operation present
+    body.extend_from_slice(&1u64.to_be_bytes());
+    body.extend_from_slice(&2u64.to_be_bytes());
+    qcat(8, &body)
+}
+
+#[tokio::test]
+#[ignore = "requires owned three-member etcd and pinned RustFS; run tests/distributed/run-publication.sh"]
+async fn active_real_owner_transfer_publication_and_history() {
+    let mut rig = installation_rig("active-transfer").await;
+    let shard = rig.shard();
+    let path = rig.path();
+    seed_active_fixture(&mut rig.cluster, rig.index).await;
+
+    // Initial owner installation on Active: exact independently assembled QPUB,
+    // one CAS, no create/delete and no etcd write.
+    let grant = allocate_epoch(&mut rig).await;
+    assert_eq!(grant.epoch().get(), 1);
+    let initial_pointer = rig.fixture.root_get(&path);
+    assert_eq!(
+        initial_pointer.body,
+        initial_qpub(shard),
+        "fixture begins from the initial QPUB"
+    );
+    let initial_etag = initial_pointer.etag().expect("initial ETag");
+    let etcd_before_install = rig.cluster.root().snapshot(b"/quervant/v1/").await;
+    let keys_before_install = rig.fixture.list_keys();
+    let store = GuardedStore::new(rig.fixture.authority_store(0));
+    let installed = rig
+        .coord
+        .install_owner(shard, grant.grant_id(), &store)
+        .await
+        .expect("Active owner install");
+    assert_eq!(installed.owner().epoch().get(), 1);
+    assert_eq!(installed.revision().get(), 2);
+    let expected_first = owner_qpub(shard, 2, 1, 1, 1);
+    let after_install = rig.fixture.root_get(&path);
+    assert_eq!(after_install.body, expected_first);
+    let etag_after_install = after_install.etag().expect("installed ETag");
+    assert_ne!(etag_after_install, initial_etag);
+    assert_eq!(store.counts(), (0, 1, 0), "one CAS, no create or delete");
+    assert_eq!(store.mutation_counts(), (0, 1, 0));
+    assert_eq!(
+        rig.cluster.root().snapshot(b"/quervant/v1/").await.records,
+        etcd_before_install.records,
+        "owner installation writes no etcd"
+    );
+    assert_eq!(rig.fixture.list_keys(), keys_before_install);
+
+    // A stale future-epoch grant refuses before any CAS or pointer change.
+    let stale_store = GuardedStore::new(rig.fixture.authority_store(0));
+    assert_eq!(
+        rig.coord
+            .install_owner(
+                shard,
+                GrantId::from_parts(
+                    RecoveryGeneration::new(1).unwrap(),
+                    OwnerEpoch::new(2).unwrap()
+                ),
+                &stale_store,
+            )
+            .await
+            .unwrap_err(),
+        ControlError::StaleAssignment
+    );
+    assert_eq!(stale_store.counts(), (0, 0, 0));
+    assert_eq!(rig.fixture.root_get(&path).body, expected_first);
+    assert_eq!(
+        rig.fixture.root_etag(&path).as_deref(),
+        Some(etag_after_install.as_str())
+    );
+
+    // Seed a complete committed descriptor and a predecessor history object
+    // independently, then transfer ownership to a restarted writer incarnation.
+    let manifest = b"active-t5 manifest bytes".to_vec();
+    let intent = b"active-t5 intent bytes".to_vec();
+    let committed = committed_owner_qpub(shard, 3, 1, 1, 1, &manifest, [0xa1; 16], &intent);
+    assert_eq!(rig.fixture.root_put(&path, &committed).status, 200);
+    let committed_etag = rig.fixture.root_etag(&path).expect("committed ETag");
+    let history_path = rig.fixture.layouts[0].full(&rig.fixture.layouts[0].rel_history(1));
+    let history_bytes = b"active-t5 history sentinel".to_vec();
+    assert_eq!(
+        rig.fixture.root_put(&history_path, &history_bytes).status,
+        200
+    );
+    let keys_before_transfer = rig.fixture.list_keys();
+
+    restart_writer(&mut rig).await;
+    let successor = allocate_epoch(&mut rig).await;
+    assert_eq!(successor.epoch().get(), 2);
+    assert_eq!(successor.incarnation().get(), 2);
+    let etcd_before_transfer = rig.cluster.root().snapshot(b"/quervant/v1/").await;
+    let successor_store = GuardedStore::new(rig.fixture.authority_store(0));
+    let installed_successor = rig
+        .coord
+        .install_owner(shard, successor.grant_id(), &successor_store)
+        .await
+        .expect("Active owner transfer");
+    assert_eq!(installed_successor.owner().epoch().get(), 2);
+    assert_eq!(installed_successor.owner().incarnation().get(), 2);
+    assert_eq!(installed_successor.revision().get(), 4);
+    let expected_transfer = committed_owner_qpub(shard, 4, 2, 1, 2, &manifest, [0xa1; 16], &intent);
+    let after_transfer = rig.fixture.root_get(&path);
+    assert_eq!(
+        after_transfer.body, expected_transfer,
+        "owner transfer preserves the complete committed descriptor"
+    );
+    let transfer_etag = after_transfer.etag().expect("transfer ETag");
+    assert_ne!(transfer_etag, committed_etag);
+    assert_eq!(successor_store.counts(), (0, 1, 0));
+    assert_eq!(successor_store.mutation_counts(), (0, 1, 0));
+    assert_eq!(
+        rig.cluster.root().snapshot(b"/quervant/v1/").await.records,
+        etcd_before_transfer.records,
+        "owner transfer writes no etcd"
+    );
+    assert_eq!(
+        rig.fixture.root_get(&history_path).body,
+        history_bytes,
+        "history object is untouched by owner transfer"
+    );
+    let mut keys_after_transfer = rig.fixture.list_keys();
+    keys_after_transfer.sort();
+    let mut expected_keys = keys_before_transfer.clone();
+    expected_keys.sort();
+    assert_eq!(keys_after_transfer, expected_keys);
+
+    // Corrupt, missing and closed-gate authority all refuse without CAS or
+    // rewriting/creating any object and preserve the exact pointer bytes.
+    let etcd_baseline = rig.cluster.root().snapshot(b"/quervant/v1/").await;
+    let gate_key = recovery_key(rig.index, 0);
+    let gate_before = record(&etcd_baseline, &gate_key).clone();
+    rig.cluster
+        .root()
+        .try_put(&gate_key, &closed_recovery_record(rig.index, 0))
+        .await
+        .expect("close gate");
+    let closed_etcd = rig.cluster.root().snapshot(b"/quervant/v1/").await;
+    let closed_store = GuardedStore::new(rig.fixture.authority_store(0));
+    assert_eq!(
+        rig.coord
+            .install_owner(shard, successor.grant_id(), &closed_store)
+            .await
+            .unwrap_err(),
+        ControlError::InvalidAuthority
+    );
+    assert_eq!(closed_store.counts(), (0, 0, 0));
+    assert_eq!(rig.fixture.root_get(&path).body, expected_transfer);
+    assert_eq!(
+        rig.fixture.root_etag(&path).as_deref(),
+        Some(transfer_etag.as_str())
+    );
+    assert_eq!(
+        rig.cluster.root().snapshot(b"/quervant/v1/").await.records,
+        closed_etcd.records
+    );
+    rig.cluster
+        .root()
+        .try_put(&gate_key, &gate_before.value)
+        .await
+        .expect("restore gate");
+
+    assert_eq!(
+        rig.fixture
+            .root_put(&path, b"corrupt-active-authority")
+            .status,
+        200
+    );
+    let corrupt_store = GuardedStore::new(rig.fixture.authority_store(0));
+    assert!(
+        rig.coord
+            .install_owner(shard, successor.grant_id(), &corrupt_store)
+            .await
+            .is_err()
+    );
+    assert_eq!(corrupt_store.counts(), (0, 0, 0));
+    assert_eq!(
+        rig.fixture.root_get(&path).body,
+        b"corrupt-active-authority",
+        "corrupt authority is never repaired by installation"
+    );
+    assert_eq!(rig.fixture.root_delete(&path).status, 204);
+    let missing_store = GuardedStore::new(rig.fixture.authority_store(0));
+    assert_eq!(
+        rig.coord
+            .install_owner(shard, successor.grant_id(), &missing_store)
+            .await
+            .unwrap_err(),
+        ControlError::MissingAuthority
+    );
+    assert_eq!(missing_store.counts(), (0, 0, 0));
+    assert_ne!(rig.fixture.root_get(&path).status, 200);
+    assert_eq!(rig.fixture.root_put(&path, &expected_transfer).status, 200);
+    assert_eq!(rig.fixture.root_get(&path).body, expected_transfer);
+    assert_eq!(
+        rig.fixture.root_etag(&path).as_deref(),
+        Some(transfer_etag.as_str())
+    );
+
     rig.cluster.finish().await;
 }

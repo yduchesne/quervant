@@ -32,6 +32,7 @@
 #   tests/rustfs/run-d04.sh --writer-f2-smoke   D05-F2 publication/writer acceptance only
 #   tests/rustfs/run-d04.sh --lifecycle-smoke   D05-G real lifecycle RPC smoke
 #   tests/rustfs/run-d04.sh --host-smoke        D05-G2 focused host supervisor/lease/resource and stalled control-channel recovery smoke
+#   tests/rustfs/run-d04.sh --active-smoke      D05-H focused format-1 Active publication and reader/writer smoke
 set -euo pipefail
 
 readonly SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -203,6 +204,12 @@ readonly -a PUBLICATION_TESTS=(
   publication_owner_installation_cas_order_preserves_final_owner_on_real_services
   publication_owner_installation_stale_grant_and_leadership_rejects_on_real_services
   publication_owner_installation_lost_ack_is_reconciled_once_on_real_services
+  active_real_owner_transfer_publication_and_history
+)
+readonly ACTIVE_PUBLICATION_TARGET_TEST="active_real_owner_transfer_publication_and_history"
+readonly -a ACTIVE_REAL_LIB_TESTS=(
+  control::tests::publication_g2_real::active_real_publication_recovery_barrier
+  local::reader_real::active_real_reader_writer_observation
 )
 readonly CREDENTIAL_TARGET="d04_credentials_rustfs"
 readonly METADATA_TARGET="publication_metadata_rustfs"
@@ -377,7 +384,7 @@ chmod 600 "$case_log" || true
 mode="full"
 mode_selected=0
 child_artifact_arg=""
-usage_text="usage: $0 [--artifact-dir DIR] [--credential-smoke|--credential-boundary-smoke|--core-preparation-smoke|--metadata-smoke|--standalone-counter-regression|--publication|--publication-smoke|--authority-smoke|--authority-rpc-smoke|--reader-smoke|--writer-smoke|--writer-f2-smoke|--lifecycle-smoke|--host-smoke]"
+usage_text="usage: $0 [--artifact-dir DIR] [--credential-smoke|--credential-boundary-smoke|--core-preparation-smoke|--metadata-smoke|--standalone-counter-regression|--publication|--publication-smoke|--authority-smoke|--authority-rpc-smoke|--reader-smoke|--writer-smoke|--writer-f2-smoke|--lifecycle-smoke|--host-smoke|--active-smoke]"
 while [[ "$#" -gt 0 ]]; do
   case "$1" in
     --artifact-dir)
@@ -431,6 +438,9 @@ while [[ "$#" -gt 0 ]]; do
     --host-smoke)
       [[ "$mode_selected" -eq 0 ]] || usage_fail "$usage_text"
       mode="host-smoke"; mode_selected=1; shift ;;
+    --active-smoke)
+      [[ "$mode_selected" -eq 0 ]] || usage_fail "$usage_text"
+      mode="active-smoke"; mode_selected=1; shift ;;
     *)
       usage_fail "$usage_text"
       ;;
@@ -784,13 +794,13 @@ run_distributed_test_exact() {
   record_case "$name" PASS "" "tests/rustfs/run-d04.sh" "$label"
 }
 
-if [[ "$mode" == "publication" || "$mode" == "publication-smoke" || "$mode" == "authority-smoke" || "$mode" == "authority-rpc-smoke" || "$mode" == "reader-smoke" || "$mode" == "writer-smoke" || "$mode" == "writer-f2-smoke" || "$mode" == "lifecycle-smoke" || "$mode" == "host-smoke" ]]; then
+if [[ "$mode" == "publication" || "$mode" == "publication-smoke" || "$mode" == "authority-smoke" || "$mode" == "authority-rpc-smoke" || "$mode" == "reader-smoke" || "$mode" == "writer-smoke" || "$mode" == "writer-f2-smoke" || "$mode" == "lifecycle-smoke" || "$mode" == "host-smoke" || "$mode" == "active-smoke" ]]; then
   # The combined owned-etcd + real-provider target polls a large orchestration
   # future; keep a bounded, explicit test-thread stack rather than relying on
   # the harness default.
   export RUST_MIN_STACK="${RUST_MIN_STACK:-33554432}"
   require_pinned_protoc
-  if [[ "$mode" == "publication" ]]; then
+  if [[ "$mode" == "publication" || "$mode" == "active-smoke" ]]; then
     log "verifying ${PUBLICATION_TARGET} has every executable case"
     if publication_list="$(run_sanitized_capture cargo test --locked -p quervant-distributed --all-features \
       --test "$PUBLICATION_TARGET" -- --list --ignored)"; then
@@ -799,11 +809,17 @@ if [[ "$mode" == "publication" || "$mode" == "publication-smoke" || "$mode" == "
       status=$?
       unknown_fail DISCOVERY_FAILED "$status" "${PUBLICATION_TARGET} discovery failed with status ${status}"
     fi
-    for name in "${PUBLICATION_TESTS[@]}"; do
-      if [[ "$(grep -Fxc "${name}: test" <<< "$publication_list")" != "1" ]]; then
-        test_fail MISSING_MANDATORY_CASE "${PUBLICATION_TARGET} is missing executable test ${name}"
+    if [[ "$mode" == "publication" ]]; then
+      for name in "${PUBLICATION_TESTS[@]}"; do
+        if [[ "$(grep -Fxc "${name}: test" <<< "$publication_list")" != "1" ]]; then
+          test_fail MISSING_MANDATORY_CASE "${PUBLICATION_TARGET} is missing executable test ${name}"
+        fi
+      done
+    else
+      if [[ "$(grep -Fxc "${ACTIVE_PUBLICATION_TARGET_TEST}: test" <<< "$publication_list")" != "1" ]]; then
+        test_fail MISSING_OR_DUPLICATE_CASE "${PUBLICATION_TARGET} is missing or duplicating executable Active test ${ACTIVE_PUBLICATION_TARGET_TEST}"
       fi
-    done
+    fi
   fi
   log "verifying the crate-internal publication cases"
   if g2_list="$(run_sanitized_capture cargo test --locked -p quervant-distributed --all-features \
@@ -867,6 +883,28 @@ if [[ "$mode" == "publication" || "$mode" == "publication-smoke" || "$mode" == "
   done
   if [[ "$(grep -Fxc "${PUBLICATION_I_SMOKE_TEST}: test" <<< "$g2_list")" != "1" ]]; then
     test_fail MISSING_OR_DUPLICATE_CASE "D04-I lib target is missing the integration smoke case"
+  fi
+  if [[ "$mode" == "publication" || "$mode" == "active-smoke" ]]; then
+    if [[ "$(printf '%s\n' "${ACTIVE_REAL_LIB_TESTS[@]}" | sort | uniq -d)" != "" ]]; then
+      test_fail INVALID_CASE_SELECTION "D05-H Active selection contains duplicate case names"
+    fi
+    if [[ "${#ACTIVE_REAL_LIB_TESTS[@]}" -eq 0 ]]; then
+      test_fail INVALID_CASE_SELECTION "D05-H Active selection is empty"
+    fi
+    for name in "${ACTIVE_REAL_LIB_TESTS[@]}"; do
+      if [[ "$(grep -Fxc "${name}: test" <<< "$g2_list")" != "1" ]]; then
+        test_fail MISSING_OR_DUPLICATE_CASE "D05-H lib target is missing or duplicating executable test ${name}"
+      fi
+    done
+  fi
+  if [[ "$mode" == "active-smoke" ]]; then
+    log "running the D05-H Active publication target case serially"
+    run_distributed_test_exact "D05-H active publication" "$PUBLICATION_TARGET" "$ACTIVE_PUBLICATION_TARGET_TEST" || exit $?
+    for name in "${ACTIVE_REAL_LIB_TESTS[@]}"; do
+      run_distributed_lib_exact "D05-H Active" "$name" || exit $?
+    done
+    log "D05-H Active smoke passed"
+    pass_exit "ACTIVE_SMOKE_PASSED"
   fi
   if [[ "$mode" == "reader-smoke" ]]; then
     if [[ "$(printf '%s\n' "${READER_SMOKE_TESTS[@]}" | sort | uniq -d)" != "" ]]; then
@@ -1031,12 +1069,14 @@ if [[ "$mode" == "publication" || "$mode" == "publication-smoke" || "$mode" == "
   done
   log "running ${PUBLICATION_TARGET} serially against ${QUERVANT_RUSTFS_ENDPOINT}"
   if run_sanitized cargo test --locked -p quervant-distributed --all-features --test "$PUBLICATION_TARGET" -- \
-    --ignored --test-threads=1; then
+    --ignored --test-threads=1 --skip "$ACTIVE_PUBLICATION_TARGET_TEST"; then
     :
   else
     status=$?
     unknown_fail TARGET_COMMAND_UNKNOWN "$status" "${PUBLICATION_TARGET} failed with status ${status}"
   fi
+  log "running the D05-H Active publication target case serially"
+  run_distributed_test_exact "D05-H active publication" "$PUBLICATION_TARGET" "$ACTIVE_PUBLICATION_TARGET_TEST" || exit $?
   log "running the D04-G2 publication cases serially against ${QUERVANT_RUSTFS_ENDPOINT}"
   if run_sanitized cargo test --locked -p quervant-distributed --all-features --lib -- \
     --ignored --test-threads=1 publication_g2_real_; then
@@ -1105,6 +1145,10 @@ if [[ "$mode" == "publication" || "$mode" == "publication-smoke" || "$mode" == "
   done
   for name in "${HOST_PROCESS_TESTS[@]}"; do
     run_distributed_test_exact "D05-G2 host process" "$HOST_PROCESS_TARGET" "$name"
+  done
+  log "running the D05-H Active lib cases serially against ${QUERVANT_RUSTFS_ENDPOINT}"
+  for name in "${ACTIVE_REAL_LIB_TESTS[@]}"; do
+    run_distributed_lib_exact "D05-H Active" "$name" || exit $?
   done
   log "D04-P2/D04-D/D04-E/D04-G2/D04-I/D05-C/D05-E/D05-F publication and writer acceptance passed"
   log "D05-G lifecycle RPC acceptance passed"

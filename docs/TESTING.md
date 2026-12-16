@@ -1537,3 +1537,45 @@ and owned etcd fixture only; each Coordinator host serves one configured
 Authority shard scope, and no public mutation/query, enrollment, recovery,
 general administration, Active lifecycle, arbitrary S3 provider or throughput
 claim is included.
+
+## D05-H format-1 Active compatibility and real-runner artifacts
+
+D05-H decodes the reserved format-1 `Active` lifecycle tag (6) and
+`(ACTIVATE, Active)` receipt pair without adding any production transition or
+producer. Readers and control admission accept `Active` only where completed
+`Provisioned` authority is required and still require the exact schema/routing
+binding, grant, owner, enrollment, credential, recovery gate and recovery
+generation evidence. Activation evidence and the production cutover remain
+separate later work.
+
+The real etcd and RustFS runners select the ignored Active cases explicitly and
+fail closed when a selected case is missing, duplicated, skipped or not
+executed exactly once:
+
+- `tests/etcd/run.sh` selects
+  `active_real_catalog_views_rename_and_refusals` and
+  `active_real_grant_allocation_and_missing_domain`; its optional
+  `--active-smoke` mode runs only those two cases with the same owned pinned
+  etcd/protoc setup while preserving `--enrollment-smoke` and the no-argument
+  suite selection.
+- `tests/rustfs/run-d04.sh --publication` selects
+  `active_real_owner_transfer_publication_and_history` plus the in-crate
+  `control::tests::publication_g2_real::active_real_publication_recovery_barrier`
+  and `local::reader_real::active_real_reader_writer_observation` cases;
+  `--active-smoke` runs only those three Active cases with the same owned
+  etcd/RustFS fixture. `tests/distributed/run-publication.sh --active-smoke`
+  delegates to that mode and checks the child's individual sanitized case
+  outcomes rather than inferring PASS from the child exit status.
+
+Both `tests/etcd/run.sh` and the existing RustFS/combined runners use
+`tests/qa/run_artifact.py` for private directory validation, allowlisted child
+output filtering, private per-case `cases.json` evidence and an atomic
+single-link mode-0600 `result.json` containing exactly `version`, `outcome`,
+`exit_code` and `reason_code`. When `CODEGRINDER_CHECK_ARTIFACT_DIR` is supplied
+it is used as-is and earlier evidence is never overwritten; otherwise a private
+standalone directory is created and removed after the exit result is recorded.
+Missing, duplicate, skipped, ignored or failed mandatory cases never report
+PASS; an exact allowlisted repository panic location may classify as
+`TEST_FAILURE`, while a bare failed line, timeout, signal or ambiguous Cargo
+exit remains `UNKNOWN` unless an independent prerequisite failure establishes
+`ENVIRONMENT_FAILURE`.

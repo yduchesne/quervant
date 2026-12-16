@@ -3011,3 +3011,367 @@ async fn unavailable_backend_never_returns_cached_success() {
 
     fx.finish_after_restart().await;
 }
+
+// ===========================================================================
+// D05-H — format-1 Active catalog compatibility on real etcd.
+// ===========================================================================
+
+fn reseal_qcat(mut value: Vec<u8>) -> Vec<u8> {
+    use sha2::{Digest, Sha256};
+    assert_eq!(&value[..4], b"QCAT");
+    let body_len = u32::from_be_bytes(value[8..12].try_into().unwrap()) as usize;
+    assert_eq!(value.len(), 12 + body_len + 32);
+    let mut hasher = Sha256::new();
+    hasher.update(RECORD_DOMAIN);
+    hasher.update(&value[..12 + body_len]);
+    value.truncate(12 + body_len);
+    value.extend_from_slice(&hasher.finalize());
+    value
+}
+
+fn rewrite_index_lifecycle(value: &[u8], lifecycle: u8) -> Vec<u8> {
+    let mut updated = value.to_vec();
+    let name_len = usize::from(updated[12 + 16 + 8]);
+    let offset = 12 + 16 + 8 + 1 + name_len;
+    updated[offset] = lifecycle;
+    reseal_qcat(updated)
+}
+
+fn provisioning_progress_bytes(
+    index: IndexId,
+    operation: OperationId,
+    schema_sha: &[u8; 32],
+    shard_count: u32,
+    bitmap: &[u8],
+) -> Vec<u8> {
+    let mut body = fixture::cluster_id().as_bytes().to_vec();
+    body.extend_from_slice(&index.get().to_be_bytes());
+    body.extend_from_slice(operation.as_bytes());
+    body.extend_from_slice(&1u64.to_be_bytes());
+    body.extend_from_slice(schema_sha);
+    body.extend_from_slice(&shard_count.to_be_bytes());
+    body.extend_from_slice(&1u16.to_be_bytes());
+    body.extend_from_slice(&1u64.to_be_bytes());
+    body.extend_from_slice(&u16::try_from(bitmap.len()).unwrap().to_be_bytes());
+    body.extend_from_slice(bitmap);
+    qcat(6, &body)
+}
+
+#[tokio::test]
+#[ignore = "requires owned real etcd v3.6.17 fixture; run tests/etcd/run.sh"]
+async fn active_real_catalog_views_rename_and_refusals() {
+    let mut fx = EtcdFixture::start("D05H-A", 1).await;
+    let mut catalog = bootstrapped(&fx).await;
+    let descriptor = quervant_distributed::catalog::SchemaDescriptor::from_schema(&schema_simple())
+        .expect("schema descriptor");
+    let created = catalog
+        .create(op(1), nm("alpha"), &schema_simple(), 2)
+        .await
+        .expect("create alpha");
+    let index = created.index_id();
+    assert_eq!(index, idx(1));
+    let index_key = index_key_bytes(index);
+    let provision_op = op(0x70);
+
+    // Complete the durable Provisioned fixture: full bitmap plus both explicit
+    // initial domains for every shard, written only by the root fixture client.
+    let progress_key = format!("/quervant/v1/catalog/provisioning/{index}").into_bytes();
+    let progress =
+        provisioning_progress_bytes(index, provision_op, descriptor.sha(), 2, &[0b0000_0011]);
+    fx.root().put(&progress_key, &progress).await;
+    for shard in 0u32..2 {
+        let mut grant = fixture::cluster_id().as_bytes().to_vec();
+        grant.extend_from_slice(&index.get().to_be_bytes());
+        grant.extend_from_slice(&shard.to_be_bytes());
+        grant.extend_from_slice(&1u64.to_be_bytes());
+        grant.push(0);
+        fx.root()
+            .put(
+                &format!("/quervant/v1/publication/grants/{index}/{shard:08x}").into_bytes(),
+                &qcat(7, &grant),
+            )
+            .await;
+        let mut recovery = fixture::cluster_id().as_bytes().to_vec();
+        recovery.extend_from_slice(&index.get().to_be_bytes());
+        recovery.extend_from_slice(&shard.to_be_bytes());
+        recovery.extend_from_slice(&1u64.to_be_bytes());
+        recovery.push(1);
+        recovery.push(0);
+        fx.root()
+            .put(
+                &format!("/quervant/v1/publication/recovery/{index}/{shard:08x}").into_bytes(),
+                &qcat(8, &recovery),
+            )
+            .await;
+    }
+    let provisioned_raw = fx.root().exact(&index_key).await.expect("seeded index");
+    let provisioned = rewrite_index_lifecycle(&provisioned_raw.value, 5);
+    fx.root().put(&index_key, &provisioned).await;
+    let provisioned_fields = index_fields(&provisioned);
+    assert_eq!(provisioned_fields.lifecycle, 5);
+    let provisioned_view = catalog.view().await.expect("provisioned view");
+    assert_eq!(
+        catalog
+            .get_by_id(&provisioned_view, index)
+            .await
+            .expect("provisioned entry")
+            .expect("present")
+            .metadata()
+            .lifecycle(),
+        IndexLifecycle::Provisioned
+    );
+
+    // Snapshot the complete Provisioned fixture, then copy only the validated
+    // index body with lifecycle 6 and reseal the format-1 QCAT checksum.
+    let before_active = fx.root().snapshot(b"/quervant/v1/").await;
+    let provisioned_bytes = record(&before_active.records, &index_key).value.clone();
+    let active_bytes = rewrite_index_lifecycle(&provisioned_bytes, 6);
+    fx.root().put(&index_key, &active_bytes).await;
+    let observed = fx.root().exact(&index_key).await.expect("raw Active read");
+    assert_eq!(observed.value, active_bytes, "exact raw Active bytes");
+    let _ = qcat_body(&observed.value, 2);
+    // Independent checksum validation succeeds and only lifecycle changed.
+    let active_fields = index_fields(&observed.value);
+    assert_eq!(active_fields.lifecycle, 6);
+    assert_eq!(
+        (
+            active_fields.cid,
+            active_fields.id,
+            active_fields.name.as_str(),
+            active_fields.entry_version,
+            active_fields.schema_version,
+            active_fields.schema_sha,
+            active_fields.shard_count,
+            active_fields.hash_tag,
+            active_fields.routing_version,
+        ),
+        (
+            provisioned_fields.cid,
+            provisioned_fields.id,
+            provisioned_fields.name.as_str(),
+            provisioned_fields.entry_version,
+            provisioned_fields.schema_version,
+            provisioned_fields.schema_sha,
+            provisioned_fields.shard_count,
+            provisioned_fields.hash_tag,
+            provisioned_fields.routing_version,
+        )
+    );
+    let after_active = fx.root().snapshot(b"/quervant/v1/").await;
+    assert_eq!(after_active.revision, before_active.revision + 1);
+    for (key, before) in &before_active.records {
+        let after = record(&after_active.records, key);
+        if *key == index_key {
+            assert_eq!(before.value, provisioned_bytes);
+            assert_eq!(after.value, active_bytes);
+        } else {
+            assert_eq!(before, after, "lifecycle seed changed only index {key:?}");
+        }
+    }
+    assert_eq!(
+        after_active.records.len(),
+        before_active.records.len(),
+        "no extra keys written by Active seed"
+    );
+
+    // Real production catalog views and historical receipt remain independent.
+    let mut opened = writer(&fx).await;
+    let view = opened.view().await.expect("Active view");
+    let entry = opened
+        .get_by_id(&view, index)
+        .await
+        .expect("by id")
+        .expect("present");
+    assert_eq!(entry.metadata().lifecycle(), IndexLifecycle::Active);
+    assert_eq!(
+        entry.metadata().entry_version(),
+        EntryVersion::new(1).unwrap()
+    );
+    assert_eq!(entry.metadata().name().as_str(), "alpha");
+    assert_eq!(entry.metadata().schema_version(), SchemaVersion::INITIAL);
+    assert_eq!(entry.metadata().schema_sha(), descriptor.sha());
+    assert_eq!(entry.metadata().routing().shard_count(), 2);
+    assert_eq!(
+        opened
+            .get_by_name(&view, &nm("alpha"))
+            .await
+            .expect("by name")
+            .expect("present")
+            .metadata()
+            .index_id(),
+        index
+    );
+    let page = opened.list_page(&view, None, 8).await.expect("page");
+    assert_eq!(page.entries().len(), 1);
+    assert_eq!(
+        page.entries()[0].metadata().lifecycle(),
+        IndexLifecycle::Active
+    );
+    let schema = opened
+        .get_schema(&view, index, SchemaVersion::INITIAL)
+        .await
+        .expect("schema")
+        .expect("present");
+    assert_eq!(schema.sha(), descriptor.sha());
+    let historical = opened
+        .get_receipt(&view, op(1))
+        .await
+        .expect("historical receipt")
+        .expect("present");
+    assert_eq!(historical.resulting_lifecycle(), IndexLifecycle::Creating);
+    assert_eq!(historical.resulting_name().as_str(), "alpha");
+    assert_eq!(historical.resulting_schema_sha(), descriptor.sha());
+
+    // Rename on Active changes only meta/index/name/op and records Active.
+    let before_rename = fx.root().snapshot(b"/quervant/v1/").await;
+    let rename = opened
+        .rename(op(5), index, EntryVersion::new(1).unwrap(), nm("beta"))
+        .await
+        .expect("Active rename");
+    assert_eq!(rename.resulting_lifecycle(), IndexLifecycle::Active);
+    assert_eq!(rename.resulting_name().as_str(), "beta");
+    assert_eq!(rename.entry_version(), EntryVersion::new(2).unwrap());
+    assert_eq!(rename.resulting_schema_sha(), descriptor.sha());
+    let after_rename = fx.root().snapshot(b"/quervant/v1/").await;
+    assert_delta(
+        &before_rename,
+        &after_rename,
+        &[
+            META_KEY,
+            &index_key,
+            &name_key_bytes(&nm("beta")),
+            &op_key_bytes(op(5)),
+        ],
+        &[&name_key_bytes(&nm("alpha"))],
+        "Active rename",
+    );
+    for unchanged in [
+        progress_key.as_slice(),
+        schema_key_bytes(index, SchemaVersion::INITIAL).as_slice(),
+    ] {
+        assert_eq!(
+            record(&after_rename.records, unchanged),
+            record(&before_rename.records, unchanged),
+            "frozen record unchanged: {unchanged:?}"
+        );
+    }
+    assert_eq!(
+        rename.command_kind(),
+        2,
+        "rename receipt keeps command tag 2"
+    );
+    let rename_receipt_bytes = record(&after_rename.records, &op_key_bytes(op(5)))
+        .value
+        .clone();
+    let rename_fields = receipt_fields(&rename_receipt_bytes);
+    assert_eq!(rename_fields.kind, 2);
+    assert_eq!(rename_fields.lifecycle, 6);
+    assert_eq!(rename_fields.name, "beta");
+    assert_eq!(
+        rename_fields.command_sha,
+        independent_command_digest(
+            fixture::cluster_id(),
+            op(5),
+            2,
+            &rename_cmd_body(1, 1, "beta")
+        )
+    );
+    let fresh_view = opened.view().await.expect("fresh view");
+    let historical = opened
+        .get_receipt(&fresh_view, op(1))
+        .await
+        .expect("historical create receipt")
+        .expect("present");
+    assert_eq!(historical.resulting_lifecycle(), IndexLifecycle::Creating);
+    assert_eq!(historical.resulting_name().as_str(), "alpha");
+    assert_eq!(historical.resulting_schema_sha(), descriptor.sha());
+
+    // A second name provides a deterministic collision control.
+    opened
+        .create(op(6), nm("gamma"), &schema_simple(), 2)
+        .await
+        .expect("create gamma");
+    let before_refusals = fx.root().snapshot(b"/quervant/v1/").await;
+    let expected = EntryVersion::new(2).unwrap();
+    assert_eq!(
+        opened
+            .rename(op(7), index, EntryVersion::new(1).unwrap(), nm("delta"))
+            .await
+            .unwrap_err(),
+        CatalogError::StaleEntry
+    );
+    assert_eq!(
+        opened
+            .rename(op(7), index, expected, nm("gamma"))
+            .await
+            .unwrap_err(),
+        CatalogError::NameConflict
+    );
+    assert_eq!(
+        opened
+            .replace_schema(op(7), index, expected, &schema_b())
+            .await
+            .unwrap_err(),
+        CatalogError::InvalidLifecycle
+    );
+    assert_eq!(
+        opened
+            .begin_delete_unprovisioned(op(7), index, expected)
+            .await
+            .unwrap_err(),
+        CatalogError::InvalidLifecycle
+    );
+    assert_eq!(
+        opened
+            .finish_delete_unprovisioned(op(7), index, expected)
+            .await
+            .unwrap_err(),
+        CatalogError::InvalidLifecycle
+    );
+    // Recreating/reusing either live name is refused; no new Active record or
+    // fresh provisioning state is produced by any catalog method.
+    assert_eq!(
+        opened
+            .create(op(7), nm("beta"), &schema_simple(), 2)
+            .await
+            .unwrap_err(),
+        CatalogError::NameConflict
+    );
+    let after_refusals = fx.root().snapshot(b"/quervant/v1/").await;
+    assert_unchanged(&after_refusals, &before_refusals, "Active refusals");
+    assert!(
+        fx.root().exact(&op_key_bytes(op(7))).await.is_none(),
+        "no refusal receipt written"
+    );
+    let fresh_view = opened.view().await.expect("final view");
+    let final_entry = opened
+        .get_by_id(&fresh_view, index)
+        .await
+        .expect("final entry")
+        .expect("present");
+    assert_eq!(final_entry.metadata().lifecycle(), IndexLifecycle::Active);
+    assert_eq!(final_entry.metadata().name().as_str(), "beta");
+    assert_eq!(
+        final_entry.metadata().schema_version(),
+        SchemaVersion::INITIAL
+    );
+    assert_eq!(final_entry.metadata().schema_sha(), descriptor.sha());
+    assert_eq!(
+        opened
+            .get_receipt(&fresh_view, op(5))
+            .await
+            .expect("rename receipt")
+            .expect("present")
+            .resulting_lifecycle(),
+        IndexLifecycle::Active
+    );
+    // Sanity: the only Active tag present in raw catalog index records is ours.
+    let mut index_tags = Vec::new();
+    for (key, raw) in &fx.root().snapshot(CATALOG).await.records {
+        if key.starts_with(b"/quervant/v1/catalog/indexes/") {
+            index_tags.push(index_fields(&raw.value).lifecycle);
+        }
+    }
+    assert_eq!(index_tags.iter().filter(|tag| **tag == 6).count(), 1);
+    fx.finish().await;
+}

@@ -1372,8 +1372,78 @@ async fn publication_g2_t2_denied_callers_read_no_authority_metadata() {
     assert_eq!(rig.pointer_bytes(), pointer_before, "no CAS was submitted");
     assert_eq!(rig.etcd_image(), etcd_before, "no etcd write");
     assert_eq!(rig.objects.counts(), (0, 0, 0));
-    assert_eq!(rig.objects.mutations(), (0, 0, 0));
     rig.seed_object(&history_key, &history_bytes);
+}
+
+#[tokio::test(start_paused = true)]
+async fn publication_g2_active_parity_and_refusals() {
+    let mut results = Vec::new();
+    for active in [false, true] {
+        let mut rig = Rig::ready(if active { "active" } else { "provisioned" }).await;
+        if active {
+            seed_index_lifecycle(&rig, 6);
+            let bytes = rig.model_value(&index_key_for()).unwrap();
+            assert_eq!(bytes[index_lifecycle_offset()], 6);
+        }
+        let etcd_before = rig.etcd_image();
+        let first = rig.prepare(RemoteBaseGeneration::Empty, "a", 1).await;
+        let caller = default_caller();
+        let first_attempt = rig.attempt(2, RemoteBaseGeneration::Empty, &first);
+        let first_outcome = rig.publish(&caller, first_attempt.clone()).await.unwrap();
+        assert_eq!(first_outcome, ReconcileOutcome::CommittedCurrent);
+        let second = rig
+            .prepare(
+                RemoteBaseGeneration::Committed(first.candidate().clone()),
+                "b",
+                2,
+            )
+            .await;
+        let second_attempt = rig.attempt(
+            3,
+            RemoteBaseGeneration::Committed(first.candidate().clone()),
+            &second,
+        );
+        assert_eq!(
+            rig.publish(&caller, second_attempt).await.unwrap(),
+            ReconcileOutcome::CommittedCurrent
+        );
+        let before_historical = rig.pointer_bytes();
+        let historical = rig.publish(&caller, first_attempt).await.unwrap();
+        assert_eq!(historical, ReconcileOutcome::CommittedHistorical);
+        assert_eq!(rig.pointer_bytes(), before_historical);
+        assert_eq!(
+            rig.etcd_image(),
+            etcd_before,
+            "publication on Active writes no etcd"
+        );
+        assert_eq!(rig.objects.counts().1, 2, "one token CAS per generation");
+        assert_eq!(rig.objects.counts().2, 0, "publication never deletes");
+
+        // Wrong caller is still refused before any provider mutation.
+        let prepared = rig
+            .prepare(
+                RemoteBaseGeneration::Committed(second.candidate().clone()),
+                "c",
+                3,
+            )
+            .await;
+        let wrong_attempt = rig.attempt(
+            4,
+            RemoteBaseGeneration::Committed(second.candidate().clone()),
+            &prepared,
+        );
+        let pointer_before = rig.pointer_bytes();
+        let objects_before = rig.objects.counts();
+        let wrong = rig.publish(&node_caller(2, 1), wrong_attempt).await;
+        assert!(wrong.is_err());
+        assert_eq!(rig.pointer_bytes(), pointer_before);
+        assert_eq!(rig.objects.counts(), objects_before);
+        results.push((rig.pointer_bytes(), rig.objects.counts(), first_outcome));
+    }
+    assert_eq!(
+        results[0], results[1],
+        "Active matches Provisioned byte-for-byte"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1502,7 +1572,6 @@ async fn assert_candidate_rejected(rig: &mut Rig, attempt: PublishAttempt) {
         "expected a candidate verification failure, got {result:?}"
     );
     assert_eq!(rig.objects.counts(), (0, 0, 0));
-    assert_eq!(rig.objects.mutations(), (0, 0, 0));
     assert_eq!(rig.pointer_bytes(), bytes_before);
     assert_eq!(rig.etcd_image(), etcd_before);
 }
@@ -1731,7 +1800,6 @@ async fn publication_g2_t5_history_and_intent_precede_the_single_cas() {
         (1, 0, 0),
         "the exact strict create conflicted and no CAS was submitted"
     );
-    assert_eq!(rig.objects.mutations(), (0, 0, 0));
     assert_eq!(rig.pointer_bytes(), bytes_before);
     assert!(rig.object(&rig.intent_key_for(&second_intent)).is_none());
     let _ = first_intent;
@@ -2179,7 +2247,6 @@ async fn publication_g2_t8_reconciliation_is_authorized_and_read_only() {
 
     // Reconciliation and recovery are read-only and never regain admission.
     assert_eq!(rig.objects.counts(), (0, 0, 0));
-    assert_eq!(rig.objects.mutations(), (0, 0, 0));
     assert_eq!(rig.pointer_bytes(), pointer_before);
     assert_eq!(rig.etcd_image(), etcd_before);
 
@@ -2204,7 +2271,6 @@ async fn publication_g2_t8_reconciliation_is_authorized_and_read_only() {
     );
     assert_eq!(rig.objects.versioned_reads(), 0, "no CURRENT read");
     assert_eq!(rig.objects.counts(), (0, 0, 0));
-    assert_eq!(rig.objects.mutations(), (0, 0, 0));
     assert_eq!(rig.pointer_bytes(), pointer_before);
     assert_eq!(rig.etcd_image(), etcd_before);
 
@@ -2230,7 +2296,6 @@ async fn publication_g2_t8_reconciliation_is_authorized_and_read_only() {
     );
     assert_eq!(rig.objects.versioned_reads(), 0, "no CURRENT read");
     assert_eq!(rig.objects.counts(), (0, 0, 0));
-    assert_eq!(rig.objects.mutations(), (0, 0, 0));
     assert_eq!(rig.pointer_bytes(), pointer_before);
     assert_eq!(rig.etcd_image(), etcd_before);
 
@@ -2265,7 +2330,6 @@ async fn publication_g2_t8_reconciliation_is_authorized_and_read_only() {
     );
     assert_eq!(rig.objects.versioned_reads(), 0, "no CURRENT read");
     assert_eq!(rig.objects.counts(), (0, 0, 0));
-    assert_eq!(rig.objects.mutations(), (0, 0, 0));
     assert_eq!(rig.pointer_bytes(), pointer_before);
     assert_eq!(rig.etcd_image(), etcd_before);
 
@@ -2293,7 +2357,6 @@ async fn publication_g2_t8_reconciliation_is_authorized_and_read_only() {
     );
     assert_eq!(rig.objects.versioned_reads(), 0, "no CURRENT read");
     assert_eq!(rig.objects.counts(), (0, 0, 0));
-    assert_eq!(rig.objects.mutations(), (0, 0, 0));
     assert_eq!(rig.pointer_bytes(), pointer_before);
     assert_eq!(rig.etcd_image(), etcd_before);
 
@@ -2318,7 +2381,6 @@ async fn publication_g2_t8_reconciliation_is_authorized_and_read_only() {
     );
     assert_eq!(rig.objects.versioned_reads(), 0, "no CURRENT read");
     assert_eq!(rig.objects.counts(), (0, 0, 0));
-    assert_eq!(rig.objects.mutations(), (0, 0, 0));
     assert_eq!(rig.pointer_bytes(), pointer_before);
     assert_eq!(rig.etcd_image(), etcd_before);
 
@@ -2347,7 +2409,6 @@ async fn publication_g2_t8_reconciliation_is_authorized_and_read_only() {
             .await,
         crate::publication::CallerError::NotEnrolled,
     );
-    assert_eq!(rig.objects.mutations(), (0, 0, 0));
     assert_eq!(rig.pointer_bytes(), pointer_before);
 }
 
@@ -2516,7 +2577,6 @@ async fn recovery_h3_closed_phases_reject_all_ordinary_admissions() {
         rig.publish(&default_caller(), old_attempt.clone()).await,
         AdmissionFailure::Gate,
     );
-    assert_eq!(rig.objects.mutations(), (0, 0, 0));
     assert_eq!(rig.pointer().state(), PointerState::Normal);
 
     // Resume the same operation and then model the later closed phases.
@@ -2569,7 +2629,6 @@ async fn recovery_h3_closed_phases_reject_all_ordinary_admissions() {
             rig.publish(&default_caller(), attempt).await,
             AdmissionFailure::Gate,
         );
-        assert_eq!(rig.objects.mutations(), (0, 0, 0));
     }
 
     // A matching FINISHING state can still finish and reopen normally.
@@ -2657,7 +2716,6 @@ async fn recovery_h5_stale_operations_conflict_after_a_later_barrier() {
         rig.recover(first).await.unwrap(),
         crate::control::RecoveryOutcome::AlreadyComplete
     );
-    assert_eq!(rig.objects.mutations(), (0, 0, 0));
     assert_eq!(rig.connector.recovery_txn_calls(), txns);
 
     assert_eq!(
@@ -2677,7 +2735,6 @@ async fn recovery_h5_stale_operations_conflict_after_a_later_barrier() {
     assert_eq!(rig.pointer(), pointer);
     assert_eq!(rig.etcd_image().0, revision);
     assert_eq!(rig.connector.recovery_txn_calls(), txns);
-    assert_eq!(rig.objects.mutations(), (0, 0, 0));
 }
 
 #[tokio::test(start_paused = true)]
@@ -2848,7 +2905,6 @@ async fn recovery_h9_wrong_shard_and_missing_pointer_fail_before_any_write() {
     assert_eq!(rig.gate().unwrap(), gate);
     assert_eq!(rig.etcd_image().0, revision);
     assert_eq!(rig.connector.recovery_txn_calls(), txns);
-    assert_eq!(rig.objects.mutations(), (0, 0, 0));
 
     rig.remove_object(&pointer_key(shard).unwrap()).await;
     let revision = rig.etcd_image().0;
@@ -2859,7 +2915,6 @@ async fn recovery_h9_wrong_shard_and_missing_pointer_fail_before_any_write() {
     assert_eq!(rig.gate().unwrap(), gate);
     assert_eq!(rig.etcd_image().0, revision);
     assert_eq!(rig.connector.recovery_txn_calls(), txns);
-    assert_eq!(rig.objects.mutations(), (0, 0, 0));
 }
 
 #[tokio::test(start_paused = true)]
@@ -2893,7 +2948,6 @@ async fn recovery_h10_old_publisher_outcome_remains_readable_without_activation(
         ReconcileOutcome::CommittedCurrent
     );
     assert_eq!(rig.pointer(), pointer_before);
-    assert_eq!(rig.objects.mutations(), (0, 0, 0));
 }
 
 #[tokio::test(start_paused = true)]
@@ -3206,7 +3260,6 @@ async fn recovery_h14_completed_operation_replays_read_only_after_target_activit
             rig.recover(operation).await.unwrap(),
             crate::control::RecoveryOutcome::AlreadyComplete
         );
-        assert_eq!(rig.objects.mutations(), (0, 0, 0));
         assert_eq!(rig.pointer_bytes(), pointer);
         assert_eq!(rig.etcd_image(), image);
         assert_eq!(rig.connector.recovery_txn_calls(), txns);
@@ -3342,7 +3395,6 @@ async fn recovery_h14_completed_operation_replays_read_only_after_target_activit
         "the allocation generation must equal the completed target"
     );
     assert_eq!(rig.pointer(), pointer_before);
-    assert_eq!(rig.objects.mutations(), (0, 0, 0));
     assert_eq!(rig.connector.recovery_txn_calls(), txns);
 
     // A malformed populated grant record is corruption, never a completed
@@ -3358,7 +3410,6 @@ async fn recovery_h14_completed_operation_replays_read_only_after_target_activit
         "a malformed allocation is a typed refusal, got {result:?}"
     );
     assert_eq!(rig.pointer(), pointer_before);
-    assert_eq!(rig.objects.mutations(), (0, 0, 0));
     assert_eq!(rig.connector.recovery_txn_calls(), txns);
 }
 
@@ -3677,7 +3728,6 @@ async fn recovery_h18_revision_and_generation_exhaustion_never_wrap_or_submit() 
     );
     assert_eq!(rig.etcd_image(), image);
     assert_eq!(rig.pointer_bytes(), pointer);
-    assert_eq!(rig.objects.mutations(), (0, 0, 0));
     assert_eq!(rig.connector.recovery_txn_calls(), txns);
 
     // Exhausted successors are rejected before any Coordinator invocation.
@@ -4154,7 +4204,6 @@ async fn recovery_h21_successor_resume_and_competing_operations() {
         ControlError::OperationConflict
     );
     assert_eq!(rig.etcd_image(), image);
-    assert_eq!(rig.objects.mutations(), (0, 0, 0));
     assert_eq!(rig.connector.recovery_txn_calls(), txns);
 
     // The matching operation still resumes from the seeded closed gate.

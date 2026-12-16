@@ -397,7 +397,7 @@ class StandardWorkflowContractTests(unittest.TestCase):
         self.assertIn('"rustc 1.98.1 "*', runner)
         self.assertIn('"cargo 1.98.1 "*', runner)
         self.assertIn(
-            "usage: run-publication.sh [--integration-smoke|--authority-smoke|--authority-rpc-smoke|--reader-smoke|--writer-smoke|--writer-f2-smoke|--lifecycle-smoke|--host-smoke]",
+            "usage: run-publication.sh [--integration-smoke|--authority-smoke|--authority-rpc-smoke|--reader-smoke|--writer-smoke|--writer-f2-smoke|--lifecycle-smoke|--host-smoke|--active-smoke]",
             runner,
         )
         self.assertIn("--integration-smoke)", runner)
@@ -415,6 +415,8 @@ class StandardWorkflowContractTests(unittest.TestCase):
         self.assertIn("bash tests/rustfs/run-d04.sh --lifecycle-smoke", runner)
         self.assertIn("--host-smoke)", runner)
         self.assertIn("bash tests/rustfs/run-d04.sh --host-smoke", runner)
+        self.assertIn("--active-smoke)", runner)
+        self.assertIn("bash tests/rustfs/run-d04.sh --active-smoke", runner)
         self.assertIn("tests/etcd/install-fixture.sh", runner)
         self.assertIn("export QUERVANT_D02_REAL_ETCD=1", runner)
         self.assertIn("export QUERVANT_D03_REAL_ETCD=1", runner)
@@ -462,6 +464,7 @@ class StandardWorkflowContractTests(unittest.TestCase):
             "publication_owner_installation_cas_order_preserves_final_owner_on_real_services",
             "publication_owner_installation_stale_grant_and_leadership_rejects_on_real_services",
             "publication_owner_installation_lost_ack_is_reconciled_once_on_real_services",
+            "active_real_owner_transfer_publication_and_history",
         )
         for name in publication_tests:
             self.assertIn(name, rustfs_runner)
@@ -1863,10 +1866,15 @@ class StandardWorkflowContractTests(unittest.TestCase):
         self.assertIn("expected exactly one ignored D05-D control case", runner)
         self.assertNotIn("control::tests::enrollment_real::$case_name", runner)
         self.assertIn("--enrollment-smoke", runner)
+        self.assertIn("--active-smoke", runner)
+        self.assertIn("active_real_catalog_views_rename_and_refusals", runner)
+        self.assertIn("active_real_grant_allocation_and_missing_domain", runner)
+        self.assertIn("run_artifact.py", runner)
+        self.assertIn("CODEGRINDER_CHECK_ARTIFACT_DIR", runner)
         self.assertIn("not uniquely discovered", runner)
         self.assertIn('while IFS= read -r case_name', runner)
         # The no-argument path remains authoritative and takes no other mode.
-        self.assertIn("usage: run.sh [--enrollment-smoke]", runner)
+        self.assertIn("usage: run.sh [--enrollment-smoke|--active-smoke]", runner)
         self.assertNotIn("--skip", runner)
         self.assertNotIn("continue-on-error", runner)
         source = (
@@ -1898,7 +1906,7 @@ class StandardWorkflowContractTests(unittest.TestCase):
 
             stub("rustc", 'if [[ "${1:-}" == "-vV" ]]; then echo "host: x86_64-unknown-linux-gnu"; '
                  'else echo "rustc 1.98.1 (stub)"; fi\n')
-            stub("cargo", r'''
+            stub("cargo", r"""
 printf '%s\n' "$*" >> "$QA_CARGO_LOG"
 if [[ "${1:-}" == "--version" ]]; then echo "cargo 1.98.1 (stub)"; exit 0; fi
 if [[ "${1:-}" == "fetch" ]]; then exit 0; fi
@@ -1909,7 +1917,25 @@ if [[ "$*" == *" --list"* && "$*" != *" --list --ignored"* ]]; then
   exit 0
 fi
 if [[ "$*" == *" --list --ignored"* ]]; then
-  if [[ "$*" == *" --test enrollment_etcd"* ]]; then
+  if [[ "$*" == *" --test catalog_etcd"* ]]; then
+    if [[ "${QA_LIST_MISSING_CATALOG:-0}" != 1 ]]; then
+      printf '%s\n' "active_real_catalog_views_rename_and_refusals: test"
+      printf '%s\n' "catalog_suite_control: test"
+      if [[ "${QA_DUP_ACTIVE_CATALOG:-0}" == 1 ]]; then
+        printf '%s\n' "active_real_catalog_views_rename_and_refusals: test"
+      fi
+    fi
+  elif [[ "$*" == *" --test grant_etcd"* ]]; then
+    if [[ "${QA_LIST_MISSING_GRANT:-0}" != 1 ]]; then
+      printf '%s\n' "active_real_grant_allocation_and_missing_domain: test"
+      printf '%s\n' "grant_suite_control: test"
+      if [[ "${QA_DUP_ACTIVE_GRANT:-0}" == 1 ]]; then
+        printf '%s\n' "active_real_grant_allocation_and_missing_domain: test"
+      fi
+    fi
+  elif [[ "$*" == *" --test provisioning_etcd"* ]]; then
+    printf '%s\n' "provisioning_suite_control: test"
+  elif [[ "$*" == *" --test enrollment_etcd"* ]]; then
     if [[ "${QA_LIST_MISSING_INT:-0}" != 1 ]]; then
       printf '%s\n' "enrollment_real_etcd_durable_binding_rbac_and_denial: test"
       printf '%s\n' "enrollment_real_negative_control: test"
@@ -1943,10 +1969,33 @@ if [[ "$*" == *" --ignored --exact --test-threads=1"* ]]; then
   printf '%s\n' "running 1 test"
   printf '%s\n' "test selected_case ... ok"
   printf '%s\n' "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s"
+  exit 0
+fi
+if [[ "$*" == *" --ignored --test-threads=1"* ]]; then
+  if [[ "$*" == *" --test catalog_etcd "* ]]; then
+    printf '%s\n' "test active_real_catalog_views_rename_and_refusals ... ok"
+    printf '%s\n' "test catalog_suite_control ... ok"
+    printf '%s\n' "test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s"
+  elif [[ "$*" == *" --test grant_etcd "* ]]; then
+    printf '%s\n' "test active_real_grant_allocation_and_missing_domain ... ok"
+    printf '%s\n' "test grant_suite_control ... ok"
+    printf '%s\n' "test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s"
+  elif [[ "$*" == *" --test provisioning_etcd "* ]]; then
+    printf '%s\n' "test provisioning_suite_control ... ok"
+    printf '%s\n' "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s"
+  elif [[ "$*" == *" --test control_etcd "* ]]; then
+    printf '%s\n' "test report::reader_report_real_etcd_tag4_replay_stale_and_lease_loss ... ok"
+    printf '%s\n' "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s"
+  fi
 fi
 exit 0
+""")
+            stub("python3", f'''if [[ "${{1:-}}" == "tests/etcd/protoc-path.py" ]]; then
+  printf '%s\\n' "$QA_PROTOC_STUB"
+  exit 0
+fi
+exec "{sys.executable}" "$@"
 ''')
-            stub("python3", 'printf "%s\\n" "$QA_PROTOC_STUB"\n')
             stub("protoc", 'echo "libprotoc 31.1"\n')
             stub("curl", r'''
 out=""
@@ -2054,6 +2103,45 @@ chmod +x "$dir/etcd" "$dir/etcdctl"
             ))
             self.assertEqual(smoke_calls[1].count(" --ignored --exact "), 1)
 
+            # Focused Active smoke selects only the discovered Active catalog and
+            # grant cases, once each, after the owned setup.
+            result, calls = invocation({}, ["--active-smoke"])
+            self.assertEqual(result.returncode, 0, result.stderr)
+            active_calls = [
+                call for call in calls
+                if " --list " not in call and " --ignored --exact --test-threads=1" in call
+            ]
+            self.assertEqual(len(active_calls), 2, calls)
+            self.assertTrue(active_calls[0].endswith(
+                "active_real_catalog_views_rename_and_refusals -- --ignored --exact --test-threads=1"
+            ))
+            self.assertTrue(active_calls[1].endswith(
+                "active_real_grant_allocation_and_missing_domain -- --ignored --exact --test-threads=1"
+            ))
+            self.assertFalse(any(
+                " --test control_etcd " in f" {call} " or " --test provisioning_etcd " in f" {call} "
+                for call in calls
+            ), calls)
+
+            # Missing or duplicate Active cases fail closed before any case runs.
+            for flag, leaf in (
+                ("QA_LIST_MISSING_CATALOG", "active_real_catalog_views_rename_and_refusals"),
+                ("QA_DUP_ACTIVE_CATALOG", "active_real_catalog_views_rename_and_refusals"),
+                ("QA_LIST_MISSING_GRANT", "active_real_grant_allocation_and_missing_domain"),
+                ("QA_DUP_ACTIVE_GRANT", "active_real_grant_allocation_and_missing_domain"),
+            ):
+                result, calls = invocation({flag: "1"}, ["--active-smoke"])
+                self.assertNotEqual(result.returncode, 0, flag)
+                self.assertTrue(
+                    "MISSING_ACTIVE_CASE" in result.stderr
+                    or "missing or duplicated" in result.stderr
+                    or "D05-H catalog target" in result.stderr
+                    or "D05-H grant target" in result.stderr,
+                    (flag, result.stderr),
+                )
+                self.assertNotIn("--ignored --exact", "\n".join(calls), flag)
+                self.assertNotIn("D05-H Active smoke passed", result.stdout)
+
             # A missing/zero integration or in-crate discovery result fails
             # closed before any case executes.
             for missing in ({"QA_LIST_MISSING_INT": "1"}, {"QA_LIST_MISSING_LIB": "1"}):
@@ -2151,6 +2239,7 @@ chmod +x "$dir/etcd" "$dir/etcdctl"
             "publication_owner_installation_cas_order_preserves_final_owner_on_real_services",
             "publication_owner_installation_stale_grant_and_leadership_rejects_on_real_services",
             "publication_owner_installation_lost_ack_is_reconciled_once_on_real_services",
+            "active_real_owner_transfer_publication_and_history",
         )
         g2_tests = (
             "publication_g2_real_r01_publishes_two_generations_on_real_services",
@@ -2208,6 +2297,7 @@ chmod +x "$dir/etcd" "$dir/etcdctl"
             "placement_real_d2_revocation_between_probe_and_cas_conflicts",
             "placement_real_d2_leader_lease_loss_and_failover_recover",
             "placement_real_d2_majority_quorum_loss_never_commits",
+            "active_real_reader_writer_observation",
         )
         writer_tests = (
             "writer_real_r01_empty_install_cold_open_and_healthy_reconcile",
@@ -2279,6 +2369,7 @@ chmod +x "$dir/etcd" "$dir/etcdctl"
                     for name in service_tests
                 )
                 + "    echo 'control::tests::publication_g2::authority_rpc_real::authority_rpc_real_t7_cross_process_publish_takeover_and_reconcile: test'\n"
+                + "    echo 'control::tests::publication_g2_real::active_real_publication_recovery_barrier: test'\n"
                 + "    for gcase in lifecycle_rpc_real_g01_reader_empty_commit_and_replacement lifecycle_rpc_real_g02_writer_confirmation_handoff_and_release lifecycle_rpc_real_g03_auth_replay_revocation_and_bounds; do\n"
                 + "      if [[ \"${QA_OMIT_LIFECYCLE_CASE:-}\" != \"$gcase\" ]]; then echo \"control::tests::lifecycle_rpc_real::${gcase}: test\"; fi\n"
                 + "    done\n"
@@ -2319,6 +2410,14 @@ chmod +x "$dir/etcd" "$dir/etcdctl"
                 "  exit 0\n"
                 "fi\n"
                 'if [[ "$*" == *" --exact control::tests::publication_g2::authority_rpc_real::"* && "$*" != *" --list "* ]]; then\n'
+                "  printf '%s\\n' 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s'\n"
+                "  exit 0\n"
+                "fi\n"
+                'if [[ "$*" == *" --exact active_real_owner_transfer_publication_and_history"* ]]; then\n'
+                "  printf '%s\\n' 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s'\n"
+                "  exit 0\n"
+                "fi\n"
+                'if [[ "$*" == *" --exact control::tests::publication_g2_real::active_real_publication_recovery_barrier"* ]]; then\n'
                 "  printf '%s\\n' 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s'\n"
                 "  exit 0\n"
                 "fi\n"
@@ -2452,7 +2551,7 @@ chmod +x "$dir/etcd" "$dir/etcdctl"
             # D04 cases were found, and never runs a partial reader selection.
             log = root / "cargo-missing.log"
             env["QA_CARGO_LOG"] = str(log)
-            env["QA_OMIT_READER_CASE"] = reader_tests[-1]
+            env["QA_OMIT_READER_CASE"] = reader_tests[-2]
             result = subprocess.run(
                 ["bash", str(runner), "--publication"],
                 cwd=ROOT,
@@ -2810,7 +2909,17 @@ chmod +x "$dir/etcd" "$dir/etcdctl"
                 if " --test publication_etcd_rustfs " in f" {call} "
                 and "--list" not in call
             ]
-            self.assertEqual(len(publication_target_runs), 1, calls)
+            self.assertEqual(len(publication_target_runs), 2, calls)
+            broad_publication = [
+                call for call in publication_target_runs if "--exact" not in call
+            ]
+            active_publication = [
+                call
+                for call in publication_target_runs
+                if "--exact active_real_owner_transfer_publication_and_history" in call
+            ]
+            self.assertEqual(len(broad_publication), 1, calls)
+            self.assertEqual(len(active_publication), 1, calls)
             self.assertEqual(list(tmp.iterdir()), [])
 
             fail_artifact = root / "publication-full-fail"

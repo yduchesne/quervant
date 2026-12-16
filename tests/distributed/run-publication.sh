@@ -18,6 +18,7 @@
 #   tests/distributed/run-publication.sh --writer-f2-smoke
 #   tests/distributed/run-publication.sh --lifecycle-smoke
 #   tests/distributed/run-publication.sh --host-smoke
+#   tests/distributed/run-publication.sh --active-smoke
 #
 # The no-argument form is the mandatory combined runner. The optional
 # `--integration-smoke` form uses the same owned-service and toolchain setup but
@@ -57,7 +58,7 @@ env_fail() {
   exit 2
 }
 usage_fail() {
-  printf '%s\n' "usage: run-publication.sh [--integration-smoke|--authority-smoke|--authority-rpc-smoke|--reader-smoke|--writer-smoke|--writer-f2-smoke|--lifecycle-smoke|--host-smoke]" >&2
+  printf '%s\n' "usage: run-publication.sh [--integration-smoke|--authority-smoke|--authority-rpc-smoke|--reader-smoke|--writer-smoke|--writer-f2-smoke|--lifecycle-smoke|--host-smoke|--active-smoke]" >&2
   result_outcome="ENVIRONMENT_FAILURE"
   result_reason="INVALID_USAGE"
   result_exit=2
@@ -174,6 +175,7 @@ if [ "$#" -eq 1 ]; then
     --writer-f2-smoke) mode="writer-f2-smoke" ;;
     --lifecycle-smoke) mode="lifecycle-smoke" ;;
     --host-smoke) mode="host-smoke" ;;
+    --active-smoke) mode="active-smoke" ;;
     *)
       usage_fail
       ;;
@@ -280,6 +282,11 @@ readonly -a DELEGATED_HOST_SMOKE_CASES=(
   host::tests_real::host_real_r10_supervisor_worker_completion_and_panic
   control::tests::etcd_channel_real::etcd_channel_real_stalled_transport_invalidates_cached_generation
 )
+readonly -a DELEGATED_ACTIVE_CASES=(
+  active_real_owner_transfer_publication_and_history
+  control::tests::publication_g2_real::active_real_publication_recovery_barrier
+  local::reader_real::active_real_reader_writer_observation
+)
 child_aux="$work/rustfs-child-artifact"
 mkdir -m 700 "$child_aux"
 if ! python3 tests/qa/run_artifact.py validate-dir "$child_aux"; then
@@ -313,6 +320,9 @@ case "$mode" in
     ;;
   host-smoke)
     run_child_sanitized env -u CODEGRINDER_CHECK_ARTIFACT_DIR bash tests/rustfs/run-d04.sh --host-smoke --artifact-dir "$child_aux" || child_status=$?
+    ;;
+  active-smoke)
+    run_child_sanitized env -u CODEGRINDER_CHECK_ARTIFACT_DIR bash tests/rustfs/run-d04.sh --active-smoke --artifact-dir "$child_aux" || child_status=$?
     ;;
   *)
     run_child_sanitized env -u CODEGRINDER_CHECK_ARTIFACT_DIR bash tests/rustfs/run-d04.sh --publication --artifact-dir "$child_aux" || child_status=$?
@@ -362,14 +372,15 @@ if [[ "$child_cases_ok" -ne 1 || "$child_outcome" != "PASS" || "$child_exit" != 
 fi
 verify_delegated_case() {
   local expected="$1"
-  local count
+  local count passed
   count="$(printf '%s\n' "$child_cases_text" | awk -F '\t' -v id="$expected" '$1 == id {n += 1} END {print n + 0}')"
-  if [[ "$count" != "1" ]]; then
+  passed="$(printf '%s\n' "$child_cases_text" | awk -F '\t' -v id="$expected" '$1 == id && $2 == "PASS" {n += 1} END {print n + 0}')"
+  if [[ "$count" != "1" || "$passed" != "1" ]]; then
     record_case "rustfs_child_${mode}" FAIL "MISSING_DELEGATED_CASE" "tests/distributed/run-publication.sh" "delegated case inventory mismatch"
     result_outcome="TEST_FAILURE"
     result_reason="MISSING_DELEGATED_CASE"
     result_exit=1
-    printf 'run-publication.sh: delegated child is missing or duplicating mandatory case\n' >&2
+    printf 'run-publication.sh: delegated child is missing, duplicating or failing mandatory case\n' >&2
     exit 1
   fi
 }
@@ -384,6 +395,11 @@ if [[ "$mode" == "publication" || "$mode" == "full" ]]; then
   done
 elif [[ "$mode" == "host-smoke" ]]; then
   for expected in "${DELEGATED_HOST_SMOKE_CASES[@]}"; do
+    verify_delegated_case "$expected"
+  done
+fi
+if [[ "$mode" == "publication" || "$mode" == "full" || "$mode" == "active-smoke" ]]; then
+  for expected in "${DELEGATED_ACTIVE_CASES[@]}"; do
     verify_delegated_case "$expected"
   done
 fi
@@ -420,6 +436,10 @@ case "$mode" in
   host-smoke)
     echo "D05-G2 host smoke passed"
     pass_exit "HOST_SMOKE_PASSED"
+    ;;
+  active-smoke)
+    echo "D05-H Active smoke passed"
+    pass_exit "ACTIVE_SMOKE_PASSED"
     ;;
   *)
     echo "D04-P2/D04-I/D05-C/D05-E/D05-F combined publication, reader and writer acceptance passed"
