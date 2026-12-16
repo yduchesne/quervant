@@ -498,3 +498,95 @@ fn coordinator_config_validates_rosters_pins_scope_and_instructions() {
         Some(HostError::UnsafeFile)
     );
 }
+
+#[test]
+fn node_config_binds_every_tls_leaf_to_exact_enrollment_fingerprint() {
+    let dir = temp_dir("node-leaf-binding");
+    let pki_dir = temp_dir("node-leaf-pki");
+    let pki = pki::generate(pki_dir.path());
+    let workspace = dir.path().join("workspace");
+    std::fs::create_dir(&workspace).unwrap();
+    std::fs::set_permissions(
+        &workspace,
+        std::os::unix::fs::PermissionsExt::from_mode(0o700),
+    )
+    .unwrap();
+    let valid = stable_node_json(&pki, &workspace);
+    let valid_path = write_json(&dir.path().join("valid.json"), &valid);
+    let config = NodeConfig::load(valid_path.to_str().unwrap()).expect("valid node leaf binding");
+    assert_eq!(config.node.get(), 1);
+
+    // Independently substitute a valid Coordinator/other-role leaf at each
+    // node TLS use: config fails closed with a fixed sanitized error before
+    // any listener, registration or provider work.
+    let wrong_role = pki.coord_a.cert.display().to_string();
+    let mut etcd_wrong = valid.clone();
+    etcd_wrong["etcd_endpoints"][0]["cert_file"] = json!(wrong_role);
+    let mut lifecycle_wrong = valid.clone();
+    lifecycle_wrong["lifecycle_server"]["cert_file"] = json!(wrong_role);
+    let mut authority_wrong = valid.clone();
+    authority_wrong["authority_cert_file"] = json!(wrong_role);
+    for (label, value) in [
+        ("etcd", etcd_wrong),
+        ("lifecycle", lifecycle_wrong),
+        ("authority", authority_wrong),
+    ] {
+        let path = write_json(&dir.path().join(format!("{label}.json")), &value);
+        assert_eq!(
+            NodeConfig::load(path.to_str().unwrap()).err(),
+            Some(HostError::TlsConfig),
+            "{label} wrong-role leaf must be refused"
+        );
+    }
+
+    // Malformed and empty node certificate material is refused by the shared
+    // actual-certificate parser.
+    let malformed = write_private(
+        &dir.path().join("malformed.pem"),
+        b"-----BEGIN CERTIFICATE-----\nnot-der\n-----END CERTIFICATE-----\n",
+    );
+    let mut malformed_value = valid.clone();
+    malformed_value["authority_cert_file"] = json!(malformed.display().to_string());
+    let malformed_path = write_json(&dir.path().join("malformed.json"), &malformed_value);
+    assert_eq!(
+        NodeConfig::load(malformed_path.to_str().unwrap()).err(),
+        Some(HostError::TlsConfig)
+    );
+    let empty = write_private(&dir.path().join("empty.pem"), b"");
+    let mut empty_value = valid.clone();
+    empty_value["etcd_endpoints"][0]["cert_file"] = json!(empty.display().to_string());
+    let empty_path = write_json(&dir.path().join("empty.json"), &empty_value);
+    assert_eq!(
+        NodeConfig::load(empty_path.to_str().unwrap()).err(),
+        Some(HostError::TlsConfig)
+    );
+}
+
+#[test]
+fn shutdown_settlement_requires_every_owner_counter_and_workspace_clean() {
+    use crate::local::OwnerSnapshot;
+    assert!(super::node::owner_physically_settled(
+        &OwnerSnapshot::default()
+    ));
+    for field in [
+        |s: &mut OwnerSnapshot| s.records = 1,
+        |s: &mut OwnerSnapshot| s.queued = 1,
+        |s: &mut OwnerSnapshot| s.unsettled_tasks = 1,
+        |s: &mut OwnerSnapshot| s.pins = 1,
+        |s: &mut OwnerSnapshot| s.predispatch_calls = 1,
+        |s: &mut OwnerSnapshot| s.active_calls = 1,
+        |s: &mut OwnerSnapshot| s.cleanup_pending = true,
+    ] {
+        let mut candidate = OwnerSnapshot::default();
+        field(&mut candidate);
+        assert!(
+            !super::node::owner_physically_settled(&candidate),
+            "unsettled owner snapshot must fail closed"
+        );
+    }
+    let closed = OwnerSnapshot {
+        admission_closed: true,
+        ..OwnerSnapshot::default()
+    };
+    assert!(super::node::owner_physically_settled(&closed));
+}

@@ -184,6 +184,69 @@ class RunArtifactHelperTests(unittest.TestCase):
                 ["cases.json", "result.json"],
             )
 
+    def test_read_result_and_emit_cases_round_trip_and_reject_tampering(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            os.chmod(base, 0o700)
+            artifact = private_dir(base, "round-trip")
+            cases = base / "cases.tsv"
+            cases.write_text(
+                "case_one\tPASS\t\ttests/a.sh\tok context\n"
+                "case_two\tFAIL\tEXIT_7\ttests/b.sh\tbad detail\n",
+                encoding="utf-8",
+            )
+            result = self.run_helper(
+                "write-result",
+                "--dir",
+                str(artifact),
+                "--outcome",
+                "TEST_FAILURE",
+                "--exit-code",
+                "1",
+                "--reason-code",
+                "CASE_FAILED",
+                "--cases",
+                str(cases),
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            read = self.run_helper("read-result", "--dir", str(artifact))
+            self.assertEqual(read.returncode, 0, read.stderr)
+            self.assertEqual(read.stdout.strip(), "TEST_FAILURE\t1\tCASE_FAILED")
+            emitted = self.run_helper("emit-cases", "--dir", str(artifact))
+            self.assertEqual(emitted.returncode, 0, emitted.stderr)
+            lines = emitted.stdout.splitlines()
+            self.assertEqual(len(lines), 2)
+            self.assertTrue(lines[0].startswith("case_one\tPASS\t\ttests/a.sh\t"))
+            self.assertTrue(
+                lines[1].startswith("case_two\tFAIL\tEXIT_7\ttests/b.sh\t")
+            )
+            # Missing/invalid artifacts fail closed instead of fabricating fields.
+            empty = private_dir(base, "empty")
+            self.assertNotEqual(
+                self.run_helper("read-result", "--dir", str(empty)).returncode, 0
+            )
+            self.assertNotEqual(
+                self.run_helper("emit-cases", "--dir", str(empty)).returncode, 0
+            )
+            tampered = private_dir(base, "tampered")
+            bad = tampered / "result.json"
+            bad.write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "outcome": "PASS",
+                        "exit_code": 0,
+                        "reason_code": "OK",
+                        "extra": 1,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            os.chmod(bad, 0o600)
+            self.assertNotEqual(
+                self.run_helper("read-result", "--dir", str(tampered)).returncode, 0
+            )
+
     def test_outcomes_exit_consistency_and_invalid_inputs(self) -> None:
         with tempfile.TemporaryDirectory() as raw:
             base = Path(raw)
@@ -379,6 +442,8 @@ class SyntheticRunnerProtocolTests(unittest.TestCase):
             "    [[ \"${QA_OMIT_HOST_CASE:-}\" != host_real_r03_revocation_closes_admission_and_releases_owned_cleanup ]] && echo 'host::tests_real::host_real_r03_revocation_closes_admission_and_releases_owned_cleanup: test'\n"
             "    [[ \"${QA_OMIT_HOST_CASE:-}\" != host_real_r04_coordinator_restart_requires_fresh_probes ]] && echo 'host::tests_real::host_real_r04_coordinator_restart_requires_fresh_probes: test'\n"
             "    [[ \"${QA_OMIT_HOST_CASE:-}\" != host_real_r05_stable_cycles_and_coordinator_disconnection ]] && echo 'host::tests_real::host_real_r05_stable_cycles_and_coordinator_disconnection: test'\n"
+      "    [[ \"${QA_OMIT_HOST_CASE:-}\" != host_real_r06_slow_bootstrap_interrupted_residue_and_clean_quarantine ]] && echo 'host::tests_real::host_real_r06_slow_bootstrap_interrupted_residue_and_clean_quarantine: test'\n"
+      "    [[ \"${QA_OMIT_HOST_CASE:-}\" != host_real_r07_wrong_scoped_credentials_fail_activation_and_matching_control_succeeds ]] && echo 'host::tests_real::host_real_r07_wrong_scoped_credentials_fail_activation_and_matching_control_succeeds: test'\n"
             '    [[ "${QA_DUPLICATE_HOST_CASE:-0}" == "1" ]] && echo "host::tests_real::host_real_r01_node_reader_empty_commit_and_probe: test"\n'
             '    [[ "${QA_DUPLICATE_LIFECYCLE_CASE:-0}" == "1" ]] && echo "control::tests::lifecycle_rpc_real::lifecycle_rpc_real_g01_reader_empty_commit_and_replacement: test"\n'
             "  fi\n"

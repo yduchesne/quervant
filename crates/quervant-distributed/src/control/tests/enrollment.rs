@@ -2629,3 +2629,70 @@ async fn f3_actual_allocation_rejects_canonical_denial_at_the_grant_commit_bound
         );
     }
 }
+
+#[tokio::test]
+async fn t8_guarded_renewal_retains_original_session_across_recoverable_transport_failure() {
+    let (_model, connector, _coord) = guarded_setup().await;
+    let mut node = NodeDriver::new_guarded(
+        connector.clone(),
+        NodeId::new(1).unwrap(),
+        advert(RoleMask::BOTH),
+        Incarnation::new(1).unwrap(),
+    );
+    assert!(matches!(
+        node.tick().await.unwrap(),
+        NodeTick::Registered { incarnation } if incarnation == Incarnation::new(1).unwrap()
+    ));
+    let txns_before = connector.txn_calls();
+    let model_before = model_image(&connector.model.lock().unwrap());
+    let live_key = live_key(NodeId::new(1).unwrap());
+    let epoch_key = epoch_key(NodeId::new(1).unwrap());
+    let lease_before = connector
+        .model
+        .lock()
+        .unwrap()
+        .current(&live_key)
+        .expect("live")
+        .lease;
+    // Recoverable renewal connection failure: the guarded driver retains only
+    // its original session and deadline; no successor registration is written.
+    connector.script().push(
+        ScriptInvocation::Connect(0),
+        ScriptAction::ControlError(ControlError::Unavailable),
+    );
+    assert_eq!(node.tick().await.unwrap_err(), ControlError::Unavailable);
+    assert_eq!(connector.txn_calls(), txns_before);
+    assert_eq!(
+        model_image(&connector.model.lock().unwrap()),
+        model_before,
+        "failed renewal performs no live/epoch rewrite"
+    );
+    // Fresh retry reverifies exact epoch/live/lease/advertisement and renews
+    // the same lease successfully with zero new registration transactions.
+    assert!(matches!(
+        node.tick().await.unwrap(),
+        NodeTick::Renewed { incarnation } if incarnation == Incarnation::new(1).unwrap()
+    ));
+    assert_eq!(connector.txn_calls(), txns_before, "no registration write");
+    {
+        let model_after = connector.model.lock().unwrap();
+        assert_eq!(
+            model_after
+                .current(&epoch_key)
+                .map(|version| &version.value),
+            model_before.1.get(&epoch_key).map(|pair| &pair.value)
+        );
+        assert_eq!(
+            model_after.current(&live_key).map(|version| version.lease),
+            Some(lease_before)
+        );
+    }
+
+    // A definitively changed live proof stops the guarded identity permanently:
+    // subsequent ticks never register a successor.
+    connector.model.lock().unwrap().expire(lease_before);
+    assert_eq!(node.tick().await.unwrap_err(), ControlError::LeaseLost);
+    let after_stop_txns = connector.txn_calls();
+    assert_eq!(node.tick().await.unwrap_err(), ControlError::LeaseLost);
+    assert_eq!(connector.txn_calls(), after_stop_txns);
+}

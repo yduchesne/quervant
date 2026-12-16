@@ -933,6 +933,7 @@ struct WriterLifecycleState<S: ObjectStore + 'static> {
     known: Vec<KnownWriter>,
     drained: Vec<Assignment>,
     fenced: Vec<Assignment>,
+    retiring: Vec<Assignment>,
     draining: bool,
 }
 
@@ -946,6 +947,7 @@ impl<S: ObjectStore + 'static> Default for WriterLifecycleState<S> {
             known: Vec::new(),
             drained: Vec::new(),
             fenced: Vec::new(),
+            retiring: Vec::new(),
             draining: false,
         }
     }
@@ -970,6 +972,29 @@ impl<S: ObjectStore + 'static> WriterLifecycleState<S> {
 
     fn is_fenced(&self, assignment: Assignment) -> bool {
         self.fenced.contains(&assignment)
+    }
+
+    fn is_retiring(&self, assignment: Assignment) -> bool {
+        self.retiring.contains(&assignment)
+    }
+
+    fn mark_retiring(&mut self, assignment: Assignment, live: impl Fn(Assignment) -> bool) {
+        if self.retiring.contains(&assignment) {
+            return;
+        }
+        if self.retiring.len() >= MAX_WRITER_RECORDS {
+            match self.retiring.iter().position(|retiring| !live(*retiring)) {
+                Some(position) => {
+                    self.retiring.remove(position);
+                }
+                None if !live(assignment) => return,
+                None => {
+                    debug_assert!(false, "live writer retirements exceeded the bound");
+                    return;
+                }
+            }
+        }
+        self.retiring.push(assignment);
     }
 
     fn tracks_live(&self, assignment: Assignment) -> bool {
@@ -1599,6 +1624,16 @@ impl<S: ObjectStore + 'static> WriterLifecycle<S> {
         &self.owner
     }
 
+    /// Whether this lifecycle's private workspace has no owned residue and can
+    /// still be read safely. A workspace that was already dirty at construction
+    /// remains quarantined for this process lifetime.
+    pub(crate) fn verified_workspace_clean(&self) -> bool {
+        if self.workspace_residue {
+            return false;
+        }
+        scan_writer_workspace(&self.config.workspace_root).is_clean()
+    }
+
     pub(crate) fn core_opens(&self) -> u64 {
         self.counters.core_opens.load(Ordering::SeqCst)
     }
@@ -1852,7 +1887,10 @@ impl<S: ObjectStore + 'static> WriterLifecycle<S> {
                 target: diagnostic_target,
             };
         }
-        if state.is_fenced(assignment) || state.blocked_binding(assignment).is_some() {
+        if state.is_fenced(assignment)
+            || state.is_retiring(assignment)
+            || state.blocked_binding(assignment).is_some()
+        {
             return WriterStatus {
                 observation: WriterObservation::Unavailable,
                 operation: first,
@@ -1950,6 +1988,7 @@ impl<S: ObjectStore + 'static> WriterLifecycle<S> {
         }
         if state.draining
             || state.is_fenced(assignment)
+            || state.is_retiring(assignment)
             || state.blocked_binding(assignment).is_some()
             || state.pending_publication(assignment).is_some()
             || self.owner.pending_cleanup(assignment).is_some()
@@ -2071,6 +2110,14 @@ impl<S: ObjectStore + 'static> WriterLifecycle<S> {
         assignment: Assignment,
     ) -> Result<WriterObservation, WriterError> {
         self.prune();
+        if self
+            .state
+            .lock()
+            .expect("writer state lock")
+            .is_retiring(assignment)
+        {
+            return Err(WriterError::Unavailable);
+        }
         let evidence = match self.observe_evidence(assignment).await {
             Ok(evidence) => evidence,
             Err(rejection) => return Err(self.reject_evidence(assignment, rejection)),
@@ -2213,13 +2260,15 @@ impl<S: ObjectStore + 'static> WriterLifecycle<S> {
                                         .mark_fenced(assignment);
                                     Err(error)
                                 } else {
-                                    let draining =
-                                        self.state.lock().expect("writer state lock").draining;
+                                    let (draining, retiring) = {
+                                        let state = self.state.lock().expect("writer state lock");
+                                        (state.draining, state.is_retiring(assignment))
+                                    };
                                     let active = self
                                         .owner
                                         .operation(operation)
                                         .is_some_and(|snapshot| snapshot.phase == Phase::Active);
-                                    if draining || !active {
+                                    if draining || retiring || !active {
                                         Ok(None)
                                     } else {
                                         let installed_matches = self
@@ -2308,8 +2357,11 @@ impl<S: ObjectStore + 'static> WriterLifecycle<S> {
         let cell: ScopedWriterCell<S> = Arc::new(Mutex::new(WriterOperationCell::new()));
         let operation = {
             let _transition = self.transition.lock().expect("writer transition lock");
-            let draining = self.state.lock().expect("writer state lock").draining;
-            if draining {
+            let (draining, retiring) = {
+                let state = self.state.lock().expect("writer state lock");
+                (state.draining, state.is_retiring(assignment))
+            };
+            if draining || retiring {
                 return Err(WriterError::Unavailable);
             }
             let admitted = match selected
@@ -2460,12 +2512,15 @@ impl<S: ObjectStore + 'static> WriterLifecycle<S> {
                     ) {
                         Err(error) => PublicationOutcome::Floor(error),
                         Ok(()) => {
-                            let draining = self.state.lock().expect("writer state lock").draining;
+                            let (draining, retiring) = {
+                                let state = self.state.lock().expect("writer state lock");
+                                (state.draining, state.is_retiring(assignment))
+                            };
                             let active = self
                                 .owner
                                 .operation(operation)
                                 .is_some_and(|snapshot| snapshot.phase == Phase::Active);
-                            if draining || !active {
+                            if draining || retiring || !active {
                                 PublicationOutcome::Published(false)
                             } else {
                                 let mut state = self.state.lock().expect("writer state lock");
@@ -2560,8 +2615,11 @@ impl<S: ObjectStore + 'static> WriterLifecycle<S> {
         assignment: Assignment,
     ) -> Result<WriterWorkGuard<S>, WriterError> {
         self.prune();
-        if self.state.lock().expect("writer state lock").draining {
-            return Err(WriterError::Unavailable);
+        {
+            let state = self.state.lock().expect("writer state lock");
+            if state.draining || state.is_retiring(assignment) {
+                return Err(WriterError::Unavailable);
+            }
         }
         if self.owner.pending_cleanup(assignment).is_some() {
             return Err(WriterError::CleanupPending);
@@ -2687,8 +2745,11 @@ impl<S: ObjectStore + 'static> WriterLifecycle<S> {
             {
                 floor_error = Some(error);
             } else {
-                let draining = self.state.lock().expect("writer state lock").draining;
-                if draining {
+                let (draining, retiring) = {
+                    let state = self.state.lock().expect("writer state lock");
+                    (state.draining, state.is_retiring(assignment))
+                };
+                if draining || retiring {
                     drop(pin);
                     return Err(WriterError::Unavailable);
                 }
@@ -3769,12 +3830,19 @@ impl<S: ObjectStore + 'static> WriterLifecycle<S> {
         outcome
     }
 
-    /// Cancel and retire every retained operation for one assignment.
-    ///
-    /// Exact cancellation is marked under the transition lock so no newer
-    /// admission can interleave, then Core close and workspace removal run
-    /// after that lock is released.
-    pub(crate) fn cancel(&self, assignment: Assignment) -> Result<(), WriterError> {
+    /// Close new admission for one exact assignment while retaining its
+    /// installed handle, pins, operation and capacity charge.
+    pub(crate) fn fence_assignment(&self, assignment: Assignment) {
+        let _transition = self.transition.lock().expect("writer transition lock");
+        let mut state = self.state.lock().expect("writer state lock");
+        state.mark_retiring(assignment, |candidate| {
+            self.owner.operation_retained(candidate)
+        });
+    }
+
+    /// Drive exact physical retirement for one fenced assignment. Retained pins
+    /// or failed cleanup keep the identity and its charge.
+    pub(crate) fn retire_assignment(&self, assignment: Assignment) -> Result<(), WriterError> {
         let mut operations = [None; MAX_LOCAL_RECORDS];
         let mut drive = [false; MAX_LOCAL_RECORDS];
         let mut request_errors: [Option<WriterError>; MAX_LOCAL_RECORDS] =
@@ -3821,6 +3889,15 @@ impl<S: ObjectStore + 'static> WriterLifecycle<S> {
             Some(error) => Err(error),
             None => Ok(()),
         }
+    }
+
+    /// Cancel and retire every retained operation for one assignment.
+    ///
+    /// Exact cancellation is marked under the transition lock so no newer
+    /// admission can interleave, then Core close and workspace removal run
+    /// after that lock is released.
+    pub(crate) fn cancel(&self, assignment: Assignment) -> Result<(), WriterError> {
+        self.retire_assignment(assignment)
     }
 
     /// Retry the exact quarantined cleanup of one assignment.
@@ -4238,6 +4315,9 @@ impl<S: ObjectStore + 'static> WriterLifecycle<S> {
             let drained = std::mem::take(&mut state.drained);
             state.fenced.retain(|assignment| {
                 self.owner.operation_retained(*assignment) || drained.contains(assignment)
+            });
+            state.retiring.retain(|assignment| {
+                self.owner.operation_retained(*assignment) || !drained.contains(assignment)
             });
             state.drained = drained;
             {

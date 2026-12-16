@@ -922,6 +922,9 @@ struct LifecycleState<S: ObjectStore + 'static> {
     drained: Vec<Assignment>,
     /// Assignments whose latest fresh observation failed.
     fenced: Vec<Assignment>,
+    /// Exact assignments whose new admission is permanently closed pending
+    /// physical retirement; retained until their owned operation is released.
+    retiring: Vec<Assignment>,
     draining: bool,
 }
 
@@ -933,6 +936,7 @@ impl<S: ObjectStore + 'static> Default for LifecycleState<S> {
             known: Vec::new(),
             drained: Vec::new(),
             fenced: Vec::new(),
+            retiring: Vec::new(),
             draining: false,
         }
     }
@@ -957,6 +961,30 @@ impl<S: ObjectStore + 'static> LifecycleState<S> {
 
     fn is_fenced(&self, assignment: Assignment) -> bool {
         self.fenced.contains(&assignment)
+    }
+
+    fn is_retiring(&self, assignment: Assignment) -> bool {
+        self.retiring.contains(&assignment)
+    }
+
+    /// Record one exact assignment retirement fence, bounded by the reader cap.
+    fn mark_retiring(&mut self, assignment: Assignment, live: impl Fn(Assignment) -> bool) {
+        if self.retiring.contains(&assignment) {
+            return;
+        }
+        if self.retiring.len() >= MAX_READER_RECORDS {
+            match self.retiring.iter().position(|retiring| !live(*retiring)) {
+                Some(position) => {
+                    self.retiring.remove(position);
+                }
+                None if !live(assignment) => return,
+                None => {
+                    debug_assert!(false, "live reader retirements exceeded the bound");
+                    return;
+                }
+            }
+        }
+        self.retiring.push(assignment);
     }
 
     /// Whether this exact assignment still owns a live lifecycle cell.
@@ -1299,6 +1327,25 @@ impl<S: ObjectStore + 'static> ReaderLifecycle<S> {
         &self.owner
     }
 
+    /// Whether this lifecycle's private workspace has no owned residue and can
+    /// still be read safely. A workspace that was already dirty at construction
+    /// remains quarantined for this process lifetime.
+    pub(crate) fn verified_workspace_clean(&self) -> bool {
+        if self.workspace_residue {
+            return false;
+        }
+        match std::fs::read_dir(&self.config.workspace_root) {
+            Ok(entries) => scan_workspace(&mut FsWorkspaceScanSource(entries)).is_clean(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                matches!(
+                    std::fs::symlink_metadata(&self.config.workspace_root),
+                    Err(metadata) if metadata.kind() == std::io::ErrorKind::NotFound
+                )
+            }
+            Err(_) => false,
+        }
+    }
+
     /// The number of physical Core open attempts.
     pub(crate) fn core_opens(&self) -> u64 {
         self.counters.core_opens.load(Ordering::SeqCst)
@@ -1534,7 +1581,7 @@ impl<S: ObjectStore + 'static> ReaderLifecycle<S> {
                 target: diagnostic_target,
             };
         }
-        if state.is_fenced(assignment) {
+        if state.is_fenced(assignment) || state.is_retiring(assignment) {
             return ReaderStatus {
                 observation: ReaderObservation::Unavailable,
                 operation: first,
@@ -1615,7 +1662,7 @@ impl<S: ObjectStore + 'static> ReaderLifecycle<S> {
             drop(state);
             return SlotProbeResult::Released { assignment };
         }
-        if state.draining || state.is_fenced(assignment) {
+        if state.draining || state.is_fenced(assignment) || state.is_retiring(assignment) {
             return SlotProbeResult::Unavailable;
         }
         let Some(installed) = state.installed(assignment) else {
@@ -1702,6 +1749,14 @@ impl<S: ObjectStore + 'static> ReaderLifecycle<S> {
         // Every ordinary transition starts by dropping metadata whose owned
         // operation is already physically gone.
         self.prune();
+        if self
+            .state
+            .lock()
+            .expect("reader state lock")
+            .is_retiring(assignment)
+        {
+            return Err(ReaderError::Unavailable);
+        }
 
         let evidence = self
             .observe_evidence(assignment)
@@ -1738,13 +1793,15 @@ impl<S: ObjectStore + 'static> ReaderLifecycle<S> {
                             let reused = {
                                 let _transition =
                                     self.transition.lock().expect("reader transition lock");
-                                let draining =
-                                    self.state.lock().expect("reader state lock").draining;
+                                let (draining, retiring) = {
+                                    let state = self.state.lock().expect("reader state lock");
+                                    (state.draining, state.is_retiring(assignment))
+                                };
                                 let active = self
                                     .owner
                                     .operation(operation)
                                     .is_some_and(|snapshot| snapshot.phase == Phase::Active);
-                                if draining || !active {
+                                if draining || retiring || !active {
                                     None
                                 } else {
                                     self.clear_fence(assignment);
@@ -1798,8 +1855,11 @@ impl<S: ObjectStore + 'static> ReaderLifecycle<S> {
         let cell: ScopedCell<S> = Arc::new(Mutex::new(OperationCell::new()));
         let operation = {
             let _transition = self.transition.lock().expect("reader transition lock");
-            let draining = self.state.lock().expect("reader state lock").draining;
-            if draining {
+            let (draining, retiring) = {
+                let state = self.state.lock().expect("reader state lock");
+                (state.draining, state.is_retiring(assignment))
+            };
+            if draining || retiring {
                 return Err(ReaderError::Unavailable);
             }
             let admitted = match selected.as_ref().map(ReaderTargetBinding::identity) {
@@ -1922,12 +1982,15 @@ impl<S: ObjectStore + 'static> ReaderLifecycle<S> {
             #[cfg(test)]
             self.run_before_publication_probe();
             let _transition = self.transition.lock().expect("reader transition lock");
-            let draining = self.state.lock().expect("reader state lock").draining;
+            let (draining, retiring) = {
+                let state = self.state.lock().expect("reader state lock");
+                (state.draining, state.is_retiring(assignment))
+            };
             let active = self
                 .owner
                 .operation(operation)
                 .is_some_and(|snapshot| snapshot.phase == Phase::Active);
-            if draining || !active {
+            if draining || retiring || !active {
                 false
             } else {
                 let mut state = self.state.lock().expect("reader state lock");
@@ -1989,6 +2052,14 @@ impl<S: ObjectStore + 'static> ReaderLifecycle<S> {
         let lane = self.lane(assignment).ok_or(ReaderError::Capacity)?;
         let _select = lane.lock().await;
         self.prune();
+        if self
+            .state
+            .lock()
+            .expect("reader state lock")
+            .is_retiring(assignment)
+        {
+            return Err(ReaderError::Unavailable);
+        }
         let evidence = self
             .observe_evidence(assignment)
             .await
@@ -2028,8 +2099,11 @@ impl<S: ObjectStore + 'static> ReaderLifecycle<S> {
         // operation is still active. Any retained pin and workspace are kept.
         let guard = {
             let _transition = self.transition.lock().expect("reader transition lock");
-            let draining = self.state.lock().expect("reader state lock").draining;
-            if draining {
+            let (draining, retiring) = {
+                let state = self.state.lock().expect("reader state lock");
+                (state.draining, state.is_retiring(assignment))
+            };
+            if draining || retiring {
                 return Err(ReaderError::Unavailable);
             }
             self.clear_fence(assignment);
@@ -2099,13 +2173,20 @@ impl<S: ObjectStore + 'static> ReaderLifecycle<S> {
         outcome
     }
 
-    /// Cancel and retire every retained operation for one assignment.
-    ///
-    /// This is an explicit local drain observation: the assignment is reported
-    /// `Released` only after every operation of the exact assignment is
-    /// physically gone. The exact drain marker and the B2 cancellation share the
-    /// transition boundary, so neither can observe a half registration.
-    pub(crate) fn cancel(&self, assignment: Assignment) -> Result<(), ReaderError> {
+    /// Close new admission for one exact assignment while keeping its
+    /// installed handle, pins, operation and capacity charge alive.
+    pub(crate) fn fence_assignment(&self, assignment: Assignment) {
+        let _transition = self.transition.lock().expect("reader transition lock");
+        let mut state = self.state.lock().expect("reader state lock");
+        state.mark_retiring(assignment, |candidate| {
+            self.owner.operation_retained(candidate)
+        });
+    }
+
+    /// Drive exact physical retirement for one fenced assignment. Retained
+    /// pins or failed cleanup keep the identity and its charge until a later
+    /// safe retry observes actual release.
+    pub(crate) fn retire_assignment(&self, assignment: Assignment) -> Result<(), ReaderError> {
         let mut failure = None;
         {
             let _transition = self.transition.lock().expect("reader transition lock");
@@ -2128,6 +2209,16 @@ impl<S: ObjectStore + 'static> ReaderLifecycle<S> {
             Some(error) => Err(ReaderError::from_local(error)),
             None => Ok(()),
         }
+    }
+
+    /// Cancel and retire every retained operation for one assignment.
+    ///
+    /// This is an explicit local drain observation: the assignment is reported
+    /// `Released` only after every operation of the exact assignment is
+    /// physically gone. The exact drain marker and the B2 cancellation share the
+    /// transition boundary, so neither can observe a half registration.
+    pub(crate) fn cancel(&self, assignment: Assignment) -> Result<(), ReaderError> {
+        self.retire_assignment(assignment)
     }
 
     /// Retry the exact quarantined cleanup of one assignment.
@@ -2345,6 +2436,9 @@ impl<S: ObjectStore + 'static> ReaderLifecycle<S> {
         let drained = std::mem::take(&mut state.drained);
         state.fenced.retain(|assignment| {
             self.owner.operation_retained(*assignment) || drained.contains(assignment)
+        });
+        state.retiring.retain(|assignment| {
+            self.owner.operation_retained(*assignment) || !drained.contains(assignment)
         });
         state.drained = drained;
         state.retain_live_first(&self.owner);
@@ -2759,7 +2853,7 @@ impl GuardedReaderAuthority {
         .await
     }
 
-    fn clear_completed(&self) {
+    pub(crate) fn clear_completed(&self) {
         self.shared.clear_completed();
     }
 

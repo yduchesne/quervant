@@ -479,5 +479,78 @@ async fn host_process_r01_binaries_env_credentials_and_root_contention() {
     assert!(status.success());
     let status = node_host.stop_graceful().await;
     assert!(status.success());
+
+    // F3 process oracle: an otherwise valid node identity configured with a
+    // wrong-role leaf at any node TLS use is rejected with a fixed sanitized
+    // code before binding its listener or performing any etcd/provider work.
+    let raw_before = {
+        let mut root = cluster.raw_client(&pki.root).await;
+        root.snapshot(b"/quervant/v1/").await.records
+    };
+    let wrong_leaf = pki.coord_a.cert.display().to_string();
+    let mut wrong_leaf_configs = Vec::new();
+    for (label, mutate) in [
+        ("etcd-leaf", 0u8),
+        ("lifecycle-leaf", 1u8),
+        ("authority-leaf", 2u8),
+    ] {
+        let mut value = node_config_value.clone();
+        match mutate {
+            0 => {
+                for endpoint in value["etcd_endpoints"].as_array_mut().unwrap() {
+                    endpoint["cert_file"] = serde_json::json!(wrong_leaf);
+                }
+            }
+            1 => value["lifecycle_server"]["cert_file"] = serde_json::json!(wrong_leaf),
+            _ => value["authority_cert_file"] = serde_json::json!(wrong_leaf),
+        }
+        let path = write_private(
+            &config_dir.path().join(format!("{label}.json")),
+            serde_json::to_vec(&value).unwrap().as_slice(),
+        );
+        let mut child = HostChild::spawn(&node_bin, &path, None);
+        let status = child
+            .wait_timeout(Duration::from_secs(10))
+            .await
+            .expect("wrong-leaf child exits before network work");
+        assert_eq!(status.code(), Some(1), "{label}");
+        let stderr = child.read_stderr().await;
+        assert!(stderr.contains("HOST_TLS_CONFIG"), "{label}: {stderr}");
+        let _listener = std::net::TcpListener::bind(("127.0.0.1", node_port))
+            .expect("wrong leaf must fail before listener bind");
+        wrong_leaf_configs.push(path);
+    }
+    assert_eq!(wrong_leaf_configs.len(), 3);
+
+    // F6 resource-limit process oracle: one-over configured slots fail typed
+    // configuration validation before any listener/registration side effect.
+    let mut invalid_limit = node_config_value.clone();
+    invalid_limit["capacity_roster"][0]["reader_slots"] = serde_json::json!(33);
+    let limit_path = write_private(
+        &config_dir.path().join("invalid-limit.json"),
+        serde_json::to_vec(&invalid_limit).unwrap().as_slice(),
+    );
+    let mut child = HostChild::spawn(&node_bin, &limit_path, None);
+    let status = child
+        .wait_timeout(Duration::from_secs(10))
+        .await
+        .expect("invalid-limit child exits");
+    assert_eq!(status.code(), Some(1));
+    let stderr = child.read_stderr().await;
+    assert!(stderr.contains("HOST_INVALID_CONFIG"), "{stderr}");
+    let _listener = std::net::TcpListener::bind(("127.0.0.1", node_port))
+        .expect("invalid limit must fail before listener bind");
+    let raw_after = {
+        let mut root = cluster.raw_client(&pki.root).await;
+        root.snapshot(b"/quervant/v1/").await.records
+    };
+    assert_eq!(
+        raw_after.keys().collect::<Vec<_>>(),
+        raw_before.keys().collect::<Vec<_>>(),
+        "rejected configs perform no etcd registration or rewrites"
+    );
+    for (key, record) in &raw_before {
+        assert_eq!(raw_after.get(key).map(|r| &r.value), Some(&record.value));
+    }
     cluster.finish().await;
 }

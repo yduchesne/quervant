@@ -88,6 +88,8 @@ readonly -a HOST_REAL_LIB_TESTS=(
   host::tests_real::host_real_r03_revocation_closes_admission_and_releases_owned_cleanup
   host::tests_real::host_real_r04_coordinator_restart_requires_fresh_probes
   host::tests_real::host_real_r05_stable_cycles_and_coordinator_disconnection
+  host::tests_real::host_real_r06_slow_bootstrap_interrupted_residue_and_clean_quarantine
+  host::tests_real::host_real_r07_wrong_scoped_credentials_fail_activation_and_matching_control_succeeds
 )
 readonly HOST_PROCESS_TARGET="host_process"
 readonly -a HOST_PROCESS_TESTS=(
@@ -355,11 +357,82 @@ if ! case_log="$(umask 077 && mktemp "${TMPDIR:-/tmp}/quervant-d04-cases.XXXXXX"
   exit 2
 fi
 chmod 600 "$case_log" || true
+
+mode="full"
+mode_selected=0
+child_artifact_arg=""
+usage_text="usage: $0 [--artifact-dir DIR] [--credential-smoke|--credential-boundary-smoke|--core-preparation-smoke|--metadata-smoke|--standalone-counter-regression|--publication|--publication-smoke|--authority-smoke|--authority-rpc-smoke|--reader-smoke|--writer-smoke|--writer-f2-smoke|--lifecycle-smoke|--host-smoke]"
+while [[ "$#" -gt 0 ]]; do
+  case "$1" in
+    --artifact-dir)
+      [[ "$#" -ge 2 ]] || usage_fail "$usage_text"
+      child_artifact_arg="$2"
+      shift 2
+      ;;
+    --artifact-dir=*)
+      child_artifact_arg="${1#*=}"
+      shift
+      ;;
+    --credential-smoke)
+      [[ "$mode_selected" -eq 0 ]] || usage_fail "$usage_text"
+      mode="credential-smoke"; mode_selected=1; shift ;;
+    --credential-boundary-smoke)
+      [[ "$mode_selected" -eq 0 ]] || usage_fail "$usage_text"
+      mode="credential-boundary-smoke"; mode_selected=1; shift ;;
+    --core-preparation-smoke)
+      [[ "$mode_selected" -eq 0 ]] || usage_fail "$usage_text"
+      mode="core-preparation-smoke"; mode_selected=1; shift ;;
+    --metadata-smoke)
+      [[ "$mode_selected" -eq 0 ]] || usage_fail "$usage_text"
+      mode="metadata-smoke"; mode_selected=1; shift ;;
+    --standalone-counter-regression)
+      [[ "$mode_selected" -eq 0 ]] || usage_fail "$usage_text"
+      mode="standalone-counter-regression"; mode_selected=1; shift ;;
+    --publication)
+      [[ "$mode_selected" -eq 0 ]] || usage_fail "$usage_text"
+      mode="publication"; mode_selected=1; shift ;;
+    --publication-smoke)
+      [[ "$mode_selected" -eq 0 ]] || usage_fail "$usage_text"
+      mode="publication-smoke"; mode_selected=1; shift ;;
+    --authority-smoke)
+      [[ "$mode_selected" -eq 0 ]] || usage_fail "$usage_text"
+      mode="authority-smoke"; mode_selected=1; shift ;;
+    --authority-rpc-smoke)
+      [[ "$mode_selected" -eq 0 ]] || usage_fail "$usage_text"
+      mode="authority-rpc-smoke"; mode_selected=1; shift ;;
+    --reader-smoke)
+      [[ "$mode_selected" -eq 0 ]] || usage_fail "$usage_text"
+      mode="reader-smoke"; mode_selected=1; shift ;;
+    --writer-smoke)
+      [[ "$mode_selected" -eq 0 ]] || usage_fail "$usage_text"
+      mode="writer-smoke"; mode_selected=1; shift ;;
+    --writer-f2-smoke)
+      [[ "$mode_selected" -eq 0 ]] || usage_fail "$usage_text"
+      mode="writer-f2-smoke"; mode_selected=1; shift ;;
+    --lifecycle-smoke)
+      [[ "$mode_selected" -eq 0 ]] || usage_fail "$usage_text"
+      mode="lifecycle-smoke"; mode_selected=1; shift ;;
+    --host-smoke)
+      [[ "$mode_selected" -eq 0 ]] || usage_fail "$usage_text"
+      mode="host-smoke"; mode_selected=1; shift ;;
+    *)
+      usage_fail "$usage_text"
+      ;;
+  esac
+done
+trap finish_exit EXIT
 if [[ -n "${CODEGRINDER_CHECK_ARTIFACT_DIR:-}" ]]; then
   artifact_dir="${CODEGRINDER_CHECK_ARTIFACT_DIR}"
   if ! python3 "${REPO_ROOT}/tests/qa/run_artifact.py" validate-dir "$artifact_dir"; then
     rm -f -- "$case_log" || true
     printf '[rustfs-d04] ERROR: CODEGRINDER_CHECK_ARTIFACT_DIR is not an owned private directory\n' >&2
+    exit 2
+  fi
+elif [[ -n "$child_artifact_arg" ]]; then
+  artifact_dir="$child_artifact_arg"
+  if ! python3 "${REPO_ROOT}/tests/qa/run_artifact.py" validate-dir "$artifact_dir"; then
+    rm -f -- "$case_log" || true
+    printf '[rustfs-d04] ERROR: --artifact-dir is not an owned private directory\n' >&2
     exit 2
   fi
 else
@@ -371,61 +444,6 @@ else
   chmod 700 "$standalone_artifact_dir"
   artifact_dir="$standalone_artifact_dir"
 fi
-trap finish_exit EXIT
-
-if [[ "$#" -gt 1 ]]; then
-  usage_fail "usage: $0 [--credential-smoke|--credential-boundary-smoke|--core-preparation-smoke|--metadata-smoke|--standalone-counter-regression|--publication|--publication-smoke|--authority-smoke|--authority-rpc-smoke|--reader-smoke|--writer-smoke|--writer-f2-smoke|--lifecycle-smoke|--host-smoke]"
-fi
-case "${1:-}" in
-  "")
-    mode="full"
-    ;;
-  --credential-smoke)
-    mode="credential-smoke"
-    ;;
-  --credential-boundary-smoke)
-    mode="credential-boundary-smoke"
-    ;;
-  --core-preparation-smoke)
-    mode="core-preparation-smoke"
-    ;;
-  --metadata-smoke)
-    mode="metadata-smoke"
-    ;;
-  --standalone-counter-regression)
-    mode="standalone-counter-regression"
-    ;;
-  --publication)
-    mode="publication"
-    ;;
-  --publication-smoke)
-    mode="publication-smoke"
-    ;;
-  --authority-smoke)
-    mode="authority-smoke"
-    ;;
-  --authority-rpc-smoke)
-    mode="authority-rpc-smoke"
-    ;;
-  --reader-smoke)
-    mode="reader-smoke"
-    ;;
-  --writer-smoke)
-    mode="writer-smoke"
-    ;;
-  --writer-f2-smoke)
-    mode="writer-f2-smoke"
-    ;;
-  --lifecycle-smoke)
-    mode="lifecycle-smoke"
-    ;;
-  --host-smoke)
-    mode="host-smoke"
-    ;;
-  *)
-    usage_fail "usage: $0 [--credential-smoke|--credential-boundary-smoke|--core-preparation-smoke|--metadata-smoke|--standalone-counter-regression|--publication|--publication-smoke|--authority-smoke|--authority-rpc-smoke|--reader-smoke|--writer-smoke|--writer-f2-smoke|--lifecycle-smoke|--host-smoke]"
-    ;;
-esac
 
 required_env=(
   QUERVANT_RUSTFS_ENDPOINT

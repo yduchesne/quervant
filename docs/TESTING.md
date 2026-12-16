@@ -1408,16 +1408,20 @@ fields and any unrecognized inherited environment name before reading config,
 validates identities, rosters, scoped credentials, TLS pins and resource limits
 before binding a listener, and then owns one bounded supervisor task set.
 
-Deterministic native host tests cover strict config and trust validation,
-private config/root paths, stable-inode nonblocking exclusive `flock` root
-ownership, symlink and replacement refusal, bounded residue accounting and the
-1/2/4/5-second capped retry backoff with reset. The Search Node refactor shares
+Deterministic native host tests cover strict config and trust validation
+including exact enrollment-fingerprint binding of every node TLS leaf, private
+config/root paths, stable-inode nonblocking exclusive `flock` root ownership,
+symlink and replacement refusal, bounded residue accounting, shutdown
+settlement, 100 completed stable reader/writer cycles with zero extra physical
+opens or workspace churn, and the 1/2/4/5-second capped retry backoff with
+separate instruction and renewal scheduling. The Search Node refactor shares
 one guarded `NodeAgent` mutex and one completed proof source across the reader
 and writer authorities; only the dedicated membership task drives
-`NodeAgent::tick`, one second after each completed successful tick. Stable
-reconciliation reuses installed handles and channels without physical opens or
-hydration; capacity, queue and cleanup accounting remain in the local owner and
-never discount unresolved residue.
+`NodeAgent::tick`, one second after each completed successful tick. Removed
+assignments close exact admission before awaited replacement work while pins and
+charges persist. Stable reconciliation reuses installed handles and channels
+without physical opens or hydration; capacity, queue and cleanup accounting
+remain in the local owner and never discount unresolved residue.
 
 Real host cases run in the existing combined runner
 (`tests/distributed/run-publication.sh`) through `tests/rustfs/run-d04.sh` with
@@ -1430,16 +1434,24 @@ termination without silent re-registration, and a fresh successor principal,
 certificate and incarnation. R3 verifies enrollment revocation closes admission
 and settles owned local cleanup without touching remote data or QPUB. R4
 verifies a restarted Coordinator requires fresh probes before elective placement
-mutation. R5 verifies stable completed host cycles preserve live report, QPUB
-and workspace identity through a Coordinator disconnection/restart. The
-integration target `host_process` additionally launches both binaries with clean
-environments, proves privileged inherited environment rejection and root
-contention, and verifies both processes can share the authenticated etcd
-control plane. `--host-smoke` verifies all G2 discovery and executes R1 only.
+mutation. R5 observes more than 100 completed stable host cycles preserving
+live report, QPUB, workspace identity and process liveness through a
+Coordinator disconnection/restart. R6 verifies slow-bootstrap lease continuity,
+interrupted same-root residue quarantine without fabricated release, and remote
+byte identity. R7 verifies wrong scoped S3 credentials fail writer activation
+while matching scoped credentials succeed. The integration target `host_process`
+additionally launches both binaries with clean environments, proves privileged
+inherited environment rejection, wrong-role leaf and one-over resource-limit
+rejection before listener/registration side effects, root contention, and
+verifies both processes can share the authenticated etcd control plane.
+`--host-smoke` verifies all G2 discovery and executes R1 only.
 
 The combined runner fails closed on empty, missing, duplicate, skipped or failed
 G2 selections, preserves every inherited D04/D05 case and retains the private
-artifact protocol. This qualification is for the pinned single-instance RustFS
+artifact protocol. The parent gives its delegated RustFS child a separate
+validated private auxiliary artifact directory, ingests the child's sanitized
+per-case outcomes and exact result instead of inferring PASS entries, and keeps
+transient raw files only until safe diagnostics are retained. This qualification is for the pinned single-instance RustFS
 and owned etcd fixture only; each Coordinator host serves one configured
 Authority shard scope, and no public mutation/query, enrollment, recovery,
 general administration, Active lifecycle, arbitrary S3 provider or throughput

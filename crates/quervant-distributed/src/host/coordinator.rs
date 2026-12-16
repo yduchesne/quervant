@@ -2,29 +2,34 @@
 //!
 //! One guarded Coordinator driver owns election, renewal and guarded placement.
 //! `PublicationService::renew` is the sole due-renewal/D05 tick route; there is
-//! no parallel `Coordinator::run` or legacy scheduler. The Authority listener
-//! serves only the existing authenticated Search Node publication and
-//! reconciliation methods.
+//! no parallel `Coordinator::run` or legacy scheduler. One independently owned
+//! instruction worker executes at most one configured instruction phase per
+//! exclusive Coordinator turn. The Authority listener serves only the existing
+//! authenticated Search Node publication and reconciliation methods.
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use quervant_core::remote::RemoteTransferConfig;
-use quervant_objectstore::S3ObjectStore;
+use quervant_objectstore::{ConditionalObjectStore, S3ObjectStore};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::control::placement::ObjectStorePointerReader;
-use crate::control::{ChangeOutcome, ControlError, CoordinatorDriver, EtcdFactory};
-use crate::publication::PublicationVerifier;
+use crate::control::{Connector, ControlError, CoordinatorDriver, EtcdFactory};
+use crate::publication::{GrantId, PublicationVerifier};
 use crate::rpc::authority::AuthorityServer;
 use crate::rpc::lifecycle::{EtcdEnrollmentFreshness, LifecycleEndpointConfig, LifecycleTransport};
-use crate::service::application::{AuthorityScope, PublicationService, RenewalOutcome};
+use crate::service::application::{
+    AuthorityScope, PublicationService, RenewalOutcome, TrustedOutcome,
+};
 use crate::service::{PeerBinding, RpcLimits};
 
 use super::backoff::{RetryBackoff, is_recoverable_transport};
 use super::build_s3_store;
 use super::config::{CoordinatorConfig, HostError, LocalInstruction};
+
+const INSTRUCTION_WAIT: Duration = Duration::from_millis(100);
 
 async fn wait_or_cancel(cancel: &CancellationToken, delay: Duration) {
     tokio::select! {
@@ -39,73 +44,216 @@ fn coordinator_retryable(error: ControlError) -> bool {
         || matches!(error, ControlError::LeaseLost | ControlError::NotLeader)
 }
 
-fn instruction_retryable(error: ControlError) -> bool {
+/// Whether an instruction failure is a recoverable connection/leadership or
+/// uncertainty failure that uses the bounded 1/2/4/5-second retry series.
+fn instruction_backoff_error(error: ControlError) -> bool {
+    coordinator_retryable(error)
+}
+
+/// Whether an instruction failure is a semantic prerequisite that must wait
+/// for fresh control evidence without advancing either the instruction or its
+/// failure backoff.
+fn instruction_wait_error(error: ControlError) -> bool {
     matches!(
         error,
-        ControlError::NotLeader
-            | ControlError::LeaseLost
-            | ControlError::LeaseUncertain
-            | ControlError::Unavailable
-            | ControlError::Deadline
-            | ControlError::AmbiguousWrite
-            | ControlError::Conflict
-            | ControlError::StaleAssignment
+        ControlError::StaleAssignment
             | ControlError::NotFound
             | ControlError::InvalidLifecycle
+            | ControlError::NotInitialized
+            | ControlError::AlreadyInitialized
     )
 }
 
-async fn run_instruction(
-    service: &PublicationService<EtcdFactory, S3ObjectStore>,
-    instruction: LocalInstruction,
-) -> Result<ChangeOutcome, ControlError> {
-    match instruction {
-        LocalInstruction::BootstrapEnrollment => {
-            match service.trusted_bootstrap_enrollment().await {
-                Ok(outcome) => Ok(outcome),
-                Err(ControlError::AlreadyInitialized) => Ok(ChangeOutcome::Unchanged),
-                Err(error) => Err(error),
-            }
+/// One bounded native instruction-phase outcome.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum InstructionPhaseOutcome {
+    /// The current configured instruction completed and the worker advances.
+    Completed,
+    /// One sub-phase completed (grant allocation before exact installation);
+    /// the instruction remains current for its next independent turn.
+    Progressed,
+    /// Renewal is due/failed, the turn is busy, or a semantic prerequisite is
+    /// missing; wait for fresh evidence without consuming backoff.
+    WaitForEvidence,
+    /// A recoverable connection/leadership/uncertainty failure; retry this
+    /// same instruction under the capped 1/2/4/5-second backoff.
+    Retryable,
+    /// An invalid configuration or permanent identity failure terminates the
+    /// instruction worker.
+    Fatal,
+}
+
+/// Bounded instruction worker state: validated immutable list plus one
+/// retained exact grant identity and one shared failure-backoff sequence.
+pub(crate) struct InstructionState {
+    instructions: Vec<LocalInstruction>,
+    next: usize,
+    allocated: Option<(crate::catalog::LogicalShardId, GrantId)>,
+    backoff: RetryBackoff,
+}
+
+impl InstructionState {
+    pub(crate) fn new(instructions: Vec<LocalInstruction>) -> Self {
+        Self {
+            instructions,
+            next: 0,
+            allocated: None,
+            backoff: RetryBackoff::new(),
         }
-        LocalInstruction::EnrolNode(node, incarnation) => {
-            service.trusted_enrol_node(node, incarnation).await
-        }
-        LocalInstruction::RevokeNode(node, incarnation) => {
-            service.trusted_revoke_node(node, incarnation).await
-        }
-        LocalInstruction::AllocateGrant(shard) => service
-            .trusted_allocate_writer_grant(shard)
-            .await
-            .map(|_| ChangeOutcome::Changed),
-        LocalInstruction::InstallOwner(shard) => service
-            .trusted_allocate_and_install_owner(shard)
-            .await
-            .map(|_| ChangeOutcome::Changed),
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.instructions.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn next(&self) -> usize {
+        self.next
+    }
+
+    #[cfg(test)]
+    pub(crate) fn allocated(&self) -> Option<GrantId> {
+        self.allocated.map(|(_, grant_id)| grant_id)
+    }
+
+    pub(crate) fn is_complete(&self) -> bool {
+        self.next >= self.instructions.len()
+    }
+
+    fn complete_instruction(&mut self) {
+        self.next = self.next.saturating_add(1);
+        self.backoff.reset();
     }
 }
 
-async fn process_instructions(
-    service: &PublicationService<EtcdFactory, S3ObjectStore>,
-    instructions: &[LocalInstruction],
-    next: &mut usize,
-) -> Result<(), HostError> {
-    while let Some(instruction) = instructions.get(*next) {
-        match run_instruction(service, *instruction).await {
-            Ok(_) => {
-                *next += 1;
+/// Execute at most one configured instruction phase under one exclusive
+/// Coordinator turn.
+pub(crate) async fn instruction_phase<C: Connector, S: ConditionalObjectStore + 'static>(
+    service: &PublicationService<C, S>,
+    state: &mut InstructionState,
+) -> InstructionPhaseOutcome {
+    let Some(instruction) = state.instructions.get(state.next).copied() else {
+        return InstructionPhaseOutcome::Completed;
+    };
+    let classify = |error: ControlError| {
+        if instruction_backoff_error(error) {
+            InstructionPhaseOutcome::Retryable
+        } else if instruction_wait_error(error) {
+            InstructionPhaseOutcome::WaitForEvidence
+        } else {
+            InstructionPhaseOutcome::Fatal
+        }
+    };
+    match instruction {
+        LocalInstruction::BootstrapEnrollment => match service.trusted_bootstrap_enrollment().await
+        {
+            TrustedOutcome::Completed(_) => {
+                state.complete_instruction();
+                InstructionPhaseOutcome::Completed
             }
-            Err(error) if instruction_retryable(error) => return Ok(()),
-            Err(_) => return Err(HostError::ControlFatal),
+            TrustedOutcome::Deferred => InstructionPhaseOutcome::WaitForEvidence,
+            TrustedOutcome::Failed(error) => classify(error),
+        },
+        LocalInstruction::EnrolNode(node, incarnation) => {
+            match service.trusted_enrol_node(node, incarnation).await {
+                TrustedOutcome::Completed(_) => {
+                    state.complete_instruction();
+                    InstructionPhaseOutcome::Completed
+                }
+                TrustedOutcome::Deferred => InstructionPhaseOutcome::WaitForEvidence,
+                TrustedOutcome::Failed(error) => classify(error),
+            }
+        }
+        LocalInstruction::RevokeNode(node, incarnation) => {
+            match service.trusted_revoke_node(node, incarnation).await {
+                TrustedOutcome::Completed(_) => {
+                    state.complete_instruction();
+                    InstructionPhaseOutcome::Completed
+                }
+                TrustedOutcome::Deferred => InstructionPhaseOutcome::WaitForEvidence,
+                TrustedOutcome::Failed(error) => classify(error),
+            }
+        }
+        LocalInstruction::AllocateGrant(shard) => {
+            match service.trusted_allocate_writer_grant(shard).await {
+                TrustedOutcome::Completed(grant) => {
+                    state.allocated = Some((shard, grant.grant_id()));
+                    state.complete_instruction();
+                    InstructionPhaseOutcome::Completed
+                }
+                TrustedOutcome::Deferred => InstructionPhaseOutcome::WaitForEvidence,
+                TrustedOutcome::Failed(error) => classify(error),
+            }
+        }
+        LocalInstruction::InstallOwner(shard) => {
+            // Allocate/replay exactly once in a separate turn when no matching
+            // grant identity has been retained, then install the exact ID.
+            let Some(grant_id) = state
+                .allocated
+                .filter(|(allocated_shard, _)| *allocated_shard == shard)
+                .map(|(_, grant_id)| grant_id)
+            else {
+                return match service.trusted_allocate_writer_grant(shard).await {
+                    TrustedOutcome::Completed(grant) => {
+                        state.allocated = Some((shard, grant.grant_id()));
+                        InstructionPhaseOutcome::Progressed
+                    }
+                    TrustedOutcome::Deferred => InstructionPhaseOutcome::WaitForEvidence,
+                    TrustedOutcome::Failed(error) => classify(error),
+                };
+            };
+            match service.trusted_install_owner(shard, grant_id).await {
+                TrustedOutcome::Completed(_) => {
+                    state.allocated = None;
+                    state.complete_instruction();
+                    InstructionPhaseOutcome::Completed
+                }
+                TrustedOutcome::Deferred => InstructionPhaseOutcome::WaitForEvidence,
+                TrustedOutcome::Failed(error) => classify(error),
+            }
         }
     }
-    let _ = service;
-    Ok(())
+}
+
+pub(crate) async fn instruction_loop<C: Connector, S: ConditionalObjectStore + 'static>(
+    service: Arc<PublicationService<C, S>>,
+    instructions: Vec<LocalInstruction>,
+    cancel: CancellationToken,
+    fatal: mpsc::Sender<HostError>,
+) {
+    let mut state = InstructionState::new(instructions);
+    loop {
+        if cancel.is_cancelled() {
+            return;
+        }
+        if state.is_complete() {
+            cancel.cancelled().await;
+            return;
+        }
+        match instruction_phase(&service, &mut state).await {
+            InstructionPhaseOutcome::Completed | InstructionPhaseOutcome::Progressed => {
+                // One phase per turn; yield so the independent renewal route
+                // can mark itself Due and take priority at the next release.
+                tokio::task::yield_now().await;
+            }
+            InstructionPhaseOutcome::WaitForEvidence => {
+                wait_or_cancel(&cancel, INSTRUCTION_WAIT).await;
+            }
+            InstructionPhaseOutcome::Retryable => {
+                let delay = state.backoff.next_delay();
+                wait_or_cancel(&cancel, delay).await;
+            }
+            InstructionPhaseOutcome::Fatal => {
+                let _ = fatal.send(HostError::ControlFatal).await;
+                return;
+            }
+        }
+    }
 }
 
 async fn renewal_loop(
     service: Arc<PublicationService<EtcdFactory, S3ObjectStore>>,
-    instructions: Vec<LocalInstruction>,
-    mut next_instruction: usize,
     cancel: CancellationToken,
     fatal: mpsc::Sender<HostError>,
 ) {
@@ -117,12 +265,6 @@ async fn renewal_loop(
         match service.renew().await {
             RenewalOutcome::Renewed(_) => {
                 backoff.reset();
-                if let Err(error) =
-                    process_instructions(&service, &instructions, &mut next_instruction).await
-                {
-                    let _ = fatal.send(error).await;
-                    return;
-                }
                 wait_or_cancel(&cancel, backoff.steady_delay()).await;
             }
             RenewalOutcome::Deferred => {
@@ -232,6 +374,7 @@ pub async fn run_coordinator(
 
     let server_cancel = CancellationToken::new();
     let renewal_cancel = CancellationToken::new();
+    let instruction_cancel = CancellationToken::new();
     let (fatal_tx, mut fatal_rx) = mpsc::channel(4);
     let server_stop = server_cancel.clone();
     let mut server_task = tokio::spawn(async move {
@@ -244,12 +387,17 @@ pub async fn run_coordinator(
     let renewal_fatal = fatal_tx.clone();
     let renewal_service = Arc::clone(&service);
     let mut renewal_task = tokio::spawn(async move {
-        renewal_loop(
-            renewal_service,
+        renewal_loop(renewal_service, renewal_stop, renewal_fatal).await;
+    });
+    let instruction_stop = instruction_cancel.clone();
+    let instruction_fatal = fatal_tx.clone();
+    let instruction_service = Arc::clone(&service);
+    let mut instruction_task = tokio::spawn(async move {
+        instruction_loop(
+            instruction_service,
             instructions,
-            0,
-            renewal_stop,
-            renewal_fatal,
+            instruction_stop,
+            instruction_fatal,
         )
         .await;
     });
@@ -278,19 +426,181 @@ pub async fn run_coordinator(
                 });
             }
         }
+        result = &mut instruction_task => {
+            if !instruction_cancel.is_cancelled() {
+                outcome = Err(match result {
+                    Ok(()) => HostError::ControlFatal,
+                    Err(_) => HostError::TaskFailed,
+                });
+            }
+        }
     }
 
+    service.close();
     server_cancel.cancel();
     renewal_cancel.cancel();
-    service.close();
-    let _ = tokio::time::timeout(Duration::from_secs(6), &mut server_task).await;
-    if !server_task.is_finished() {
-        server_task.abort();
+    instruction_cancel.cancel();
+    let mut joined_clean = true;
+    match tokio::time::timeout(Duration::from_secs(6), &mut server_task).await {
+        Ok(Ok(Ok(()))) => {}
+        Ok(Ok(Err(error))) => {
+            if outcome.is_ok() {
+                outcome = Err(error);
+            }
+            joined_clean = false;
+        }
+        Ok(Err(_)) => {
+            if outcome.is_ok() {
+                outcome = Err(HostError::TaskFailed);
+            }
+            joined_clean = false;
+        }
+        Err(_) => {
+            server_task.abort();
+            let _ = tokio::time::timeout(Duration::from_secs(2), &mut server_task).await;
+            if outcome.is_ok() {
+                outcome = Err(HostError::TaskFailed);
+            }
+            joined_clean = false;
+        }
     }
-    let _ = tokio::time::timeout(Duration::from_secs(2), &mut renewal_task).await;
-    if !renewal_task.is_finished() {
-        renewal_task.abort();
+    match tokio::time::timeout(Duration::from_secs(3), &mut renewal_task).await {
+        Ok(Ok(())) => {}
+        Ok(Err(_)) => {
+            if outcome.is_ok() {
+                outcome = Err(HostError::TaskFailed);
+            }
+            joined_clean = false;
+        }
+        Err(_) => {
+            renewal_task.abort();
+            let _ = tokio::time::timeout(Duration::from_secs(2), &mut renewal_task).await;
+            if outcome.is_ok() {
+                outcome = Err(HostError::TaskFailed);
+            }
+            joined_clean = false;
+        }
     }
-    let _ = service.trusted_resign().await;
+    match tokio::time::timeout(Duration::from_secs(12), &mut instruction_task).await {
+        Ok(Ok(())) => {}
+        Ok(Err(_)) => {
+            if outcome.is_ok() {
+                outcome = Err(HostError::TaskFailed);
+            }
+            joined_clean = false;
+        }
+        Err(_) => {
+            instruction_task.abort();
+            let _ = tokio::time::timeout(Duration::from_secs(2), &mut instruction_task).await;
+            if outcome.is_ok() {
+                outcome = Err(HostError::TaskFailed);
+            }
+            joined_clean = false;
+        }
+    }
+    if joined_clean && service.active_work() == 0 {
+        match service.trusted_resign().await {
+            TrustedOutcome::Completed(_) => {}
+            TrustedOutcome::Deferred | TrustedOutcome::Failed(_) => {
+                if outcome.is_ok() {
+                    outcome = Err(HostError::TaskFailed);
+                }
+            }
+        }
+    } else if outcome.is_ok() {
+        outcome = Err(HostError::TaskFailed);
+    }
     outcome
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn instruction_state_is_bounded_and_backoff_resets_only_on_completion() {
+        let mut state = InstructionState::new(vec![
+            LocalInstruction::BootstrapEnrollment,
+            LocalInstruction::BootstrapEnrollment,
+        ]);
+        assert_eq!(state.len(), 2);
+        assert_eq!(state.next(), 0);
+        assert_eq!(state.allocated(), None);
+        assert!(!state.is_complete());
+        let delays: Vec<u64> = (0..5)
+            .map(|_| state.backoff.next_delay().as_secs())
+            .collect();
+        assert_eq!(delays, vec![1, 2, 4, 5, 5]);
+        // A progressed sub-phase keeps the consecutive failure series, while a
+        // completed instruction resets it only after success.
+        state.next = 1;
+        assert_eq!(state.backoff.next_delay().as_secs(), 5);
+        state.allocated = Some((
+            crate::catalog::RoutingTopology::new(2)
+                .unwrap()
+                .shard(
+                    crate::catalog::ClusterId::from_bytes([0x21; 16]).unwrap(),
+                    crate::catalog::IndexId::new(1).unwrap(),
+                    0,
+                )
+                .unwrap(),
+            crate::publication::GrantId::from_parts(
+                crate::publication::RecoveryGeneration::new(1).unwrap(),
+                crate::publication::OwnerEpoch::new(1).unwrap(),
+            ),
+        ));
+        state.complete_instruction();
+        assert_eq!(state.next(), 2);
+        assert!(state.is_complete());
+        assert_eq!(state.backoff.next_delay().as_secs(), 1);
+        assert!(
+            state.allocated.is_some(),
+            "grant identity persists until consumed"
+        );
+    }
+
+    #[test]
+    fn instruction_error_classes_separate_backoff_wait_and_fatal() {
+        for backoff in [
+            ControlError::Unavailable,
+            ControlError::Deadline,
+            ControlError::Conflict,
+            ControlError::AmbiguousWrite,
+            ControlError::LeaseUncertain,
+            ControlError::LeaseLost,
+            ControlError::NotLeader,
+        ] {
+            assert!(
+                instruction_backoff_error(backoff)
+                    && !instruction_wait_error(backoff)
+                    && coordinator_retryable(backoff),
+                "{backoff:?}"
+            );
+        }
+        for wait in [
+            ControlError::StaleAssignment,
+            ControlError::NotFound,
+            ControlError::InvalidLifecycle,
+            ControlError::NotInitialized,
+        ] {
+            assert!(
+                instruction_wait_error(wait)
+                    && !instruction_backoff_error(wait)
+                    && !instruction_retryable_fatal(wait),
+                "{wait:?}"
+            );
+        }
+        for fatal in [
+            ControlError::PermissionDenied,
+            ControlError::WrongCluster,
+            ControlError::CorruptMetadata,
+            ControlError::InvalidInput,
+        ] {
+            assert!(instruction_retryable_fatal(fatal), "{fatal:?}");
+        }
+    }
+
+    fn instruction_retryable_fatal(error: ControlError) -> bool {
+        !instruction_backoff_error(error) && !instruction_wait_error(error)
+    }
 }

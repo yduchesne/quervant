@@ -256,6 +256,129 @@ def _write_bytes_no_replace(dir_fd: int, name: str, data: bytes) -> None:
                 pass
 
 
+def _read_private_file(directory: str, name: str, max_bytes: int) -> bytes:
+    if name not in ("result.json", "cases.json"):
+        raise ArtifactError("unsupported artifact name")
+    dir_fd = validate_private_dir(directory)
+    try:
+        try:
+            st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+        except OSError as error:
+            raise ArtifactError("artifact file is unavailable") from error
+        if (
+            not stat.S_ISREG(st.st_mode)
+            or st.st_nlink != 1
+            or st.st_uid != os.geteuid()
+            or st.st_mode & 0o777 != 0o600
+            or st.st_size > max_bytes
+        ):
+            raise ArtifactError("artifact file is not private regular evidence")
+        fd = os.open(
+            name,
+            os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0),
+            dir_fd=dir_fd,
+        )
+        try:
+            fst = os.fstat(fd)
+            if (
+                not stat.S_ISREG(fst.st_mode)
+                or fst.st_nlink != 1
+                or fst.st_size > max_bytes
+                or fst.st_dev != st.st_dev
+                or fst.st_ino != st.st_ino
+            ):
+                raise ArtifactError("artifact file identity changed")
+            data = os.read(fd, max_bytes + 1)
+            if len(data) > max_bytes:
+                raise ArtifactError("artifact file exceeds maximum size")
+            return data
+        finally:
+            os.close(fd)
+    finally:
+        os.close(dir_fd)
+
+
+def read_result(directory: str) -> dict[str, object]:
+    raw = _read_private_file(directory, "result.json", MAX_RESULT_BYTES)
+    try:
+        payload = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise ArtifactError("result is not valid JSON") from error
+    if not isinstance(payload, dict) or set(payload) != {
+        "version",
+        "outcome",
+        "exit_code",
+        "reason_code",
+    }:
+        raise ArtifactError("result schema is invalid")
+    if payload.get("version") != 1:
+        raise ArtifactError("result version is invalid")
+    outcome = payload.get("outcome")
+    exit_code = payload.get("exit_code")
+    reason_code = payload.get("reason_code")
+    if not isinstance(outcome, str) or not isinstance(reason_code, str):
+        raise ArtifactError("result fields are invalid")
+    validated = build_result(outcome, exit_code, reason_code)
+    return validated
+
+
+def read_cases(directory: str) -> list[dict[str, str]]:
+    raw = _read_private_file(directory, "cases.json", MAX_CASE_FILE_BYTES)
+    try:
+        payload = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise ArtifactError("cases evidence is not valid JSON") from error
+    if (
+        not isinstance(payload, dict)
+        or set(payload) != {"version", "cases"}
+        or payload.get("version") != 1
+        or not isinstance(payload.get("cases"), list)
+    ):
+        raise ArtifactError("cases evidence schema is invalid")
+    cases: list[dict[str, str]] = []
+    for entry in payload["cases"]:
+        if not isinstance(entry, dict) or set(entry) != {
+            "id",
+            "status",
+            "error_code",
+            "source",
+            "context",
+        }:
+            raise ArtifactError("case record schema is invalid")
+        raw_fields = [
+            entry["id"],
+            entry["status"],
+            entry["error_code"],
+            entry["source"],
+            entry["context"],
+        ]
+        if not all(isinstance(field, str) for field in raw_fields):
+            raise ArtifactError("case record field type is invalid")
+        cases.append(_validate_case("\t".join(raw_fields)))
+        if len(cases) > MAX_CASES:
+            raise ArtifactError("too many case records")
+    if not cases:
+        raise ArtifactError("case evidence is empty")
+    return cases
+
+
+def emit_cases_tsv(directory: str) -> str:
+    cases = read_cases(directory)
+    return "".join(
+        "\t".join(
+            (
+                case["id"],
+                case["status"],
+                case["error_code"],
+                case["source"],
+                case["context"],
+            )
+        )
+        + "\n"
+        for case in cases
+    )
+
+
 def write_result(
     directory: str,
     outcome: str,
@@ -361,6 +484,10 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     validate = sub.add_parser("validate-dir")
     validate.add_argument("directory")
     sub.add_parser("filter-output")
+    read_result_parser = sub.add_parser("read-result")
+    read_result_parser.add_argument("--dir", required=True)
+    emit_cases_parser = sub.add_parser("emit-cases")
+    emit_cases_parser.add_argument("--dir", required=True)
     write = sub.add_parser("write-result")
     write.add_argument("--dir", required=True)
     write.add_argument("--outcome", required=True)
@@ -379,6 +506,15 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if args.command == "filter-output":
             return filter_output_stream()
+        if args.command == "read-result":
+            result = read_result(args.dir)
+            print(
+                f"{result['outcome']}\t{result['exit_code']}\t{result['reason_code']}"
+            )
+            return 0
+        if args.command == "emit-cases":
+            sys.stdout.write(emit_cases_tsv(args.dir))
+            return 0
         cases = load_cases(args.cases)
         write_result(args.dir, args.outcome, args.exit_code, args.reason_code, cases)
         return 0

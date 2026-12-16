@@ -24,7 +24,8 @@ use crate::control::{
 use crate::local::{
     GuardedReaderAuthority, GuardedWriterAuthority, LocalOwner, LocalProofSource, NodeProofShare,
     ReaderAuthority, ReaderConfig, ReaderError, ReaderLifecycle, ReaderObservation,
-    WriterAuthority, WriterConfig, WriterError, WriterLifecycle, WriterPublicationTransport,
+    WriterAuthority, WriterConfig, WriterError, WriterLifecycle, WriterObservation,
+    WriterPublicationTransport,
 };
 use crate::rpc::authority::{AuthorityCallResult, AuthorityClient, AuthorityClientConfig};
 use crate::rpc::client::{CallError, TransportFailure};
@@ -250,8 +251,29 @@ impl<S: quervant_objectstore::ObjectStore + 'static> NodeRuntime<S> {
     }
 
     async fn reconcile_work(&mut self, work: DesiredWork) -> Result<(), HostError> {
-        // Start eligible replacements/reconciliations before retiring removed
-        // assignments, so capacity overlap is respected by the local owner.
+        // Derive exact stale identities from the already collected bounded maps
+        // before any awaited replacement work.
+        let stale_readers: Vec<(AssignmentKey, Assignment)> = self
+            .known_readers
+            .iter()
+            .filter(|(key, _)| !work.readers.contains_key(key))
+            .map(|(key, assignment)| (*key, *assignment))
+            .collect();
+        let stale_writers: Vec<(AssignmentKey, Assignment)> = self
+            .known_writers
+            .iter()
+            .filter(|(key, _)| !work.writers.contains_key(key))
+            .map(|(key, assignment)| (*key, *assignment))
+            .collect();
+        // Close new admission and positive probes for each removed identity
+        // synchronously, retaining installed handles, pins and charges so an
+        // eligible replacement can overlap before physical retirement.
+        for (_, assignment) in &stale_readers {
+            self.reader.fence_assignment(*assignment);
+        }
+        for (_, assignment) in &stale_writers {
+            self.writer.fence_assignment(*assignment);
+        }
         let mut desired_readers = BTreeMap::new();
         for (key, (assignment, mode)) in &work.readers {
             desired_readers.insert(*key, *assignment);
@@ -262,10 +284,14 @@ impl<S: quervant_objectstore::ObjectStore + 'static> NodeRuntime<S> {
                         Ok(_) => {
                             self.enrolled_once = true;
                             self.report_attempts = self.report_attempts.saturating_add(1);
-                            let _ = self
+                            if self
                                 .reader_authority
                                 .report_status(&self.reader, *assignment)
-                                .await;
+                                .await
+                                .is_err()
+                            {
+                                self.reader_authority.clear_completed();
+                            }
                         }
                         Err(ReaderError::EnrollmentUnavailable) if self.enrolled_once => {
                             return Err(HostError::ControlFatal);
@@ -278,10 +304,14 @@ impl<S: quervant_objectstore::ObjectStore + 'static> NodeRuntime<S> {
                     let _ = self.reader.cancel(*assignment);
                     if self.reader.status(*assignment).observation == ReaderObservation::Released {
                         self.report_attempts = self.report_attempts.saturating_add(1);
-                        let _ = self
+                        if self
                             .reader_authority
                             .report_status(&self.reader, *assignment)
-                            .await;
+                            .await
+                            .is_err()
+                        {
+                            self.reader_authority.clear_completed();
+                        }
                     }
                 }
             }
@@ -298,26 +328,20 @@ impl<S: quervant_objectstore::ObjectStore + 'static> NodeRuntime<S> {
                 Err(_) => {}
             }
         }
-        // Retire assignments that disappeared from the current desired view.
-        let stale_readers: Vec<(AssignmentKey, Assignment)> = self
-            .known_readers
-            .iter()
-            .filter(|(key, _)| !desired_readers.contains_key(key))
-            .map(|(key, assignment)| (*key, *assignment))
-            .collect();
+        // Retire stale identities only after replacement work has started or
+        // completed. Keep failed cleanup identities so a later cycle retries
+        // only their exact owned cleanup.
         for (key, assignment) in stale_readers {
-            let _ = self.reader.cancel(assignment);
-            self.known_readers.remove(&key);
+            let _ = self.reader.retire_assignment(assignment);
+            if self.reader.status(assignment).observation == ReaderObservation::Released {
+                self.known_readers.remove(&key);
+            }
         }
-        let stale_writers: Vec<(AssignmentKey, Assignment)> = self
-            .known_writers
-            .iter()
-            .filter(|(key, _)| !desired_writers.contains_key(key))
-            .map(|(key, assignment)| (*key, *assignment))
-            .collect();
         for (key, assignment) in stale_writers {
-            let _ = self.writer.cancel(assignment);
-            self.known_writers.remove(&key);
+            let _ = self.writer.retire_assignment(assignment);
+            if self.writer.status(assignment).observation == WriterObservation::Released {
+                self.known_writers.remove(&key);
+            }
         }
         self.desired_drains = work
             .readers
@@ -338,10 +362,7 @@ async fn wait_or_cancel(cancel: &CancellationToken, delay: Duration) {
 }
 
 fn node_error_fatal(error: crate::control::ControlError) -> bool {
-    is_fatal_control(error)
-        || error == crate::control::ControlError::Conflict
-        || error == crate::control::ControlError::AmbiguousWrite
-        || error == crate::control::ControlError::LeaseUncertain
+    is_fatal_control(error) || !is_recoverable_transport(error)
 }
 
 async fn membership_loop(
@@ -412,22 +433,44 @@ async fn reconcile_loop<S: quervant_objectstore::ObjectStore + 'static>(
     }
 }
 
+pub(super) fn owner_physically_settled(owner: &crate::local::OwnerSnapshot) -> bool {
+    owner.records == 0
+        && owner.queued == 0
+        && owner.unsettled_tasks == 0
+        && owner.pins == 0
+        && owner.predispatch_calls == 0
+        && owner.active_calls == 0
+        && !owner.cleanup_pending
+}
+
 async fn drain_runtime<S: quervant_objectstore::ObjectStore + 'static>(
     runtime: &mut NodeRuntime<S>,
-) {
-    let started = Instant::now();
-    let _ = runtime.reader.shutdown();
-    let _ = runtime.writer.shutdown();
-    let deadline = started + MAX_DRAIN_WAIT;
+    service: &LifecycleService,
+) -> bool {
+    let deadline = Instant::now() + MAX_DRAIN_WAIT;
+    let mut settled = false;
     loop {
-        let reader_owner = runtime.reader.owner().snapshot();
-        let writer_owner = runtime.writer.owner().snapshot();
-        if reader_owner.cleanup_pending || writer_owner.cleanup_pending {
-            // Unresolved cleanup remains charged for restart; never wait on a
-            // quarantine that cannot settle without a later safe retry.
+        // Retry only the exact owned cleanup identities already retained by
+        // this host; foreign entries are never touched.
+        for assignment in runtime.known_readers.values() {
+            let _ = runtime.reader.retry_cleanup(*assignment);
+        }
+        for assignment in runtime.known_writers.values() {
+            let _ = runtime.writer.retry_cleanup(*assignment);
+        }
+        for assignment in runtime.desired_drains.clone() {
+            let _ = runtime.reader.retry_cleanup(assignment);
+        }
+        let owner = runtime.reader.owner().snapshot();
+        let workspace_clean =
+            runtime.reader.verified_workspace_clean() && runtime.writer.verified_workspace_clean();
+        if owner_physically_settled(&owner) && workspace_clean && service.active_work() == 0 {
+            settled = true;
             break;
         }
-        if reader_owner.records == 0 && writer_owner.records == 0 {
+        if owner.cleanup_pending || !workspace_clean {
+            // A dirty or failing/quarantined workspace remains charged for
+            // restart; a timeout is never proof of release.
             break;
         }
         if Instant::now() >= deadline {
@@ -435,14 +478,25 @@ async fn drain_runtime<S: quervant_objectstore::ObjectStore + 'static>(
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    for assignment in runtime.desired_drains.clone() {
-        if runtime.reader.status(assignment).observation == ReaderObservation::Released {
-            let _ = runtime
-                .reader_authority
-                .report_status(&runtime.reader, assignment)
-                .await;
+    if settled {
+        // Report actual Released only for exact desired Drain rows whose
+        // lifecycle independently reports physical release.
+        for assignment in runtime.desired_drains.clone() {
+            if runtime.reader.status(assignment).observation == ReaderObservation::Released {
+                runtime.report_attempts = runtime.report_attempts.saturating_add(1);
+                if runtime
+                    .reader_authority
+                    .report_status(&runtime.reader, assignment)
+                    .await
+                    .is_err()
+                {
+                    runtime.reader_authority.clear_completed();
+                    return false;
+                }
+            }
         }
     }
+    settled
 }
 
 /// Build and run one Search Node host from its validated private config path.
@@ -599,7 +653,7 @@ pub async fn run_search_node(
     let reconcile_endpoints = config.endpoints.clone();
     let reconcile_stop = reconcile_cancel.clone();
     let reconcile_fatal = fatal_tx.clone();
-    let reconcile_task = tokio::spawn(async move {
+    let mut reconcile_task = tokio::spawn(async move {
         let mut runtime = runtime;
         reconcile_loop(
             reconcile_endpoints,
@@ -637,55 +691,100 @@ pub async fn run_search_node(
         }
     }
 
-    // Close admission and stop background loops before draining physical work.
+    // Close physical admission, clear completed proof and close the lifecycle
+    // service before stopping background loops or waiting for any task.
+    let _ = reader.shutdown();
+    let _ = writer.shutdown();
+    share.clear_completed();
+    service.close();
     server_cancel.cancel();
     membership_cancel.cancel();
     reconcile_cancel.cancel();
-    service.close();
-    let _ = tokio::time::timeout(Duration::from_secs(6), &mut server_task).await;
-    if !server_task.is_finished() {
-        server_task.abort();
-    }
-    let _ = tokio::time::timeout(Duration::from_secs(2), &mut membership_task).await;
-    if !membership_task.is_finished() {
-        membership_task.abort();
-    }
-    let runtime = match tokio::time::timeout(Duration::from_secs(3), reconcile_task).await {
-        Ok(Ok(mut runtime)) => {
-            drain_runtime(&mut runtime).await;
-            runtime
+
+    let mut joined_clean = true;
+    match tokio::time::timeout(Duration::from_secs(6), &mut server_task).await {
+        Ok(Ok(Ok(()))) => {}
+        Ok(Ok(Err(error))) => {
+            if outcome.is_ok() {
+                outcome = Err(error);
+            }
+            joined_clean = false;
         }
-        _ => {
-            // Reconstruct a bounded drain view from the actual owners if the
-            // task did not join within the bound.
-            let mut runtime = NodeRuntime {
-                reader: Arc::clone(&reader),
-                writer: Arc::clone(&writer),
-                reader_authority: Arc::clone(&reader_authority),
-                node: config.node,
-                incarnation: config.incarnation,
-                known_readers: BTreeMap::new(),
-                known_writers: BTreeMap::new(),
-                desired_drains: Vec::new(),
-                cycles: 0,
-                report_attempts: 0,
-                enrolled_once: false,
-            };
-            drain_runtime(&mut runtime).await;
-            runtime
+        Ok(Err(_)) => {
+            if outcome.is_ok() {
+                outcome = Err(HostError::TaskFailed);
+            }
+            joined_clean = false;
+        }
+        Err(_) => {
+            server_task.abort();
+            let _ = tokio::time::timeout(Duration::from_secs(2), &mut server_task).await;
+            if outcome.is_ok() {
+                outcome = Err(HostError::TaskFailed);
+            }
+            joined_clean = false;
+        }
+    }
+    match tokio::time::timeout(Duration::from_secs(2), &mut membership_task).await {
+        Ok(Ok(())) => {}
+        Ok(Err(_)) => {
+            if outcome.is_ok() {
+                outcome = Err(HostError::TaskFailed);
+            }
+            joined_clean = false;
+        }
+        Err(_) => {
+            membership_task.abort();
+            let _ = tokio::time::timeout(Duration::from_secs(2), &mut membership_task).await;
+            if outcome.is_ok() {
+                outcome = Err(HostError::TaskFailed);
+            }
+            joined_clean = false;
+        }
+    }
+    let runtime = match tokio::time::timeout(Duration::from_secs(3), &mut reconcile_task).await {
+        Ok(Ok(runtime)) => Some(runtime),
+        Ok(Err(_)) => {
+            if outcome.is_ok() {
+                outcome = Err(HostError::TaskFailed);
+            }
+            joined_clean = false;
+            None
+        }
+        Err(_) => {
+            reconcile_task.abort();
+            let _ = tokio::time::timeout(Duration::from_secs(2), &mut reconcile_task).await;
+            if outcome.is_ok() {
+                outcome = Err(HostError::TaskFailed);
+            }
+            joined_clean = false;
+            None
         }
     };
-    tracing::debug!(
-        target: "quervant_distributed::host",
-        cycles = runtime.cycles,
-        report_attempts = runtime.report_attempts,
-        event_kind = "search_node_stopped"
-    );
-    // Attempt the existing leave only after owned resources are settled. A
-    // failed leave remains a clean residue accounting decision for restart.
-    {
-        let mut agent = share.agent().lock_owned().await;
-        let _ = agent.leave().await;
+    let mut physically_settled = false;
+    if let Some(mut runtime) = runtime {
+        physically_settled = drain_runtime(&mut runtime, &service).await;
+        tracing::debug!(
+            target: "quervant_distributed::host",
+            cycles = runtime.cycles,
+            report_attempts = runtime.report_attempts,
+            event_kind = "search_node_stopped"
+        );
+    }
+    if !joined_clean || !physically_settled {
+        if outcome.is_ok() {
+            outcome = Err(HostError::TaskFailed);
+        }
+    } else {
+        // Attempt leave only after verified physical settlement, and never
+        // report a successful shutdown when leave is uncertain or failed.
+        let leave = {
+            let mut agent = share.agent().lock_owned().await;
+            agent.leave().await
+        };
+        if leave.is_err() && outcome.is_ok() {
+            outcome = Err(HostError::TaskFailed);
+        }
     }
     drop(lock);
     outcome

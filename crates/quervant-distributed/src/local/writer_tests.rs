@@ -9031,3 +9031,114 @@ async fn writer_probe_slot_revalidates_during_replacement_cleanup_pause() {
         }
     );
 }
+
+#[tokio::test]
+async fn writer_two_phase_fence_closes_admission_before_exact_retire() {
+    use crate::control::lifecycle::{LifecycleRequest, LifecycleResult};
+
+    let world = World::new("writer-two-phase-fence", false, 2, 2).await;
+    let target = assignment(0);
+    assert_eq!(
+        world.lifecycle.reconcile(target).await.unwrap(),
+        WriterObservation::Empty
+    );
+    let pin = world.lifecycle.begin_new_work(target).await.unwrap();
+    let before = world.lifecycle.owner().snapshot();
+    assert_eq!(before.records, 1);
+    assert_eq!(before.pins, 1);
+
+    world.lifecycle.fence_assignment(target);
+    let request = LifecycleRequest::new(NATIVE, target, None).unwrap();
+    assert_eq!(
+        world.lifecycle.probe_slot(&request),
+        LifecycleResult::Unavailable
+    );
+    assert_ne!(
+        world.lifecycle.status(target).observation,
+        WriterObservation::Empty
+    );
+    assert!(matches!(
+        world.lifecycle.begin_new_work(target).await,
+        Err(WriterError::Unavailable)
+    ));
+    assert!(matches!(
+        world.lifecycle.reconcile(target).await,
+        Err(WriterError::Unavailable)
+    ));
+    let fenced = world.lifecycle.owner().snapshot();
+    assert_eq!(fenced.records, 1);
+    assert_eq!(fenced.pins, 1);
+    assert_eq!(fenced.held.workspace_mib(), before.held.workspace_mib());
+
+    assert!(world.lifecycle.retire_assignment(target).is_ok());
+    assert_eq!(world.lifecycle.owner().snapshot().records, 1);
+    assert_ne!(
+        world.lifecycle.status(target).observation,
+        WriterObservation::Released
+    );
+
+    drop(pin);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while world.lifecycle.status(target).observation != WriterObservation::Released {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "pinned writer operation did not release after pin drop"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(world.lifecycle.owner().snapshot().records, 0);
+    assert_eq!(
+        world.lifecycle.probe_slot(&request),
+        LifecycleResult::Released { assignment: target }
+    );
+    assert!(world.lifecycle.verified_workspace_clean());
+}
+
+#[tokio::test]
+async fn writer_100_completed_stable_cycles_reuse_one_open_and_workspace() {
+    let world = World::new("stable-100-writer", false, 2, 2).await;
+    let target = assignment(0);
+    assert_eq!(
+        world.lifecycle.reconcile(target).await.unwrap(),
+        WriterObservation::Empty
+    );
+    let entries_before = std::fs::read_dir(&world.workspace)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect::<Vec<_>>();
+    let before = world.lifecycle.owner().snapshot();
+    let opens_before = world.lifecycle.core_opens();
+    let qpub_before = world.lifecycle.qpub_reads();
+    for cycle in 0..100 {
+        assert_eq!(
+            world.lifecycle.reconcile(target).await.unwrap(),
+            WriterObservation::Empty,
+            "cycle {cycle}"
+        );
+    }
+    let after = world.lifecycle.owner().snapshot();
+    assert_eq!(world.lifecycle.core_opens(), opens_before);
+    assert_eq!(
+        world.lifecycle.qpub_reads(),
+        qpub_before + 100,
+        "one fresh QPUB observation per completed stable cycle"
+    );
+    assert_eq!(
+        after.tasks_started, before.tasks_started,
+        "zero extra opens"
+    );
+    assert_eq!(after.records, 1);
+    assert_eq!(after.queued, 0);
+    assert_eq!(after.unsettled_tasks, 0);
+    assert_eq!(after.pins, 0);
+    assert_eq!(
+        after.peak.writer_slots(),
+        before.peak.writer_slots(),
+        "one-slot peak"
+    );
+    let entries_after = std::fs::read_dir(&world.workspace)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect::<Vec<_>>();
+    assert_eq!(entries_after, entries_before);
+}

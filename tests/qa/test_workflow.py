@@ -880,7 +880,7 @@ class StandardWorkflowContractTests(unittest.TestCase):
             "      if [[ \"${QA_OMIT_LIFECYCLE_CASE:-}\" != \"$gcase\" ]]; then echo \"control::tests::lifecycle_rpc_real::${gcase}: test\"; fi\n"
             "    done\n"
             "    if [[ \"${QA_DUPLICATE_LIFECYCLE_CASE:-0}\" == \"1\" ]]; then echo 'control::tests::lifecycle_rpc_real::lifecycle_rpc_real_g01_reader_empty_commit_and_replacement: test'; fi\n"
-            "    for hcase in host_real_r01_node_reader_empty_commit_and_probe host_real_r02_root_contention_proof_loss_and_successor host_real_r03_revocation_closes_admission_and_releases_owned_cleanup host_real_r04_coordinator_restart_requires_fresh_probes host_real_r05_stable_cycles_and_coordinator_disconnection; do\n"
+            "    for hcase in host_real_r01_node_reader_empty_commit_and_probe host_real_r02_root_contention_proof_loss_and_successor host_real_r03_revocation_closes_admission_and_releases_owned_cleanup host_real_r04_coordinator_restart_requires_fresh_probes host_real_r05_stable_cycles_and_coordinator_disconnection host_real_r06_slow_bootstrap_interrupted_residue_and_clean_quarantine host_real_r07_wrong_scoped_credentials_fail_activation_and_matching_control_succeeds; do\n"
             "      if [[ \"${QA_OMIT_HOST_CASE:-}\" != \"$hcase\" ]]; then echo \"host::tests_real::${hcase}: test\"; fi\n"
             "    done\n"
             "    if [[ \"${QA_DUPLICATE_HOST_CASE:-0}\" == \"1\" ]]; then echo 'host::tests_real::host_real_r01_node_reader_empty_commit_and_probe: test'; fi\n"
@@ -1379,6 +1379,8 @@ class StandardWorkflowContractTests(unittest.TestCase):
             "host::tests_real::host_real_r03_revocation_closes_admission_and_releases_owned_cleanup",
             "host::tests_real::host_real_r04_coordinator_restart_requires_fresh_probes",
             "host::tests_real::host_real_r05_stable_cycles_and_coordinator_disconnection",
+            "host::tests_real::host_real_r06_slow_bootstrap_interrupted_residue_and_clean_quarantine",
+            "host::tests_real::host_real_r07_wrong_scoped_credentials_fail_activation_and_matching_control_succeeds",
             "host_process_r01_binaries_env_credentials_and_root_contention",
         ):
             self.assertIn(host_name, rustfs)
@@ -2245,7 +2247,7 @@ chmod +x "$dir/etcd" "$dir/etcdctl"
                 + "      if [[ \"${QA_OMIT_LIFECYCLE_CASE:-}\" != \"$gcase\" ]]; then echo \"control::tests::lifecycle_rpc_real::${gcase}: test\"; fi\n"
                 + "    done\n"
                 + "    if [[ \"${QA_DUPLICATE_LIFECYCLE_CASE:-0}\" == \"1\" ]]; then echo 'control::tests::lifecycle_rpc_real::lifecycle_rpc_real_g01_reader_empty_commit_and_replacement: test'; fi\n"
-                + "    for hcase in host_real_r01_node_reader_empty_commit_and_probe host_real_r02_root_contention_proof_loss_and_successor host_real_r03_revocation_closes_admission_and_releases_owned_cleanup host_real_r04_coordinator_restart_requires_fresh_probes host_real_r05_stable_cycles_and_coordinator_disconnection; do\n"
+                + "    for hcase in host_real_r01_node_reader_empty_commit_and_probe host_real_r02_root_contention_proof_loss_and_successor host_real_r03_revocation_closes_admission_and_releases_owned_cleanup host_real_r04_coordinator_restart_requires_fresh_probes host_real_r05_stable_cycles_and_coordinator_disconnection host_real_r06_slow_bootstrap_interrupted_residue_and_clean_quarantine host_real_r07_wrong_scoped_credentials_fail_activation_and_matching_control_succeeds; do\n"
                 + "      if [[ \"${QA_OMIT_HOST_CASE:-}\" != \"$hcase\" ]]; then echo \"host::tests_real::${hcase}: test\"; fi\n"
                 + "    done\n"
                 + "    if [[ \"${QA_DUPLICATE_HOST_CASE:-0}\" == \"1\" ]]; then echo 'host::tests_real::host_real_r01_node_reader_empty_commit_and_probe: test'; fi\n"
@@ -2364,7 +2366,7 @@ chmod +x "$dir/etcd" "$dir/etcdctl"
                 for call in calls
                 if "host::tests_real::" in call and "--list" not in call
             ]
-            self.assertEqual(len(host_runs), 5, calls)
+            self.assertEqual(len(host_runs), 7, calls)
             for name, call in zip(
                 (
                     "host_real_r01_node_reader_empty_commit_and_probe",
@@ -2372,6 +2374,8 @@ chmod +x "$dir/etcd" "$dir/etcdctl"
                     "host_real_r03_revocation_closes_admission_and_releases_owned_cleanup",
                     "host_real_r04_coordinator_restart_requires_fresh_probes",
                     "host_real_r05_stable_cycles_and_coordinator_disconnection",
+                    "host_real_r06_slow_bootstrap_interrupted_residue_and_clean_quarantine",
+                    "host_real_r07_wrong_scoped_credentials_fail_activation_and_matching_control_succeeds",
                 ),
                 host_runs,
             ):

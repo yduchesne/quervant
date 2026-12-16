@@ -302,6 +302,22 @@ impl HostChild {
         let _ = self.child.start_kill();
         self.child.wait().await.expect("kill host")
     }
+
+    async fn stop_graceful_with_stderr(mut self) -> (std::process::ExitStatus, String) {
+        let pid = self.pid();
+        let _ = rustix::process::kill_process(
+            rustix::process::Pid::from_raw(pid as i32).expect("valid pid"),
+            rustix::process::Signal::TERM,
+        );
+        let status = if let Some(status) = self.wait_timeout(Duration::from_secs(20)).await {
+            status
+        } else {
+            let _ = self.child.start_kill();
+            self.child.wait().await.expect("kill host")
+        };
+        let stderr = self.read_stderr().await;
+        (status, stderr)
+    }
 }
 
 struct ParentRig {
@@ -662,8 +678,8 @@ fn write_node_config(
                 "endpoint": format!("https://127.0.0.1:{port}"),
                 "dns_name": "localhost",
                 "ca_file": pki.ca.display().to_string(),
-                "cert_file": pki.nodes[0].cert.display().to_string(),
-                "key_file": pki.nodes[0].key.display().to_string(),
+                "cert_file": leaf.cert.display().to_string(),
+                "key_file": leaf.key.display().to_string(),
             })
         })
         .collect();
@@ -1533,7 +1549,7 @@ async fn host_real_r05_stable_cycles_and_coordinator_disconnection() {
     );
     let node_bin = host_binary("quervant-search-node", "QUERVANT_HOST_NODE_BIN");
     let coord_bin = host_binary("quervant-coordinator", "QUERVANT_HOST_COORDINATOR_BIN");
-    let node_host = HostChild::spawn(&node_bin, &node_config);
+    let mut node_host = HostChild::spawn(&node_bin, &node_config);
     wait_node_live(&rig, Incarnation::new(1).unwrap()).await;
     enrol_live_node(&rig, &mut coord, Incarnation::new(1).unwrap()).await;
     let _ = wait_assignments(&rig, &mut coord, Incarnation::new(1).unwrap()).await;
@@ -1572,9 +1588,14 @@ async fn host_real_r05_stable_cycles_and_coordinator_disconnection() {
         directory_entry_count(&workspace.join("writer")),
     );
 
-    // Stable completed cycles: no new live report identity, no QPUB or
-    // workspace churn; node lease remains independently renewed.
-    tokio::time::sleep(Duration::from_secs(3)).await;
+    // Stable completed cycles: a >100-cycle observation (250 ms cadence)
+    // must preserve live report, QPUB, workspace and the independent node
+    // lease without process death or physical churn.
+    tokio::time::sleep(Duration::from_secs(26)).await;
+    assert!(
+        node_host.child.try_wait().unwrap().is_none(),
+        "node host must remain live across >100 completed stable cycles"
+    );
     let records_stable = rig.raw(b"/quervant/v1/").await;
     let live_stable = records_stable.get(&live_key).cloned().expect("live stable");
     assert_eq!(
@@ -1618,5 +1639,243 @@ async fn host_real_r05_stable_cycles_and_coordinator_disconnection() {
     assert!(status.success());
     let status = node_host.stop_graceful().await;
     assert!(status.success());
+    rig.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires owned three-member etcd and pinned RustFS; run tests/distributed/run-publication.sh"]
+async fn host_real_r06_slow_bootstrap_interrupted_residue_and_clean_quarantine() {
+    let (mut rig, mut coord, _) = prepare_rig("hostr06", false).await;
+    let workspace = rig.fresh_workspace("r06-node");
+    let config_dir = rig.fresh_dir("r06-config");
+    let node_port = free_port();
+    let authority_port = free_port();
+    // Seed residue representing an interrupted prior process: it is inside the
+    // owned reader workspace and must never be guessed, adopted or deleted.
+    let residue_dir = workspace.join("reader").join("reader-op-dead-1-0");
+    std::fs::create_dir_all(&residue_dir).unwrap();
+    let residue_file = residue_dir.join("leftover");
+    write_private(&residue_file, b"interrupted-owned-residue");
+    let node_config = write_node_config(
+        &rig,
+        &config_dir,
+        "node",
+        Incarnation::new(1).unwrap(),
+        &workspace,
+        node_port,
+        authority_port,
+    );
+    let node_bin = host_binary("quervant-search-node", "QUERVANT_HOST_NODE_BIN");
+    let node_host = HostChild::spawn(&node_bin, &node_config);
+    wait_node_live(&rig, Incarnation::new(1).unwrap()).await;
+    let epoch_key = format!("/quervant/v1/control/nodes/{:016x}/epoch", node().get()).into_bytes();
+    let live_key = format!("/quervant/v1/control/nodes/{:016x}/live", node().get()).into_bytes();
+    let records_before = rig.raw(b"/quervant/v1/").await;
+    let epoch_before = records_before.get(&epoch_key).cloned().expect("epoch");
+    let live_before = records_before.get(&live_key).cloned().expect("live");
+    let (qpub_before, etag_before, _) = read_qpub(&rig);
+    let objects_before = rig.fixture.list_keys();
+
+    // Slow bootstrap: the node maintains its original independent membership
+    // lease while awaiting enrolment; no successor epoch, report rewrite,
+    // provider object or owned workspace mutation occurs.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let records_slow = rig.raw(b"/quervant/v1/").await;
+    assert_eq!(
+        records_slow.get(&epoch_key).map(|record| &record.value),
+        Some(&epoch_before.value),
+        "slow bootstrap never creates a successor epoch"
+    );
+    let live_slow = records_slow
+        .get(&live_key)
+        .expect("live during slow bootstrap");
+    assert_eq!(live_slow.value, live_before.value);
+    assert_eq!(live_slow.lease, live_before.lease);
+    assert_eq!(
+        std::fs::read(&residue_file).unwrap(),
+        b"interrupted-owned-residue"
+    );
+    let (qpub_slow, etag_slow, _) = read_qpub(&rig);
+    assert_eq!(qpub_slow, qpub_before);
+    assert_eq!(etag_slow, etag_before);
+    assert_eq!(rig.fixture.list_keys(), objects_before);
+
+    // Enrolment and placement proceed, but the dirty reader workspace remains
+    // quarantined and no positive reader report is fabricated.
+    enrol_live_node(&rig, &mut coord, Incarnation::new(1).unwrap()).await;
+    let _ = wait_assignments(&rig, &mut coord, Incarnation::new(1).unwrap()).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let view = ControlReader::new(rig.cluster().endpoints(&rig.cluster().pki.observer))
+        .view()
+        .await
+        .unwrap();
+    let observed = view
+        .managed()
+        .iter()
+        .flat_map(|managed| managed.shards())
+        .flat_map(|shard| shard.readers())
+        .find(|reader| reader.assignment().node_id() == node())
+        .map(|reader| reader.observed())
+        .unwrap_or(ObservedReader::NotObserved);
+    assert!(
+        !matches!(
+            observed,
+            ObservedReader::ReportedEmpty | ObservedReader::ReportedReady { .. }
+        ),
+        "dirty workspace must not report positive readiness: {observed:?}"
+    );
+    assert_eq!(
+        std::fs::read(&residue_file).unwrap(),
+        b"interrupted-owned-residue"
+    );
+
+    // Shutdown with dirty/unsettled owned workspace is non-success and does
+    // not remove foreign/owned residue or fabricate a release/leave.
+    let (status, stderr) = node_host.stop_graceful_with_stderr().await;
+    assert!(
+        !status.success(),
+        "dirty workspace shutdown must fail closed, never claim release"
+    );
+    assert!(
+        stderr.contains("HOST_TASK_FAILED") || stderr.contains("HOST_CONTROL_FATAL"),
+        "{stderr}"
+    );
+    assert_eq!(
+        std::fs::read(&residue_file).unwrap(),
+        b"interrupted-owned-residue"
+    );
+    let (qpub_after, etag_after, _) = read_qpub(&rig);
+    assert_eq!(qpub_after, qpub_before);
+    assert_eq!(etag_after, etag_before);
+    assert_eq!(rig.fixture.list_keys(), objects_before);
+    let records_after = rig.raw(b"/quervant/v1/").await;
+    assert_eq!(
+        records_after.get(&epoch_key).map(|record| &record.value),
+        Some(&epoch_before.value)
+    );
+    rig.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires owned three-member etcd and pinned RustFS; run tests/distributed/run-publication.sh"]
+async fn host_real_r07_wrong_scoped_credentials_fail_activation_and_matching_control_succeeds() {
+    let (mut rig, mut coord, _) = prepare_rig("hostr07", true).await;
+    let config_dir = rig.fresh_dir("r07-config");
+    let workspace_bad = rig.fresh_workspace("r07-node-bad");
+    let node_bad_port = free_port();
+    let authority_port = free_port();
+    let valid_bad_config = write_node_config(
+        &rig,
+        &config_dir,
+        "node-bad",
+        Incarnation::new(1).unwrap(),
+        &workspace_bad,
+        node_bad_port,
+        authority_port,
+    );
+    let mut bad_value: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&valid_bad_config).unwrap()).unwrap();
+    bad_value["writer_credentials"]["secret_key"] = serde_json::json!("wrong-scoped-secret");
+    let bad_config = write_private(
+        &config_dir.join("node-bad-creds.json"),
+        serde_json::to_vec(&bad_value).unwrap().as_slice(),
+    );
+    let node_bin = host_binary("quervant-search-node", "QUERVANT_HOST_NODE_BIN");
+    let bad_host = HostChild::spawn(&node_bin, &bad_config);
+    wait_node_live(&rig, Incarnation::new(1).unwrap()).await;
+    enrol_live_node(&rig, &mut coord, Incarnation::new(1).unwrap()).await;
+    let _ = wait_assignments(&rig, &mut coord, Incarnation::new(1).unwrap()).await;
+    let grant_one = coord
+        .allocate_writer_grant(shard_id(0), &rig.fixture.authority_store(0))
+        .await
+        .expect("grant inc1");
+    coord
+        .install_owner(
+            shard_id(0),
+            grant_one.grant_id(),
+            &rig.fixture.authority_store(0),
+        )
+        .await
+        .expect("install owner inc1");
+    let objects_before_bad = rig.fixture.list_keys();
+    let (qpub_before_bad, etag_before_bad, _) = read_qpub(&rig);
+    // Give the wrong-credential child multiple reconcile cycles: its provider
+    // authorization failure must not install a writer handle or mutate QPUB.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(
+        directory_entry_count(&workspace_bad.join("writer")),
+        0,
+        "wrong scoped writer credentials must fail activation"
+    );
+    let (qpub_during_bad, etag_during_bad, _) = read_qpub(&rig);
+    assert_eq!(qpub_during_bad, qpub_before_bad);
+    assert_eq!(etag_during_bad, etag_before_bad);
+    assert_eq!(rig.fixture.list_keys(), objects_before_bad);
+    let status = bad_host.stop_graceful().await;
+    assert!(
+        status.success(),
+        "wrong-credential child should stop cleanly"
+    );
+
+    // Matching scoped credentials activate a fresh enrolled incarnation.
+    let workspace_good = rig.fresh_workspace("r07-node-good");
+    let node_good_port = free_port();
+    let good_config = write_node_config(
+        &rig,
+        &config_dir,
+        "node-good",
+        Incarnation::new(2).unwrap(),
+        &workspace_good,
+        node_good_port,
+        authority_port,
+    );
+    let good_host = HostChild::spawn(&node_bin, &good_config);
+    wait_node_live(&rig, Incarnation::new(2).unwrap()).await;
+    enrol_live_node(&rig, &mut coord, Incarnation::new(2).unwrap()).await;
+    let _ = wait_assignments(&rig, &mut coord, Incarnation::new(2).unwrap()).await;
+    // The successor incarnation presents the next fixture node leaf as its
+    // exact enrolled identity; grant that etcd role the same exact control
+    // reads held by the primary node role for this shard.
+    let cert_role = NodeId::new(2).unwrap();
+    rig.cluster()
+        .grant_exact_recovery_read(cert_role, &recovery_key(shard_id(0)))
+        .await;
+    rig.cluster()
+        .grant_exact_writer_control_read(
+            cert_role,
+            &grant_key(shard_id(0)),
+            &recovery_key(shard_id(0)),
+        )
+        .await;
+    let grant_two = coord
+        .allocate_writer_grant(shard_id(0), &rig.fixture.authority_store(0))
+        .await
+        .expect("grant inc2");
+    coord
+        .install_owner(
+            shard_id(0),
+            grant_two.grant_id(),
+            &rig.fixture.authority_store(0),
+        )
+        .await
+        .expect("install owner inc2");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    while directory_entry_count(&workspace_good.join("writer")) == 0 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "matching scoped credentials did not activate writer"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let pointer = read_qpub(&rig).2;
+    assert_eq!(
+        pointer.owner().map(|owner| owner.incarnation()),
+        Some(Incarnation::new(2).unwrap())
+    );
+    let status = good_host.stop_graceful().await;
+    assert!(
+        status.success(),
+        "matching scoped control should shut down cleanly"
+    );
     rig.finish().await;
 }

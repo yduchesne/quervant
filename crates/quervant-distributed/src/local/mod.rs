@@ -124,7 +124,7 @@ pub(crate) use store::{ScopeRenewal, ScopedObjectStore, StoreGate, StoreScope};
 #[allow(unused_imports)]
 pub(crate) use writer::{
     GuardedWriterAuthority, WriterAuthority, WriterConfig, WriterError, WriterLifecycle,
-    WriterPublicationTransport, WriterWorkGuard,
+    WriterObservation, WriterPublicationTransport, WriterWorkGuard,
 };
 
 /// Maximum retained reader records (matches the D05-B reader ceiling).

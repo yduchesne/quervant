@@ -2207,6 +2207,33 @@ impl ClusterFixture {
             keys.push(format!("{enrolment}/node/{id:016x}/{incarnation:016x}"));
             keys.push(format!("{enrolment}/revoked/{id:016x}{incarnation:016x}"));
         }
+        // A successor incarnation may present the next fixture node leaf as
+        // its exact enrolled identity. That leaf authenticates as its own etcd
+        // user, so mirror the exact enrollment reads and the target logical
+        // node's epoch/live permissions onto that certificate role as well.
+        let certificate_role = self
+            .pki
+            .nodes
+            .iter()
+            .position(|leaf| leaf.fingerprint == fingerprint)
+            .map(|index| format!("d03-node-{:016x}-role", index + 1));
+        if let Some(certificate_role) = certificate_role {
+            for key in &keys {
+                self.etcdctl(&["role", "grant-permission", &certificate_role, "read", key])
+                    .await;
+            }
+            for suffix in ["epoch", "live"] {
+                let key = format!("/quervant/v1/control/nodes/{id:016x}/{suffix}");
+                self.etcdctl(&[
+                    "role",
+                    "grant-permission",
+                    &certificate_role,
+                    "readwrite",
+                    &key,
+                ])
+                .await;
+            }
+        }
         for key in keys {
             self.etcdctl(&["role", "grant-permission", &role, "read", &key])
                 .await;

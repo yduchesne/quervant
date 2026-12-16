@@ -7,7 +7,7 @@
 
 mod backoff;
 mod config;
-mod coordinator;
+pub(crate) mod coordinator;
 mod lock;
 mod node;
 
@@ -17,6 +17,8 @@ use quervant_objectstore::{
     ObjectStoreError, S3Config, S3ObjectStore, rustfs_reference_capabilities,
 };
 
+#[cfg(test)]
+pub(crate) use config::LocalInstruction;
 pub use config::{HostError, process_runtime_threads, validate_process_environment};
 pub use coordinator::run_coordinator;
 pub use node::run_search_node;

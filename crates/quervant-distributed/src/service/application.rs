@@ -296,6 +296,19 @@ impl ApplicationOutcome {
     }
 }
 
+/// The result of one trusted local instruction phase.
+///
+/// `Deferred` is returned before any mutation whenever renewal admission is not
+/// `Ready`, the exclusive Coordinator turn is already held, or no unexpired
+/// local leader proof exists. `Completed` means the one bounded phase finished
+/// with a typed driver outcome; `Failed` carries the driver's sanitized error.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TrustedOutcome<T> {
+    Completed(T),
+    Deferred,
+    Failed(ControlError),
+}
+
 /// The result of one host renewal contention attempt.
 #[derive(Debug)]
 pub(crate) enum RenewalOutcome {
@@ -498,9 +511,31 @@ impl<C: Connector, S: ConditionalObjectStore + 'static> PublicationService<C, S>
     // operator-configured roster/shape identities. No request field, peer or
     // node can invoke them.
 
+    /// Acquire the sole Coordinator turn without waiting, only while renewal
+    /// admission is Ready and the local leader proof is still live.
+    fn trusted_turn(&self) -> Option<MutexGuard<'_, CoordinatorDriver<C>>> {
+        if self.renewal_admission() != RenewalAdmission::Ready {
+            return None;
+        }
+        let guard = self.coordinator.try_lock().ok()?;
+        if !guard.has_live_session() {
+            return None;
+        }
+        Some(guard)
+    }
+
     /// Run the explicit local enrollment bootstrap instruction.
-    pub(crate) async fn trusted_bootstrap_enrollment(&self) -> Result<ChangeOutcome, ControlError> {
-        self.coordinator.lock().await.bootstrap_enrollment().await
+    pub(crate) async fn trusted_bootstrap_enrollment(&self) -> TrustedOutcome<ChangeOutcome> {
+        let Some(mut coordinator) = self.trusted_turn() else {
+            return TrustedOutcome::Deferred;
+        };
+        match coordinator.bootstrap_enrollment().await {
+            Ok(outcome) => TrustedOutcome::Completed(outcome),
+            Err(ControlError::AlreadyInitialized) => {
+                TrustedOutcome::Completed(ChangeOutcome::Unchanged)
+            }
+            Err(error) => TrustedOutcome::Failed(error),
+        }
     }
 
     /// Run one explicit local exact-roster enrollment instruction.
@@ -508,12 +543,14 @@ impl<C: Connector, S: ConditionalObjectStore + 'static> PublicationService<C, S>
         &self,
         node: NodeId,
         incarnation: Incarnation,
-    ) -> Result<ChangeOutcome, ControlError> {
-        self.coordinator
-            .lock()
-            .await
-            .enrol_node(node, incarnation)
-            .await
+    ) -> TrustedOutcome<ChangeOutcome> {
+        let Some(mut coordinator) = self.trusted_turn() else {
+            return TrustedOutcome::Deferred;
+        };
+        match coordinator.enrol_node(node, incarnation).await {
+            Ok(outcome) => TrustedOutcome::Completed(outcome),
+            Err(error) => TrustedOutcome::Failed(error),
+        }
     }
 
     /// Run one explicit local append-only revocation instruction.
@@ -521,12 +558,14 @@ impl<C: Connector, S: ConditionalObjectStore + 'static> PublicationService<C, S>
         &self,
         node: NodeId,
         incarnation: Incarnation,
-    ) -> Result<ChangeOutcome, ControlError> {
-        self.coordinator
-            .lock()
-            .await
-            .revoke_node(node, incarnation)
-            .await
+    ) -> TrustedOutcome<ChangeOutcome> {
+        let Some(mut coordinator) = self.trusted_turn() else {
+            return TrustedOutcome::Deferred;
+        };
+        match coordinator.revoke_node(node, incarnation).await {
+            Ok(outcome) => TrustedOutcome::Completed(outcome),
+            Err(error) => TrustedOutcome::Failed(error),
+        }
     }
 
     /// Run one explicit local writer-grant allocation instruction through the
@@ -534,11 +573,17 @@ impl<C: Connector, S: ConditionalObjectStore + 'static> PublicationService<C, S>
     pub(crate) async fn trusted_allocate_writer_grant(
         &self,
         shard: LogicalShardId,
-    ) -> Result<WriterGrant, ControlError> {
-        let mut coordinator = self.coordinator.lock().await;
-        coordinator
+    ) -> TrustedOutcome<WriterGrant> {
+        let Some(mut coordinator) = self.trusted_turn() else {
+            return TrustedOutcome::Deferred;
+        };
+        match coordinator
             .allocate_writer_grant(shard, self.objects.as_ref())
             .await
+        {
+            Ok(grant) => TrustedOutcome::Completed(grant),
+            Err(error) => TrustedOutcome::Failed(error),
+        }
     }
 
     /// Run one explicit local exact-grant installation instruction.
@@ -546,31 +591,29 @@ impl<C: Connector, S: ConditionalObjectStore + 'static> PublicationService<C, S>
         &self,
         shard: LogicalShardId,
         grant_id: GrantId,
-    ) -> Result<OwnershipInstallation, ControlError> {
-        let mut coordinator = self.coordinator.lock().await;
-        coordinator
+    ) -> TrustedOutcome<OwnershipInstallation> {
+        let Some(mut coordinator) = self.trusted_turn() else {
+            return TrustedOutcome::Deferred;
+        };
+        match coordinator
             .install_owner(shard, grant_id, self.objects.as_ref())
             .await
-    }
-
-    /// Allocate or replay the exact latest grant, then install its owner in one
-    /// trusted local Coordinator turn.
-    pub(crate) async fn trusted_allocate_and_install_owner(
-        &self,
-        shard: LogicalShardId,
-    ) -> Result<OwnershipInstallation, ControlError> {
-        let mut coordinator = self.coordinator.lock().await;
-        let grant = coordinator
-            .allocate_writer_grant(shard, self.objects.as_ref())
-            .await?;
-        coordinator
-            .install_owner(shard, grant.grant_id(), self.objects.as_ref())
-            .await
+        {
+            Ok(installation) => TrustedOutcome::Completed(installation),
+            Err(error) => TrustedOutcome::Failed(error),
+        }
     }
 
     /// Withdraw this host's leader session during graceful shutdown.
-    pub(crate) async fn trusted_resign(&self) -> Result<ChangeOutcome, ControlError> {
-        self.coordinator.lock().await.resign().await
+    pub(crate) async fn trusted_resign(&self) -> TrustedOutcome<ChangeOutcome> {
+        let Ok(mut coordinator) = self.coordinator.try_lock() else {
+            return TrustedOutcome::Deferred;
+        };
+        match coordinator.resign().await {
+            Ok(outcome) => TrustedOutcome::Completed(outcome),
+            Err(ControlError::NotLeader) => TrustedOutcome::Completed(ChangeOutcome::Unchanged),
+            Err(error) => TrustedOutcome::Failed(error),
+        }
     }
 
     /// Runs one host renewal turn without waiting for the exclusive gate.

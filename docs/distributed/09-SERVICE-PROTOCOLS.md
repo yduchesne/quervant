@@ -250,7 +250,14 @@ launched production OS processes:
   listener, runs one guarded membership task, and reconciles only the current
   bounded desired reader/writer assignments through one shared guarded node
   authority and one local owner. It does not hold the agent mutex across Core or
-  ObjectStore I/O. Missing enrollment defers activation; verified revocation
+  ObjectStore I/O. Guarded renewal failures retain only the original unexpired
+  session and its monotonic deadline for fresh epoch/live/lease reverification;
+  a stopped identity never registers again. Removed assignments close exact
+  admission before awaited replacement work while pins and charges persist,
+  and shutdown fails closed unless all owned tasks, calls, pins, workspace
+  cleanup and service work are verifiably settled. Node TLS leaves at every
+  configured use are bound to the exact enrolled fingerprint before network or
+  listener work. Missing enrollment defers activation; verified revocation
   closes admission and terminates the process identity. Reader `Released` is
   submitted only for an exact `Drain` assignment after physical settlement.
 - `quervant-coordinator` builds one guarded `CoordinatorDriver` with the
@@ -259,7 +266,11 @@ launched production OS processes:
   `PublicationService::renew` route with no parallel legacy scheduler. Explicit
   local configuration instructions may call only the existing fenced enrollment,
   grant and owner-installation methods through the exclusive Coordinator turn;
-  no enrollment, grant, recovery or administration RPC is added. Recoverable
+  no enrollment, grant, recovery or administration RPC is added. One
+  independently scheduled instruction worker executes at most one phase per
+  exclusive Coordinator turn, retains exact allocated grant IDs across turns,
+  defers when renewal is due/failed or proof is absent, and keeps its own
+  capped 1/2/4/5-second failure backoff separate from renewal. Recoverable
   host connection failures use 1, 2, 4, then 5-second capped backoff reset on
   success without extending the original proof.
 - Node configuration carries only its scoped Reader/Writer S3 credentials,

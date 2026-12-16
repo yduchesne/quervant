@@ -31,6 +31,7 @@ result_exit=0
 case_log=""
 artifact_dir=""
 standalone_artifact_dir=""
+child_artifact_arg=""
 work=""
 
 record_case() {
@@ -248,74 +249,127 @@ run_sanitized "$etcd_bin" --version || {
 }
 
 echo "== D04-P2/D04-I publication initialization (owned etcd + RustFS) =="
+readonly -a DELEGATED_LIFECYCLE_CASES=(
+  control::tests::lifecycle_rpc_real::lifecycle_rpc_real_g01_reader_empty_commit_and_replacement
+  control::tests::lifecycle_rpc_real::lifecycle_rpc_real_g02_writer_confirmation_handoff_and_release
+  control::tests::lifecycle_rpc_real::lifecycle_rpc_real_g03_auth_replay_revocation_and_bounds
+)
+readonly -a DELEGATED_HOST_CASES=(
+  host::tests_real::host_real_r01_node_reader_empty_commit_and_probe
+  host::tests_real::host_real_r02_root_contention_proof_loss_and_successor
+  host::tests_real::host_real_r03_revocation_closes_admission_and_releases_owned_cleanup
+  host::tests_real::host_real_r04_coordinator_restart_requires_fresh_probes
+  host::tests_real::host_real_r05_stable_cycles_and_coordinator_disconnection
+  host::tests_real::host_real_r06_slow_bootstrap_interrupted_residue_and_clean_quarantine
+  host::tests_real::host_real_r07_wrong_scoped_credentials_fail_activation_and_matching_control_succeeds
+  host_process_r01_binaries_env_credentials_and_root_contention
+)
+child_aux="$work/rustfs-child-artifact"
+mkdir -m 700 "$child_aux"
+if ! python3 tests/qa/run_artifact.py validate-dir "$child_aux"; then
+  RESULT_REASON=CHILD_ARTIFACT_SETUP env_fail "could not prepare private delegated artifact directory"
+fi
 child_status=0
+child_outcome=""
+child_exit=""
+child_reason=""
 case "$mode" in
   integration-smoke)
-    run_child_sanitized env -u CODEGRINDER_CHECK_ARTIFACT_DIR bash tests/rustfs/run-d04.sh --publication-smoke || child_status=$?
+    run_child_sanitized env -u CODEGRINDER_CHECK_ARTIFACT_DIR bash tests/rustfs/run-d04.sh --publication-smoke --artifact-dir "$child_aux" || child_status=$?
     ;;
   authority-smoke)
-    run_child_sanitized env -u CODEGRINDER_CHECK_ARTIFACT_DIR bash tests/rustfs/run-d04.sh --authority-smoke || child_status=$?
+    run_child_sanitized env -u CODEGRINDER_CHECK_ARTIFACT_DIR bash tests/rustfs/run-d04.sh --authority-smoke --artifact-dir "$child_aux" || child_status=$?
     ;;
   authority-rpc-smoke)
-    run_child_sanitized env -u CODEGRINDER_CHECK_ARTIFACT_DIR bash tests/rustfs/run-d04.sh --authority-rpc-smoke || child_status=$?
+    run_child_sanitized env -u CODEGRINDER_CHECK_ARTIFACT_DIR bash tests/rustfs/run-d04.sh --authority-rpc-smoke --artifact-dir "$child_aux" || child_status=$?
     ;;
   reader-smoke)
-    run_child_sanitized env -u CODEGRINDER_CHECK_ARTIFACT_DIR bash tests/rustfs/run-d04.sh --reader-smoke || child_status=$?
+    run_child_sanitized env -u CODEGRINDER_CHECK_ARTIFACT_DIR bash tests/rustfs/run-d04.sh --reader-smoke --artifact-dir "$child_aux" || child_status=$?
     ;;
   writer-smoke)
-    run_child_sanitized env -u CODEGRINDER_CHECK_ARTIFACT_DIR bash tests/rustfs/run-d04.sh --writer-smoke || child_status=$?
+    run_child_sanitized env -u CODEGRINDER_CHECK_ARTIFACT_DIR bash tests/rustfs/run-d04.sh --writer-smoke --artifact-dir "$child_aux" || child_status=$?
     ;;
   writer-f2-smoke)
-    run_child_sanitized env -u CODEGRINDER_CHECK_ARTIFACT_DIR bash tests/rustfs/run-d04.sh --writer-f2-smoke || child_status=$?
+    run_child_sanitized env -u CODEGRINDER_CHECK_ARTIFACT_DIR bash tests/rustfs/run-d04.sh --writer-f2-smoke --artifact-dir "$child_aux" || child_status=$?
     ;;
   lifecycle-smoke)
-    run_child_sanitized env -u CODEGRINDER_CHECK_ARTIFACT_DIR bash tests/rustfs/run-d04.sh --lifecycle-smoke || child_status=$?
+    run_child_sanitized env -u CODEGRINDER_CHECK_ARTIFACT_DIR bash tests/rustfs/run-d04.sh --lifecycle-smoke --artifact-dir "$child_aux" || child_status=$?
     ;;
   host-smoke)
-    run_child_sanitized env -u CODEGRINDER_CHECK_ARTIFACT_DIR bash tests/rustfs/run-d04.sh --host-smoke || child_status=$?
+    run_child_sanitized env -u CODEGRINDER_CHECK_ARTIFACT_DIR bash tests/rustfs/run-d04.sh --host-smoke --artifact-dir "$child_aux" || child_status=$?
     ;;
   *)
-    run_child_sanitized env -u CODEGRINDER_CHECK_ARTIFACT_DIR bash tests/rustfs/run-d04.sh --publication || child_status=$?
+    run_child_sanitized env -u CODEGRINDER_CHECK_ARTIFACT_DIR bash tests/rustfs/run-d04.sh --publication --artifact-dir "$child_aux" || child_status=$?
     ;;
 esac
+if [[ -f "$child_aux/result.json" ]]; then
+  if child_result="$(python3 tests/qa/run_artifact.py read-result --dir "$child_aux" 2>/dev/null)"; then
+    IFS=$'\t' read -r child_outcome child_exit child_reason <<< "$child_result"
+  fi
+fi
+child_cases_ok=1
+child_cases_text=""
+if [[ -f "$child_aux/cases.json" ]]; then
+  if child_cases_text="$(python3 tests/qa/run_artifact.py emit-cases --dir "$child_aux")"; then
+    printf '%s\n' "$child_cases_text" >> "$case_log"
+  else
+    child_cases_ok=0
+  fi
+fi
 if [[ "$child_status" -ne 0 ]]; then
   record_case "rustfs_child_${mode}" FAIL "CHILD_EXIT_${child_status}" "tests/distributed/run-publication.sh" "delegated real-service runner failed"
   printf 'run-publication.sh: delegated RustFS child failed with status %s\n' "$child_status" >&2
-  result_outcome="UNKNOWN"
-  result_reason="CHILD_UNKNOWN_FAILURE"
+  case "$child_outcome" in
+    TEST_FAILURE)
+      result_outcome="TEST_FAILURE"
+      result_reason="CHILD_TEST_FAILURE"
+      ;;
+    ENVIRONMENT_FAILURE)
+      result_outcome="ENVIRONMENT_FAILURE"
+      result_reason="CHILD_ENVIRONMENT_FAILURE"
+      ;;
+    *)
+      result_outcome="UNKNOWN"
+      result_reason="CHILD_UNKNOWN_FAILURE"
+      ;;
+  esac
   result_exit="$child_status"
   exit "$child_status"
 fi
-record_case "rustfs_child_${mode}" PASS "" "tests/distributed/run-publication.sh" "delegated real-service runner passed"
-if [[ "$mode" == "publication" || "$mode" == "full" || "$mode" == "lifecycle-smoke" ]]; then
-  for gcase in \
-    control::tests::lifecycle_rpc_real::lifecycle_rpc_real_g01_reader_empty_commit_and_replacement \
-    control::tests::lifecycle_rpc_real::lifecycle_rpc_real_g02_writer_confirmation_handoff_and_release \
-    control::tests::lifecycle_rpc_real::lifecycle_rpc_real_g03_auth_replay_revocation_and_bounds; do
-    record_case "${gcase}" PASS "" \
-      "tests/distributed/run-publication.sh" "delegated lifecycle case"
-  done
+if [[ "$child_cases_ok" -ne 1 || "$child_outcome" != "PASS" || "$child_exit" != "0" || -z "$child_reason" ]]; then
+  record_case "rustfs_child_${mode}" FAIL "CHILD_RESULT_INVALID" "tests/distributed/run-publication.sh" "delegated result artifact invalid"
+  result_outcome="TEST_FAILURE"
+  result_reason="CHILD_RESULT_INVALID"
+  result_exit=1
+  printf 'run-publication.sh: delegated RustFS child result artifact is missing or invalid\n' >&2
+  exit 1
 fi
-if [[ "$mode" == "publication" || "$mode" == "full" || "$mode" == "host-smoke" ]]; then
-  if [[ "$mode" == "host-smoke" ]]; then
-    host_cases=(
-      host::tests_real::host_real_r01_node_reader_empty_commit_and_probe
-    )
-  else
-    host_cases=(
-      host::tests_real::host_real_r01_node_reader_empty_commit_and_probe
-      host::tests_real::host_real_r02_root_contention_proof_loss_and_successor
-      host::tests_real::host_real_r03_revocation_closes_admission_and_releases_owned_cleanup
-      host::tests_real::host_real_r04_coordinator_restart_requires_fresh_probes
-      host::tests_real::host_real_r05_stable_cycles_and_coordinator_disconnection
-      host_process_r01_binaries_env_credentials_and_root_contention
-    )
+verify_delegated_case() {
+  local expected="$1"
+  local count
+  count="$(printf '%s\n' "$child_cases_text" | awk -F '\t' -v id="$expected" '$1 == id {n += 1} END {print n + 0}')"
+  if [[ "$count" != "1" ]]; then
+    record_case "rustfs_child_${mode}" FAIL "MISSING_DELEGATED_CASE" "tests/distributed/run-publication.sh" "delegated case inventory mismatch"
+    result_outcome="TEST_FAILURE"
+    result_reason="MISSING_DELEGATED_CASE"
+    result_exit=1
+    printf 'run-publication.sh: delegated child is missing or duplicating mandatory case\n' >&2
+    exit 1
   fi
-  for gcase in "${host_cases[@]}"; do
-    record_case "${gcase}" PASS "" \
-      "tests/distributed/run-publication.sh" "delegated host case"
+}
+if [[ "$mode" == "publication" || "$mode" == "full" || "$mode" == "lifecycle-smoke" ]]; then
+  for expected in "${DELEGATED_LIFECYCLE_CASES[@]}"; do
+    verify_delegated_case "$expected"
   done
 fi
+if [[ "$mode" == "publication" || "$mode" == "full" ]]; then
+  for expected in "${DELEGATED_HOST_CASES[@]}"; do
+    verify_delegated_case "$expected"
+  done
+elif [[ "$mode" == "host-smoke" ]]; then
+  verify_delegated_case "host::tests_real::host_real_r01_node_reader_empty_commit_and_probe"
+fi
+record_case "rustfs_child_${mode}" PASS "" "tests/distributed/run-publication.sh" "delegated real-service runner passed"
 case "$mode" in
   integration-smoke)
     echo "D04-I integration smoke passed"

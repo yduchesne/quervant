@@ -11,7 +11,10 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
+use rustls::pki_types::CertificateDer;
+use rustls::pki_types::pem::PemObject;
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 
 use crate::capacity::{CapacityEntry, CapacityRoster, NodeShare};
 use crate::catalog::{ClusterId, EtcdCatalogConfig, IndexId, LogicalShardId, RoutingTopology};
@@ -215,6 +218,40 @@ pub(crate) fn read_tls_file(path: &str, private_key: bool) -> Result<Vec<u8>, Ho
     Ok(bytes)
 }
 
+/// Parse the first actual end-entity certificate from one bounded PEM chain
+/// and compute its SHA-256 with the vetted `sha2` dependency.
+///
+/// Empty, malformed or ambiguously large chain material is refused with the
+/// fixed [`HostError::TlsConfig`] code; no certificate bytes are logged.
+fn first_leaf_fingerprint(pem: &[u8]) -> Result<[u8; 32], HostError> {
+    if pem.is_empty() {
+        return Err(HostError::TlsConfig);
+    }
+    let mut iter = CertificateDer::pem_slice_iter(pem);
+    let first = iter
+        .next()
+        .ok_or(HostError::TlsConfig)
+        .and_then(|cert| cert.map_err(|_| HostError::TlsConfig))?;
+    if first.as_ref().is_empty() {
+        return Err(HostError::TlsConfig);
+    }
+    let mut chain_len = 1usize;
+    for cert in iter {
+        let cert = cert.map_err(|_| HostError::TlsConfig)?;
+        if cert.as_ref().is_empty() {
+            return Err(HostError::TlsConfig);
+        }
+        chain_len += 1;
+        if chain_len > 16 {
+            return Err(HostError::TlsConfig);
+        }
+    }
+    let digest = Sha256::digest(first.as_ref());
+    let mut out = [0u8; 32];
+    out.copy_from_slice(digest.as_slice());
+    Ok(out)
+}
+
 pub(crate) fn decode_hex_exact<const N: usize>(text: &str) -> Result<[u8; N], HostError> {
     if text.len() != N * 2 || !text.is_ascii() {
         return Err(HostError::InvalidConfig);
@@ -352,11 +389,17 @@ fn build_endpoints(
     cluster: ClusterId,
     native: u64,
     endpoints: &[EtcdEndpointJson],
+    expected_leaf: Option<[u8; 32]>,
 ) -> Result<ControlEndpoints, HostError> {
     let mut configs = Vec::with_capacity(endpoints.len());
     for endpoint in endpoints {
         let ca = read_tls_file(&endpoint.ca_file, false)?;
         let cert = read_tls_file(&endpoint.cert_file, false)?;
+        if let Some(expected) = expected_leaf
+            && first_leaf_fingerprint(&cert)? != expected
+        {
+            return Err(HostError::TlsConfig);
+        }
         let key = read_tls_file(&endpoint.key_file, true)?;
         let tls = ClientTlsMaterial::new(cert, key, ca, endpoint.dns_name.clone())
             .map_err(|_| HostError::TlsConfig)?;
@@ -416,8 +459,13 @@ struct PemFilesJson {
 }
 
 impl PemFilesJson {
-    fn server(&self) -> Result<ServerTlsMaterial, HostError> {
+    fn server(&self, expected_leaf: Option<[u8; 32]>) -> Result<ServerTlsMaterial, HostError> {
         let cert = read_tls_file(&self.cert_file, false)?;
+        if let Some(expected) = expected_leaf
+            && first_leaf_fingerprint(&cert)? != expected
+        {
+            return Err(HostError::TlsConfig);
+        }
         let key = read_tls_file(&self.key_file, true)?;
         let ca = read_tls_file(&self.ca_file, false)?;
         ServerTlsMaterial::new(cert, key, ca).map_err(|_| HostError::TlsConfig)
@@ -532,7 +580,7 @@ impl NodeConfig {
         if !valid_absolute_path(&workspace_root) {
             return Err(HostError::InvalidConfig);
         }
-        let endpoints = build_endpoints(cluster, native, &file.etcd_endpoints)?;
+        let endpoints = build_endpoints(cluster, native, &file.etcd_endpoints, Some(fingerprint))?;
         let capacity_roster = build_capacity_roster(cluster, native, &file.capacity_roster)?;
         let own_entry = capacity_roster
             .entry(node)
@@ -556,7 +604,7 @@ impl NodeConfig {
         }
         let lifecycle_bind = std::net::SocketAddr::from_str(&file.lifecycle_bind)
             .map_err(|_| HostError::InvalidConfig)?;
-        let lifecycle_tls = file.lifecycle_server.server()?;
+        let lifecycle_tls = file.lifecycle_server.server(Some(fingerprint))?;
         let mut peer_bindings = Vec::with_capacity(file.peer_bindings.len());
         for binding in &file.peer_bindings {
             peer_bindings.push(binding.build()?);
@@ -577,6 +625,9 @@ impl NodeConfig {
         }
         let authority_ca = read_tls_file(&file.authority_ca_file, false)?;
         let authority_cert = read_tls_file(&file.authority_cert_file, false)?;
+        if first_leaf_fingerprint(&authority_cert)? != fingerprint {
+            return Err(HostError::TlsConfig);
+        }
         let authority_key = read_tls_file(&file.authority_key_file, true)?;
         // Validate the client TLS material and endpoint configuration before
         // any listener or registration.
@@ -753,7 +804,7 @@ impl CoordinatorConfig {
         }
         let coordinator_id = crate::control::CoordinatorId::new(file.coordinator_id)
             .map_err(|_| HostError::InvalidConfig)?;
-        let endpoints = build_endpoints(cluster, native, &file.etcd_endpoints)?;
+        let endpoints = build_endpoints(cluster, native, &file.etcd_endpoints, None)?;
         let mut entries = Vec::with_capacity(file.enrollment_roster.len());
         for entry in &file.enrollment_roster {
             let role = parse_role(&entry.role)?;
@@ -795,7 +846,7 @@ impl CoordinatorConfig {
         }
         let authority_bind = std::net::SocketAddr::from_str(&file.authority_bind)
             .map_err(|_| HostError::InvalidConfig)?;
-        let authority_tls = file.authority_server.server()?;
+        let authority_tls = file.authority_server.server(None)?;
         let verification_workspace = PathBuf::from(&file.verification_workspace);
         validate_private_directory(&verification_workspace)?;
         let shard_count = file.authority_scope.shard_count;
