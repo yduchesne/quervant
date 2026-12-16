@@ -147,15 +147,18 @@ finish_exit() {
 }
 run_sanitized() {
   local -a pipeline_status
+  local child_status filter_status
   set +e
   "$@" 2>&1 | python3 "${repo_root}/tests/qa/run_artifact.py" filter-output
   pipeline_status=("${PIPESTATUS[@]}")
   set -e
-  if [[ "${pipeline_status[1]:-1}" -ne 0 ]]; then
-    printf 'run.sh: sanitized output filter failed\n' >&2
-    return "${pipeline_status[1]:-1}"
+  child_status="${pipeline_status[0]:-1}"
+  filter_status="${pipeline_status[1]:-1}"
+  if [[ "$filter_status" -ne 0 ]]; then
+    unknown_fail OUTPUT_FILTER_FAILED 3 \
+      "sanitized output filter failed (status ${filter_status})"
   fi
-  return "${pipeline_status[0]:-1}"
+  return "$child_status"
 }
 run_sanitized_capture() {
   local -a pipeline_status
@@ -280,10 +283,21 @@ run_exact_selected() {
   ignored="$(printf '%s\n' "$output" \
     | sed -n 's/^test result: ok\. [0-9][0-9]* passed; [0-9][0-9]* failed; \([0-9][0-9]*\) ignored;.*/\1/p' \
     | tail -n 1)"
-  if [[ "$passed" != "1" || "$failed" != "0" || "${ignored:-1}" != "0" ]]; then
+  local ok_lines total_ok_lines summary_lines failed_ignored_lines suppressed_lines
+  ok_lines="$(printf '%s\n' "$output" | grep -Fxc "test ${name} ... ok" || true)"
+  total_ok_lines="$(printf '%s\n' "$output" \
+    | grep -Ec '^test [A-Za-z0-9_.:-]+ \.\.\. ok$' || true)"
+  summary_lines="$(printf '%s\n' "$output" | grep -Ec '^test result: (ok|FAILED)\. ' || true)"
+  failed_ignored_lines="$(printf '%s\n' "$output" \
+    | grep -Ec '^test [A-Za-z0-9_.:-]+ \.\.\. (FAILED|ignored)$' || true)"
+  suppressed_lines="$(printf '%s\n' "$output" \
+    | grep -Fxc "output sanitized: additional lines suppressed" || true)"
+  if [[ "$passed" != "1" || "$failed" != "0" || "${ignored:-1}" != "0" \
+    || "$ok_lines" != "1" || "$total_ok_lines" != "1" || "$summary_lines" != "1" \
+    || "$failed_ignored_lines" != "0" || "$suppressed_lines" != "0" ]]; then
     record_case "$name" FAIL "UNEXPECTED_CASE_COUNT" "tests/etcd/run.sh" "$label"
-    printf 'run.sh: %s executed %s passed / %s failed (%s ignored); expected exactly 1 passed and 0 failed\n' \
-      "$label" "${passed:-0}" "${failed:-0}" "${ignored:-0}" >&2
+    printf 'run.sh: %s executed %s passed / %s failed (%s ignored, identity=%s summary=%s); expected exactly 1 passed and 0 failed\n' \
+      "$label" "${passed:-0}" "${failed:-0}" "${ignored:-0}" "$ok_lines" "$summary_lines" >&2
     test_fail UNEXPECTED_CASE_COUNT \
       "${label} ${name} executed ${passed:-0} passed / ${failed:-0} failed; expected exactly 1 passed and 0 failed"
   fi
@@ -383,6 +397,10 @@ run_broad_target() {
     | sed -n 's/^test result: ok\. [0-9][0-9]* passed; \([0-9][0-9]*\) failed;.*/\1/p' | tail -n 1)"
   summary_ignored="$(printf '%s\n' "$output" \
     | sed -n 's/^test result: ok\. [0-9][0-9]* passed; [0-9][0-9]* failed; \([0-9][0-9]*\) ignored;.*/\1/p' | tail -n 1)"
+  local summary_lines suppressed_lines
+  summary_lines="$(printf '%s\n' "$output" | grep -Ec '^test result: (ok|FAILED)\. ' || true)"
+  suppressed_lines="$(printf '%s\n' "$output" \
+    | grep -Fxc "output sanitized: additional lines suppressed" || true)"
   local missing=0 duplicate=0
   while IFS= read -r name; do
     [[ -n "$name" ]] || continue
@@ -398,7 +416,8 @@ run_broad_target() {
   done <<< "$expected"
   if [[ "$missing" -ne 0 || "$duplicate" -ne 0 || "$failed_count" -ne 0 || "$ignored_count" -ne 0 \
     || "$ok_count" -ne "$expected_count" || "${summary_passed:-0}" != "$expected_count" \
-    || "${summary_failed:-1}" != "0" || "${summary_ignored:-1}" != "0" ]]; then
+    || "${summary_failed:-1}" != "0" || "${summary_ignored:-1}" != "0" \
+    || "$summary_lines" -ne 1 || "$suppressed_lines" -ne 0 ]]; then
     printf 'run.sh: %s executed %s passed / %s failed / %s ignored; expected %s passed and 0 failed\n' \
       "$label" "${ok_count:-0}" "${failed_count:-0}" "${ignored_count:-0}" "$expected_count" >&2
     test_fail UNEXPECTED_CASE_COUNT \
