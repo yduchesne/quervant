@@ -449,13 +449,87 @@ async fn etcd_channel_real_stalled_transport_invalidates_cached_generation() {
     assert_eq!(renewed_live.pairs.len(), 1);
     assert_eq!(renewed_live.pairs[0].value, LIVE_VALUE);
     assert_eq!(renewed_live.pairs[0].lease, lease.id);
-    assert_eq!(
-        fixture
-            .root()
-            .lease_time_to_live(lease.id)
+    // The live lease TTL is time-varying: separate raw observations of the
+    // same lease can legitimately differ while the lease and its attached
+    // record remain intact. A bounded decrement control proves two independent
+    // positive samples differ without rewriting the live record, changing the
+    // control revision or touching the production physical-dial count.
+    let ttl_control_deadline = deadline(4);
+    let raw_ttl_dials_before = hooks.control_physical_dials();
+    let raw_live_before_ttl_control =
+        tokio::time::timeout_at(ttl_control_deadline, fixture.root().exact(LIVE_KEY))
             .await
-            .expect("stable raw lease identity after reconciliation"),
-        ttl_after
+            .expect("bounded raw live read before TTL control")
+            .expect("live record before raw TTL control");
+    let raw_snapshot_before_ttl_control = tokio::time::timeout_at(
+        ttl_control_deadline,
+        fixture.root().snapshot(b"/quervant/v1/control/"),
+    )
+    .await
+    .expect("bounded raw control snapshot before TTL control");
+    let mut ttl_sample_count = 0_u8;
+    let mut later_ttl = None;
+    while ttl_sample_count < 3 {
+        if ttl_sample_count > 0 {
+            let now = tokio::time::Instant::now();
+            assert!(
+                now < ttl_control_deadline,
+                "raw lease TTL decrement control exceeded its bounded deadline"
+            );
+            let wait = Duration::from_millis(1100)
+                .min(ttl_control_deadline.saturating_duration_since(now));
+            tokio::time::sleep(wait).await;
+        }
+        ttl_sample_count += 1;
+        let sample = tokio::time::timeout_at(
+            ttl_control_deadline,
+            fixture.root().lease_time_to_live(lease.id),
+        )
+        .await
+        .expect("bounded raw lease TTL decrement observation")
+        .expect("raw original lease TTL decrement observation");
+        assert!(
+            sample > 0,
+            "the original granted lease expired during the raw TTL control"
+        );
+        if sample < ttl_after {
+            later_ttl = Some(sample);
+            break;
+        }
+    }
+    let later_ttl = later_ttl
+        .expect("bounded raw lease TTL decrement control did not observe a positive decrease");
+    let raw_live_after_ttl_control =
+        tokio::time::timeout_at(ttl_control_deadline, fixture.root().exact(LIVE_KEY))
+            .await
+            .expect("bounded raw live read after TTL control")
+            .expect("live record after raw TTL control");
+    assert_eq!(
+        raw_live_after_ttl_control, raw_live_before_ttl_control,
+        "raw lease TTL observations must not rewrite the live record"
+    );
+    let raw_snapshot_after_ttl_control = tokio::time::timeout_at(
+        ttl_control_deadline,
+        fixture.root().snapshot(b"/quervant/v1/control/"),
+    )
+    .await
+    .expect("bounded raw control snapshot after TTL control");
+    assert_eq!(
+        raw_snapshot_after_ttl_control.revision, raw_snapshot_before_ttl_control.revision,
+        "raw lease TTL observations must not mutate the control revision"
+    );
+    assert_eq!(
+        raw_snapshot_after_ttl_control.records, raw_snapshot_before_ttl_control.records,
+        "raw lease TTL observations must not mutate control records"
+    );
+    assert_eq!(
+        hooks.control_physical_dials(),
+        raw_ttl_dials_before,
+        "raw lease TTL observations must not add production physical dials"
+    );
+    assert!(
+        later_ttl > 0,
+        "the later raw TTL sample for the original granted lease remains positive"
     );
     drop(lease_store);
     proxy.stop().await.expect("stop opaque relay");
