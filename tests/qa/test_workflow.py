@@ -880,7 +880,7 @@ class StandardWorkflowContractTests(unittest.TestCase):
             "      if [[ \"${QA_OMIT_LIFECYCLE_CASE:-}\" != \"$gcase\" ]]; then echo \"control::tests::lifecycle_rpc_real::${gcase}: test\"; fi\n"
             "    done\n"
             "    if [[ \"${QA_DUPLICATE_LIFECYCLE_CASE:-0}\" == \"1\" ]]; then echo 'control::tests::lifecycle_rpc_real::lifecycle_rpc_real_g01_reader_empty_commit_and_replacement: test'; fi\n"
-            "    for hcase in host_real_r01_node_reader_empty_commit_and_probe host_real_r02_root_contention_proof_loss_and_successor host_real_r03_revocation_closes_admission_and_releases_owned_cleanup host_real_r04_coordinator_restart_requires_fresh_probes host_real_r05_stable_cycles_and_coordinator_disconnection host_real_r06_slow_bootstrap_interrupted_residue_and_clean_quarantine host_real_r07_wrong_scoped_credentials_fail_activation_and_matching_control_succeeds host_real_r08_shutdown_quarantine_retains_lock_until_task_settlement host_real_r09_live_in_flight_bound_and_recovery host_real_r10_supervisor_worker_completion_and_panic; do\n"
+            "    for hcase in host_real_r01_node_reader_empty_commit_and_probe host_real_r02_root_contention_proof_loss_and_successor host_real_r03_revocation_closes_admission_and_releases_owned_cleanup host_real_r04_coordinator_restart_requires_fresh_probes host_real_r05_stable_cycles_and_coordinator_disconnection host_real_r05_extra_dial_control_rejected_after_retry host_real_r05_skipped_wait_control_rejected_after_retry host_real_r06_slow_bootstrap_interrupted_residue_and_clean_quarantine host_real_r07_wrong_scoped_credentials_fail_activation_and_matching_control_succeeds host_real_r08_shutdown_quarantine_retains_lock_until_task_settlement host_real_r09_live_in_flight_bound_and_recovery host_real_r10_supervisor_worker_completion_and_panic; do\n"
             "      if [[ \"${QA_OMIT_HOST_CASE:-}\" != \"$hcase\" ]]; then echo \"host::tests_real::${hcase}: test\"; fi\n"
             "    done\n"
             "    if [[ \"${QA_DUPLICATE_HOST_CASE:-0}\" == \"1\" ]]; then echo 'host::tests_real::host_real_r01_node_reader_empty_commit_and_probe: test'; fi\n"
@@ -1379,6 +1379,8 @@ class StandardWorkflowContractTests(unittest.TestCase):
             "host::tests_real::host_real_r03_revocation_closes_admission_and_releases_owned_cleanup",
             "host::tests_real::host_real_r04_coordinator_restart_requires_fresh_probes",
             "host::tests_real::host_real_r05_stable_cycles_and_coordinator_disconnection",
+            "host::tests_real::host_real_r05_extra_dial_control_rejected_after_retry",
+            "host::tests_real::host_real_r05_skipped_wait_control_rejected_after_retry",
             "host::tests_real::host_real_r06_slow_bootstrap_interrupted_residue_and_clean_quarantine",
             "host::tests_real::host_real_r07_wrong_scoped_credentials_fail_activation_and_matching_control_succeeds",
             "host::tests_real::host_real_r08_shutdown_quarantine_retains_lock_until_task_settlement",
@@ -1400,6 +1402,8 @@ class StandardWorkflowContractTests(unittest.TestCase):
         self.assertIn('for expected in "${DELEGATED_HOST_SMOKE_CASES[@]}"; do', publication)
         for smoke_name in (
             "host::tests_real::host_real_r05_stable_cycles_and_coordinator_disconnection",
+            "host::tests_real::host_real_r05_extra_dial_control_rejected_after_retry",
+            "host::tests_real::host_real_r05_skipped_wait_control_rejected_after_retry",
             "host::tests_real::host_real_r06_slow_bootstrap_interrupted_residue_and_clean_quarantine",
             "host::tests_real::host_real_r08_shutdown_quarantine_retains_lock_until_task_settlement",
             "host::tests_real::host_real_r09_live_in_flight_bound_and_recovery",
@@ -2263,7 +2267,7 @@ chmod +x "$dir/etcd" "$dir/etcdctl"
                 + "      if [[ \"${QA_OMIT_LIFECYCLE_CASE:-}\" != \"$gcase\" ]]; then echo \"control::tests::lifecycle_rpc_real::${gcase}: test\"; fi\n"
                 + "    done\n"
                 + "    if [[ \"${QA_DUPLICATE_LIFECYCLE_CASE:-0}\" == \"1\" ]]; then echo 'control::tests::lifecycle_rpc_real::lifecycle_rpc_real_g01_reader_empty_commit_and_replacement: test'; fi\n"
-                + "    for hcase in host_real_r01_node_reader_empty_commit_and_probe host_real_r02_root_contention_proof_loss_and_successor host_real_r03_revocation_closes_admission_and_releases_owned_cleanup host_real_r04_coordinator_restart_requires_fresh_probes host_real_r05_stable_cycles_and_coordinator_disconnection host_real_r06_slow_bootstrap_interrupted_residue_and_clean_quarantine host_real_r07_wrong_scoped_credentials_fail_activation_and_matching_control_succeeds host_real_r08_shutdown_quarantine_retains_lock_until_task_settlement host_real_r09_live_in_flight_bound_and_recovery host_real_r10_supervisor_worker_completion_and_panic; do\n"
+                + "    for hcase in host_real_r01_node_reader_empty_commit_and_probe host_real_r02_root_contention_proof_loss_and_successor host_real_r03_revocation_closes_admission_and_releases_owned_cleanup host_real_r04_coordinator_restart_requires_fresh_probes host_real_r05_stable_cycles_and_coordinator_disconnection host_real_r05_extra_dial_control_rejected_after_retry host_real_r05_skipped_wait_control_rejected_after_retry host_real_r06_slow_bootstrap_interrupted_residue_and_clean_quarantine host_real_r07_wrong_scoped_credentials_fail_activation_and_matching_control_succeeds host_real_r08_shutdown_quarantine_retains_lock_until_task_settlement host_real_r09_live_in_flight_bound_and_recovery host_real_r10_supervisor_worker_completion_and_panic; do\n"
                 + "      if [[ \"${QA_OMIT_HOST_CASE:-}\" != \"$hcase\" ]]; then echo \"host::tests_real::${hcase}: test\"; fi\n"
                 + "    done\n"
                 + "    if [[ \"${QA_DUPLICATE_HOST_CASE:-0}\" == \"1\" ]]; then echo 'host::tests_real::host_real_r01_node_reader_empty_commit_and_probe: test'; fi\n"
@@ -2382,7 +2386,7 @@ chmod +x "$dir/etcd" "$dir/etcdctl"
                 for call in calls
                 if "host::tests_real::" in call and "--list" not in call
             ]
-            self.assertEqual(len(host_runs), 10, calls)
+            self.assertEqual(len(host_runs), 12, calls)
             for name, call in zip(
                 (
                     "host_real_r01_node_reader_empty_commit_and_probe",
@@ -2390,6 +2394,8 @@ chmod +x "$dir/etcd" "$dir/etcdctl"
                     "host_real_r03_revocation_closes_admission_and_releases_owned_cleanup",
                     "host_real_r04_coordinator_restart_requires_fresh_probes",
                     "host_real_r05_stable_cycles_and_coordinator_disconnection",
+                    "host_real_r05_extra_dial_control_rejected_after_retry",
+                    "host_real_r05_skipped_wait_control_rejected_after_retry",
                     "host_real_r06_slow_bootstrap_interrupted_residue_and_clean_quarantine",
                     "host_real_r07_wrong_scoped_credentials_fail_activation_and_matching_control_succeeds",
                     "host_real_r08_shutdown_quarantine_retains_lock_until_task_settlement",

@@ -5370,7 +5370,7 @@ impl<C: Connector> NodeDriver<C> {
             Ok(outcome) => outcome,
             Err(ControlError::AmbiguousWrite) if self.guard.is_guarded() => {
                 return self
-                    .reconcile_guarded_registration(incarnation, lease.id, deadline)
+                    .reconcile_guarded_registration(incarnation, lease.id, deadline, valid_until)
                     .await;
             }
             Err(error) => {
@@ -5394,7 +5394,12 @@ impl<C: Connector> NodeDriver<C> {
                         // A committed-but-locally-uncertain guarded registration
                         // confirms only its own exact lease/live identity.
                         return self
-                            .reconcile_guarded_registration(incarnation, lease.id, deadline)
+                            .reconcile_guarded_registration(
+                                incarnation,
+                                lease.id,
+                                deadline,
+                                valid_until,
+                            )
                             .await;
                     }
                     return Err(error);
@@ -5433,34 +5438,37 @@ impl<C: Connector> NodeDriver<C> {
         incarnation: Incarnation,
         lease_id: i64,
         operation_deadline: Instant,
+        valid_until: Instant,
     ) -> ControlResult<NodeTick> {
         let now = Instant::now();
         let Some(cap) = now.checked_add(Duration::from_secs(1)) else {
             self.stop_guard();
             return Err(ControlError::AmbiguousWrite);
         };
-        let deadline = if operation_deadline < cap {
-            operation_deadline
-        } else {
-            cap
-        };
-        if now >= deadline {
+        // Bound only the confirmation reads by the one-second cap, the
+        // operation budget and the original conservative grant proof. The
+        // stored session keeps the original grant-derived proof deadline.
+        let read_deadline = operation_deadline.min(cap).min(valid_until);
+        if now >= read_deadline || now >= valid_until {
             self.stop_guard();
             return Err(ControlError::AmbiguousWrite);
         }
-        let Ok(mut store) = connect_store(&self.connector, self.selector, deadline).await else {
+        let Ok(mut store) = connect_store(&self.connector, self.selector, read_deadline).await
+        else {
             self.stop_guard();
             return Err(ControlError::AmbiguousWrite);
         };
-        let Ok(snapshot) = store.snapshot(deadline, None, Some(self.node)).await else {
+        let Ok(snapshot) = store.snapshot(read_deadline, None, Some(self.node)).await else {
             self.stop_guard();
             return Err(ControlError::AmbiguousWrite);
         };
+        let current = Instant::now();
         let confirmed = snapshot.epoch(self.node) == Some(incarnation)
             && snapshot
                 .live(self.node)
                 .is_some_and(|live| live.incarnation == incarnation && live.lease_id == lease_id)
-            && Instant::now() < deadline;
+            && current < read_deadline
+            && current < valid_until;
         if !confirmed {
             self.stop_guard();
             return Err(ControlError::AmbiguousWrite);
@@ -5468,7 +5476,7 @@ impl<C: Connector> NodeDriver<C> {
         self.session = Some(NodeSession {
             incarnation,
             lease_id,
-            valid_until: deadline,
+            valid_until,
         });
         if self.guard.is_guarded() {
             self.guard = NodeGuardState::Held(incarnation);

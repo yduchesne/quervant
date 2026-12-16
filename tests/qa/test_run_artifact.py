@@ -505,6 +505,8 @@ class SyntheticRunnerProtocolTests(unittest.TestCase):
             "    [[ \"${QA_OMIT_HOST_CASE:-}\" != host_real_r03_revocation_closes_admission_and_releases_owned_cleanup ]] && echo 'host::tests_real::host_real_r03_revocation_closes_admission_and_releases_owned_cleanup: test'\n"
             "    [[ \"${QA_OMIT_HOST_CASE:-}\" != host_real_r04_coordinator_restart_requires_fresh_probes ]] && echo 'host::tests_real::host_real_r04_coordinator_restart_requires_fresh_probes: test'\n"
             "    [[ \"${QA_OMIT_HOST_CASE:-}\" != host_real_r05_stable_cycles_and_coordinator_disconnection ]] && echo 'host::tests_real::host_real_r05_stable_cycles_and_coordinator_disconnection: test'\n"
+            "    [[ \"${QA_OMIT_HOST_CASE:-}\" != host_real_r05_extra_dial_control_rejected_after_retry ]] && echo 'host::tests_real::host_real_r05_extra_dial_control_rejected_after_retry: test'\n"
+            "    [[ \"${QA_OMIT_HOST_CASE:-}\" != host_real_r05_skipped_wait_control_rejected_after_retry ]] && echo 'host::tests_real::host_real_r05_skipped_wait_control_rejected_after_retry: test'\n"
       "    [[ \"${QA_OMIT_HOST_CASE:-}\" != host_real_r06_slow_bootstrap_interrupted_residue_and_clean_quarantine ]] && echo 'host::tests_real::host_real_r06_slow_bootstrap_interrupted_residue_and_clean_quarantine: test'\n"
       "    [[ \"${QA_OMIT_HOST_CASE:-}\" != host_real_r07_wrong_scoped_credentials_fail_activation_and_matching_control_succeeds ]] && echo 'host::tests_real::host_real_r07_wrong_scoped_credentials_fail_activation_and_matching_control_succeeds: test'\n"
       "    [[ \"${QA_OMIT_HOST_CASE:-}\" != host_real_r08_shutdown_quarantine_retains_lock_until_task_settlement ]] && echo 'host::tests_real::host_real_r08_shutdown_quarantine_retains_lock_until_task_settlement: test'\n"
@@ -848,6 +850,8 @@ class SyntheticRunnerProtocolTests(unittest.TestCase):
             ids = [case["id"] for case in cases["cases"]]
             smoke_cases = (
                 "host::tests_real::host_real_r05_stable_cycles_and_coordinator_disconnection",
+                "host::tests_real::host_real_r05_extra_dial_control_rejected_after_retry",
+                "host::tests_real::host_real_r05_skipped_wait_control_rejected_after_retry",
                 "host::tests_real::host_real_r06_slow_bootstrap_interrupted_residue_and_clean_quarantine",
                 "host::tests_real::host_real_r08_shutdown_quarantine_retains_lock_until_task_settlement",
                 "host::tests_real::host_real_r09_live_in_flight_bound_and_recovery",

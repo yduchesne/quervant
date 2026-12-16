@@ -40,6 +40,7 @@ pub(crate) struct HostCycleSnapshot {
     pub(crate) control_view_attempts: u64,
     pub(crate) control_view_completions: u64,
     pub(crate) control_connect_attempts: u64,
+    pub(crate) control_physical_dials: u64,
     pub(crate) membership_attempts: u64,
     pub(crate) membership_completions: u64,
     pub(crate) reconcile_attempts: u64,
@@ -50,7 +51,7 @@ impl HostCycleSnapshot {
     /// Render one fixed, bounded, tab-separated test frame line.
     pub(crate) fn to_frame(self) -> String {
         format!(
-            "QVCYCLE\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            "QVCYCLE\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
             self.cycles,
             self.report_attempts,
             self.records,
@@ -76,6 +77,7 @@ impl HostCycleSnapshot {
             self.control_view_attempts,
             self.control_view_completions,
             self.control_connect_attempts,
+            self.control_physical_dials,
             self.membership_attempts,
             self.membership_completions,
             self.reconcile_attempts,
@@ -86,7 +88,7 @@ impl HostCycleSnapshot {
     /// Parse one fixed test frame line; any malformed frame is `None`.
     pub(crate) fn parse_frame(line: &str) -> Option<Self> {
         let parts: Vec<&str> = line.split('\t').collect();
-        if parts.len() != 30 || parts[0] != "QVCYCLE" {
+        if parts.len() != 31 || parts[0] != "QVCYCLE" {
             return None;
         }
         let number = |index: usize| parts[index].parse::<u64>().ok();
@@ -116,10 +118,11 @@ impl HostCycleSnapshot {
             control_view_attempts: number(23)?,
             control_view_completions: number(24)?,
             control_connect_attempts: number(25)?,
-            membership_attempts: number(26)?,
-            membership_completions: number(27)?,
-            reconcile_attempts: number(28)?,
-            reconcile_completions: number(29)?,
+            control_physical_dials: number(26)?,
+            membership_attempts: number(27)?,
+            membership_completions: number(28)?,
+            reconcile_attempts: number(29)?,
+            reconcile_completions: number(30)?,
         })
     }
 }
@@ -206,6 +209,7 @@ pub(crate) struct LoopAttemptSnapshot {
     pub(crate) completed_us: Option<u64>,
     pub(crate) class: LoopResultClass,
     pub(crate) connects: u32,
+    pub(crate) physical_dials: u32,
     pub(crate) pre_armed: bool,
 }
 
@@ -227,6 +231,8 @@ pub(crate) struct HostCaptureSnapshot {
     pub(crate) view: LoopCaptureSnapshot,
     pub(crate) other_connects: u64,
     pub(crate) factory_connects: u64,
+    pub(crate) other_physical_dials: u64,
+    pub(crate) physical_dials: u64,
     pub(crate) restore_begin_us: Option<u64>,
     pub(crate) restore_end_us: Option<u64>,
     pub(crate) authority_channels: u64,
@@ -259,10 +265,20 @@ pub(crate) enum CaptureCheckError {
         id: u64,
         connects: u32,
     },
+    PhysicalDialCount {
+        kind: LoopKind,
+        id: u64,
+        physical_dials: u32,
+    },
     ConnectReconciliation {
         tagged: u64,
         other: u64,
         factory: u64,
+    },
+    PhysicalDialReconciliation {
+        tagged: u64,
+        other: u64,
+        total: u64,
     },
     FatalAttempt {
         kind: LoopKind,
@@ -319,6 +335,15 @@ impl std::fmt::Display for CaptureCheckError {
                 "{} loop attempt {id} had {connects} factory connects; expected exactly one",
                 kind.frame_tag()
             ),
+            Self::PhysicalDialCount {
+                kind,
+                id,
+                physical_dials,
+            } => write!(
+                f,
+                "{} loop attempt {id} had {physical_dials} physical endpoint dials; expected at most one",
+                kind.frame_tag()
+            ),
             Self::ConnectReconciliation {
                 tagged,
                 other,
@@ -326,6 +351,14 @@ impl std::fmt::Display for CaptureCheckError {
             } => write!(
                 f,
                 "connect reconciliation failed: tagged {tagged} + other {other} != factory {factory}"
+            ),
+            Self::PhysicalDialReconciliation {
+                tagged,
+                other,
+                total,
+            } => write!(
+                f,
+                "physical dial reconciliation failed: tagged {tagged} + other {other} != total {total}"
             ),
             Self::FatalAttempt { kind, id } => {
                 write!(
@@ -388,11 +421,13 @@ impl HostCaptureSnapshot {
         let mut lines =
             Vec::with_capacity(1 + self.membership.attempts.len() + self.view.attempts.len());
         lines.push(format!(
-            "QVCAP\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            "QVCAP\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
             flag(self.armed),
             flag(self.overflow),
             self.other_connects,
             self.factory_connects,
+            self.other_physical_dials,
+            self.physical_dials,
             timestamp(self.restore_begin_us),
             timestamp(self.restore_end_us),
             self.membership.peak_in_flight,
@@ -416,13 +451,14 @@ impl HostCaptureSnapshot {
         ] {
             for attempt in &capture.attempts {
                 lines.push(format!(
-                    "QVATT\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                    "QVATT\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
                     kind.frame_tag(),
                     attempt.id,
                     attempt.started_us,
                     timestamp(attempt.completed_us),
                     attempt.class.frame_tag(),
                     attempt.connects,
+                    attempt.physical_dials,
                     flag(attempt.pre_armed),
                 ));
             }
@@ -433,7 +469,7 @@ impl HostCaptureSnapshot {
     /// Parse one fixed-format capture header and its bounded attempt lines.
     pub(crate) fn parse_frames(header: &str, attempt_lines: &[String]) -> Option<Self> {
         let parts: Vec<&str> = header.split('\t').collect();
-        if parts.len() != 21 || parts[0] != "QVCAP" {
+        if parts.len() != 23 || parts[0] != "QVCAP" {
             return None;
         }
         let number = |index: usize| parts[index].parse::<u64>().ok();
@@ -451,19 +487,19 @@ impl HostCaptureSnapshot {
         };
         let mut membership = LoopCaptureSnapshot {
             attempts: Vec::new(),
-            in_flight: number(8)?,
-            peak_in_flight: number(7)?,
-            overflow: flag(9)?,
+            in_flight: number(10)?,
+            peak_in_flight: number(9)?,
+            overflow: flag(11)?,
         };
         let mut view = LoopCaptureSnapshot {
             attempts: Vec::new(),
-            in_flight: number(11)?,
-            peak_in_flight: number(10)?,
-            overflow: flag(12)?,
+            in_flight: number(13)?,
+            peak_in_flight: number(12)?,
+            overflow: flag(14)?,
         };
         for line in attempt_lines {
             let parts: Vec<&str> = line.split('\t').collect();
-            if parts.len() != 8 || parts[0] != "QVATT" {
+            if parts.len() != 9 || parts[0] != "QVATT" {
                 return None;
             }
             let kind = LoopKind::parse_frame_tag(parts[1])?;
@@ -478,7 +514,8 @@ impl HostCaptureSnapshot {
                 completed_us,
                 class: LoopResultClass::parse_frame_tag(parts[5])?,
                 connects: parts[6].parse::<u32>().ok()?,
-                pre_armed: match parts[7] {
+                physical_dials: parts[7].parse::<u32>().ok()?,
+                pre_armed: match parts[8] {
                     "0" => false,
                     "1" => true,
                     _ => return None,
@@ -498,18 +535,20 @@ impl HostCaptureSnapshot {
             overflow: flag(2)?,
             other_connects: number(3)?,
             factory_connects: number(4)?,
-            restore_begin_us: timestamp(5)?,
-            restore_end_us: timestamp(6)?,
+            other_physical_dials: number(5)?,
+            physical_dials: number(6)?,
+            restore_begin_us: timestamp(7)?,
+            restore_end_us: timestamp(8)?,
             membership,
             view,
-            authority_channels: number(13)?,
-            control_view_attempts: number(14)?,
-            control_view_completions: number(15)?,
-            control_connect_attempts: number(16)?,
-            membership_attempts: number(17)?,
-            membership_completions: number(18)?,
-            reconcile_attempts: number(19)?,
-            reconcile_completions: number(20)?,
+            authority_channels: number(15)?,
+            control_view_attempts: number(16)?,
+            control_view_completions: number(17)?,
+            control_connect_attempts: number(18)?,
+            membership_attempts: number(19)?,
+            membership_completions: number(20)?,
+            reconcile_attempts: number(21)?,
+            reconcile_completions: number(22)?,
         })
     }
 
@@ -540,6 +579,7 @@ impl HostCaptureSnapshot {
             return Err(CaptureCheckError::Overflow("view"));
         }
         let mut tagged = 0u64;
+        let mut tagged_dials = 0u64;
         for (kind, capture) in [
             (LoopKind::Membership, &self.membership),
             (LoopKind::View, &self.view),
@@ -564,11 +604,19 @@ impl HostCaptureSnapshot {
             }
             for attempt in &capture.attempts {
                 tagged = tagged.saturating_add(u64::from(attempt.connects));
+                tagged_dials = tagged_dials.saturating_add(u64::from(attempt.physical_dials));
                 if attempt.connects > 1 {
                     return Err(CaptureCheckError::ConnectCount {
                         kind,
                         id: attempt.id,
                         connects: attempt.connects,
+                    });
+                }
+                if attempt.physical_dials > 1 {
+                    return Err(CaptureCheckError::PhysicalDialCount {
+                        kind,
+                        id: attempt.id,
+                        physical_dials: attempt.physical_dials,
                     });
                 }
                 if attempt.completed_us.is_some()
@@ -596,6 +644,13 @@ impl HostCaptureSnapshot {
                 tagged,
                 other: self.other_connects,
                 factory: self.factory_connects,
+            });
+        }
+        if tagged_dials.saturating_add(self.other_physical_dials) != self.physical_dials {
+            return Err(CaptureCheckError::PhysicalDialReconciliation {
+                tagged: tagged_dials,
+                other: self.other_physical_dials,
+                total: self.physical_dials,
             });
         }
         Ok(())
@@ -847,22 +902,28 @@ impl CaptureLoopState {
 
 struct HostCaptureState {
     armed: bool,
+    overflow: bool,
     restore_begin_us: Option<u64>,
     restore_end_us: Option<u64>,
     loops: [CaptureLoopState; 2],
     other_connects: u64,
     factory_connects: u64,
+    other_physical_dials: u64,
+    physical_dials: u64,
 }
 
 impl HostCaptureState {
     fn new() -> Self {
         Self {
             armed: false,
+            overflow: false,
             restore_begin_us: None,
             restore_end_us: None,
             loops: [CaptureLoopState::new(), CaptureLoopState::new()],
             other_connects: 0,
             factory_connects: 0,
+            other_physical_dials: 0,
+            physical_dials: 0,
         }
     }
 }
@@ -889,6 +950,54 @@ pub(crate) enum LoopFault {
     Panic,
 }
 
+/// One isolated test-only one-shot R05 negative-control injection mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum R05ControlMode {
+    ExtraDial,
+    SkipReconcileWait,
+}
+
+impl R05ControlMode {
+    pub(crate) const fn tag(self) -> &'static str {
+        match self {
+            Self::ExtraDial => "EXTRA_DIAL",
+            Self::SkipReconcileWait => "SKIP_WAIT",
+        }
+    }
+}
+
+/// Bounded observation proving the one-shot control fired only after a
+/// completed recoverable view failure and retry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct R05TriggerObservation {
+    pub(crate) mode: R05ControlMode,
+    pub(crate) first_failure_id: u64,
+    pub(crate) retry_id: u64,
+    pub(crate) trigger_attempt_id: u64,
+}
+
+impl R05TriggerObservation {
+    pub(crate) fn to_frame(self) -> String {
+        format!(
+            "QVTRIG\t{}\t{}\t{}\t{}",
+            self.mode.tag(),
+            self.first_failure_id,
+            self.retry_id,
+            self.trigger_attempt_id
+        )
+    }
+}
+
+#[derive(Default)]
+struct R05ControlState {
+    mode: Option<R05ControlMode>,
+    first_failure_id: Option<u64>,
+    retry_id: Option<u64>,
+    armed: bool,
+    triggered: bool,
+    observation: Option<R05TriggerObservation>,
+}
+
 pub(crate) struct HostTestHooks {
     pub(crate) block_membership_file: Option<PathBuf>,
     pub(crate) block_reconcile_file: Option<PathBuf>,
@@ -900,12 +1009,14 @@ pub(crate) struct HostTestHooks {
     control_view_attempts: AtomicU64,
     control_view_completions: AtomicU64,
     control_connect_attempts: AtomicU64,
+    control_physical_dials: AtomicU64,
     membership_attempts: AtomicU64,
     membership_completions: AtomicU64,
     reconcile_attempts: AtomicU64,
     reconcile_completions: AtomicU64,
     epoch: tokio::time::Instant,
     capture: Mutex<HostCaptureState>,
+    r05_control: Mutex<R05ControlState>,
     settlement: Mutex<Option<HostSettlementSnapshot>>,
     server_fault_enabled: bool,
     server_trigger: Mutex<Option<ServerTaskOutcome>>,
@@ -930,12 +1041,14 @@ impl HostTestHooks {
             control_view_attempts: AtomicU64::new(0),
             control_view_completions: AtomicU64::new(0),
             control_connect_attempts: AtomicU64::new(0),
+            control_physical_dials: AtomicU64::new(0),
             membership_attempts: AtomicU64::new(0),
             membership_completions: AtomicU64::new(0),
             reconcile_attempts: AtomicU64::new(0),
             reconcile_completions: AtomicU64::new(0),
             epoch: tokio::time::Instant::now(),
             capture: Mutex::new(HostCaptureState::new()),
+            r05_control: Mutex::new(R05ControlState::default()),
             settlement: Mutex::new(None),
             server_fault_enabled: false,
             server_trigger: Mutex::new(None),
@@ -946,6 +1059,11 @@ impl HostTestHooks {
 
     pub(crate) fn with_server_trigger(mut self) -> Self {
         self.server_fault_enabled = true;
+        self
+    }
+
+    pub(crate) fn with_r05_control(self, mode: R05ControlMode) -> Self {
+        self.r05_control.lock().expect("r05 control lock").mode = Some(mode);
         self
     }
 
@@ -978,6 +1096,7 @@ impl HostTestHooks {
                     completed_us: None,
                     class: LoopResultClass::Pending,
                     connects: 0,
+                    physical_dials: 0,
                     pre_armed: true,
                 });
                 active.captured = true;
@@ -1007,6 +1126,7 @@ impl HostTestHooks {
                     completed_us: None,
                     class: LoopResultClass::Pending,
                     connects: 0,
+                    physical_dials: 0,
                     pre_armed: false,
                 });
                 captured = true;
@@ -1027,6 +1147,7 @@ impl HostTestHooks {
     }
 
     fn complete_loop_attempt(&self, kind: LoopKind, id: u64, class: LoopResultClass) {
+        self.observe_r05_loop_completion(kind, id, class);
         let now = self.now_us();
         let mut capture = self.capture.lock().expect("host capture lock");
         let armed = capture.armed;
@@ -1082,6 +1203,48 @@ impl HostTestHooks {
         capture.other_connects = capture.other_connects.saturating_add(1);
     }
 
+    fn record_capture_physical_dial(&self) {
+        let attribution = CAPTURE_ATTRIBUTION
+            .try_with(|attribution| *attribution)
+            .ok();
+        let mut capture = self.capture.lock().expect("host capture lock");
+        if !capture.armed {
+            return;
+        }
+        capture.physical_dials = match capture.physical_dials.checked_add(1) {
+            Some(value) => value,
+            None => {
+                capture.overflow = true;
+                u64::MAX
+            }
+        };
+        if let Some(attribution) = attribution {
+            let loop_capture = &mut capture.loops[attribution.kind.index()];
+            if let Some(attempt) = loop_capture
+                .attempts
+                .iter_mut()
+                .rev()
+                .find(|attempt| attempt.id == attribution.id)
+            {
+                attempt.physical_dials = match attempt.physical_dials.checked_add(1) {
+                    Some(value) => value,
+                    None => {
+                        loop_capture.overflow = true;
+                        u32::MAX
+                    }
+                };
+                return;
+            }
+        }
+        capture.other_physical_dials = match capture.other_physical_dials.checked_add(1) {
+            Some(value) => value,
+            None => {
+                capture.overflow = true;
+                u64::MAX
+            }
+        };
+    }
+
     fn mark_restore_begin(&self) -> u64 {
         let now = self.now_us();
         let mut capture = self.capture.lock().expect("host capture lock");
@@ -1106,11 +1269,13 @@ impl HostTestHooks {
         };
         HostCaptureSnapshot {
             armed: capture.armed,
-            overflow: capture.loops.iter().any(|state| state.overflow),
+            overflow: capture.overflow || capture.loops.iter().any(|state| state.overflow),
             membership: loop_snapshot(&capture.loops[LoopKind::Membership.index()]),
             view: loop_snapshot(&capture.loops[LoopKind::View.index()]),
             other_connects: capture.other_connects,
             factory_connects: capture.factory_connects,
+            other_physical_dials: capture.other_physical_dials,
+            physical_dials: capture.physical_dials,
             restore_begin_us: capture.restore_begin_us,
             restore_end_us: capture.restore_end_us,
             authority_channels: self.authority_channels(),
@@ -1130,6 +1295,87 @@ impl HostTestHooks {
 
     fn settlement_snapshot(&self) -> Option<HostSettlementSnapshot> {
         *self.settlement.lock().expect("host settlement lock")
+    }
+
+    fn observe_r05_loop_completion(&self, kind: LoopKind, id: u64, class: LoopResultClass) {
+        let mut state = self.r05_control.lock().expect("r05 control lock");
+        if state.mode.is_none()
+            || state.triggered
+            || kind != LoopKind::View
+            || class != LoopResultClass::Recoverable
+        {
+            return;
+        }
+        match state.first_failure_id {
+            None => state.first_failure_id = Some(id),
+            Some(first) if state.retry_id.is_none() && id > first => {
+                state.retry_id = Some(id);
+                state.armed = true;
+            }
+            _ => {}
+        }
+    }
+
+    fn r05_extra_dial_due(&self, attribution: Option<CaptureAttribution>) -> bool {
+        let Some(attribution) = attribution else {
+            return false;
+        };
+        if attribution.kind != LoopKind::View {
+            return false;
+        }
+        let mut state = self.r05_control.lock().expect("r05 control lock");
+        if state.mode != Some(R05ControlMode::ExtraDial) || !state.armed || state.triggered {
+            return false;
+        }
+        let Some(first_failure_id) = state.first_failure_id else {
+            return false;
+        };
+        let Some(retry_id) = state.retry_id else {
+            return false;
+        };
+        if attribution.id <= retry_id {
+            return false;
+        }
+        state.triggered = true;
+        state.observation = Some(R05TriggerObservation {
+            mode: R05ControlMode::ExtraDial,
+            first_failure_id,
+            retry_id,
+            trigger_attempt_id: attribution.id,
+        });
+        true
+    }
+
+    fn r05_skip_reconcile_wait(&self, completed_attempt_id: u64) -> bool {
+        let mut state = self.r05_control.lock().expect("r05 control lock");
+        if state.mode != Some(R05ControlMode::SkipReconcileWait)
+            || !state.armed
+            || state.triggered
+            || state.retry_id != Some(completed_attempt_id)
+        {
+            return false;
+        }
+        let Some(first_failure_id) = state.first_failure_id else {
+            return false;
+        };
+        let Some(retry_id) = state.retry_id else {
+            return false;
+        };
+        state.triggered = true;
+        state.observation = Some(R05TriggerObservation {
+            mode: R05ControlMode::SkipReconcileWait,
+            first_failure_id,
+            retry_id,
+            trigger_attempt_id: retry_id,
+        });
+        true
+    }
+
+    fn r05_trigger_observation(&self) -> Option<R05TriggerObservation> {
+        self.r05_control
+            .lock()
+            .expect("r05 control lock")
+            .observation
     }
 
     fn trigger_server_fault(&self, outcome: ServerTaskOutcome) -> bool {
@@ -1203,6 +1449,10 @@ impl HostTestHooks {
 
     pub(crate) fn control_connect_attempts(&self) -> u64 {
         self.counter(&self.control_connect_attempts)
+    }
+
+    pub(crate) fn control_physical_dials(&self) -> u64 {
+        self.counter(&self.control_physical_dials)
     }
 
     pub(crate) fn membership_attempts(&self) -> u64 {
@@ -1315,6 +1565,13 @@ pub(crate) fn record_control_connect_attempt() {
             .control_connect_attempts
             .fetch_add(1, Ordering::SeqCst);
         hooks.record_capture_connect();
+    }
+}
+
+pub(crate) fn record_control_physical_dial() {
+    if let Some(hooks) = active() {
+        hooks.control_physical_dials.fetch_add(1, Ordering::SeqCst);
+        hooks.record_capture_physical_dial();
     }
 }
 
@@ -1453,6 +1710,27 @@ pub(crate) fn record_reconcile_completion() {
     }
 }
 
+pub(crate) fn r05_extra_dial_due() -> bool {
+    let Some(hooks) = active() else {
+        return false;
+    };
+    let attribution = CAPTURE_ATTRIBUTION
+        .try_with(|attribution| *attribution)
+        .ok();
+    hooks.r05_extra_dial_due(attribution)
+}
+
+pub(crate) fn r05_skip_reconcile_wait(completed_attempt_id: u64) -> bool {
+    let Some(hooks) = active() else {
+        return false;
+    };
+    hooks.r05_skip_reconcile_wait(completed_attempt_id)
+}
+
+pub(crate) fn r05_trigger_observation() -> Option<R05TriggerObservation> {
+    active().and_then(|hooks| hooks.r05_trigger_observation())
+}
+
 /// Return a configured loop completion/panic fault once its trigger file exists.
 pub(crate) fn loop_fault(point: BlockPoint) -> Option<LoopFault> {
     let hooks = active()?;
@@ -1508,12 +1786,16 @@ mod capture_tests {
         kind: LoopKind,
         class: LoopResultClass,
         connects: usize,
+        physical_dials: usize,
     ) {
         let id = hooks.begin_loop_attempt(kind);
         CAPTURE_ATTRIBUTION
             .scope(CaptureAttribution { kind, id }, async {
                 for _ in 0..connects {
                     hooks.record_capture_connect();
+                }
+                for _ in 0..physical_dials {
+                    hooks.record_capture_physical_dial();
                 }
             })
             .await;
@@ -1522,6 +1804,7 @@ mod capture_tests {
 
     async fn phase_snapshot(
         extra_view_connect: bool,
+        extra_view_dial: bool,
         remove_view_retry_delay: bool,
     ) -> HostCaptureSnapshot {
         let hooks = HostTestHooks::new(None, None);
@@ -1531,6 +1814,7 @@ mod capture_tests {
             LoopKind::Membership,
             LoopResultClass::Recoverable,
             1,
+            1,
         )
         .await;
         record_attempt(
@@ -1538,17 +1822,19 @@ mod capture_tests {
             LoopKind::View,
             LoopResultClass::Recoverable,
             if extra_view_connect { 2 } else { 1 },
+            if extra_view_dial { 2 } else { 1 },
         )
         .await;
         if remove_view_retry_delay {
             // Negative control: the view retries immediately instead of
             // observing its required one-second recoverable delay.
-            record_attempt(&hooks, LoopKind::View, LoopResultClass::Recoverable, 1).await;
+            record_attempt(&hooks, LoopKind::View, LoopResultClass::Recoverable, 1, 1).await;
             tokio::time::advance(Duration::from_secs(1)).await;
             record_attempt(
                 &hooks,
                 LoopKind::Membership,
                 LoopResultClass::Recoverable,
+                1,
                 1,
             )
             .await;
@@ -1559,23 +1845,24 @@ mod capture_tests {
                 LoopKind::Membership,
                 LoopResultClass::Recoverable,
                 1,
+                1,
             )
             .await;
-            record_attempt(&hooks, LoopKind::View, LoopResultClass::Recoverable, 1).await;
+            record_attempt(&hooks, LoopKind::View, LoopResultClass::Recoverable, 1, 1).await;
         }
         tokio::time::advance(Duration::from_millis(100)).await;
         let _ = hooks.mark_restore_begin();
         tokio::time::advance(Duration::from_millis(100)).await;
         let _ = hooks.mark_restore_end();
         tokio::time::advance(Duration::from_secs(2)).await;
-        record_attempt(&hooks, LoopKind::Membership, LoopResultClass::Success, 1).await;
-        record_attempt(&hooks, LoopKind::View, LoopResultClass::Success, 1).await;
+        record_attempt(&hooks, LoopKind::Membership, LoopResultClass::Success, 1, 1).await;
+        record_attempt(&hooks, LoopKind::View, LoopResultClass::Success, 1, 1).await;
         hooks.capture_snapshot()
     }
 
     #[tokio::test(start_paused = true)]
     async fn capture_phase_positive_and_negative_sensitivity_controls() {
-        let positive = phase_snapshot(false, false).await;
+        let positive = phase_snapshot(false, false, false).await;
         let frames = positive.to_frames();
         let parsed = HostCaptureSnapshot::parse_frames(&frames[0], &frames[1..])
             .expect("capture frame round trip");
@@ -1583,8 +1870,10 @@ mod capture_tests {
         assert_eq!(positive.validate_phase(), Ok(()));
         assert_eq!(positive.factory_connects, 6);
         assert_eq!(positive.other_connects, 0);
+        assert_eq!(positive.physical_dials, 6);
+        assert_eq!(positive.other_physical_dials, 0);
 
-        let extra = phase_snapshot(true, false).await;
+        let extra = phase_snapshot(true, false, false).await;
         assert_eq!(
             extra.validate_phase(),
             Err(CaptureCheckError::ConnectCount {
@@ -1595,7 +1884,18 @@ mod capture_tests {
             "one extra connect inside the tagged view must fail the count oracle"
         );
 
-        let missing_delay = phase_snapshot(false, true).await;
+        let extra_dial = phase_snapshot(false, true, false).await;
+        assert_eq!(
+            extra_dial.validate_phase(),
+            Err(CaptureCheckError::PhysicalDialCount {
+                kind: LoopKind::View,
+                id: 1,
+                physical_dials: 2,
+            }),
+            "one extra physical endpoint dial inside the tagged view must fail the dial oracle"
+        );
+
+        let missing_delay = phase_snapshot(false, false, true).await;
         assert_eq!(
             missing_delay.validate_phase(),
             Err(CaptureCheckError::DelayTooShort {
@@ -1605,6 +1905,90 @@ mod capture_tests {
                 actual_us: 0,
             }),
             "removing the recoverable retry delay must fail the spacing oracle"
+        );
+
+        // A physical dial attributed to no active attempt must break the exact
+        // aggregate attribution even when every per-attempt bound holds.
+        let mut unattributed = phase_snapshot(false, false, false).await;
+        unattributed.physical_dials = unattributed.physical_dials.saturating_add(1);
+        assert_eq!(
+            unattributed.validate_phase(),
+            Err(CaptureCheckError::PhysicalDialReconciliation {
+                tagged: 6,
+                other: 0,
+                total: 7,
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn r05_control_modes_arm_only_after_completed_failure_and_retry() {
+        let extra = HostTestHooks::new(None, None).with_r05_control(R05ControlMode::ExtraDial);
+        let first = extra.begin_loop_attempt(LoopKind::View);
+        extra.complete_loop_attempt(LoopKind::View, first, LoopResultClass::Recoverable);
+        assert!(
+            !extra.r05_extra_dial_due(Some(CaptureAttribution {
+                kind: LoopKind::View,
+                id: first,
+            })),
+            "one completed failure before any retry must not arm the control"
+        );
+        let retry = extra.begin_loop_attempt(LoopKind::View);
+        extra.complete_loop_attempt(LoopKind::View, retry, LoopResultClass::Recoverable);
+        let trigger = extra.begin_loop_attempt(LoopKind::View);
+        assert!(
+            !extra.r05_extra_dial_due(Some(CaptureAttribution {
+                kind: LoopKind::Membership,
+                id: trigger,
+            })),
+            "a membership connect must not consume the view retry trigger"
+        );
+        assert!(extra.r05_extra_dial_due(Some(CaptureAttribution {
+            kind: LoopKind::View,
+            id: trigger,
+        })));
+        let observation = extra.r05_trigger_observation().expect("recorded trigger");
+        assert_eq!(observation.mode, R05ControlMode::ExtraDial);
+        assert_eq!(observation.first_failure_id, first);
+        assert_eq!(observation.retry_id, retry);
+        assert_eq!(observation.trigger_attempt_id, trigger);
+        assert_eq!(
+            observation.to_frame(),
+            format!("QVTRIG\tEXTRA_DIAL\t{first}\t{retry}\t{trigger}")
+        );
+        assert!(
+            !extra.r05_extra_dial_due(Some(CaptureAttribution {
+                kind: LoopKind::View,
+                id: trigger + 1,
+            })),
+            "the control is one-shot"
+        );
+        assert!(
+            !extra.r05_skip_reconcile_wait(retry),
+            "modes are isolated from each other"
+        );
+
+        let skip =
+            HostTestHooks::new(None, None).with_r05_control(R05ControlMode::SkipReconcileWait);
+        let first = skip.begin_loop_attempt(LoopKind::View);
+        skip.complete_loop_attempt(LoopKind::View, first, LoopResultClass::Recoverable);
+        assert!(!skip.r05_skip_reconcile_wait(first));
+        let retry = skip.begin_loop_attempt(LoopKind::View);
+        skip.complete_loop_attempt(LoopKind::View, retry, LoopResultClass::Recoverable);
+        assert!(!skip.r05_extra_dial_due(Some(CaptureAttribution {
+            kind: LoopKind::View,
+            id: retry + 1,
+        })));
+        assert!(skip.r05_skip_reconcile_wait(retry));
+        assert!(!skip.r05_skip_reconcile_wait(retry), "one-shot wait skip");
+        let observation = skip.r05_trigger_observation().expect("recorded skip");
+        assert_eq!(observation.mode, R05ControlMode::SkipReconcileWait);
+        assert_eq!(observation.first_failure_id, first);
+        assert_eq!(observation.retry_id, retry);
+        assert_eq!(observation.trigger_attempt_id, retry);
+        assert_eq!(
+            observation.to_frame(),
+            format!("QVTRIG\tSKIP_WAIT\t{first}\t{retry}\t{retry}")
         );
     }
 }

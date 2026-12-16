@@ -330,6 +330,7 @@ impl<S: quervant_objectstore::ObjectStore + 'static, R: NodeReportAuthority> Nod
             control_view_attempts: hooks.control_view_attempts(),
             control_view_completions: hooks.control_view_completions(),
             control_connect_attempts: hooks.control_connect_attempts(),
+            control_physical_dials: hooks.control_physical_dials(),
             membership_attempts: hooks.membership_attempts(),
             membership_completions: hooks.membership_completions(),
             reconcile_attempts: hooks.reconcile_attempts(),
@@ -609,7 +610,7 @@ async fn reconcile_loop<V: ReconcileViewSource, T: ReconcileCycle + ?Sized>(
             return;
         }
         #[cfg(test)]
-        let view = {
+        let (view, attempt_id) = {
             super::test_support::record_reconcile_attempt();
             super::test_support::record_control_view_attempt();
             let attempt =
@@ -627,7 +628,7 @@ async fn reconcile_loop<V: ReconcileViewSource, T: ReconcileCycle + ?Sized>(
                 attempt,
                 super::test_support::view_result_class(&view),
             );
-            view
+            (view, attempt)
         };
         #[cfg(not(test))]
         let view = views.view().await;
@@ -657,6 +658,10 @@ async fn reconcile_loop<V: ReconcileViewSource, T: ReconcileCycle + ?Sized>(
                     return;
                 }
                 let delay = backoff.next_delay();
+                #[cfg(test)]
+                if super::test_support::r05_skip_reconcile_wait(attempt_id) {
+                    continue;
+                }
                 wait_or_cancel(&cancel, delay).await;
             }
         }

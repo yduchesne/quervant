@@ -1449,10 +1449,19 @@ mutation. R5 uses a private self-spawned observer child running the same
 `run_search_node` implementation and bounded latest-snapshot frames to await 100
 actually completed host reconciliations, checking exact owner/task/peak, reader
 and writer open/QPUB/evidence counters, forwarded proxy provider calls,
-workspace byte identity and healthy-channel counts before the Coordinator
-disconnection/restart corroboration; its real node-only etcd transport outage
-phase also checks completed retries, exact per-attempt connects, bounded spacing
-and unchanged identity. R6 starts from an empty same-root child,
+workspace byte identity, healthy-channel counts and zero added physical
+`Endpoint::connect` dials once each active per-endpoint factory slot is warm,
+before the Coordinator disconnection/restart corroboration; its real node-only
+etcd transport outage phase also checks completed retries, separate logical
+connector and physical-dial attribution, cached RPC failures that add no dial,
+bounded spacing and unchanged identity. Two additional real R05 control cases
+run the same outage child path in isolated one-shot modes armed only after a
+completed recoverable view failure and retry: one forces the selected reconnect
+slot to miss and performs an extra genuine authenticated `Endpoint::connect`
+attempt, and the other omits exactly one real reconcile wait; the selected
+capture must reject them with the specific late per-attempt physical-dial or
+`DelayTooShort` oracle while live/epoch/enrollment, QPUB/ETag, physical handles
+and workspace effects remain unchanged. R6 starts from an empty same-root child,
 proves slow-bootstrap lease continuity without activation, publishes a real
 generation and waits for the child's own nonempty committed workspace artifact,
 kills that child, retains and byte-verifies the residue across a fresh enrolled
@@ -1486,8 +1495,8 @@ wrong-role leaf rejection and the separate configuration-level one-over
 resource-limit rejection before listener/registration side effects, root
 contention, and verifies both processes can share the authenticated etcd control
 plane; runtime resource bounds are exercised by the live host cases.
-`--host-smoke` verifies all G2 discovery and executes exactly R05, R06, R08, R09
-and R10.
+`--host-smoke` verifies all G2 discovery and executes exactly R05, both R05
+negative controls, R06, R08, R09 and R10.
 
 The combined runner fails closed on empty, missing, duplicate, skipped or failed
 G2 selections, preserves every inherited D04/D05 case and retains the private

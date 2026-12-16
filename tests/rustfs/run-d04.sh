@@ -88,6 +88,8 @@ readonly -a HOST_REAL_LIB_TESTS=(
   host::tests_real::host_real_r03_revocation_closes_admission_and_releases_owned_cleanup
   host::tests_real::host_real_r04_coordinator_restart_requires_fresh_probes
   host::tests_real::host_real_r05_stable_cycles_and_coordinator_disconnection
+  host::tests_real::host_real_r05_extra_dial_control_rejected_after_retry
+  host::tests_real::host_real_r05_skipped_wait_control_rejected_after_retry
   host::tests_real::host_real_r06_slow_bootstrap_interrupted_residue_and_clean_quarantine
   host::tests_real::host_real_r07_wrong_scoped_credentials_fail_activation_and_matching_control_succeeds
   host::tests_real::host_real_r08_shutdown_quarantine_retains_lock_until_task_settlement
@@ -96,6 +98,8 @@ readonly -a HOST_REAL_LIB_TESTS=(
 )
 readonly -a HOST_SMOKE_TESTS=(
   host::tests_real::host_real_r05_stable_cycles_and_coordinator_disconnection
+  host::tests_real::host_real_r05_extra_dial_control_rejected_after_retry
+  host::tests_real::host_real_r05_skipped_wait_control_rejected_after_retry
   host::tests_real::host_real_r06_slow_bootstrap_interrupted_residue_and_clean_quarantine
   host::tests_real::host_real_r08_shutdown_quarantine_retains_lock_until_task_settlement
   host::tests_real::host_real_r09_live_in_flight_bound_and_recovery

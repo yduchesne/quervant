@@ -1118,6 +1118,151 @@ async fn t8_applied_but_lost_registration_reconciles_the_same_owned_lease() {
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn t8_guarded_registration_reconciliation_retains_original_grant_proof() {
+    let (model, connector, _coord) = guarded_setup().await;
+    let mut node = NodeDriver::new_guarded(
+        connector.clone(),
+        NodeId::new(1).unwrap(),
+        advert(RoleMask::BOTH),
+        Incarnation::new(1).unwrap(),
+    );
+    let txns = connector.txn_calls();
+    connector
+        .script()
+        .push(ScriptInvocation::AnyTxn, ScriptAction::TxnApplyThenError);
+    assert!(matches!(
+        node.tick().await.unwrap(),
+        NodeTick::Registered { incarnation } if incarnation == Incarnation::new(1).unwrap()
+    ));
+    assert_eq!(
+        connector.txn_calls() - txns,
+        1,
+        "one applied registration transaction with a lost acknowledgment"
+    );
+    let live = live_key(NodeId::new(1).unwrap());
+    let epoch = epoch_key(NodeId::new(1).unwrap());
+    let (live_before, epoch_before, lease_id) = {
+        let model = model.lock().unwrap();
+        let live_pair = pair(&model, &live).expect("exact owned live record");
+        let epoch_pair = pair(&model, &epoch).expect("exact owned epoch record");
+        (live_pair, epoch_pair, model.current(&live).unwrap().lease)
+    };
+    // Independent model oracle: the granted lease was not expired by the
+    // ambiguous acknowledgement and remains renewable.
+    {
+        let mut model = model.lock().unwrap();
+        let renewed = model.renew(lease_id).expect("grant lease remains live");
+        assert_eq!(renewed.id, lease_id);
+    }
+    // Host membership waits one second after each completed tick. Advance past
+    // the one-second confirmation read cap while remaining well inside the
+    // original conservative grant proof (15s ttl minus 3s safety margin).
+    tokio::time::advance(Duration::from_millis(1_500)).await;
+    let before_renew =
+        count_invocations(&connector, |inv| matches!(inv, ScriptInvocation::Renew(_)));
+    assert!(
+        matches!(
+            node.tick().await,
+            Ok(NodeTick::Renewed { incarnation }) if incarnation == Incarnation::new(1).unwrap()
+        ),
+        "the next host tick must renew the same live lease instead of losing proof"
+    );
+    assert_eq!(
+        connector.txn_calls() - txns,
+        1,
+        "confirmation and later renewal submit no second registration transaction"
+    );
+    assert_eq!(
+        count_invocations(&connector, |inv| matches!(inv, ScriptInvocation::Renew(_))),
+        before_renew + 1,
+        "exactly one renewal of the original lease"
+    );
+    let model = model.lock().unwrap();
+    assert_eq!(
+        pair(&model, &live).expect("live record remains"),
+        live_before,
+        "renewal does not rewrite the live identity or lease"
+    );
+    assert_eq!(
+        pair(&model, &epoch).expect("epoch record remains"),
+        epoch_before,
+        "no epoch registration rewrite"
+    );
+    assert_eq!(
+        model.current(&live).expect("live").lease,
+        lease_id,
+        "same lease id retained"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn t8_guarded_registration_reconciliation_refuses_changed_or_expired_proof() {
+    // Changed live lease during the ambiguous window stops the guarded agent
+    // permanently and never resubmits registration.
+    let (_model, connector, _coord) = guarded_setup().await;
+    let mut node = NodeDriver::new_guarded(
+        connector.clone(),
+        NodeId::new(1).unwrap(),
+        advert(RoleMask::BOTH),
+        Incarnation::new(1).unwrap(),
+    );
+    let txns = connector.txn_calls();
+    connector.script().push(
+        ScriptInvocation::AnyTxn,
+        ScriptAction::TxnApplyThenMutateThenError(Box::new(|model| {
+            let key = live_key(NodeId::new(1).unwrap());
+            let old = model.current(&key).expect("applied live").clone();
+            let replacement = model.grant(crate::control::backend::LEASE_TTL_SECONDS).id;
+            let at = model.revision + 1;
+            model.put_at(at, key, old.value, replacement);
+        })),
+    );
+    assert_eq!(node.tick().await.unwrap_err(), ControlError::AmbiguousWrite);
+    assert_eq!(connector.txn_calls() - txns, 1);
+    assert_eq!(node.tick().await.unwrap_err(), ControlError::LeaseLost);
+    assert_eq!(connector.txn_calls() - txns, 1, "no successor registration");
+
+    // Expired proof during the ambiguous window is not resurrected.
+    let (_model, connector, _coord) = guarded_setup().await;
+    let mut node = NodeDriver::new_guarded(
+        connector.clone(),
+        NodeId::new(1).unwrap(),
+        advert(RoleMask::BOTH),
+        Incarnation::new(1).unwrap(),
+    );
+    let txns = connector.txn_calls();
+    connector.script().push(
+        ScriptInvocation::AnyTxn,
+        ScriptAction::TxnApplyThenMutateThenError(Box::new(|model| {
+            let key = live_key(NodeId::new(1).unwrap());
+            let lease = model.current(&key).expect("applied live").lease;
+            model.expire(lease);
+        })),
+    );
+    assert_eq!(node.tick().await.unwrap_err(), ControlError::AmbiguousWrite);
+    assert_eq!(node.tick().await.unwrap_err(), ControlError::LeaseLost);
+    assert_eq!(connector.txn_calls() - txns, 1);
+
+    // Unconfirmed submission (no apply) stops permanently.
+    let (_model, connector, _coord) = guarded_setup().await;
+    let mut node = NodeDriver::new_guarded(
+        connector.clone(),
+        NodeId::new(1).unwrap(),
+        advert(RoleMask::BOTH),
+        Incarnation::new(1).unwrap(),
+    );
+    let txns = connector.txn_calls();
+    connector.set_faults(Faults {
+        txn: Some(TxnFault::FailBeforeApply),
+        ..Faults::default()
+    });
+    assert_eq!(node.tick().await.unwrap_err(), ControlError::AmbiguousWrite);
+    connector.set_faults(Faults::default());
+    assert_eq!(node.tick().await.unwrap_err(), ControlError::LeaseLost);
+    assert_eq!(connector.txn_calls() - txns, 1, "no registration retry");
+}
+
 // ===========================================================================
 // T9 — D05 desired-state denial guard and legacy transaction policy.
 // ===========================================================================

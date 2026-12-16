@@ -289,18 +289,23 @@ their existing owners and gates, and D04 is not marked complete.
 ## D05-G2 host runner evidence
 
 `bash tests/distributed/run-publication.sh` includes the D05-G2 production host
-cases (`host_real_r01`–`host_real_r10` from the crate-internal lib target and
-`host_process_r01` from the `host_process` integration target). The parent
-retains the delegated child's sanitized per-case outcomes and exact result via a
-validated private auxiliary artifact directory rather than inferring PASS
-entries. `--host-smoke`
-verifies discovery of every G2 case and executes exactly R05, R06, R08, R09 and
-R10. The runner builds the
-production binaries, keeps every inherited D04/D05 target and case, executes G2
-cases serially and fails closed on empty, missing, duplicate, skipped or failed
-cases. It preserves the Codegrinder artifact protocol and records each delegated
-G2 case exactly once. R05 validates its real host retry/connect phase through
-`validate_phase`, and R10 requires a fresh authenticated physical probe of the
+cases (`host_real_r01`–`host_real_r10`, the two real R05 negative controls
+`host_real_r05_extra_dial_control_rejected_after_retry` and
+`host_real_r05_skipped_wait_control_rejected_after_retry` from the
+crate-internal lib target, and `host_process_r01` from the `host_process`
+integration target). The parent retains the delegated child's sanitized
+per-case outcomes and exact result via a validated private auxiliary artifact
+directory rather than inferring PASS entries. `--host-smoke` verifies discovery
+of every G2 case and executes exactly R05, both R05 negative controls, R06, R08,
+R09 and R10. The runner builds the production binaries, keeps every inherited
+D04/D05 target and case, executes G2 cases serially and fails closed on empty,
+missing, duplicate, skipped or failed cases. It preserves the Codegrinder
+artifact protocol and records each delegated G2 case exactly once. R05
+validates its real host retry/connect phase through `validate_phase` with
+logical connector and physical-dial attribution, and its two selected negative
+controls assert the late per-attempt physical-dial and skipped-wait rejection
+oracles through the real host child path. R10 requires a fresh authenticated
+physical probe of the
 exact current assignment before each fault trigger and closes a bounded
 live-key transition watch through a fresh raw etcd revision barrier before
 accepting the post-fault outcome, with an isolated owned test-only key watch

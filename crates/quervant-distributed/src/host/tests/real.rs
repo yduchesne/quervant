@@ -1779,6 +1779,10 @@ fn nonempty_workspace_files(root: &Path) -> usize {
 
 const R05_FULL_CASE: &str =
     "host::tests_real::host_real_r05_stable_cycles_and_coordinator_disconnection";
+const R05_EXTRA_DIAL_CASE: &str =
+    "host::tests_real::host_real_r05_extra_dial_control_rejected_after_retry";
+const R05_SKIP_WAIT_CASE: &str =
+    "host::tests_real::host_real_r05_skipped_wait_control_rejected_after_retry";
 
 async fn send_child_command(child: &mut SelfChild, command: &str) -> String {
     child.send_line(command).await;
@@ -1826,6 +1830,339 @@ fn loop_observed_failure_and_retry(
 const R06_FULL_CASE: &str =
     "host::tests_real::host_real_r06_slow_bootstrap_interrupted_residue_and_clean_quarantine";
 
+async fn receive_trigger(
+    child: &mut SelfChild,
+) -> Option<super::test_support::R05TriggerObservation> {
+    child.send_line("TRIGGER").await;
+    let line = child
+        .next_prefixed_line("QVTRIG", Duration::from_secs(5))
+        .await;
+    let parts: Vec<&str> = line.split('\t').collect();
+    if parts.as_slice() == ["QVTRIG", "NONE"] {
+        return None;
+    }
+    assert_eq!(parts.len(), 5, "valid bounded trigger frame");
+    let mode = match parts[1] {
+        "EXTRA_DIAL" => super::test_support::R05ControlMode::ExtraDial,
+        "SKIP_WAIT" => super::test_support::R05ControlMode::SkipReconcileWait,
+        _ => panic!("unknown trigger mode"),
+    };
+    Some(super::test_support::R05TriggerObservation {
+        mode,
+        first_failure_id: parts[2].parse().expect("first failure id"),
+        retry_id: parts[3].parse().expect("retry id"),
+        trigger_attempt_id: parts[4].parse().expect("trigger attempt id"),
+    })
+}
+
+async fn run_r05_control_case(
+    label: &str,
+    full_case: &str,
+    child_mode: &str,
+    expected_mode: super::test_support::R05ControlMode,
+) {
+    let (mut rig, mut coord, _) = prepare_rig(label, false).await;
+    let workspace = rig.fresh_workspace(&format!("{label}-node"));
+    let config_dir = rig.fresh_dir(&format!("{label}-config"));
+    let node_config = write_node_config(
+        &rig,
+        &config_dir,
+        "node",
+        Incarnation::new(1).unwrap(),
+        &workspace,
+        free_port(),
+        free_port(),
+    );
+    let (upstream_host, upstream_port) = endpoint_host_port(rig.fixture.http.endpoint());
+    let proxy = objectstore_proxy::Proxy::start(&upstream_host, upstream_port).await;
+    rewrite_s3_endpoint(&node_config, &proxy.endpoint);
+    let etcd_proxy = control_proxy::Proxy::start_with_limit(rig.cluster().client_port_at(0), 512)
+        .await
+        .expect("etcd transport proxy");
+    {
+        let mut value: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&node_config).unwrap()).unwrap();
+        let mut endpoint = value["etcd_endpoints"][0].clone();
+        endpoint["endpoint"] =
+            serde_json::json!(format!("https://127.0.0.1:{}", etcd_proxy.port()));
+        value["etcd_endpoints"] = serde_json::json!([endpoint]);
+        write_private(&node_config, serde_json::to_vec(&value).unwrap().as_slice());
+    }
+    let mut child = SelfChild::spawn(full_case, child_mode, &node_config, &[]);
+    wait_node_live(&rig, Incarnation::new(1).unwrap()).await;
+    let baseline = loop {
+        let frame = child
+            .next_prefixed_line("QVCYCLE", Duration::from_secs(30))
+            .await;
+        let snapshot =
+            super::test_support::HostCycleSnapshot::parse_frame(&frame).expect("valid cycle frame");
+        if snapshot.cycles >= 2
+            && snapshot.membership_completions >= 1
+            && snapshot.control_view_completions >= 1
+            && snapshot.control_physical_dials >= 2
+            && snapshot.queued == 0
+            && snapshot.unsettled_tasks == 0
+            && snapshot.pins == 0
+        {
+            break snapshot;
+        }
+    };
+    let live_key = format!("/quervant/v1/control/nodes/{:016x}/live", node().get()).into_bytes();
+    let epoch_key = format!("/quervant/v1/control/nodes/{:016x}/epoch", node().get()).into_bytes();
+    let before = rig.raw(b"/quervant/v1/").await;
+    let live_before = before.get(&live_key).cloned().expect("live before");
+    let epoch_before = before.get(&epoch_key).cloned().expect("epoch before");
+    let enrollment_before = enrollment_records(&before);
+    let workspace_entries_before = (
+        directory_entry_count(&workspace.join("reader")),
+        directory_entry_count(&workspace.join("writer")),
+    );
+    let reader_digest_before = proxied_workspace_digest(&workspace.join("reader"));
+    let writer_digest_before = proxied_workspace_digest(&workspace.join("writer"));
+    let (qpub_before, etag_before, _) = read_qpub(&rig);
+    assert_eq!(
+        send_child_command(&mut child, "ARM").await,
+        "QVCMD\tARM\tOK",
+        "capture armed before partition"
+    );
+    etcd_proxy
+        .partition()
+        .await
+        .expect("partition node etcd path");
+    let trigger_deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    let trigger = loop {
+        if let Some(observation) = receive_trigger(&mut child).await {
+            break observation;
+        }
+        assert!(
+            tokio::time::Instant::now() < trigger_deadline,
+            "{label}: control trigger did not fire after completed failure and retry"
+        );
+        assert!(
+            child.child.try_wait().unwrap().is_none(),
+            "{label}: child exited before control trigger"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    assert_eq!(trigger.mode, expected_mode);
+    assert!(trigger.first_failure_id > 0);
+    assert!(
+        trigger.retry_id > trigger.first_failure_id,
+        "{label}: trigger requires a completed failure and a later retry: {trigger:?}"
+    );
+    match expected_mode {
+        super::test_support::R05ControlMode::ExtraDial => assert!(
+            trigger.trigger_attempt_id > trigger.retry_id,
+            "{label}: extra dial must fire on a later tagged retry boundary"
+        ),
+        super::test_support::R05ControlMode::SkipReconcileWait => assert_eq!(
+            trigger.trigger_attempt_id, trigger.retry_id,
+            "skipped wait fires after the completed retry attempt"
+        ),
+    }
+    // Both real loops must have completed a recoverable failure and a retry
+    // before restore so no earlier MissingRetry oracle can mask the late
+    // control-specific rejection.
+    let retry_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let snapshot = receive_capture(&mut child).await;
+        let membership_ready =
+            loop_observed_failure_and_retry(&snapshot, super::test_support::LoopKind::Membership);
+        let view_ready =
+            loop_observed_failure_and_retry(&snapshot, super::test_support::LoopKind::View);
+        if membership_ready && view_ready {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < retry_deadline,
+            "{label}: both loops did not complete a failure and retry before restore"
+        );
+        assert!(
+            child.child.try_wait().unwrap().is_none(),
+            "{label}: child exited before loop failure/retry evidence completed"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(
+        send_child_command(&mut child, "MARK\tBEGIN").await,
+        "QVCMD\tMARK\tBEGIN\tOK"
+    );
+    etcd_proxy.restore().await.expect("restore node etcd path");
+    assert_eq!(
+        send_child_command(&mut child, "MARK\tEND").await,
+        "QVCMD\tMARK\tEND\tOK"
+    );
+    let recovery_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let final_capture = loop {
+        let snapshot = receive_capture(&mut child).await;
+        let restore_begin = snapshot.restore_begin_us.unwrap_or(u64::MAX);
+        let membership_success = snapshot.membership.attempts.iter().any(|attempt| {
+            attempt.class == super::test_support::LoopResultClass::Success
+                && attempt.started_us >= restore_begin
+                && attempt.completed_us.is_some()
+        });
+        let view_success = snapshot.view.attempts.iter().any(|attempt| {
+            attempt.class == super::test_support::LoopResultClass::Success
+                && attempt.started_us >= restore_begin
+                && attempt.completed_us.is_some()
+        });
+        if membership_success && view_success {
+            break snapshot;
+        }
+        assert!(
+            tokio::time::Instant::now() < recovery_deadline,
+            "{label}: membership and view did not succeed after restore"
+        );
+        assert!(
+            child.child.try_wait().unwrap().is_none(),
+            "{label}: child exited before recovery"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    assert_eq!(final_capture.other_connects, 0);
+    assert_eq!(final_capture.other_physical_dials, 0);
+    let first = final_capture
+        .view
+        .attempts
+        .iter()
+        .find(|attempt| attempt.id == trigger.first_failure_id)
+        .expect("captured completed failure");
+    assert_eq!(
+        first.class,
+        super::test_support::LoopResultClass::Recoverable
+    );
+    assert!(first.completed_us.is_some());
+    let retry = final_capture
+        .view
+        .attempts
+        .iter()
+        .find(|attempt| attempt.id == trigger.retry_id)
+        .expect("captured completed retry");
+    assert_eq!(
+        retry.class,
+        super::test_support::LoopResultClass::Recoverable
+    );
+    assert!(
+        retry.completed_us.is_some(),
+        "retry boundary must have completed before the one-shot control fired"
+    );
+    match expected_mode {
+        super::test_support::R05ControlMode::ExtraDial => {
+            let validation = final_capture.validate_phase();
+            match validation {
+                Err(super::test_support::CaptureCheckError::PhysicalDialCount {
+                    kind: super::test_support::LoopKind::View,
+                    id,
+                    physical_dials,
+                }) => {
+                    assert_eq!(id, trigger.trigger_attempt_id);
+                    assert_eq!(physical_dials, 2);
+                }
+                other => panic!(
+                    "{label}: expected late per-attempt physical dial rejection, got {other:?}"
+                ),
+            }
+            let attempt = final_capture
+                .view
+                .attempts
+                .iter()
+                .find(|attempt| attempt.id == trigger.trigger_attempt_id)
+                .expect("captured trigger attempt");
+            assert_eq!(attempt.connects, 1);
+            assert_eq!(attempt.physical_dials, 2);
+            assert_eq!(
+                attempt.class,
+                super::test_support::LoopResultClass::Recoverable
+            );
+        }
+        super::test_support::R05ControlMode::SkipReconcileWait => {
+            let validation = final_capture.validate_phase();
+            match validation {
+                Err(super::test_support::CaptureCheckError::DelayTooShort {
+                    kind: super::test_support::LoopKind::View,
+                    id,
+                    required_us,
+                    actual_us,
+                }) => {
+                    assert_eq!(id, trigger.trigger_attempt_id + 1);
+                    assert_eq!(required_us, 2_000_000);
+                    assert!(actual_us < required_us);
+                }
+                other => panic!("{label}: expected late skipped-wait rejection, got {other:?}"),
+            }
+        }
+    }
+    let after_cycle = loop {
+        let frame = child
+            .next_prefixed_line("QVCYCLE", Duration::from_secs(30))
+            .await;
+        let snapshot =
+            super::test_support::HostCycleSnapshot::parse_frame(&frame).expect("valid cycle frame");
+        if snapshot.cycles > baseline.cycles {
+            break snapshot;
+        }
+    };
+    assert_eq!(after_cycle.records, baseline.records);
+    assert_eq!(
+        after_cycle.tasks_started, baseline.tasks_started,
+        "no extra physical tasks or handles after recovery"
+    );
+    assert_eq!(after_cycle.reader_core_opens, baseline.reader_core_opens);
+    assert_eq!(after_cycle.writer_core_opens, baseline.writer_core_opens);
+    assert_eq!(after_cycle.authority_channels, baseline.authority_channels);
+    assert_eq!(after_cycle.queued, 0);
+    assert_eq!(after_cycle.unsettled_tasks, 0);
+    assert_eq!(after_cycle.pins, 0);
+    let after = rig.raw(b"/quervant/v1/").await;
+    assert_eq!(
+        after.get(&live_key),
+        Some(&live_before),
+        "same live identity/lease/revision, no registration rewrite"
+    );
+    assert_eq!(
+        after.get(&epoch_key),
+        Some(&epoch_before),
+        "same epoch after transport recovery"
+    );
+    assert_eq!(
+        enrollment_records(&after),
+        enrollment_before,
+        "no enrollment rewrite after transport recovery"
+    );
+    assert_eq!(
+        (
+            directory_entry_count(&workspace.join("reader")),
+            directory_entry_count(&workspace.join("writer")),
+        ),
+        workspace_entries_before
+    );
+    assert_eq!(
+        proxied_workspace_digest(&workspace.join("reader")),
+        reader_digest_before,
+        "reader workspace bytes unchanged"
+    );
+    assert_eq!(
+        proxied_workspace_digest(&workspace.join("writer")),
+        writer_digest_before,
+        "writer workspace bytes unchanged"
+    );
+    let (qpub_after, etag_after, _) = read_qpub(&rig);
+    assert_eq!(qpub_after, qpub_before);
+    assert_eq!(etag_after, etag_before);
+    assert!(
+        child.child.try_wait().unwrap().is_none(),
+        "controlled node remains live after recovery"
+    );
+    assert!(
+        child.stop_graceful().await.success(),
+        "controlled node graceful shutdown failed"
+    );
+    etcd_proxy.stop().await.expect("stop etcd proxy");
+    proxy.stop().await;
+    let _ = coord.resign().await;
+    rig.finish().await;
+}
+
 async fn r05_command_loop() {
     use std::io::Write;
     use tokio::io::AsyncBufReadExt;
@@ -1851,6 +2188,13 @@ async fn r05_command_loop() {
                 let mut stdout = std::io::stdout().lock();
                 writeln!(stdout, "QVCMD\tMARK\tEND\tOK").expect("write end ack");
                 stdout.flush().expect("flush end ack");
+            }
+            "TRIGGER" => {
+                let line = super::test_support::r05_trigger_observation()
+                    .map_or_else(|| "QVTRIG\tNONE".to_owned(), |obs| obs.to_frame());
+                let mut stdout = std::io::stdout().lock();
+                writeln!(stdout, "{line}").expect("write trigger frame");
+                stdout.flush().expect("flush trigger frame");
             }
             "SNAP" => {
                 let Some(snapshot) = super::test_support::capture_snapshot() else {
@@ -1882,7 +2226,14 @@ async fn run_r05_child_host() {
 
     let raw_config = std::env::var("QUERVANT_HOST_SELF_CONFIG").expect("child config path");
     let config = PathBuf::from(raw_config);
-    let hooks = Arc::new(super::test_support::HostTestHooks::new(None, None));
+    let child_mode = std::env::var("QUERVANT_HOST_SELF_CHILD").unwrap_or_default();
+    let hooks = Arc::new(match child_mode.as_str() {
+        "r05-extra-dial" => super::test_support::HostTestHooks::new(None, None)
+            .with_r05_control(super::test_support::R05ControlMode::ExtraDial),
+        "r05-skip-wait" => super::test_support::HostTestHooks::new(None, None)
+            .with_r05_control(super::test_support::R05ControlMode::SkipReconcileWait),
+        _ => super::test_support::HostTestHooks::new(None, None),
+    });
     super::test_support::install(Arc::clone(&hooks));
     let mut updates = hooks.subscribe();
     let monitor = tokio::spawn(async move {
@@ -2348,6 +2699,9 @@ async fn host_real_r05_stable_cycles_and_coordinator_disconnection() {
             && snapshot.queued == 0
             && snapshot.unsettled_tasks == 0
             && snapshot.pins == 0
+            && snapshot.membership_completions >= 1
+            && snapshot.control_view_completions >= 1
+            && snapshot.control_physical_dials >= 2
         {
             break snapshot;
         }
@@ -2446,7 +2800,11 @@ async fn host_real_r05_stable_cycles_and_coordinator_disconnection() {
         end_snapshot.control_connect_attempts - base_snapshot.control_connect_attempts;
     assert!(
         connect_delta >= cycles,
-        "every stable view opened one actual EtcdFactory connect: {connect_delta} >= {cycles}"
+        "every stable view performed one logical connector operation: {connect_delta} >= {cycles}"
+    );
+    assert_eq!(
+        end_snapshot.control_physical_dials, base_snapshot.control_physical_dials,
+        "warm per-endpoint clients add zero physical Endpoint::connect dials across 100 stable cycles"
     );
     let reader_qpub = end_snapshot.reader_qpub_reads - base_snapshot.reader_qpub_reads;
     let writer_qpub = end_snapshot.writer_qpub_reads - base_snapshot.writer_qpub_reads;
@@ -2563,6 +2921,7 @@ async fn host_real_r05_stable_cycles_and_coordinator_disconnection() {
             && snapshot.membership_attempts >= 1
             && snapshot.membership_completions >= 1
             && snapshot.control_view_completions >= 1
+            && snapshot.control_physical_dials >= 2
         {
             break snapshot;
         }
@@ -2655,6 +3014,23 @@ async fn host_real_r05_stable_cycles_and_coordinator_disconnection() {
         final_capture.other_connects, 0,
         "no unrelated control connect occurred during the outage/recovery phase"
     );
+    assert_eq!(
+        final_capture.other_physical_dials, 0,
+        "no unrelated physical endpoint dial occurred during the outage/recovery phase"
+    );
+    assert!(
+        final_capture
+            .membership
+            .attempts
+            .iter()
+            .chain(final_capture.view.attempts.iter())
+            .any(
+                |attempt| attempt.class == super::test_support::LoopResultClass::Recoverable
+                    && attempt.connects == 1
+                    && attempt.physical_dials == 0
+            ),
+        "a cached RPC failure is recorded logically without a fresh physical dial"
+    );
     let outage_recovered = loop {
         let frame = outage_node
             .next_prefixed_line("QVCYCLE", Duration::from_secs(30))
@@ -2679,6 +3055,8 @@ async fn host_real_r05_stable_cycles_and_coordinator_disconnection() {
         outage_recovered.control_view_completions - outage_base.control_view_completions;
     let outage_connects =
         outage_recovered.control_connect_attempts - outage_base.control_connect_attempts;
+    let outage_physical_dials =
+        outage_recovered.control_physical_dials - outage_base.control_physical_dials;
     let outage_reconciles = outage_recovered.reconcile_attempts - outage_base.reconcile_attempts;
     assert!(
         outage_views > outage_cycles,
@@ -2694,7 +3072,11 @@ async fn host_real_r05_stable_cycles_and_coordinator_disconnection() {
     );
     assert!(
         outage_connects >= outage_views && outage_connects > 0,
-        "actual EtcdFactory connects counted separately from views: {outage_connects} >= {outage_views}"
+        "logical connector calls counted separately from views: {outage_connects} >= {outage_views}"
+    );
+    assert!(
+        outage_physical_dials > 0 && outage_physical_dials <= outage_connects,
+        "outage physical dials are bounded by logical attempts and cache hits add none: {outage_physical_dials} <= {outage_connects}"
     );
     assert!(
         outage_recovered.membership_attempts > outage_base.membership_attempts,
@@ -2775,6 +3157,38 @@ async fn host_real_r05_stable_cycles_and_coordinator_disconnection() {
     etcd_proxy.stop().await.expect("stop etcd proxy");
     proxy.stop().await;
     rig.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires owned three-member etcd and pinned RustFS; run tests/distributed/run-publication.sh"]
+async fn host_real_r05_extra_dial_control_rejected_after_retry() {
+    if std::env::var("QUERVANT_HOST_SELF_CHILD").ok().as_deref() == Some("r05-extra-dial") {
+        run_r05_child_host().await;
+        return;
+    }
+    run_r05_control_case(
+        "hostr05-extra-dial",
+        R05_EXTRA_DIAL_CASE,
+        "r05-extra-dial",
+        super::test_support::R05ControlMode::ExtraDial,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires owned three-member etcd and pinned RustFS; run tests/distributed/run-publication.sh"]
+async fn host_real_r05_skipped_wait_control_rejected_after_retry() {
+    if std::env::var("QUERVANT_HOST_SELF_CHILD").ok().as_deref() == Some("r05-skip-wait") {
+        run_r05_child_host().await;
+        return;
+    }
+    run_r05_control_case(
+        "hostr05-skipped-wait",
+        R05_SKIP_WAIT_CASE,
+        "r05-skip-wait",
+        super::test_support::R05ControlMode::SkipReconcileWait,
+    )
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

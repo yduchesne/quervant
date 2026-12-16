@@ -626,6 +626,7 @@ async fn host_cycle_snapshot_frame_and_test_hooks_are_bounded() {
         control_view_attempts: 11,
         control_view_completions: 10,
         control_connect_attempts: 9,
+        control_physical_dials: 4,
         membership_attempts: 5,
         membership_completions: 4,
         reconcile_attempts: 3,
