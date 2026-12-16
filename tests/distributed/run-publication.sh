@@ -19,6 +19,7 @@
 #   tests/distributed/run-publication.sh --lifecycle-smoke
 #   tests/distributed/run-publication.sh --host-smoke
 #   tests/distributed/run-publication.sh --active-smoke
+#   tests/distributed/run-publication.sh --activation-evidence-smoke
 #
 # The no-argument form is the mandatory combined runner. The optional
 # `--integration-smoke` form uses the same owned-service and toolchain setup but
@@ -58,7 +59,7 @@ env_fail() {
   exit 2
 }
 usage_fail() {
-  printf '%s\n' "usage: run-publication.sh [--integration-smoke|--authority-smoke|--authority-rpc-smoke|--reader-smoke|--writer-smoke|--writer-f2-smoke|--lifecycle-smoke|--host-smoke|--active-smoke]" >&2
+  printf '%s\n' "usage: run-publication.sh [--integration-smoke|--authority-smoke|--authority-rpc-smoke|--reader-smoke|--writer-smoke|--writer-f2-smoke|--lifecycle-smoke|--host-smoke|--active-smoke|--activation-evidence-smoke]" >&2
   result_outcome="ENVIRONMENT_FAILURE"
   result_reason="INVALID_USAGE"
   result_exit=2
@@ -194,6 +195,7 @@ if [ "$#" -eq 1 ]; then
     --lifecycle-smoke) mode="lifecycle-smoke" ;;
     --host-smoke) mode="host-smoke" ;;
     --active-smoke) mode="active-smoke" ;;
+    --activation-evidence-smoke) mode="activation-evidence-smoke" ;;
     *)
       usage_fail
       ;;
@@ -448,6 +450,14 @@ readonly -a DELEGATED_ACTIVE_CASES=(
   control::tests::publication_g2_real::active_real_publication_recovery_barrier
   local::reader_real::active_real_reader_writer_observation
 )
+readonly -a DELEGATED_ACTIVATION_EVIDENCE_CASES=(
+  host::tests_real::activation_real_r1_two_shards_empty_and_committed_real_probes
+  host::tests_real::activation_real_r2_degraded_reader_and_missing_role_exact_work
+  host::tests_real::activation_real_r3_parked_probe_and_real_denial_refuses
+)
+readonly -a DELEGATED_ACTIVATION_EVIDENCE_SMOKE_CASES=(
+  host::tests_real::activation_real_r1_two_shards_empty_and_committed_real_probes
+)
 
 validate_delegated_roster() {
   local roster_label="$1"
@@ -589,6 +599,9 @@ case "$mode" in
   active-smoke)
     run_child_sanitized env -u CODEGRINDER_CHECK_ARTIFACT_DIR bash tests/rustfs/run-d04.sh --active-smoke --artifact-dir "$child_aux" || child_status=$?
     ;;
+  activation-evidence-smoke)
+    run_child_sanitized env -u CODEGRINDER_CHECK_ARTIFACT_DIR bash tests/rustfs/run-d04.sh --activation-evidence-smoke --artifact-dir "$child_aux" || child_status=$?
+    ;;
   *)
     run_child_sanitized env -u CODEGRINDER_CHECK_ARTIFACT_DIR bash tests/rustfs/run-d04.sh --publication --artifact-dir "$child_aux" || child_status=$?
     ;;
@@ -704,10 +717,14 @@ case "$mode" in
   active-smoke)
     expected_roster=("${DELEGATED_ACTIVE_CASES[@]}")
     ;;
+  activation-evidence-smoke)
+    expected_roster=("${DELEGATED_ACTIVATION_EVIDENCE_SMOKE_CASES[@]}")
+    ;;
   *)
     expected_roster=(
       "${DELEGATED_PUBLICATION_TARGET_CASES[@]}"
       "${DELEGATED_ACTIVE_CASES[@]}"
+      "${DELEGATED_ACTIVATION_EVIDENCE_CASES[@]}"
       "${DELEGATED_G2_CASES[@]}"
       "${DELEGATED_I_CASES[@]}"
       "${DELEGATED_SERVICE_CASES[@]}"
@@ -767,6 +784,10 @@ case "$mode" in
   active-smoke)
     echo "D05-H Active smoke passed"
     pass_exit "ACTIVE_SMOKE_PASSED"
+    ;;
+  activation-evidence-smoke)
+    echo "D05-H2 activation evidence smoke passed"
+    pass_exit "ACTIVATION_EVIDENCE_SMOKE_PASSED"
     ;;
   *)
     echo "D04-P2/D04-I/D05-C/D05-E/D05-F combined publication, reader and writer acceptance passed"

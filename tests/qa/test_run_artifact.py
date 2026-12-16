@@ -634,6 +634,10 @@ class SyntheticRunnerProtocolTests(unittest.TestCase):
             '    if [[ "${QA_OMIT_ACTIVE_BARRIER:-0}" != "1" ]]; then echo \'control::tests::publication_g2_real::active_real_publication_recovery_barrier: test\'; fi\n'
             '    if [[ "${QA_DUP_ACTIVE_BARRIER:-0}" == "1" ]]; then echo \'control::tests::publication_g2_real::active_real_publication_recovery_barrier: test\'; fi\n'
             '    if [[ "${QA_OMIT_ACTIVE_READER:-0}" != "1" ]]; then echo \'local::reader_real::active_real_reader_writer_observation: test\'; fi\n'
+            "    if [[ \"${QA_OMIT_ACTIVATION_SMOKE:-0}\" != \"1\" ]]; then echo \'host::tests_real::activation_real_r1_two_shards_empty_and_committed_real_probes: test\'; fi\n"
+            "    echo \'host::tests_real::activation_real_r2_degraded_reader_and_missing_role_exact_work: test\'\n"
+            "    echo \'host::tests_real::activation_real_r3_parked_probe_and_real_denial_refuses: test\'\n"
+            "    if [[ \"${QA_DUPLICATE_ACTIVATION_SMOKE:-0}\" == \"1\" ]]; then echo \'host::tests_real::activation_real_r1_two_shards_empty_and_committed_real_probes: test\'; fi\n"
             "    [[ \"${QA_OMIT_LIFECYCLE_CASE:-}\" != lifecycle_rpc_real_g01_reader_empty_commit_and_replacement ]] && echo 'control::tests::lifecycle_rpc_real::lifecycle_rpc_real_g01_reader_empty_commit_and_replacement: test'\n"
             "    [[ \"${QA_OMIT_LIFECYCLE_CASE:-}\" != lifecycle_rpc_real_g02_writer_confirmation_handoff_and_release ]] && echo 'control::tests::lifecycle_rpc_real::lifecycle_rpc_real_g02_writer_confirmation_handoff_and_release: test'\n"
             "    [[ \"${QA_OMIT_LIFECYCLE_CASE:-}\" != lifecycle_rpc_real_g03_auth_replay_revocation_and_bounds ]] && echo 'control::tests::lifecycle_rpc_real::lifecycle_rpc_real_g03_auth_replay_revocation_and_bounds: test'\n"
@@ -2956,6 +2960,7 @@ class SyntheticRunnerProtocolTests(unittest.TestCase):
         ]
         lifecycle = array("LIFECYCLE_REAL_LIB_TESTS")
         host = array("HOST_REAL_LIB_TESTS")
+        activation = array("ACTIVATION_EVIDENCE_REAL_LIB_TESTS")
         active = [
             "active_real_owner_transfer_publication_and_history",
             "control::tests::publication_g2_real::active_real_publication_recovery_barrier",
@@ -2964,6 +2969,7 @@ class SyntheticRunnerProtocolTests(unittest.TestCase):
         full = (
             publication[:-1]
             + active
+            + activation
             + g2
             + i_cases
             + service
@@ -2975,8 +2981,8 @@ class SyntheticRunnerProtocolTests(unittest.TestCase):
             + host
             + ["host_process_r01_binaries_env_credentials_and_root_contention"]
         )
-        self.assertEqual(len(full), 99)
-        self.assertEqual(len(set(full)), 99)
+        self.assertEqual(len(full), 102)
+        self.assertEqual(len(set(full)), 102)
         modes = (
             (
                 "integration-smoke",
@@ -2998,6 +3004,7 @@ class SyntheticRunnerProtocolTests(unittest.TestCase):
             ("lifecycle-smoke", ["--lifecycle-smoke"], lifecycle),
             ("host-smoke", ["--host-smoke"], array("HOST_SMOKE_TESTS")),
             ("active-smoke", ["--active-smoke"], active),
+            ("activation-evidence-smoke", ["--activation-evidence-smoke"], [activation[0]]),
             ("full", [], full),
         )
         expected_counts = {
@@ -3010,7 +3017,8 @@ class SyntheticRunnerProtocolTests(unittest.TestCase):
             "lifecycle-smoke": 3,
             "host-smoke": 8,
             "active-smoke": 3,
-            "full": 99,
+            "activation-evidence-smoke": 1,
+            "full": 102,
         }
         for mode_name, _args, roster in modes:
             self.assertEqual(len(roster), expected_counts[mode_name], mode_name)

@@ -114,6 +114,20 @@ pub(crate) fn recovery_key(shard: LogicalShardId) -> Vec<u8> {
     key
 }
 
+/// The exact per-index grant domain prefix, including the trailing slash.
+pub(crate) fn activation_grant_prefix(index: IndexId) -> Vec<u8> {
+    let mut key = grants_prefix().to_vec();
+    key.extend_from_slice(format!("{index}/").as_bytes());
+    key
+}
+
+/// The exact per-index recovery domain prefix, including the trailing slash.
+pub(crate) fn activation_recovery_prefix(index: IndexId) -> Vec<u8> {
+    let mut key = recovery_prefix().to_vec();
+    key.extend_from_slice(format!("{index}/").as_bytes());
+    key
+}
+
 fn map_kv(failure: KvFailure) -> CatalogError {
     match failure {
         KvFailure::Deadline => CatalogError::Deadline,
@@ -1768,6 +1782,91 @@ impl<K: Kv + Send> Catalog<K> {
     }
 }
 
+/// The exact validated catalog inputs of one activation-evidence read at a
+/// single pinned anchor. Every pair retains its key, canonical bytes and MVCC
+/// identity for the later H3 transaction; no production writer is constructed.
+#[derive(Debug)]
+pub(crate) struct ActivationCatalogContext {
+    pub(crate) index_pair: KvPair,
+    pub(crate) name_pair: KvPair,
+    pub(crate) schema_pair: KvPair,
+    pub(crate) provisioning_pair: KvPair,
+    pub(crate) activation_operation_key: Vec<u8>,
+    pub(crate) index: IndexRecord,
+    pub(crate) provisioning: ProvisioningRecord,
+    pub(crate) binding: ProvisioningBinding,
+}
+
+impl<K: Kv + Send> Catalog<K> {
+    /// Read the exact catalog records for one new activation-evidence attempt.
+    ///
+    /// Requires one pinned meta anchor, the exact index/name/schema records,
+    /// the exact `Provisioned` provisioning progress record with a complete
+    /// canonical bitmap and matching provisioning operation/frozen binding,
+    /// and an absent activation operation key. Existing `Active`, an occupied
+    /// activation operation key and malformed/inconsistent records fail closed.
+    pub(crate) async fn control_activation_catalog(
+        &mut self,
+        deadline: tokio::time::Instant,
+        guard: &ControlCatalogGuard,
+        index: IndexId,
+        provisioning_operation: ProvisioningOperationId,
+        activation_operation: OperationId,
+    ) -> CatalogResult<ActivationCatalogContext> {
+        let meta = self.read_meta_at_guard(deadline, guard).await?;
+        let Some(loaded) = self
+            .load_entry_inner(deadline, guard.view, meta.next_index, index, None)
+            .await?
+        else {
+            return Err(CatalogError::NotFound);
+        };
+        if loaded.record.lifecycle != IndexLifecycle::Provisioned {
+            return Err(CatalogError::InvalidLifecycle);
+        }
+        let name_pair = loaded.name_pair.ok_or(CatalogError::CorruptMetadata)?;
+        let Some((provisioning_pair, provisioning)) = self
+            .read_provisioning_record(deadline, guard.view.revision(), index)
+            .await?
+        else {
+            return Err(CatalogError::NotFound);
+        };
+        if provisioning.operation != provisioning_operation {
+            return Err(CatalogError::OperationConflict);
+        }
+        let binding = ProvisioningBinding::from_record(&provisioning);
+        if !binding.matches(&loaded.record) || !provisioning.is_complete() {
+            return Err(CatalogError::CorruptMetadata);
+        }
+        let activation_operation_key = op_key(activation_operation);
+        if let Some(pair) = self
+            .read_exact(
+                deadline,
+                activation_operation_key.clone(),
+                Some(guard.view.revision()),
+            )
+            .await?
+        {
+            if pair.lease != 0 || pair.version <= 0 || pair.mod_revision < pair.create_revision {
+                return Err(CatalogError::CorruptMetadata);
+            }
+            return Err(CatalogError::OperationConflict);
+        }
+        finish_read(
+            deadline,
+            ActivationCatalogContext {
+                index_pair: loaded.index_pair,
+                name_pair,
+                schema_pair: loaded.schema_pair,
+                provisioning_pair,
+                activation_operation_key,
+                index: loaded.record,
+                provisioning,
+                binding,
+            },
+        )
+    }
+}
+
 // ---------------------------------------------------------------------------
 // D04-P1 provisioning plans.
 //
@@ -1790,7 +1889,7 @@ pub(crate) struct ProvisioningBinding {
 }
 
 impl ProvisioningBinding {
-    fn from_record(record: &ProvisioningRecord) -> Self {
+    pub(crate) fn from_record(record: &ProvisioningRecord) -> Self {
         Self {
             index_id: record.index_id,
             operation: record.operation,
@@ -1806,7 +1905,7 @@ impl ProvisioningBinding {
     }
 
     /// Whether the frozen binding still equals the current index entry.
-    fn matches(self, record: &IndexRecord) -> bool {
+    pub(crate) fn matches(self, record: &IndexRecord) -> bool {
         record.schema_version == self.schema_version
             && record.schema_sha == self.schema_sha
             && record.routing == self.routing
@@ -1970,44 +2069,13 @@ impl<K: Kv + Send> Catalog<K> {
         let Some(pair) = self.read_exact(deadline, key, Some(revision)).await? else {
             return Ok(None);
         };
-        if pair.lease != 0 || pair.version <= 0 || pair.mod_revision < pair.create_revision {
-            return Err(CatalogError::CorruptMetadata);
-        }
-        let replacement = pair.version >= 2 && pair.mod_revision > pair.create_revision;
-        match kind {
-            DomainKind::Grant => {
-                let record = GrantAllocation::decode(&pair.value)?;
-                if record.cluster_id != expected.cluster()
-                    || record.index_id != expected.index()
-                    || record.shard != expected.shard()
-                {
-                    return Err(CatalogError::CorruptMetadata);
-                }
-                if record.is_empty() {
-                    if record.recovery_generation == INITIAL_RECOVERY_GENERATION {
-                        require_immutable_pair(&pair)?;
-                    } else if !allow_operational_recovery || !replacement {
-                        return Err(CatalogError::CorruptMetadata);
-                    }
-                } else if !allow_populated_grant || !replacement {
-                    return Err(CatalogError::CorruptMetadata);
-                }
-            }
-            DomainKind::Recovery => {
-                let record = RecoveryControl::decode(&pair.value)?;
-                if record.cluster_id != expected.cluster()
-                    || record.index_id != expected.index()
-                    || record.shard != expected.shard()
-                {
-                    return Err(CatalogError::CorruptMetadata);
-                }
-                if record == RecoveryControl::initial(expected) {
-                    require_immutable_pair(&pair)?;
-                } else if !allow_operational_recovery || !replacement {
-                    return Err(CatalogError::CorruptMetadata);
-                }
-            }
-        }
+        validate_domain_pair(
+            &pair,
+            expected,
+            kind,
+            allow_populated_grant,
+            allow_operational_recovery,
+        )?;
         Ok(Some(pair))
     }
 
@@ -2542,9 +2610,60 @@ impl<K: Kv + Send> Catalog<K> {
 }
 
 #[derive(Clone, Copy)]
-enum DomainKind {
+pub(crate) enum DomainKind {
     Grant,
     Recovery,
+}
+
+/// Validate one unleased canonical grant or recovery domain record using the
+/// exact D04 provisioning/recovery rules. The caller has already validated the
+/// range response and key identity; this checks the MVCC shape and record.
+pub(crate) fn validate_domain_pair(
+    pair: &KvPair,
+    expected: LogicalShardId,
+    kind: DomainKind,
+    allow_populated_grant: bool,
+    allow_operational_recovery: bool,
+) -> CatalogResult<()> {
+    if pair.lease != 0 || pair.version <= 0 || pair.mod_revision < pair.create_revision {
+        return Err(CatalogError::CorruptMetadata);
+    }
+    let replacement = pair.version >= 2 && pair.mod_revision > pair.create_revision;
+    match kind {
+        DomainKind::Grant => {
+            let record = GrantAllocation::decode(&pair.value)?;
+            if record.cluster_id != expected.cluster()
+                || record.index_id != expected.index()
+                || record.shard != expected.shard()
+            {
+                return Err(CatalogError::CorruptMetadata);
+            }
+            if record.is_empty() {
+                if record.recovery_generation == INITIAL_RECOVERY_GENERATION {
+                    require_immutable_pair(pair)?;
+                } else if !allow_operational_recovery || !replacement {
+                    return Err(CatalogError::CorruptMetadata);
+                }
+            } else if !allow_populated_grant || !replacement {
+                return Err(CatalogError::CorruptMetadata);
+            }
+        }
+        DomainKind::Recovery => {
+            let record = RecoveryControl::decode(&pair.value)?;
+            if record.cluster_id != expected.cluster()
+                || record.index_id != expected.index()
+                || record.shard != expected.shard()
+            {
+                return Err(CatalogError::CorruptMetadata);
+            }
+            if record == RecoveryControl::initial(expected) {
+                require_immutable_pair(pair)?;
+            } else if !allow_operational_recovery || !replacement {
+                return Err(CatalogError::CorruptMetadata);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The exact pinned inputs of one allocation admission decision.

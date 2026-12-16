@@ -1600,3 +1600,44 @@ PASS; an exact allowlisted repository panic location may classify as
 `TEST_FAILURE`, while a bare failed line, timeout, signal or ambiguous Cargo
 exit remains `UNKNOWN` unless an independent prerequisite failure establishes
 `ENVIRONMENT_FAILURE`.
+
+## D05-H2 read-only activation evidence and runner selection
+
+D05-H2 adds a crate-private, read-only activation-evidence evaluator in
+`quervant-distributed` (`control::activation`) plus native cases N1–N12. The
+evaluator binds one exact `Provisioned` index/provisioning operation and one
+proposed activation operation to a fresh pinned catalog/control anchor, scans
+the complete per-index grant and recovery domains in bounded pages (at most 32
+records per page, 16 pages across both pre/post scans), performs bounded QPUB
+reads and authenticated G2 lifecycle probes, and then revalidates the fresh
+anchor, control bytes/MVCC identities, membership, enrolment/denial state,
+domain records and complete QPUB pointers before returning private,
+non-cloneable evidence. It performs no catalog, control, domain or ObjectStore
+mutation, adds no public activation method or Active producer, and is bounded by
+the existing 10-second operation budget and leader lease safety margin. The
+planned H3 guard shape is preflighted without submission (at most 80 compares
+under the 96 ceiling and a checked 256 KiB envelope); D05-H3 still owns the
+actual fenced transaction, replay/ambiguity handling and revision-plus-one range
+guards.
+
+Native tests cover Empty/committed bases, degraded one-of-two readers,
+single-field negative controls, swapped replies/reports, first/last page faults,
+parked-probe mutations, controlled-clock expiry/cancellation, maximum
+128-shard/16-node work bounds, guard preflight limits and fresh retries. Real
+cases R1–R3 exercise actual Search Node and Coordinator child processes,
+authenticated three-member etcd and pinned RustFS: R1 observes two shards (one
+Empty, one committed) with real mTLS handles and independent raw etcd/QPUB/Core
+oracles; R2 runs degraded one-of-two reader eligibility and a missing-role
+refusal with exact physical call counts and zero evaluator metadata/ObjectStore
+effects; R3 parks an authenticated probe while a fixture-boundary denial change
+causes refusal. `tests/rustfs/run-d04.sh --publication` and the no-argument
+`tests/distributed/run-publication.sh` select every H2 real case exactly once,
+and both runners expose `--activation-evidence-smoke` for the focused R1 case.
+All runners retain the private artifact protocol, fail closed on empty, missing,
+duplicate, skipped or failed cases and preserve the inherited D04/D05 rosters.
+
+The evidence is an observation, not an atomic cross-store snapshot, a durable
+transition or a promise of continued readiness. D05-H3 must fence its write and
+actual users must recheck eligibility; out-of-band rollback, deletion and
+disaster recovery remain D14 responsibilities. The real cases qualify only the
+pinned etcd/RustFS topology, not arbitrary S3 providers or throughput.

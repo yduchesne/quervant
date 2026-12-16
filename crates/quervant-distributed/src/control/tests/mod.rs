@@ -2761,6 +2761,7 @@ fn f6_managed16(id: u64, schema: u64, sha: &[u8; 32], readers: &[(u64, u64, u64,
 
 // F6 item 2 — scheduler last-legal step and refusal at the state cap.
 
+mod activation;
 mod admission;
 mod catalog_pinning;
 mod command_outcomes;

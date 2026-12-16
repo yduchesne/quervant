@@ -1030,6 +1030,36 @@ impl<B: ControlBackend> Store<B> {
 }
 
 impl<B: ControlBackend> Store<B> {
+    /// Read and validate the exact catalog/provisioning/admission-operation
+    /// records for activation evidence at the snapshot's pinned anchor.
+    #[allow(dead_code)]
+    pub(crate) async fn activation_catalog(
+        &mut self,
+        deadline: tokio::time::Instant,
+        snapshot: &Snapshot,
+        index: IndexId,
+        provisioning_operation: ProvisioningOperationId,
+        activation_operation: crate::catalog::OperationId,
+    ) -> ControlResult<crate::catalog::store::ActivationCatalogContext> {
+        let cluster = self.cluster_id;
+        let native = self.native;
+        let mut catalog = Catalog::new(&mut self.backend, cluster, native);
+        catalog
+            .control_activation_catalog(
+                deadline,
+                &snapshot.guard,
+                index,
+                provisioning_operation,
+                activation_operation,
+            )
+            .await
+            .map_err(|error| match error {
+                crate::catalog::CatalogError::NotFound => ControlError::MissingAuthority,
+                crate::catalog::CatalogError::InvalidLifecycle => ControlError::InvalidLifecycle,
+                other => super::types::map_catalog(other),
+            })
+    }
+
     /// Read the exact catalog plan for `Begin` at the snapshot's pinned anchor.
     pub(crate) async fn begin_provisioning_plan(
         &mut self,
