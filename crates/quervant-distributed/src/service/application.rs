@@ -401,6 +401,8 @@ pub(crate) struct PublicationService<C: Connector, S: ConditionalObjectStore + '
     service_entry_pause: std::sync::Mutex<Option<ServiceEntryPause>>,
     #[cfg(test)]
     reconcile_stop: std::sync::Mutex<Option<ReconcileStop>>,
+    #[cfg(test)]
+    trusted_turn_pause: std::sync::Mutex<Option<TrustedTurnPause>>,
 }
 
 #[cfg(test)]
@@ -426,6 +428,12 @@ struct ReconcileStop {
 struct ServiceEntryPause {
     arrived: tokio::sync::mpsc::UnboundedSender<()>,
     release: tokio::sync::watch::Receiver<bool>,
+}
+
+#[cfg(test)]
+struct TrustedTurnPause {
+    arrived: tokio::sync::oneshot::Sender<()>,
+    release: tokio::sync::oneshot::Receiver<()>,
 }
 
 impl<C: Connector, S: ConditionalObjectStore + 'static> PublicationService<C, S> {
@@ -477,6 +485,8 @@ impl<C: Connector, S: ConditionalObjectStore + 'static> PublicationService<C, S>
             service_entry_pause: std::sync::Mutex::new(None),
             #[cfg(test)]
             reconcile_stop: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            trusted_turn_pause: std::sync::Mutex::new(None),
         })
     }
 
@@ -511,13 +521,18 @@ impl<C: Connector, S: ConditionalObjectStore + 'static> PublicationService<C, S>
     // operator-configured roster/shape identities. No request field, peer or
     // node can invoke them.
 
-    /// Acquire the sole Coordinator turn without waiting, only while renewal
-    /// admission is Ready and the local leader proof is still live.
-    fn trusted_turn(&self) -> Option<MutexGuard<'_, CoordinatorDriver<C>>> {
+    /// Acquire the sole Coordinator turn without waiting, then recheck the
+    /// renewal admission and local leader proof under that exclusive guard.
+    ///
+    /// A renewal that became Due between a prior check and lock acquisition
+    /// therefore fences this trusted mutation before any etcd/provider work.
+    async fn trusted_turn(&self) -> Option<MutexGuard<'_, CoordinatorDriver<C>>> {
+        let guard = self.coordinator.try_lock().ok()?;
+        #[cfg(test)]
+        self.pause_after_trusted_turn_guard().await;
         if self.renewal_admission() != RenewalAdmission::Ready {
             return None;
         }
-        let guard = self.coordinator.try_lock().ok()?;
         if !guard.has_live_session() {
             return None;
         }
@@ -526,7 +541,7 @@ impl<C: Connector, S: ConditionalObjectStore + 'static> PublicationService<C, S>
 
     /// Run the explicit local enrollment bootstrap instruction.
     pub(crate) async fn trusted_bootstrap_enrollment(&self) -> TrustedOutcome<ChangeOutcome> {
-        let Some(mut coordinator) = self.trusted_turn() else {
+        let Some(mut coordinator) = self.trusted_turn().await else {
             return TrustedOutcome::Deferred;
         };
         match coordinator.bootstrap_enrollment().await {
@@ -544,7 +559,7 @@ impl<C: Connector, S: ConditionalObjectStore + 'static> PublicationService<C, S>
         node: NodeId,
         incarnation: Incarnation,
     ) -> TrustedOutcome<ChangeOutcome> {
-        let Some(mut coordinator) = self.trusted_turn() else {
+        let Some(mut coordinator) = self.trusted_turn().await else {
             return TrustedOutcome::Deferred;
         };
         match coordinator.enrol_node(node, incarnation).await {
@@ -559,7 +574,7 @@ impl<C: Connector, S: ConditionalObjectStore + 'static> PublicationService<C, S>
         node: NodeId,
         incarnation: Incarnation,
     ) -> TrustedOutcome<ChangeOutcome> {
-        let Some(mut coordinator) = self.trusted_turn() else {
+        let Some(mut coordinator) = self.trusted_turn().await else {
             return TrustedOutcome::Deferred;
         };
         match coordinator.revoke_node(node, incarnation).await {
@@ -574,7 +589,7 @@ impl<C: Connector, S: ConditionalObjectStore + 'static> PublicationService<C, S>
         &self,
         shard: LogicalShardId,
     ) -> TrustedOutcome<WriterGrant> {
-        let Some(mut coordinator) = self.trusted_turn() else {
+        let Some(mut coordinator) = self.trusted_turn().await else {
             return TrustedOutcome::Deferred;
         };
         match coordinator
@@ -592,7 +607,7 @@ impl<C: Connector, S: ConditionalObjectStore + 'static> PublicationService<C, S>
         shard: LogicalShardId,
         grant_id: GrantId,
     ) -> TrustedOutcome<OwnershipInstallation> {
-        let Some(mut coordinator) = self.trusted_turn() else {
+        let Some(mut coordinator) = self.trusted_turn().await else {
             return TrustedOutcome::Deferred;
         };
         match coordinator
@@ -1328,6 +1343,29 @@ impl<C: Connector, S: ConditionalObjectStore + 'static> PublicationService<C, S>
             RenewalAdmission::pack(RenewalAdmission::SEQUENCE_MAX, RenewalAdmission::Ready),
             Ordering::SeqCst,
         );
+    }
+
+    /// Arms one deterministic barrier after acquiring the explicit trusted
+    /// Coordinator turn and before its renewal/proof admission check.
+    pub(crate) fn arm_trusted_turn_pause_for_test(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (arrived, arrived_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release) = tokio::sync::oneshot::channel();
+        *self.trusted_turn_pause.lock().unwrap() = Some(TrustedTurnPause { arrived, release });
+        (arrived_rx, release_tx)
+    }
+
+    async fn pause_after_trusted_turn_guard(&self) {
+        let pause = self.trusted_turn_pause.lock().unwrap().take();
+        let Some(pause) = pause else {
+            return;
+        };
+        let _ = pause.arrived.send(());
+        let _ = pause.release.await;
     }
 
     /// Arms one deterministic post-issuance/pre-dispatch barrier.

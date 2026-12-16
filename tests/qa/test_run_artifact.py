@@ -444,6 +444,8 @@ class SyntheticRunnerProtocolTests(unittest.TestCase):
             "    [[ \"${QA_OMIT_HOST_CASE:-}\" != host_real_r05_stable_cycles_and_coordinator_disconnection ]] && echo 'host::tests_real::host_real_r05_stable_cycles_and_coordinator_disconnection: test'\n"
       "    [[ \"${QA_OMIT_HOST_CASE:-}\" != host_real_r06_slow_bootstrap_interrupted_residue_and_clean_quarantine ]] && echo 'host::tests_real::host_real_r06_slow_bootstrap_interrupted_residue_and_clean_quarantine: test'\n"
       "    [[ \"${QA_OMIT_HOST_CASE:-}\" != host_real_r07_wrong_scoped_credentials_fail_activation_and_matching_control_succeeds ]] && echo 'host::tests_real::host_real_r07_wrong_scoped_credentials_fail_activation_and_matching_control_succeeds: test'\n"
+      "    [[ \"${QA_OMIT_HOST_CASE:-}\" != host_real_r08_shutdown_quarantine_retains_lock_until_task_settlement ]] && echo 'host::tests_real::host_real_r08_shutdown_quarantine_retains_lock_until_task_settlement: test'\n"
+      "    [[ \"${QA_OMIT_HOST_CASE:-}\" != host_real_r09_live_in_flight_bound_and_recovery ]] && echo 'host::tests_real::host_real_r09_live_in_flight_bound_and_recovery: test'\n"
             '    [[ "${QA_DUPLICATE_HOST_CASE:-0}" == "1" ]] && echo "host::tests_real::host_real_r01_node_reader_empty_commit_and_probe: test"\n'
             '    [[ "${QA_DUPLICATE_LIFECYCLE_CASE:-0}" == "1" ]] && echo "control::tests::lifecycle_rpc_real::lifecycle_rpc_real_g01_reader_empty_commit_and_replacement: test"\n'
             "  fi\n"
@@ -453,11 +455,21 @@ class SyntheticRunnerProtocolTests(unittest.TestCase):
             '  printf "SECRET-MARKER=%s\\n" "$QA_SECRET_MARKER"\n'
             '  printf "SECRET-MARKER=%s\\n" "$QA_SECRET_MARKER" >&2\n'
             "fi\n"
+            'if [[ "${QA_EMIT_FAILED_LINE:-0}" == "1" && "$*" == *" --exact "* && "$*" != *"--list"* && "$*" != *"--bins"* ]]; then\n'
+            '  case_name="${!#}"\n'
+            "  printf 'test %s ... FAILED\\n' \"$case_name\"\n"
+            "  printf '%s\\n' 'test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s'\n"
+            '  exit "${QA_FAIL_LIFECYCLE_STATUS:-42}"\n'
+            'fi\n'
             'if [[ "${QA_FAIL_LIFECYCLE:-0}" == "1" && "$*" == *"lifecycle_rpc_real_"* ]]; then exit "${QA_FAIL_LIFECYCLE_STATUS:-42}"; fi\n'
             'if [[ "${QA_FAIL_HOST:-0}" == "1" && ( "$*" == *"host::tests_real::"* || "$*" == *"host_process_"* ) && "$*" != *"--list"* && "$*" != *"--bins"* ]]; then exit "${QA_FAIL_HOST_STATUS:-42}"; fi\n'
             'if [[ "$*" == *" --ignored --test-threads=1 --exact "* ]]; then\n'
             '  if [[ "${QA_ZERO_LIFECYCLE:-0}" == "1" ]]; then\n'
             "    printf '%s\\n' 'test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s'\n"
+            '  elif [[ "${QA_IGNORED_LIFECYCLE:-0}" == "1" ]]; then\n'
+            '    case_name="${!#}"\n'
+            '    printf "test %s ... ignored\\n" "$case_name"\n'
+            "    printf '%s\\n' 'test result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s'\n"
             "  else\n"
             '    case_name="${*##*--exact }"\n'
             '    printf "test %s ... ok\\n" "$case_name"\n'
@@ -628,6 +640,63 @@ class SyntheticRunnerProtocolTests(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
             self.assertEqual((preserved / "result.json").read_bytes(), sentinel)
             self.assertFalse((preserved / "cases.json").exists())
+
+    def test_failed_cargo_exact_case_is_classified_else_unknown(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            os.chmod(base, 0o700)
+            tmp = base / "tmp"
+            tmp.mkdir(mode=0o700)
+            env = self.lifecycle_runner_env(base, os.environ.copy())
+            env["TMPDIR"] = str(tmp)
+            artifact = private_dir(base, "exact-failed")
+            env["CODEGRINDER_CHECK_ARTIFACT_DIR"] = str(artifact)
+            env["QA_EMIT_FAILED_LINE"] = "1"
+            env["QA_FAIL_LIFECYCLE_STATUS"] = "42"
+            result = subprocess.run(
+                ["bash", str(RUN_D04), "--lifecycle-smoke"],
+                cwd=ROOT,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            self.assertEqual(result.returncode, 1, result.stderr)
+            payload = assert_result_schema(self, artifact, "TEST_FAILURE", 1)
+            self.assertEqual(payload["reason_code"], "TEST_CASE_FAILED")
+            cases = json.loads((artifact / "cases.json").read_text(encoding="utf-8"))["cases"]
+            failed = [case for case in cases if case["status"] == "FAIL"]
+            self.assertEqual(len(failed), 1)
+            self.assertTrue(failed[0]["id"].endswith(G_CASES[0]))
+            self.assertEqual(failed[0]["error_code"], "ASSERTION_FAILED")
+            self.assertIn("failed with status 42", result.stderr)
+            self.assertEqual(list(tmp.iterdir()), [])
+
+    def test_ignored_selected_case_is_not_reported_pass(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            os.chmod(base, 0o700)
+            tmp = base / "tmp"
+            tmp.mkdir(mode=0o700)
+            env = self.lifecycle_runner_env(base, os.environ.copy())
+            env["TMPDIR"] = str(tmp)
+            artifact = private_dir(base, "ignored")
+            env["CODEGRINDER_CHECK_ARTIFACT_DIR"] = str(artifact)
+            env["QA_IGNORED_LIFECYCLE"] = "1"
+            result = subprocess.run(
+                ["bash", str(RUN_D04), "--lifecycle-smoke"],
+                cwd=ROOT,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            self.assertEqual(result.returncode, 1, result.stderr)
+            payload = assert_result_schema(self, artifact, "TEST_FAILURE", 1)
+            self.assertEqual(payload["reason_code"], "UNEXPECTED_CASE_COUNT")
+            self.assertIn("executed 0 passed / 0 failed", result.stderr)
+            self.assertIn("1 ignored", result.stdout)
+            self.assertEqual(list(tmp.iterdir()), [])
 
     def test_run_d04_host_smoke_supplied_dir_selection_and_failure_controls(self) -> None:
         with tempfile.TemporaryDirectory() as raw:

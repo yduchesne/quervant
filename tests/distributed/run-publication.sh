@@ -262,6 +262,8 @@ readonly -a DELEGATED_HOST_CASES=(
   host::tests_real::host_real_r05_stable_cycles_and_coordinator_disconnection
   host::tests_real::host_real_r06_slow_bootstrap_interrupted_residue_and_clean_quarantine
   host::tests_real::host_real_r07_wrong_scoped_credentials_fail_activation_and_matching_control_succeeds
+  host::tests_real::host_real_r08_shutdown_quarantine_retains_lock_until_task_settlement
+  host::tests_real::host_real_r09_live_in_flight_bound_and_recovery
   host_process_r01_binaries_env_credentials_and_root_contention
 )
 child_aux="$work/rustfs-child-artifact"

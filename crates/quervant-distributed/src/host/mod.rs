@@ -24,6 +24,8 @@ pub use coordinator::run_coordinator;
 pub use node::run_search_node;
 
 #[cfg(test)]
+pub(crate) mod test_support;
+#[cfg(test)]
 mod tests;
 #[cfg(test)]
 #[path = "tests/real.rs"]

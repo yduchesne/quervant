@@ -118,13 +118,14 @@ pub(crate) use reader::RecoveryDomain;
 #[allow(unused_imports)]
 pub(crate) use reader::{
     GuardedReaderAuthority, InProcessReaderProbe, LocalReaderTarget, ReaderAuthority, ReaderConfig,
-    ReaderError, ReaderLifecycle, ReaderObservation, ReaderPin,
+    ReaderError, ReaderEvidence, ReaderLifecycle, ReaderObservation, ReaderPin,
 };
 pub(crate) use store::{ScopeRenewal, ScopedObjectStore, StoreGate, StoreScope};
 #[allow(unused_imports)]
 pub(crate) use writer::{
-    GuardedWriterAuthority, WriterAuthority, WriterConfig, WriterError, WriterLifecycle,
-    WriterObservation, WriterPublicationTransport, WriterWorkGuard,
+    GuardedWriterAuthority, WriterAuthority, WriterAuthorityFailure, WriterConfig, WriterError,
+    WriterEvidence, WriterLifecycle, WriterObservation, WriterPublicationTransport,
+    WriterWorkGuard,
 };
 
 /// Maximum retained reader records (matches the D05-B reader ceiling).

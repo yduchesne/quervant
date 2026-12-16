@@ -252,20 +252,27 @@ launched production OS processes:
   authority and one local owner. It does not hold the agent mutex across Core or
   ObjectStore I/O. Guarded renewal failures retain only the original unexpired
   session and its monotonic deadline for fresh epoch/live/lease reverification;
-  a stopped identity never registers again. Removed assignments close exact
-  admission before awaited replacement work while pins and charges persist,
-  and shutdown fails closed unless all owned tasks, calls, pins, workspace
-  cleanup and service work are verifiably settled. Node TLS leaves at every
+  a stopped identity never registers again. Removed assignments and every
+  desired `Drain` identity close exact admission synchronously before any
+  awaited replacement work while pins and charges persist until physical
+  release, and only an exact desired `Drain` reports `Released` after observed
+  settlement. Shutdown fails closed unless all owned tasks, calls, pins,
+  workspace cleanup and service work are verifiably settled; when a task or
+  physical cleanup remains unsettled, the root lock and remaining owned work
+  move into one process-owned quarantine task that releases only after verified
+  settlement, never issues leave or success while uncertain, and otherwise
+  retains process ownership until OS termination. Node TLS leaves at every
   configured use are bound to the exact enrolled fingerprint before network or
   listener work. Missing enrollment defers activation; verified revocation
-  closes admission and terminates the process identity. Reader `Released` is
-  submitted only for an exact `Drain` assignment after physical settlement.
+  closes admission and terminates the process identity.
 - `quervant-coordinator` builds one guarded `CoordinatorDriver` with the
   immutable enrollment/capacity rosters, scoped authority pointer reader and
   authenticated pinned lifecycle probes, and drives the sole
   `PublicationService::renew` route with no parallel legacy scheduler. Explicit
   local configuration instructions may call only the existing fenced enrollment,
   grant and owner-installation methods through the exclusive Coordinator turn;
+  every trusted mutation acquires that exclusive turn first and rechecks
+  renewal admission plus live local proof under the guard before any mutation;
   no enrollment, grant, recovery or administration RPC is added. One
   independently scheduled instruction worker executes at most one phase per
   exclusive Coordinator turn, retains exact allocated grant IDs across turns,

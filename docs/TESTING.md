@@ -1414,14 +1414,25 @@ config/root paths, stable-inode nonblocking exclusive `flock` root ownership,
 symlink and replacement refusal, bounded residue accounting, shutdown
 settlement, 100 completed stable reader/writer cycles with zero extra physical
 opens or workspace churn, and the 1/2/4/5-second capped retry backoff with
-separate instruction and renewal scheduling. The Search Node refactor shares
-one guarded `NodeAgent` mutex and one completed proof source across the reader
-and writer authorities; only the dedicated membership task drives
-`NodeAgent::tick`, one second after each completed successful tick. Removed
-assignments close exact admission before awaited replacement work while pins and
-charges persist. Stable reconciliation reuses installed handles and channels
+separate instruction and renewal scheduling. A parked-open host regression
+proves that absent keys and every desired reader `Drain` identity close new
+admission synchronously before any awaited replacement work while held pins and
+charges remain until physical release; a controlled early-drop quarantine
+control proves the lock-contention oracle detects a premature release. The
+shared trusted Coordinator mutation entries acquire the exclusive turn before
+rechecking renewal admission and live proof, so a Due transition between an
+earlier check and lock acquisition defers with zero etcd/provider mutation.
+The Search Node refactor shares one guarded `NodeAgent` mutex and one completed
+proof source across the reader and writer authorities; only the dedicated
+membership task drives `NodeAgent::tick`, one second after each completed
+successful tick. Stable reconciliation reuses installed handles and channels
 without physical opens or hydration; capacity, queue and cleanup accounting
-remain in the local owner and never discount unresolved residue.
+remain in the local owner and never discount unresolved residue. Shutdown
+settles within the bounded join budgets and, when a task or physical cleanup
+remains unsettled, moves the root lock with the remaining owned tasks/runtime
+into one process-owned quarantine task that releases only after verified
+settlement, never issues leave or success while uncertain, and otherwise keeps
+process ownership until OS termination.
 
 Real host cases run in the existing combined runner
 (`tests/distributed/run-publication.sh`) through `tests/rustfs/run-d04.sh` with
@@ -1434,21 +1445,43 @@ termination without silent re-registration, and a fresh successor principal,
 certificate and incarnation. R3 verifies enrollment revocation closes admission
 and settles owned local cleanup without touching remote data or QPUB. R4
 verifies a restarted Coordinator requires fresh probes before elective placement
-mutation. R5 observes more than 100 completed stable host cycles preserving
-live report, QPUB, workspace identity and process liveness through a
-Coordinator disconnection/restart. R6 verifies slow-bootstrap lease continuity,
-interrupted same-root residue quarantine without fabricated release, and remote
-byte identity. R7 verifies wrong scoped S3 credentials fail writer activation
-while matching scoped credentials succeed. The integration target `host_process`
-additionally launches both binaries with clean environments, proves privileged
-inherited environment rejection, wrong-role leaf and one-over resource-limit
-rejection before listener/registration side effects, root contention, and
-verifies both processes can share the authenticated etcd control plane.
+mutation. R5 uses a private self-spawned observer child running the same
+`run_search_node` implementation and bounded latest-snapshot frames to await 100
+actually completed host reconciliations, checking exact owner/task/peak, reader
+and writer open/QPUB/evidence counters, forwarded proxy provider calls,
+workspace byte identity and healthy-channel counts before the Coordinator
+disconnection/restart corroboration. R6 starts from an empty same-root child,
+proves slow-bootstrap lease continuity without activation, publishes a real
+generation and waits for the child's own nonempty committed workspace artifact,
+kills that child, retains and byte-verifies the residue across a fresh enrolled
+incarnation on the same root while proving no positive report/probe or new
+physical admission, and keeps independent QPUB/object/sentinel observations
+unchanged. R7 provisions a valid second Writer principal scoped only to shard 1,
+proves its permitted shard-1 access and direct RustFS `AccessDenied` on target
+shard-0 CURRENT, routes the production child through the byte-forwarding proxy
+to require an actual forwarded upstream 403 with zero writer activation and
+unchanged remote state, then verifies matching scoped credentials activate
+through the same proxy. R8 runs an owned reconcile task whose blocking section
+survives Tokio abort past the shutdown budget while a second OS Search Node
+observes `HOST_ROOT_LOCK_BUSY` with no registration/leave, then verifies clean
+quarantine settlement or retained lock until process death and a fresh
+incarnation on the same root. R9 configures one in-flight provider call, parks
+the first forwarded CURRENT GET, proves a second provider call does not arrive
+until release, and verifies both role paths recover without quarantine. The
+integration target `host_process` additionally launches both binaries with
+clean environments, proves privileged inherited environment rejection,
+wrong-role leaf rejection and the separate configuration-level one-over
+resource-limit rejection before listener/registration side effects, root
+contention, and verifies both processes can share the authenticated etcd control
+plane; runtime resource bounds are exercised by the live host cases.
 `--host-smoke` verifies all G2 discovery and executes R1 only.
 
 The combined runner fails closed on empty, missing, duplicate, skipped or failed
 G2 selections, preserves every inherited D04/D05 case and retains the private
-artifact protocol. The parent gives its delegated RustFS child a separate
+artifact protocol. When sanitized Cargo output names exactly one failed test, the
+runner records that exact safe case ID with `ASSERTION_FAILED` as a
+`TEST_FAILURE`; otherwise ordinary failed Cargo exits remain `UNKNOWN`. The
+parent gives its delegated RustFS child a separate
 validated private auxiliary artifact directory, ingests the child's sanitized
 per-case outcomes and exact result instead of inferring PASS entries, and keeps
 transient raw files only until safe diagnostics are retained. This qualification is for the pinned single-instance RustFS

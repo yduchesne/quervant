@@ -66,7 +66,17 @@ struct State {
     rules: Vec<Rule>,
     seen: Vec<usize>,
     observed: HashMap<String, usize>,
+    upstream_statuses: HashMap<String, usize>,
     checkpoints: HashMap<String, usize>,
+}
+
+impl State {
+    fn record_upstream(&mut self, method: &str, path: &str, status: u16) {
+        *self
+            .upstream_statuses
+            .entry(format!("{method} {status} {path}"))
+            .or_insert(0) += 1;
+    }
 }
 
 /// A running fault proxy.
@@ -132,6 +142,34 @@ impl Proxy {
             if let Some((m, k)) = name.split_once(' ')
                 && m.eq_ignore_ascii_case(method)
                 && k.contains(key)
+            {
+                total += count;
+            }
+        }
+        total
+    }
+
+    /// Number of real upstream responses with `method`, path containing `key`
+    /// and exact status. Only responses actually forwarded to and received
+    /// from the upstream service are counted; locally manufactured faults are
+    /// never included.
+    pub fn upstream_observed_status(&self, method: &str, key: &str, status: u16) -> usize {
+        let state = self.state.lock().expect("proxy state");
+        let mut total = 0;
+        for (name, count) in &state.upstream_statuses {
+            let mut parts = name.splitn(3, ' ');
+            let Some(recorded_method) = parts.next() else {
+                continue;
+            };
+            let Some(recorded_status) = parts.next() else {
+                continue;
+            };
+            let Some(path) = parts.next() else {
+                continue;
+            };
+            if recorded_method.eq_ignore_ascii_case(method)
+                && recorded_status.parse::<u16>().ok() == Some(status)
+                && path.contains(key)
             {
                 total += count;
             }
@@ -260,6 +298,10 @@ async fn handle_connection(
                 return Ok(());
             }
         };
+        {
+            let mut state = state.lock().expect("proxy state");
+            state.record_upstream(&request.method, &request.path, response.status);
+        }
 
         match fault {
             Some(Fault::ForwardThenDrop) => {
@@ -370,6 +412,7 @@ struct Response {
     headers: Vec<(String, String)>,
     body: Vec<u8>,
     close_after: bool,
+    status: u16,
 }
 
 async fn read_full_response(server: &mut TcpStream, is_head: bool) -> std::io::Result<Response> {
@@ -378,6 +421,7 @@ async fn read_full_response(server: &mut TcpStream, is_head: bool) -> std::io::R
         return Err(std::io::Error::other("no response head"));
     };
     let parsed = parse_message(&buf[..head_len], true, &[]);
+    let status = parsed.path.parse::<u16>().unwrap_or(0);
     // A HEAD response carries headers (including Content-Length) but no body.
     let content_length = if is_head {
         None
@@ -432,6 +476,7 @@ async fn read_full_response(server: &mut TcpStream, is_head: bool) -> std::io::R
         headers: parsed.headers,
         body,
         close_after,
+        status,
     })
 }
 

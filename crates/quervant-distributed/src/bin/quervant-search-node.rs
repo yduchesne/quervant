@@ -54,7 +54,11 @@ fn main() {
                 Ok(()) => 0,
                 Err(error) => {
                     eprintln!("{}", error.code());
-                    1
+                    // Terminate the process immediately so an owned quarantine
+                    // task retaining the root lock (and any blocked owned task)
+                    // is released only by OS process termination after threads
+                    // cease, never by dropping the Tokio runtime early.
+                    std::process::exit(1);
                 }
             }
         }) {

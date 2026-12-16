@@ -15,6 +15,8 @@
 mod cluster_fixture;
 #[path = "../../../../quervant-objectstore/tests/support/credentials.rs"]
 mod credentials;
+#[path = "../../../../quervant-objectstore/tests/support/mod.rs"]
+mod objectstore_proxy;
 #[path = "../../../tests/control/pki.rs"]
 mod pki;
 #[path = "../../../../quervant-objectstore/tests/support/rustfs_fixture.rs"]
@@ -42,8 +44,8 @@ use quervant_core::remote::{
 };
 use quervant_core::search::{LexicalSearcher, SearchLimits};
 use quervant_objectstore::S3ObjectStore;
-use tokio::io::AsyncReadExt;
-use tokio::process::{Child, ChildStderr};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout};
 
 use cluster_fixture::{ClusterFixture, RawRecord};
 use support_publication::PublicationFixture;
@@ -317,6 +319,114 @@ impl HostChild {
         };
         let stderr = self.read_stderr().await;
         (status, stderr)
+    }
+}
+
+struct SelfChild {
+    child: Child,
+    stdout: tokio::io::Lines<BufReader<ChildStdout>>,
+    stdin: Option<ChildStdin>,
+    stderr: Option<ChildStderr>,
+}
+
+impl SelfChild {
+    fn spawn(full_case: &str, mode: &str, config: &Path, extra_env: &[(&str, &str)]) -> Self {
+        let exe = std::env::current_exe().expect("current test executable");
+        let mut command = tokio::process::Command::new(exe);
+        command
+            .env_clear()
+            .env("RUST_MIN_STACK", "33554432")
+            .env("QUERVANT_HOST_SELF_CHILD", mode)
+            .env("QUERVANT_HOST_SELF_CONFIG", config)
+            .arg("--ignored")
+            .arg("--exact")
+            .arg(full_case)
+            .arg("--nocapture")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        for (name, value) in extra_env {
+            command.env(name, value);
+        }
+        let mut child = command.spawn().expect("spawn self child");
+        let stdin = child.stdin.take();
+        let stdout = child.stdout.take().expect("child stdout");
+        let stderr = child.stderr.take();
+        Self {
+            child,
+            stdout: BufReader::new(stdout).lines(),
+            stdin,
+            stderr,
+        }
+    }
+
+    fn pid(&self) -> u32 {
+        self.child.id().expect("child pid")
+    }
+
+    fn send_term(&self) {
+        let pid = self.pid();
+        let _ = rustix::process::kill_process(
+            rustix::process::Pid::from_raw(pid as i32).expect("valid pid"),
+            rustix::process::Signal::TERM,
+        );
+    }
+
+    async fn send_line(&mut self, line: &str) {
+        use tokio::io::AsyncWriteExt;
+        let stdin = self.stdin.as_mut().expect("child stdin");
+        stdin.write_all(line.as_bytes()).await.expect("write frame");
+        stdin.write_all(b"\n").await.expect("write frame newline");
+        stdin.flush().await.expect("flush frame");
+    }
+
+    async fn next_prefixed_line(&mut self, prefix: &str, limit: Duration) -> String {
+        let deadline = tokio::time::Instant::now() + limit;
+        loop {
+            let line = tokio::time::timeout_at(deadline, self.stdout.next_line())
+                .await
+                .unwrap_or_else(|_| panic!("timed out waiting for {prefix} frame"))
+                .expect("read child stdout")
+                .expect("child stdout closed before {prefix}");
+            if line.starts_with(prefix) {
+                return line;
+            }
+        }
+    }
+
+    async fn read_stderr(&mut self) -> String {
+        let Some(mut stderr) = self.stderr.take() else {
+            return String::new();
+        };
+        let mut out = String::new();
+        let _ = stderr.read_to_string(&mut out).await;
+        out
+    }
+
+    async fn wait_timeout(&mut self, limit: Duration) -> Option<std::process::ExitStatus> {
+        tokio::time::timeout(limit, self.child.wait())
+            .await
+            .ok()
+            .and_then(Result::ok)
+    }
+
+    async fn kill_abrupt(&mut self) -> std::process::ExitStatus {
+        let _ = self.child.start_kill();
+        self.child.wait().await.expect("kill self child")
+    }
+
+    async fn stop_graceful(mut self) -> std::process::ExitStatus {
+        let pid = self.pid();
+        let _ = rustix::process::kill_process(
+            rustix::process::Pid::from_raw(pid as i32).expect("valid pid"),
+            rustix::process::Signal::TERM,
+        );
+        if let Some(status) = self.wait_timeout(Duration::from_secs(20)).await {
+            return status;
+        }
+        let _ = self.child.start_kill();
+        self.child.wait().await.expect("kill self child")
     }
 }
 
@@ -1514,9 +1624,207 @@ async fn host_real_r04_coordinator_restart_requires_fresh_probes() {
     rig.finish().await;
 }
 
+fn endpoint_host_port(endpoint: &str) -> (String, u16) {
+    let rest = endpoint
+        .strip_prefix("http://")
+        .or_else(|| endpoint.strip_prefix("https://"))
+        .unwrap_or(endpoint);
+    let (host, port) = rest.rsplit_once(':').expect("endpoint host:port");
+    (host.to_owned(), port.parse().expect("endpoint port"))
+}
+
+fn proxy_total_calls(proxy: &objectstore_proxy::Proxy) -> usize {
+    proxy.observed_all().iter().map(|(_, count)| *count).sum()
+}
+
+fn proxy_current_gets(proxy: &objectstore_proxy::Proxy, rig: &ParentRig, shard: usize) -> usize {
+    let key = rig.fixture.layouts[shard].full("authority/CURRENT");
+    proxy.observed("GET", &key)
+}
+
+fn rewrite_s3_endpoint(config: &Path, endpoint: &str) {
+    let mut value: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(config).expect("read config")).expect("config json");
+    value["s3_endpoint"] = serde_json::json!(endpoint);
+    write_private(config, serde_json::to_vec(&value).unwrap().as_slice());
+}
+
+fn workspace_file_identities(root: &Path) -> Vec<(String, u64, [u8; 32])> {
+    use sha2::{Digest, Sha256};
+
+    fn walk(
+        root: &Path,
+        current: &Path,
+        out: &mut Vec<(String, u64, [u8; 32])>,
+        bounded: &mut usize,
+    ) {
+        let Ok(read) = std::fs::read_dir(current) else {
+            return;
+        };
+        let mut items: Vec<_> = read.flatten().collect();
+        items.sort_by_key(|entry| entry.file_name());
+        for entry in items {
+            if *bounded >= 128 || out.len() >= 128 {
+                return;
+            }
+            *bounded += 1;
+            let path = entry.path();
+            let Ok(metadata) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if metadata.file_type().is_symlink() {
+                continue;
+            }
+            if metadata.file_type().is_dir() {
+                walk(root, &path, out, bounded);
+            } else if metadata.file_type().is_file() && metadata.len() <= 4 * 1024 * 1024 {
+                let relative = path.strip_prefix(root).unwrap_or(&path);
+                let digest = std::fs::read(&path)
+                    .ok()
+                    .map(|bytes| Sha256::digest(bytes).into())
+                    .unwrap_or([0u8; 32]);
+                out.push((
+                    relative.to_string_lossy().into_owned(),
+                    metadata.len(),
+                    digest,
+                ));
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    let mut bounded = 0usize;
+    walk(root, root, &mut out, &mut bounded);
+    out
+}
+
+fn nonempty_workspace_files(root: &Path) -> usize {
+    workspace_file_identities(root)
+        .into_iter()
+        .filter(|(_, length, _)| *length > 0)
+        .count()
+}
+
+const R05_FULL_CASE: &str =
+    "host::tests_real::host_real_r05_stable_cycles_and_coordinator_disconnection";
+
+async fn run_r05_child_host() {
+    use std::io::Write;
+
+    let raw_config = std::env::var("QUERVANT_HOST_SELF_CONFIG").expect("child config path");
+    let config = PathBuf::from(raw_config);
+    let hooks = Arc::new(super::test_support::HostTestHooks::new(None, None));
+    super::test_support::install(Arc::clone(&hooks));
+    let mut updates = hooks.subscribe();
+    let monitor = tokio::spawn(async move {
+        while updates.changed().await.is_ok() {
+            let snapshot = *updates.borrow();
+            if let Some(snapshot) = snapshot {
+                let mut stdout = std::io::stdout().lock();
+                writeln!(stdout, "{}", snapshot.to_frame()).expect("write cycle frame");
+                stdout.flush().expect("flush cycle frame");
+            }
+        }
+    });
+    let shutdown = tokio_util::sync::CancellationToken::new();
+    let signal_shutdown = shutdown.clone();
+    tokio::spawn(async move {
+        crate::host::wait_for_shutdown_signal(signal_shutdown).await;
+    });
+    let result = crate::host::run_search_node(&config, shutdown).await;
+    super::test_support::clear();
+    monitor.abort();
+    let mut stdout = std::io::stdout().lock();
+    match result {
+        Ok(()) => writeln!(stdout, "QVDONE\tOK").expect("write done frame"),
+        Err(error) => writeln!(stdout, "QVDONE\t{}", error.code()).expect("write done frame"),
+    }
+    stdout.flush().expect("flush done frame");
+    assert!(result.is_ok(), "child host shutdown failed: {result:?}");
+}
+
+async fn run_r08_child_host() -> ! {
+    use std::io::Write;
+
+    let raw_config = std::env::var("QUERVANT_HOST_SELF_CONFIG").expect("child config path");
+    let config = PathBuf::from(raw_config);
+    let raw_block = std::env::var("QUERVANT_HOST_F2_BLOCK_FILE").expect("block file");
+    let block = PathBuf::from(raw_block);
+    let hooks = Arc::new(super::test_support::HostTestHooks::new(None, Some(block)));
+    super::test_support::install(Arc::clone(&hooks));
+    let shutdown = tokio_util::sync::CancellationToken::new();
+    let signal_shutdown = shutdown.clone();
+    tokio::spawn(async move {
+        crate::host::wait_for_shutdown_signal(signal_shutdown).await;
+    });
+    let result = crate::host::run_search_node(&config, shutdown).await;
+    let mut stdout = std::io::stdout().lock();
+    match result {
+        Ok(()) => writeln!(stdout, "QVF2\tOK").expect("write f2 frame"),
+        Err(error) => writeln!(stdout, "QVF2\t{}", error.code()).expect("write f2 frame"),
+    }
+    stdout.flush().expect("flush f2 frame");
+    // Keep this test runtime deliberately alive so the process-owned
+    // quarantine task retains the root lock until parent process termination.
+    loop {
+        std::future::pending::<()>().await;
+    }
+}
+
+fn proxied_workspace_digest(path: &Path) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+
+    fn walk(root: &Path, current: &Path, hasher: &mut Sha256, entries: &mut usize) {
+        let Ok(read) = std::fs::read_dir(current) else {
+            return;
+        };
+        let mut items: Vec<_> = read.flatten().collect();
+        items.sort_by_key(|entry| entry.file_name());
+        for entry in items {
+            if *entries >= 4096 {
+                return;
+            }
+            *entries += 1;
+            let path = entry.path();
+            let relative = path.strip_prefix(root).unwrap_or(&path);
+            hasher.update(relative.to_string_lossy().as_bytes());
+            hasher.update([0]);
+            let Ok(metadata) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if metadata.file_type().is_symlink() {
+                hasher.update(b"L");
+                continue;
+            }
+            if metadata.file_type().is_dir() {
+                hasher.update(b"D");
+                walk(root, &path, hasher, entries);
+            } else if metadata.file_type().is_file() {
+                hasher.update(b"F");
+                hasher.update(metadata.len().to_be_bytes());
+                if metadata.len() <= 4 * 1024 * 1024
+                    && let Ok(bytes) = std::fs::read(&path)
+                {
+                    hasher.update(bytes);
+                }
+            }
+        }
+    }
+
+    let mut hasher = Sha256::new();
+    let mut entries = 0usize;
+    hasher.update(b"quervant-host-workspace-v1");
+    walk(path, path, &mut hasher, &mut entries);
+    hasher.finalize().into()
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires owned three-member etcd and pinned RustFS; run tests/distributed/run-publication.sh"]
 async fn host_real_r05_stable_cycles_and_coordinator_disconnection() {
+    if std::env::var("QUERVANT_HOST_SELF_CHILD").ok().as_deref() == Some("r05") {
+        run_r05_child_host().await;
+        return;
+    }
     let (mut rig, mut coord, _) = prepare_rig("hostr05", false).await;
     let workspace = rig.fresh_workspace("r05-node");
     let config_dir = rig.fresh_dir("r05-config");
@@ -1532,6 +1840,9 @@ async fn host_real_r05_stable_cycles_and_coordinator_disconnection() {
         node_port,
         authority_port,
     );
+    let (upstream_host, upstream_port) = endpoint_host_port(rig.fixture.http.endpoint());
+    let proxy = objectstore_proxy::Proxy::start(&upstream_host, upstream_port).await;
+    rewrite_s3_endpoint(&node_config, &proxy.endpoint);
     let coord_config = write_coordinator_config(
         &rig,
         &config_dir,
@@ -1547,9 +1858,8 @@ async fn host_real_r05_stable_cycles_and_coordinator_disconnection() {
             {"kind": "install_owner", "index_id": 1, "shard": 0}
         ]),
     );
-    let node_bin = host_binary("quervant-search-node", "QUERVANT_HOST_NODE_BIN");
     let coord_bin = host_binary("quervant-coordinator", "QUERVANT_HOST_COORDINATOR_BIN");
-    let mut node_host = HostChild::spawn(&node_bin, &node_config);
+    let mut node_host = SelfChild::spawn(R05_FULL_CASE, "r05", &node_config, &[]);
     wait_node_live(&rig, Incarnation::new(1).unwrap()).await;
     enrol_live_node(&rig, &mut coord, Incarnation::new(1).unwrap()).await;
     let _ = wait_assignments(&rig, &mut coord, Incarnation::new(1).unwrap()).await;
@@ -1577,6 +1887,22 @@ async fn host_real_r05_stable_cycles_and_coordinator_disconnection() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 
+    // Observe one exact baseline cycle snapshot after both installed roles are
+    // reported before counting 100 completed host reconciliations.
+    let base_snapshot = loop {
+        let frame = node_host
+            .next_prefixed_line("QVCYCLE", Duration::from_secs(10))
+            .await;
+        let snapshot =
+            super::test_support::HostCycleSnapshot::parse_frame(&frame).expect("valid cycle frame");
+        if snapshot.records >= 2
+            && snapshot.queued == 0
+            && snapshot.unsettled_tasks == 0
+            && snapshot.pins == 0
+        {
+            break snapshot;
+        }
+    };
     let live_key = format!("/quervant/v1/control/nodes/{:016x}/live", node().get()).into_bytes();
     let epoch_key = format!("/quervant/v1/control/nodes/{:016x}/epoch", node().get()).into_bytes();
     let records = rig.raw(b"/quervant/v1/").await;
@@ -1587,14 +1913,93 @@ async fn host_real_r05_stable_cycles_and_coordinator_disconnection() {
         directory_entry_count(&workspace.join("reader")),
         directory_entry_count(&workspace.join("writer")),
     );
+    let reader_digest_before = proxied_workspace_digest(&workspace.join("reader"));
+    let writer_digest_before = proxied_workspace_digest(&workspace.join("writer"));
+    let proxy_total_before = proxy_total_calls(&proxy);
+    let proxy_current_before = proxy_current_gets(&proxy, &rig, 0);
 
-    // Stable completed cycles: a >100-cycle observation (250 ms cadence)
-    // must preserve live report, QPUB, workspace and the independent node
-    // lease without process death or physical churn.
-    tokio::time::sleep(Duration::from_secs(26)).await;
+    // Stable completed cycles: await 100 observed completed reconcile cycles,
+    // checking actual counters rather than inferring from elapsed time.
+    let end_snapshot = loop {
+        let frame = node_host
+            .next_prefixed_line("QVCYCLE", Duration::from_secs(45))
+            .await;
+        let snapshot =
+            super::test_support::HostCycleSnapshot::parse_frame(&frame).expect("valid cycle frame");
+        assert_eq!(snapshot.records, base_snapshot.records);
+        assert_eq!(snapshot.tasks_started, base_snapshot.tasks_started);
+        assert_eq!(snapshot.queued, 0);
+        assert_eq!(snapshot.unsettled_tasks, 0);
+        assert_eq!(snapshot.pins, 0);
+        assert_eq!(snapshot.reader_core_opens, base_snapshot.reader_core_opens);
+        assert_eq!(snapshot.writer_core_opens, base_snapshot.writer_core_opens);
+        if snapshot.cycles >= base_snapshot.cycles + 100 {
+            break snapshot;
+        }
+    };
+    let cycles = end_snapshot.cycles - base_snapshot.cycles;
+    assert!(
+        cycles >= 100,
+        "observed only {cycles} completed host cycles"
+    );
     assert!(
         node_host.child.try_wait().unwrap().is_none(),
-        "node host must remain live across >100 completed stable cycles"
+        "node host must remain live across 100 completed stable cycles"
+    );
+    assert_eq!(
+        end_snapshot.tasks_started, base_snapshot.tasks_started,
+        "zero extra physical opens/tasks"
+    );
+    assert_eq!(end_snapshot.queued, 0);
+    assert_eq!(
+        end_snapshot.peak_reader_slots, base_snapshot.peak_reader_slots,
+        "boundary peak reader usage unchanged"
+    );
+    assert_eq!(
+        end_snapshot.peak_writer_slots, base_snapshot.peak_writer_slots,
+        "boundary peak writer usage unchanged"
+    );
+    assert_eq!(
+        end_snapshot.peak_materialization_slots,
+        base_snapshot.peak_materialization_slots
+    );
+    assert_eq!(
+        end_snapshot.reader_core_opens, base_snapshot.reader_core_opens,
+        "no extra reader Core open"
+    );
+    assert_eq!(
+        end_snapshot.writer_core_opens, base_snapshot.writer_core_opens,
+        "no extra writer Core open"
+    );
+    assert_eq!(
+        end_snapshot.authority_channels, base_snapshot.authority_channels,
+        "no new healthy Authority channel"
+    );
+    let reader_qpub = end_snapshot.reader_qpub_reads - base_snapshot.reader_qpub_reads;
+    let writer_qpub = end_snapshot.writer_qpub_reads - base_snapshot.writer_qpub_reads;
+    assert_eq!(reader_qpub, cycles, "exact reader QPUB boundary reads");
+    assert_eq!(writer_qpub, cycles, "exact writer QPUB boundary reads");
+    let proxy_total = proxy_total_calls(&proxy) - proxy_total_before;
+    let proxy_current = proxy_current_gets(&proxy, &rig, 0) - proxy_current_before;
+    let expected_provider_calls =
+        usize::try_from(reader_qpub + writer_qpub).expect("bounded provider calls");
+    assert_eq!(
+        proxy_total, expected_provider_calls,
+        "exact forwarded provider boundary calls"
+    );
+    assert_eq!(
+        proxy_current, expected_provider_calls,
+        "all boundary provider calls are the exact shard CURRENT GETs"
+    );
+    assert_eq!(
+        proxied_workspace_digest(&workspace.join("reader")),
+        reader_digest_before,
+        "reader workspace bytes unchanged"
+    );
+    assert_eq!(
+        proxied_workspace_digest(&workspace.join("writer")),
+        writer_digest_before,
+        "writer workspace bytes unchanged"
     );
     let records_stable = rig.raw(b"/quervant/v1/").await;
     let live_stable = records_stable.get(&live_key).cloned().expect("live stable");
@@ -1638,28 +2043,35 @@ async fn host_real_r05_stable_cycles_and_coordinator_disconnection() {
     let status = coord_child.stop_graceful().await;
     assert!(status.success());
     let status = node_host.stop_graceful().await;
-    assert!(status.success());
+    assert!(
+        status.success(),
+        "observer child host graceful shutdown failed: {status:?}"
+    );
+    proxy.stop().await;
     rig.finish().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires owned three-member etcd and pinned RustFS; run tests/distributed/run-publication.sh"]
 async fn host_real_r06_slow_bootstrap_interrupted_residue_and_clean_quarantine() {
-    let (mut rig, mut coord, _) = prepare_rig("hostr06", false).await;
+    use sha2::Digest;
+
+    let (mut rig, mut coord, _) = prepare_rig("hostr06", true).await;
     let workspace = rig.fresh_workspace("r06-node");
     let config_dir = rig.fresh_dir("r06-config");
     let node_port = free_port();
     let authority_port = free_port();
-    // Seed residue representing an interrupted prior process: it is inside the
-    // owned reader workspace and must never be guessed, adopted or deleted.
-    let residue_dir = workspace.join("reader").join("reader-op-dead-1-0");
-    std::fs::create_dir_all(&residue_dir).unwrap();
-    let residue_file = residue_dir.join("leftover");
-    write_private(&residue_file, b"interrupted-owned-residue");
+    let sentinel_key = "r06-unrelated-fixture-sentinel";
+    assert_eq!(
+        rig.fixture
+            .root_put(sentinel_key, b"unrelated-r06-sentinel")
+            .status,
+        200
+    );
     let node_config = write_node_config(
         &rig,
         &config_dir,
-        "node",
+        "node-inc1",
         Incarnation::new(1).unwrap(),
         &workspace,
         node_port,
@@ -1675,11 +2087,18 @@ async fn host_real_r06_slow_bootstrap_interrupted_residue_and_clean_quarantine()
     let live_before = records_before.get(&live_key).cloned().expect("live");
     let (qpub_before, etag_before, _) = read_qpub(&rig);
     let objects_before = rig.fixture.list_keys();
+    let sentinel_before = rig.fixture.root_get(sentinel_key);
 
-    // Slow bootstrap: the node maintains its original independent membership
-    // lease while awaiting enrolment; no successor epoch, report rewrite,
-    // provider object or owned workspace mutation occurs.
-    tokio::time::sleep(Duration::from_secs(3)).await;
+    // Empty same-root start and slow bootstrap: the node maintains its original
+    // independent membership lease while awaiting enrolment; no successor
+    // epoch, activation, workspace artifact, report rewrite or provider
+    // mutation occurs. The parent Coordinator keeps its own leader session
+    // alive during the controlled delay without enrolling the node.
+    let slow_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < slow_deadline {
+        let _ = coord.tick().await;
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
     let records_slow = rig.raw(b"/quervant/v1/").await;
     assert_eq!(
         records_slow.get(&epoch_key).map(|record| &record.value),
@@ -1691,19 +2110,140 @@ async fn host_real_r06_slow_bootstrap_interrupted_residue_and_clean_quarantine()
         .expect("live during slow bootstrap");
     assert_eq!(live_slow.value, live_before.value);
     assert_eq!(live_slow.lease, live_before.lease);
-    assert_eq!(
-        std::fs::read(&residue_file).unwrap(),
-        b"interrupted-owned-residue"
-    );
+    assert_eq!(directory_entry_count(&workspace.join("reader")), 0);
+    assert_eq!(directory_entry_count(&workspace.join("writer")), 0);
     let (qpub_slow, etag_slow, _) = read_qpub(&rig);
     assert_eq!(qpub_slow, qpub_before);
     assert_eq!(etag_slow, etag_before);
     assert_eq!(rig.fixture.list_keys(), objects_before);
+    assert_eq!(
+        rig.fixture.root_get(sentinel_key).body,
+        sentinel_before.body
+    );
+    let slow_view = ControlReader::new(rig.cluster().endpoints(&rig.cluster().pki.observer))
+        .view()
+        .await
+        .unwrap();
+    assert!(
+        slow_view
+            .managed()
+            .iter()
+            .flat_map(|managed| managed.shards())
+            .flat_map(|shard| shard.readers())
+            .all(|reader| reader.observed() == ObservedReader::NotObserved),
+        "no positive reader activation before enrolment"
+    );
 
-    // Enrolment and placement proceed, but the dirty reader workspace remains
-    // quarantined and no positive reader report is fabricated.
+    // Enrol, assign and publish a real first commit so the actual child opens a
+    // nonempty committed workspace through the qualified host path.
     enrol_live_node(&rig, &mut coord, Incarnation::new(1).unwrap()).await;
     let _ = wait_assignments(&rig, &mut coord, Incarnation::new(1).unwrap()).await;
+    let grant = coord
+        .allocate_writer_grant(shard_id(0), &rig.fixture.authority_store(0))
+        .await
+        .expect("grant inc1");
+    coord
+        .install_owner(
+            shard_id(0),
+            grant.grant_id(),
+            &rig.fixture.authority_store(0),
+        )
+        .await
+        .expect("install owner inc1");
+    publish_document(
+        &rig,
+        &mut coord,
+        grant,
+        Incarnation::new(1).unwrap(),
+        "doc-alpha",
+        "alpha",
+        0xa1,
+    )
+    .await;
+    wait_reader_report(
+        &rig,
+        Incarnation::new(1).unwrap(),
+        |observed| {
+            matches!(
+                observed,
+                ObservedReader::ReportedReady { generation: 1, .. }
+            )
+        },
+        "committed reader activation before interruption",
+    )
+    .await;
+    let artifact_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    while nonempty_workspace_files(&workspace.join("reader")) == 0 {
+        assert!(
+            tokio::time::Instant::now() < artifact_deadline,
+            "child did not materialize a nonempty committed reader workspace"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let artifact_before = workspace_file_identities(&workspace.join("reader"));
+    assert!(
+        artifact_before.iter().any(|(_, length, _)| *length > 0),
+        "recorded nonempty committed artifact identity"
+    );
+    let (qpub_committed, etag_committed, _) = read_qpub(&rig);
+    let objects_committed = rig.fixture.list_keys();
+    let sentinel_committed = rig.fixture.root_get(sentinel_key);
+
+    // Interrupt the actual child only after its own artifact exists, wait for
+    // OS termination and verify the exact bytes remain on disk.
+    let status = node_host.kill_abrupt().await;
+    assert!(!status.success());
+    assert_eq!(
+        workspace_file_identities(&workspace.join("reader")),
+        artifact_before,
+        "interrupted host residue bytes survive process death"
+    );
+    assert!(
+        artifact_before.iter().all(|(relative, length, digest)| {
+            let path = workspace.join("reader").join(relative);
+            std::fs::read(&path).ok().is_some_and(|bytes| {
+                bytes.len() as u64 == *length
+                    && <[u8; 32]>::from(sha2::Sha256::digest(&bytes)) == *digest
+            })
+        }),
+        "each recorded artifact byte identity is retained"
+    );
+
+    // Wait for the interrupted child's live lease to expire while keeping the
+    // parent Coordinator session alive. No leave was issued; the successor can
+    // register only after the crashed incarnation's lease is gone.
+    let live_expiry_deadline = tokio::time::Instant::now() + Duration::from_secs(25);
+    loop {
+        let _ = coord.tick().await;
+        let records = rig.raw(b"/quervant/v1/").await;
+        if !records.contains_key(&live_key) {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < live_expiry_deadline,
+            "interrupted child lease did not expire without a leave"
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+
+    // Fresh enrolled incarnation and leaf on the same dirty root: the residue
+    // stays retained/charged, no positive probe/report or new physical
+    // admission occurs, and remote QPUB/object/sentinel bytes are unchanged.
+    let workspace2_port = free_port();
+    let node_config2 = write_node_config(
+        &rig,
+        &config_dir,
+        "node-inc2",
+        Incarnation::new(2).unwrap(),
+        &workspace,
+        workspace2_port,
+        authority_port,
+    );
+    let fresh = HostChild::spawn(&node_bin, &node_config2);
+    wait_node_live(&rig, Incarnation::new(2).unwrap()).await;
+    enrol_live_node(&rig, &mut coord, Incarnation::new(2).unwrap()).await;
+    let (_, reader_assignment) =
+        wait_assignments(&rig, &mut coord, Incarnation::new(2).unwrap()).await;
     tokio::time::sleep(Duration::from_secs(2)).await;
     let view = ControlReader::new(rig.cluster().endpoints(&rig.cluster().pki.observer))
         .view()
@@ -1714,7 +2254,10 @@ async fn host_real_r06_slow_bootstrap_interrupted_residue_and_clean_quarantine()
         .iter()
         .flat_map(|managed| managed.shards())
         .flat_map(|shard| shard.readers())
-        .find(|reader| reader.assignment().node_id() == node())
+        .find(|reader| {
+            reader.assignment().node_id() == node()
+                && reader.assignment().incarnation() == Incarnation::new(2).unwrap()
+        })
         .map(|reader| reader.observed())
         .unwrap_or(ObservedReader::NotObserved);
     assert!(
@@ -1724,14 +2267,45 @@ async fn host_real_r06_slow_bootstrap_interrupted_residue_and_clean_quarantine()
         ),
         "dirty workspace must not report positive readiness: {observed:?}"
     );
+    let pki = rig.cluster().pki.clone();
+    let transport2 = lifecycle_transport(
+        &rig,
+        &pki.coord_a,
+        Incarnation::new(2).unwrap(),
+        pki.nodes[1].fingerprint,
+        workspace2_port,
+    );
+    let probe = transport2
+        .reader_slot_probe()
+        .probe(
+            &SlotProbeRequest::new(rig.cluster().native(), reader_assignment, None)
+                .expect("probe request"),
+        )
+        .await;
+    assert!(
+        matches!(
+            probe,
+            crate::control::placement::SlotProbeResult::Unavailable
+        ),
+        "dirty residue cannot produce a positive slot probe: {probe:?}"
+    );
     assert_eq!(
-        std::fs::read(&residue_file).unwrap(),
-        b"interrupted-owned-residue"
+        workspace_file_identities(&workspace.join("reader")),
+        artifact_before,
+        "no new physical admission or residue deletion on fresh root"
+    );
+    let (qpub_dirty, etag_dirty, _) = read_qpub(&rig);
+    assert_eq!(qpub_dirty, qpub_committed);
+    assert_eq!(etag_dirty, etag_committed);
+    assert_eq!(rig.fixture.list_keys(), objects_committed);
+    assert_eq!(
+        rig.fixture.root_get(sentinel_key).body,
+        sentinel_committed.body
     );
 
     // Shutdown with dirty/unsettled owned workspace is non-success and does
-    // not remove foreign/owned residue or fabricate a release/leave.
-    let (status, stderr) = node_host.stop_graceful_with_stderr().await;
+    // not remove residue, fabricate release or mutate remote state.
+    let (status, stderr) = fresh.stop_graceful_with_stderr().await;
     assert!(
         !status.success(),
         "dirty workspace shutdown must fail closed, never claim release"
@@ -1741,17 +2315,16 @@ async fn host_real_r06_slow_bootstrap_interrupted_residue_and_clean_quarantine()
         "{stderr}"
     );
     assert_eq!(
-        std::fs::read(&residue_file).unwrap(),
-        b"interrupted-owned-residue"
+        workspace_file_identities(&workspace.join("reader")),
+        artifact_before
     );
     let (qpub_after, etag_after, _) = read_qpub(&rig);
-    assert_eq!(qpub_after, qpub_before);
-    assert_eq!(etag_after, etag_before);
-    assert_eq!(rig.fixture.list_keys(), objects_before);
-    let records_after = rig.raw(b"/quervant/v1/").await;
+    assert_eq!(qpub_after, qpub_committed);
+    assert_eq!(etag_after, etag_committed);
+    assert_eq!(rig.fixture.list_keys(), objects_committed);
     assert_eq!(
-        records_after.get(&epoch_key).map(|record| &record.value),
-        Some(&epoch_before.value)
+        rig.fixture.root_get(sentinel_key).body,
+        sentinel_committed.body
     );
     rig.finish().await;
 }
@@ -1764,6 +2337,39 @@ async fn host_real_r07_wrong_scoped_credentials_fail_activation_and_matching_con
     let workspace_bad = rig.fresh_workspace("r07-node-bad");
     let node_bad_port = free_port();
     let authority_port = free_port();
+
+    // A second valid Writer principal scoped only to shard 1: prove its
+    // permitted read on shard 1 and the provider-enforced denial on target
+    // shard 0 CURRENT before routing the production child through the proxy.
+    let wrong_writer = rig
+        .fixture
+        .writer_shard1
+        .clone()
+        .expect("two-shard fixture has a shard-1-only writer principal");
+    let permitted_key = rig.fixture.layouts[1].full("data/index/segments/r07-scope-probe.seg");
+    let created = rig
+        .fixture
+        .root_put(&permitted_key, b"r07 permitted shard one");
+    assert_eq!(created.status, 200);
+    let permitted = rig.fixture.request_as(&wrong_writer, "GET", &permitted_key);
+    assert_eq!(
+        permitted.status,
+        200,
+        "valid shard-1-only writer must read its permitted object: {}",
+        permitted.body_text()
+    );
+    let target_key = rig.fixture.layouts[0].full("authority/CURRENT");
+    let direct_denied = rig.fixture.request_as(&wrong_writer, "GET", &target_key);
+    assert_eq!(
+        direct_denied.status,
+        403,
+        "RustFS must deny target CURRENT to the shard-1-only writer: {}",
+        direct_denied.body_text()
+    );
+    assert_eq!(direct_denied.error_code().as_deref(), Some("AccessDenied"));
+
+    let (upstream_host, upstream_port) = endpoint_host_port(rig.fixture.http.endpoint());
+    let proxy = objectstore_proxy::Proxy::start(&upstream_host, upstream_port).await;
     let valid_bad_config = write_node_config(
         &rig,
         &config_dir,
@@ -1775,7 +2381,11 @@ async fn host_real_r07_wrong_scoped_credentials_fail_activation_and_matching_con
     );
     let mut bad_value: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&valid_bad_config).unwrap()).unwrap();
-    bad_value["writer_credentials"]["secret_key"] = serde_json::json!("wrong-scoped-secret");
+    bad_value["s3_endpoint"] = serde_json::json!(proxy.endpoint);
+    bad_value["writer_credentials"] = serde_json::json!({
+        "access_key": wrong_writer.access,
+        "secret_key": wrong_writer.secret,
+    });
     let bad_config = write_private(
         &config_dir.join("node-bad-creds.json"),
         serde_json::to_vec(&bad_value).unwrap().as_slice(),
@@ -1799,9 +2409,26 @@ async fn host_real_r07_wrong_scoped_credentials_fail_activation_and_matching_con
         .expect("install owner inc1");
     let objects_before_bad = rig.fixture.list_keys();
     let (qpub_before_bad, etag_before_bad, _) = read_qpub(&rig);
-    // Give the wrong-credential child multiple reconcile cycles: its provider
-    // authorization failure must not install a writer handle or mutate QPUB.
-    tokio::time::sleep(Duration::from_secs(3)).await;
+    // Require a real upstream RustFS 403 observed through the forwarding proxy
+    // for the target key. No proxy fault rule exists, so a local or
+    // pre-provider refusal cannot satisfy this oracle.
+    let target_deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    while proxy.upstream_observed_status("GET", &target_key, 403) == 0 {
+        assert_eq!(
+            directory_entry_count(&workspace_bad.join("writer")),
+            0,
+            "wrong scoped writer credentials must not activate during observation"
+        );
+        assert!(
+            tokio::time::Instant::now() < target_deadline,
+            "wrong-scope writer never reached provider CURRENT denial through proxy"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        proxy.observed("GET", &target_key) >= 1,
+        "proxy forwarded the child target request"
+    );
     assert_eq!(
         directory_entry_count(&workspace_bad.join("writer")),
         0,
@@ -1812,12 +2439,10 @@ async fn host_real_r07_wrong_scoped_credentials_fail_activation_and_matching_con
     assert_eq!(etag_during_bad, etag_before_bad);
     assert_eq!(rig.fixture.list_keys(), objects_before_bad);
     let status = bad_host.stop_graceful().await;
-    assert!(
-        status.success(),
-        "wrong-credential child should stop cleanly"
-    );
+    assert!(status.success(), "wrong-scope child should stop cleanly");
 
-    // Matching scoped credentials activate a fresh enrolled incarnation.
+    // Matching scoped credentials activate a fresh enrolled incarnation. Its
+    // provider CURRENT GET is also forwarded through the same proxy.
     let workspace_good = rig.fresh_workspace("r07-node-good");
     let node_good_port = free_port();
     let good_config = write_node_config(
@@ -1829,6 +2454,7 @@ async fn host_real_r07_wrong_scoped_credentials_fail_activation_and_matching_con
         node_good_port,
         authority_port,
     );
+    rewrite_s3_endpoint(&good_config, &proxy.endpoint);
     let good_host = HostChild::spawn(&node_bin, &good_config);
     wait_node_live(&rig, Incarnation::new(2).unwrap()).await;
     enrol_live_node(&rig, &mut coord, Incarnation::new(2).unwrap()).await;
@@ -1859,7 +2485,7 @@ async fn host_real_r07_wrong_scoped_credentials_fail_activation_and_matching_con
         )
         .await
         .expect("install owner inc2");
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
     while directory_entry_count(&workspace_good.join("writer")) == 0 {
         assert!(
             tokio::time::Instant::now() < deadline,
@@ -1867,6 +2493,10 @@ async fn host_real_r07_wrong_scoped_credentials_fail_activation_and_matching_con
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+    assert!(
+        proxy.upstream_observed_status("GET", &target_key, 200) >= 1,
+        "matching scoped provider CURRENT access is forwarded and succeeds"
+    );
     let pointer = read_qpub(&rig).2;
     assert_eq!(
         pointer.owner().map(|owner| owner.incarnation()),
@@ -1877,5 +2507,261 @@ async fn host_real_r07_wrong_scoped_credentials_fail_activation_and_matching_con
         status.success(),
         "matching scoped control should shut down cleanly"
     );
+    proxy.stop().await;
+    rig.finish().await;
+}
+
+const R08_FULL_CASE: &str =
+    "host::tests_real::host_real_r08_shutdown_quarantine_retains_lock_until_task_settlement";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires owned three-member etcd and pinned RustFS; run tests/distributed/run-publication.sh"]
+async fn host_real_r08_shutdown_quarantine_retains_lock_until_task_settlement() {
+    if std::env::var("QUERVANT_HOST_SELF_CHILD").ok().as_deref() == Some("f2") {
+        run_r08_child_host().await;
+    }
+
+    let (mut rig, mut coord, _) = prepare_rig("hostr08", true).await;
+    let workspace = rig.fresh_workspace("r08-node");
+    let config_dir = rig.fresh_dir("r08-config");
+    let node_port = free_port();
+    let authority_port = free_port();
+    let node_config = write_node_config(
+        &rig,
+        &config_dir,
+        "node-inc1",
+        Incarnation::new(1).unwrap(),
+        &workspace,
+        node_port,
+        authority_port,
+    );
+    let block_file = config_dir.join("release-reconcile");
+    let block_text = block_file.display().to_string();
+    let mut first = SelfChild::spawn(
+        R08_FULL_CASE,
+        "f2",
+        &node_config,
+        &[("QUERVANT_HOST_F2_BLOCK_FILE", block_text.as_str())],
+    );
+    wait_node_live(&rig, Incarnation::new(1).unwrap()).await;
+    enrol_live_node(&rig, &mut coord, Incarnation::new(1).unwrap()).await;
+
+    let live_key = format!("/quervant/v1/control/nodes/{:016x}/live", node().get()).into_bytes();
+    let epoch_key = format!("/quervant/v1/control/nodes/{:016x}/epoch", node().get()).into_bytes();
+    let before = rig.raw(b"/quervant/v1/").await;
+    let epoch_before = before.get(&epoch_key).cloned().expect("epoch record");
+    let live_before = before.get(&live_key).cloned().expect("live record");
+    let enrollment_before = enrollment_records(&before);
+
+    // Graceful shutdown crosses the reconcile abort-join budget: the blocked
+    // owned task survives abort, so the host returns failure without leave and
+    // keeps the root lock in its quarantine task.
+    first.send_term();
+    let frame = first
+        .next_prefixed_line("QVF2", Duration::from_secs(25))
+        .await;
+    assert_eq!(
+        frame, "QVF2\tHOST_TASK_FAILED",
+        "quarantined shutdown must report failure without success"
+    );
+    assert!(
+        first.child.try_wait().unwrap().is_none(),
+        "child keeps its runtime alive so the quarantine owns the root"
+    );
+    let after_failure = rig.raw(b"/quervant/v1/").await;
+    assert_eq!(
+        after_failure.get(&epoch_key),
+        Some(&epoch_before),
+        "no new registration or epoch"
+    );
+    assert_eq!(
+        enrollment_records(&after_failure),
+        enrollment_before,
+        "no enrollment rewrite"
+    );
+    let live_after = after_failure
+        .get(&live_key)
+        .expect("no leave removed the live proof");
+    assert_eq!(
+        live_after.value, live_before.value,
+        "same incarnation live proof remains; no leave was issued"
+    );
+    let view_after = ControlReader::new(rig.cluster().endpoints(&rig.cluster().pki.observer))
+        .view()
+        .await
+        .unwrap();
+    assert_eq!(
+        view_after.nodes().iter().find_map(|entry| {
+            (entry.profile().node_id() == node())
+                .then(|| entry.live_incarnation())
+                .flatten()
+        }),
+        Some(Incarnation::new(1).unwrap()),
+        "the original incarnation remains live after failed shutdown"
+    );
+
+    let node_bin = host_binary("quervant-search-node", "QUERVANT_HOST_NODE_BIN");
+    let mut contender = HostChild::spawn(&node_bin, &node_config);
+    let status = contender
+        .wait_timeout(Duration::from_secs(10))
+        .await
+        .expect("second OS Search Node exits at root lock");
+    assert!(!status.success());
+    let stderr = contender.read_stderr().await;
+    assert!(stderr.contains("HOST_ROOT_LOCK_BUSY"), "{stderr}");
+    let after_contender = rig.raw(b"/quervant/v1/").await;
+    assert_eq!(
+        after_contender, after_failure,
+        "contention has no etcd effect"
+    );
+
+    // Release the blocked section. Either the task settles cleanly and the
+    // quarantine releases the lock only after verified settlement, or the
+    // quarantine retains ownership until process termination. Both must avoid
+    // leave/success while uncertain.
+    write_private(&block_file, b"release");
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let mut contender = HostChild::spawn(&node_bin, &node_config);
+    let retained = if let Some(status) = contender.wait_timeout(Duration::from_secs(3)).await {
+        assert!(!status.success());
+        let stderr = contender.read_stderr().await;
+        assert!(stderr.contains("HOST_ROOT_LOCK_BUSY"), "{stderr}");
+        let after_release = rig.raw(b"/quervant/v1/").await;
+        assert_eq!(
+            after_release, after_failure,
+            "no leave/release while retained"
+        );
+        true
+    } else {
+        // Clean join and verified physical settlement released the lock while
+        // the first process stayed alive; stop this probe before the successor.
+        let _ = contender.kill_abrupt().await;
+        let after_release = rig.raw(b"/quervant/v1/").await;
+        assert_eq!(
+            after_release.get(&epoch_key),
+            Some(&epoch_before),
+            "clean settlement issues no new epoch"
+        );
+        assert_eq!(
+            enrollment_records(&after_release),
+            enrollment_before,
+            "clean settlement issues no enrollment rewrite"
+        );
+        false
+    };
+
+    // A fresh incarnation on the same root starts after either verified clean
+    // settlement or first-process termination (OS flock release after tasks).
+    if retained {
+        let _ = first.kill_abrupt().await;
+    }
+    let workspace2_port = free_port();
+    let node_config2 = write_node_config(
+        &rig,
+        &config_dir,
+        "node-inc2",
+        Incarnation::new(2).unwrap(),
+        &workspace,
+        workspace2_port,
+        authority_port,
+    );
+    let fresh = HostChild::spawn(&node_bin, &node_config2);
+    wait_node_live(&rig, Incarnation::new(2).unwrap()).await;
+    let after_fresh = rig.raw(b"/quervant/v1/").await;
+    assert_ne!(
+        after_fresh.get(&epoch_key),
+        Some(&epoch_before),
+        "fresh launch acquired the same root and registered"
+    );
+    let status = fresh.stop_graceful().await;
+    assert!(status.success(), "fresh launch shutdown failed: {status:?}");
+    if !retained {
+        let _ = first.kill_abrupt().await;
+    }
+    rig.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires owned three-member etcd and pinned RustFS; run tests/distributed/run-publication.sh"]
+async fn host_real_r09_live_in_flight_bound_and_recovery() {
+    let (mut rig, mut coord, _) = prepare_rig("hostr09", false).await;
+    let workspace = rig.fresh_workspace("r09-node");
+    let config_dir = rig.fresh_dir("r09-config");
+    let node_port = free_port();
+    let authority_port = free_port();
+    let node_config = write_node_config(
+        &rig,
+        &config_dir,
+        "node",
+        Incarnation::new(1).unwrap(),
+        &workspace,
+        node_port,
+        authority_port,
+    );
+    let (upstream_host, upstream_port) = endpoint_host_port(rig.fixture.http.endpoint());
+    let proxy = objectstore_proxy::Proxy::start(&upstream_host, upstream_port).await;
+    let mut value: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&node_config).unwrap()).unwrap();
+    value["s3_endpoint"] = serde_json::json!(proxy.endpoint);
+    value["capacity_roster"][0]["share"]["in_flight_calls"] = serde_json::json!(1);
+    write_private(&node_config, serde_json::to_vec(&value).unwrap().as_slice());
+    let target_key = rig.fixture.layouts[0].full("authority/CURRENT");
+    let release = Arc::new(tokio::sync::Notify::new());
+    proxy.add_rule(objectstore_proxy::Rule {
+        method: "GET".to_owned(),
+        key_contains: target_key.clone(),
+        nth: 1,
+        fault: objectstore_proxy::Fault::DelayUntil(Arc::clone(&release)),
+    });
+
+    let node_bin = host_binary("quervant-search-node", "QUERVANT_HOST_NODE_BIN");
+    let node_host = HostChild::spawn(&node_bin, &node_config);
+    wait_node_live(&rig, Incarnation::new(1).unwrap()).await;
+    enrol_live_node(&rig, &mut coord, Incarnation::new(1).unwrap()).await;
+    let _ = wait_assignments(&rig, &mut coord, Incarnation::new(1).unwrap()).await;
+    let parked_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    while proxy.observed("GET", &target_key) == 0 {
+        assert!(
+            tokio::time::Instant::now() < parked_deadline,
+            "host did not issue its first provider call"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    // The single configured in-flight permit is held by the parked provider
+    // call; no second provider request may arrive before release.
+    tokio::time::sleep(Duration::from_millis(750)).await;
+    assert_eq!(
+        proxy.observed("GET", &target_key),
+        1,
+        "host in-flight-call bound prevented a concurrent provider call"
+    );
+
+    release.notify_one();
+    wait_reader_report(
+        &rig,
+        Incarnation::new(1).unwrap(),
+        |o| o == ObservedReader::ReportedEmpty,
+        "reader empty after in-flight recovery",
+    )
+    .await;
+    let recovered_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    let count_before = proxy.observed("GET", &target_key);
+    while proxy.observed("GET", &target_key) <= count_before {
+        assert!(
+            tokio::time::Instant::now() < recovered_deadline,
+            "released host did not resume provider calls"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        proxy.observed("GET", &target_key) >= 2,
+        "both role paths recovered after the parked provider call"
+    );
+    let status = node_host.stop_graceful().await;
+    assert!(
+        status.success(),
+        "recovered host should shut down cleanly: {status:?}"
+    );
+    proxy.stop().await;
     rig.finish().await;
 }

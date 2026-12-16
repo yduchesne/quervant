@@ -590,3 +590,61 @@ fn shutdown_settlement_requires_every_owner_counter_and_workspace_clean() {
     };
     assert!(super::node::owner_physically_settled(&closed));
 }
+
+#[tokio::test]
+async fn host_cycle_snapshot_frame_and_test_hooks_are_bounded() {
+    use super::test_support::{
+        BlockPoint, HostCycleSnapshot, HostTestHooks, active, block_if_configured, clear, install,
+        record_authority_channel,
+    };
+
+    let hooks = HostTestHooks::new(None, None);
+    let mut updates = hooks.subscribe();
+    let snapshot = HostCycleSnapshot {
+        cycles: 7,
+        report_attempts: 3,
+        records: 2,
+        queued: 0,
+        unsettled_tasks: 0,
+        pins: 0,
+        predispatch_calls: 0,
+        active_calls: 0,
+        tasks_started: 4,
+        released: 1,
+        peak_reader_slots: 1,
+        peak_writer_slots: 1,
+        peak_materialization_slots: 1,
+        peak_memory_mib: 4096,
+        peak_workspace_mib: 4096,
+        reader_core_opens: 1,
+        reader_qpub_reads: 8,
+        reader_evidence_observations: 8,
+        writer_core_opens: 1,
+        writer_qpub_reads: 8,
+        writer_evidence_observations: 8,
+        authority_channels: 0,
+    };
+    hooks.publish(snapshot);
+    updates.changed().await.expect("snapshot watch update");
+    assert_eq!(*updates.borrow(), Some(snapshot));
+    let frame = snapshot.to_frame();
+    assert!(frame.starts_with("QVCYCLE\t"));
+    assert_eq!(HostCycleSnapshot::parse_frame(&frame), Some(snapshot));
+    assert_eq!(HostCycleSnapshot::parse_frame("QVCYCLE\t1"), None);
+    assert_eq!(HostCycleSnapshot::parse_frame("not-a-frame"), None);
+
+    let release_dir = temp_dir("hook-release");
+    let release = release_dir.path().join("release");
+    std::fs::write(&release, b"ready").unwrap();
+    install(std::sync::Arc::new(HostTestHooks::new(
+        Some(release),
+        Some(release_dir.path().join("missing-unused")),
+    )));
+    assert!(active().is_some());
+    block_if_configured(BlockPoint::Membership);
+    record_authority_channel();
+    assert_eq!(active().unwrap().authority_channels(), 1);
+    assert_eq!(hooks.authority_channels(), 0);
+    clear();
+    assert!(active().is_none());
+}

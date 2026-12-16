@@ -289,7 +289,7 @@ their existing owners and gates, and D04 is not marked complete.
 ## D05-G2 host runner evidence
 
 `bash tests/distributed/run-publication.sh` includes the D05-G2 production host
-cases (`host_real_r01`–`host_real_r07` from the crate-internal lib target and
+cases (`host_real_r01`–`host_real_r09` from the crate-internal lib target and
 `host_process_r01` from the `host_process` integration target). The parent
 retains the delegated child's sanitized per-case outcomes and exact result via a
 validated private auxiliary artifact directory rather than inferring PASS

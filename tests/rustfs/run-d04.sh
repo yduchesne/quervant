@@ -90,6 +90,8 @@ readonly -a HOST_REAL_LIB_TESTS=(
   host::tests_real::host_real_r05_stable_cycles_and_coordinator_disconnection
   host::tests_real::host_real_r06_slow_bootstrap_interrupted_residue_and_clean_quarantine
   host::tests_real::host_real_r07_wrong_scoped_credentials_fail_activation_and_matching_control_succeeds
+  host::tests_real::host_real_r08_shutdown_quarantine_retains_lock_until_task_settlement
+  host::tests_real::host_real_r09_live_in_flight_bound_and_recovery
 )
 readonly HOST_PROCESS_TARGET="host_process"
 readonly -a HOST_PROCESS_TESTS=(
@@ -641,6 +643,32 @@ require_pinned_protoc() {
   fi
 }
 
+# Extract the exact allowlisted `test <name> ... FAILED` identities from a
+# sanitized Cargo output capture. Returns one per line, sorted and unique.
+extract_failed_cases() {
+  local output="$1"
+  printf '%s\n' "$output" \
+    | sed -n 's/^test \([A-Za-z0-9_.:-]*\) \.\.\. FAILED$/\1/p' \
+    | sort -u
+}
+
+# Classify a failed exact Cargo invocation only when sanitized output names
+# exactly one failed test; otherwise the caller retains UNKNOWN.
+classify_exact_failed_case() {
+  local label="$1"
+  local selected="$2"
+  local status="$3"
+  local output="$4"
+  local failed_names count failed_name
+  failed_names="$(extract_failed_cases "$output")"
+  count="$(printf '%s\n' "$failed_names" | grep -c . || true)"
+  if [[ "$count" == "1" ]]; then
+    failed_name="$(printf '%s\n' "$failed_names" | head -n 1)"
+    record_case "$failed_name" FAIL "ASSERTION_FAILED" "tests/rustfs/run-d04.sh" "$label"
+    test_fail TEST_CASE_FAILED "${label} ${failed_name} failed with status ${status}"
+  fi
+}
+
 # Execute one discovered ignored crate-internal case exactly once and require
 # ordinary Cargo output to report exactly one passed and zero failed tests. A
 # successful Cargo exit that selected or executed no case is a failure, never a
@@ -658,6 +686,7 @@ run_distributed_lib_exact() {
   fi
   printf '%s\n' "$output"
   if [[ "$status" -ne 0 ]]; then
+    classify_exact_failed_case "$label" "$name" "$status" "$output"
     record_case "$name" FAIL "EXIT_${status}" "tests/rustfs/run-d04.sh" "$label"
     unknown_fail CASE_COMMAND_UNKNOWN "$status" "${label} ${name} failed with status ${status}"
   fi
@@ -688,6 +717,7 @@ run_distributed_test_exact() {
   fi
   printf '%s\n' "$output"
   if [[ "$status" -ne 0 ]]; then
+    classify_exact_failed_case "$label" "$name" "$status" "$output"
     record_case "$name" FAIL "EXIT_${status}" "tests/rustfs/run-d04.sh" "$label"
     unknown_fail CASE_COMMAND_UNKNOWN "$status" "${label} ${name} failed with status ${status}"
   fi

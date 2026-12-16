@@ -4039,6 +4039,107 @@ async fn host_trusted_instruction_refuses_without_ready_renewal_proof() {
     assert_eq!(rig.pointer_bytes(), pointer_before);
 }
 
+#[tokio::test]
+async fn host_trusted_turn_rechecks_due_renewal_after_acquiring_the_guard() {
+    use crate::service::application::TrustedOutcome;
+
+    let mut rig = NativeRig::ready("host-trusted-turn-recheck").await;
+    let node = NodeId::new(1).unwrap();
+    let inc_two = Incarnation::new(2).unwrap();
+
+    macro_rules! deferred_without_mutation {
+        ($call:expr) => {{
+            assert!(matches!(
+                rig.service.renew().await,
+                RenewalOutcome::Renewed(_)
+            ));
+            let etcd_before = rig.etcd_image();
+            let pointer_before = rig.pointer_bytes();
+            rig.objects.reset();
+            let (arrived, release) = rig.service.arm_trusted_turn_pause_for_test();
+            let (outcome, ()) = tokio::join!($call, async {
+                arrived.await.expect("trusted turn paused under guard");
+                // Renewal marks itself Due before trying the same held guard;
+                // it must defer and leave admission closed when released.
+                assert!(matches!(
+                    rig.service.renew().await,
+                    RenewalOutcome::Deferred
+                ));
+                release.send(()).expect("release trusted turn barrier");
+            });
+            assert!(
+                matches!(outcome, TrustedOutcome::Deferred),
+                "trusted call admitted under a Due renewal: {outcome:?}"
+            );
+            assert_eq!(rig.etcd_image(), etcd_before, "no etcd mutation");
+            assert_eq!(rig.pointer_bytes(), pointer_before, "no QPUB mutation");
+            assert_eq!(rig.objects.mutations(), (0, 0, 0), "no provider mutation");
+            assert_eq!(rig.objects.counts(), (0, 0, 0), "no provider op");
+        }};
+    }
+
+    // Every shared trusted mutation entry is fenced by the post-guard check.
+    deferred_without_mutation!(rig.service.trusted_bootstrap_enrollment());
+    assert!(matches!(
+        rig.service.renew().await,
+        RenewalOutcome::Renewed(_)
+    ));
+    assert!(matches!(
+        rig.service.trusted_bootstrap_enrollment().await,
+        TrustedOutcome::Completed(crate::control::ChangeOutcome::Unchanged)
+    ));
+
+    deferred_without_mutation!(rig.service.trusted_allocate_writer_grant(shard()));
+    assert!(matches!(
+        rig.service.renew().await,
+        RenewalOutcome::Renewed(_)
+    ));
+    match rig.service.trusted_allocate_writer_grant(shard()).await {
+        TrustedOutcome::Completed(granted) => assert_eq!(granted.grant_id(), grant(1)),
+        other => panic!("renewed allocation must complete once: {other:?}"),
+    }
+
+    deferred_without_mutation!(rig.service.trusted_install_owner(shard(), grant(1)));
+    assert!(matches!(
+        rig.service.renew().await,
+        RenewalOutcome::Renewed(_)
+    ));
+    match rig.service.trusted_install_owner(shard(), grant(1)).await {
+        TrustedOutcome::Completed(installed) => {
+            assert_eq!(installed.owner(), owner_at(1, 1, 1));
+        }
+        other => panic!("renewed installation must complete once: {other:?}"),
+    }
+
+    // Register the second roster incarnation so the enrollment instruction has
+    // a legitimate fresh mutation to apply after its admitted turn.
+    rig.node.leave().await.expect("leave inc1");
+    assert!(matches!(
+        rig.node.tick().await.expect("register inc2"),
+        crate::control::NodeTick::Registered { incarnation } if incarnation == inc_two
+    ));
+
+    deferred_without_mutation!(rig.service.trusted_enrol_node(node, inc_two));
+    assert!(matches!(
+        rig.service.renew().await,
+        RenewalOutcome::Renewed(_)
+    ));
+    match rig.service.trusted_enrol_node(node, inc_two).await {
+        TrustedOutcome::Completed(crate::control::ChangeOutcome::Changed) => {}
+        other => panic!("unexpected enrol outcome: {other:?}"),
+    }
+
+    deferred_without_mutation!(rig.service.trusted_revoke_node(node, inc_two));
+    assert!(matches!(
+        rig.service.renew().await,
+        RenewalOutcome::Renewed(_)
+    ));
+    match rig.service.trusted_revoke_node(node, inc_two).await {
+        TrustedOutcome::Completed(crate::control::ChangeOutcome::Changed) => {}
+        other => panic!("unexpected revoke outcome: {other:?}"),
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn host_instruction_worker_retries_1_2_4_5_without_resetting_on_successful_renewal() {
     use crate::host::LocalInstruction;

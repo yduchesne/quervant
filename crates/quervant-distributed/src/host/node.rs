@@ -134,6 +134,8 @@ impl LazyAuthorityPublisher {
             .map_err(|_| CallError::Transport(TransportFailure::TlsOrConnect))?;
         let client = Arc::new(AuthorityClient::connect(config).await?);
         *guard = Some(Arc::clone(&client));
+        #[cfg(test)]
+        super::test_support::record_authority_channel();
         Ok(client)
     }
 
@@ -228,10 +230,53 @@ fn collect_desired_work(
     Ok(work)
 }
 
-struct NodeRuntime<S: quervant_objectstore::ObjectStore + 'static> {
+/// The bounded local-status reporting seam used by the host reconcile cycle.
+///
+/// Production binds it to the shared [`GuardedReaderAuthority`]; the native
+/// host fixture supplies an exact recording reporter without weakening the
+/// lifecycle's fresh evidence path.
+trait NodeReportAuthority: Send + Sync {
+    fn report_status<'a, S: quervant_objectstore::ObjectStore + 'static>(
+        &'a self,
+        lifecycle: &'a ReaderLifecycle<S>,
+        assignment: Assignment,
+    ) -> Pin<
+        Box<
+            dyn Future<Output = Result<crate::control::GuardedReportOutcome, ReaderError>>
+                + Send
+                + 'a,
+        >,
+    >;
+
+    fn clear_completed(&self);
+}
+
+impl NodeReportAuthority for GuardedReaderAuthority {
+    fn report_status<'a, S: quervant_objectstore::ObjectStore + 'static>(
+        &'a self,
+        lifecycle: &'a ReaderLifecycle<S>,
+        assignment: Assignment,
+    ) -> Pin<
+        Box<
+            dyn Future<Output = Result<crate::control::GuardedReportOutcome, ReaderError>>
+                + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(GuardedReaderAuthority::report_status(
+            self, lifecycle, assignment,
+        ))
+    }
+
+    fn clear_completed(&self) {
+        GuardedReaderAuthority::clear_completed(self);
+    }
+}
+
+struct NodeRuntime<S: quervant_objectstore::ObjectStore + 'static, R: NodeReportAuthority> {
     reader: Arc<ReaderLifecycle<S>>,
     writer: Arc<WriterLifecycle<S>>,
-    reader_authority: Arc<GuardedReaderAuthority>,
+    reader_authority: Arc<R>,
     node: NodeId,
     incarnation: Incarnation,
     known_readers: BTreeMap<AssignmentKey, Assignment>,
@@ -242,17 +287,51 @@ struct NodeRuntime<S: quervant_objectstore::ObjectStore + 'static> {
     enrolled_once: bool,
 }
 
-impl<S: quervant_objectstore::ObjectStore + 'static> NodeRuntime<S> {
+impl<S: quervant_objectstore::ObjectStore + 'static, R: NodeReportAuthority> NodeRuntime<S, R> {
     async fn reconcile_cycle(&mut self, view: &ControlView) -> Result<(), HostError> {
         let work = collect_desired_work(view, self.node, self.incarnation)?;
         self.reconcile_work(work).await?;
         self.cycles = self.cycles.saturating_add(1);
+        #[cfg(test)]
+        self.publish_cycle_snapshot();
         Ok(())
     }
 
+    #[cfg(test)]
+    fn publish_cycle_snapshot(&self) {
+        let Some(hooks) = super::test_support::active() else {
+            return;
+        };
+        let owner = self.reader.owner().snapshot();
+        hooks.publish(super::test_support::HostCycleSnapshot {
+            cycles: self.cycles,
+            report_attempts: self.report_attempts,
+            records: owner.records,
+            queued: owner.queued,
+            unsettled_tasks: owner.unsettled_tasks,
+            pins: owner.pins,
+            predispatch_calls: owner.predispatch_calls,
+            active_calls: owner.active_calls,
+            tasks_started: owner.tasks_started,
+            released: owner.released,
+            peak_reader_slots: owner.peak.reader_slots(),
+            peak_writer_slots: owner.peak.writer_slots(),
+            peak_materialization_slots: owner.peak.materialization_slots(),
+            peak_memory_mib: owner.peak.memory_mib(),
+            peak_workspace_mib: owner.peak.workspace_mib(),
+            reader_core_opens: self.reader.core_opens(),
+            reader_qpub_reads: self.reader.qpub_reads(),
+            reader_evidence_observations: self.reader.evidence_observations(),
+            writer_core_opens: self.writer.core_opens(),
+            writer_qpub_reads: self.writer.qpub_reads(),
+            writer_evidence_observations: self.writer.evidence_observations(),
+            authority_channels: hooks.authority_channels(),
+        });
+    }
+
     async fn reconcile_work(&mut self, work: DesiredWork) -> Result<(), HostError> {
-        // Derive exact stale identities from the already collected bounded maps
-        // before any awaited replacement work.
+        // Derive exact stale identities and every desired Drain identity from
+        // the already collected bounded maps before any awaited work.
         let stale_readers: Vec<(AssignmentKey, Assignment)> = self
             .known_readers
             .iter()
@@ -265,44 +344,39 @@ impl<S: quervant_objectstore::ObjectStore + 'static> NodeRuntime<S> {
             .filter(|(key, _)| !work.writers.contains_key(key))
             .map(|(key, assignment)| (*key, *assignment))
             .collect();
-        // Close new admission and positive probes for each removed identity
-        // synchronously, retaining installed handles, pins and charges so an
-        // eligible replacement can overlap before physical retirement.
+        let desired_drains: Vec<Assignment> = work
+            .readers
+            .values()
+            .filter(|(_, mode)| *mode == ReaderMode::Drain)
+            .map(|(assignment, _)| *assignment)
+            .collect();
+        // Close new admission and positive probes synchronously for each
+        // removed identity and each desired Drain while retaining installed
+        // handles, pins and charges so eligible replacement can overlap before
+        // physical retirement. No earlier Assign reconciliation may interleave.
         for (_, assignment) in &stale_readers {
+            self.reader.fence_assignment(*assignment);
+        }
+        for assignment in &desired_drains {
             self.reader.fence_assignment(*assignment);
         }
         for (_, assignment) in &stale_writers {
             self.writer.fence_assignment(*assignment);
         }
-        let mut desired_readers = BTreeMap::new();
+        // Retain exact desired Drain identities and their cleanup/report intent
+        // before any awaited work so an early cancel or fatal error cannot lose
+        // them.
+        self.desired_drains = desired_drains.clone();
+        for assignment in &desired_drains {
+            self.known_readers
+                .insert(assignment_key(*assignment), *assignment);
+        }
         for (key, (assignment, mode)) in &work.readers {
-            desired_readers.insert(*key, *assignment);
-            match mode {
-                ReaderMode::Assign => {
-                    self.known_readers.insert(*key, *assignment);
-                    match self.reader.reconcile(*assignment).await {
-                        Ok(_) => {
-                            self.enrolled_once = true;
-                            self.report_attempts = self.report_attempts.saturating_add(1);
-                            if self
-                                .reader_authority
-                                .report_status(&self.reader, *assignment)
-                                .await
-                                .is_err()
-                            {
-                                self.reader_authority.clear_completed();
-                            }
-                        }
-                        Err(ReaderError::EnrollmentUnavailable) if self.enrolled_once => {
-                            return Err(HostError::ControlFatal);
-                        }
-                        Err(_) => {}
-                    }
-                }
-                ReaderMode::Drain => {
-                    self.known_readers.insert(*key, *assignment);
-                    let _ = self.reader.cancel(*assignment);
-                    if self.reader.status(*assignment).observation == ReaderObservation::Released {
+            if *mode == ReaderMode::Assign {
+                self.known_readers.insert(*key, *assignment);
+                match self.reader.reconcile(*assignment).await {
+                    Ok(_) => {
+                        self.enrolled_once = true;
                         self.report_attempts = self.report_attempts.saturating_add(1);
                         if self
                             .reader_authority
@@ -313,12 +387,31 @@ impl<S: quervant_objectstore::ObjectStore + 'static> NodeRuntime<S> {
                             self.reader_authority.clear_completed();
                         }
                     }
+                    Err(ReaderError::EnrollmentUnavailable) if self.enrolled_once => {
+                        return Err(HostError::ControlFatal);
+                    }
+                    Err(_) => {}
                 }
             }
         }
-        let mut desired_writers = BTreeMap::new();
+        // Retire exact desired Drain rows only after Assign reconciliation and
+        // report Released only for an exact desired Drain after observed
+        // physical release.
+        for assignment in &desired_drains {
+            let _ = self.reader.cancel(*assignment);
+            if self.reader.status(*assignment).observation == ReaderObservation::Released {
+                self.report_attempts = self.report_attempts.saturating_add(1);
+                if self
+                    .reader_authority
+                    .report_status(&self.reader, *assignment)
+                    .await
+                    .is_err()
+                {
+                    self.reader_authority.clear_completed();
+                }
+            }
+        }
         for (key, assignment) in &work.writers {
-            desired_writers.insert(*key, *assignment);
             self.known_writers.insert(*key, *assignment);
             match self.writer.reconcile(*assignment).await {
                 Ok(_) => self.enrolled_once = true,
@@ -343,12 +436,6 @@ impl<S: quervant_objectstore::ObjectStore + 'static> NodeRuntime<S> {
                 self.known_writers.remove(&key);
             }
         }
-        self.desired_drains = work
-            .readers
-            .values()
-            .filter(|(_, mode)| *mode == ReaderMode::Drain)
-            .map(|(assignment, _)| *assignment)
-            .collect();
         Ok(())
     }
 }
@@ -370,6 +457,8 @@ async fn membership_loop(
     cancel: CancellationToken,
     fatal: mpsc::Sender<HostError>,
 ) {
+    #[cfg(test)]
+    super::test_support::block_if_configured(super::test_support::BlockPoint::Membership);
     let mut backoff = RetryBackoff::new();
     loop {
         if cancel.is_cancelled() {
@@ -400,12 +489,14 @@ async fn membership_loop(
     }
 }
 
-async fn reconcile_loop<S: quervant_objectstore::ObjectStore + 'static>(
+async fn reconcile_loop<S: quervant_objectstore::ObjectStore + 'static, R: NodeReportAuthority>(
     endpoints: ControlEndpoints,
-    runtime: &mut NodeRuntime<S>,
+    runtime: &mut NodeRuntime<S, R>,
     cancel: CancellationToken,
     fatal: mpsc::Sender<HostError>,
 ) {
+    #[cfg(test)]
+    super::test_support::block_if_configured(super::test_support::BlockPoint::Reconcile);
     let mut reader = ControlReader::new(endpoints);
     let mut backoff = RetryBackoff::new();
     loop {
@@ -443,8 +534,8 @@ pub(super) fn owner_physically_settled(owner: &crate::local::OwnerSnapshot) -> b
         && !owner.cleanup_pending
 }
 
-async fn drain_runtime<S: quervant_objectstore::ObjectStore + 'static>(
-    runtime: &mut NodeRuntime<S>,
+async fn drain_runtime<S: quervant_objectstore::ObjectStore + 'static, R: NodeReportAuthority>(
+    runtime: &mut NodeRuntime<S, R>,
     service: &LifecycleService,
 ) -> bool {
     let deadline = Instant::now() + MAX_DRAIN_WAIT;
@@ -497,6 +588,68 @@ async fn drain_runtime<S: quervant_objectstore::ObjectStore + 'static>(
         }
     }
     settled
+}
+
+struct QuarantineState<S: quervant_objectstore::ObjectStore + 'static, R: NodeReportAuthority> {
+    lock: Option<NodeRootLock>,
+    server_task: Option<tokio::task::JoinHandle<Result<(), HostError>>>,
+    membership_task: Option<tokio::task::JoinHandle<()>>,
+    reconcile_task: Option<tokio::task::JoinHandle<NodeRuntime<S, R>>>,
+    runtime: Option<NodeRuntime<S, R>>,
+    service: Option<Arc<LifecycleService>>,
+}
+
+/// Retain process ownership of the root lock until every detached owned task
+/// has actually joined and the shared owner/workspace/service settlement is
+/// verified. If settlement cannot be verified, keep the lock without polling
+/// for the remaining process lifetime.
+async fn quarantine_owned_work<
+    S: quervant_objectstore::ObjectStore + 'static,
+    R: NodeReportAuthority,
+>(
+    mut state: QuarantineState<S, R>,
+    early_drop_lock: bool,
+) {
+    if early_drop_lock {
+        drop(state.lock.take());
+    }
+    let mut joined_clean = true;
+    if let Some(task) = state.server_task.take()
+        && !matches!(task.await, Ok(Ok(())))
+    {
+        joined_clean = false;
+    }
+    if let Some(task) = state.membership_task.take()
+        && !matches!(task.await, Ok(()))
+    {
+        joined_clean = false;
+    }
+    if let Some(task) = state.reconcile_task.take() {
+        match task.await {
+            Ok(runtime) => state.runtime = Some(runtime),
+            Err(_) => joined_clean = false,
+        }
+    }
+    if joined_clean
+        && let Some(runtime) = state.runtime.take()
+        && let Some(service) = state.service.as_ref()
+    {
+        let mut runtime = runtime;
+        if drain_runtime(&mut runtime, service).await {
+            tracing::debug!(
+                target: "quervant_distributed::host",
+                cycles = runtime.cycles,
+                report_attempts = runtime.report_attempts,
+                event_kind = "search_node_quarantine_settled"
+            );
+            drop(state.lock.take());
+            return;
+        }
+    }
+    // Keep the lock owned by this process-owned task until process
+    // termination; do not poll, retry, leave or claim successful shutdown.
+    let _retained_lock = state.lock.take();
+    std::future::pending::<()>().await;
 }
 
 /// Build and run one Search Node host from its validated private config path.
@@ -625,18 +778,18 @@ pub async fn run_search_node(
     let (fatal_tx, mut fatal_rx) = mpsc::channel(4);
 
     let server_stop = server_cancel.clone();
-    let mut server_task = tokio::spawn(async move {
+    let mut server_task = Some(tokio::spawn(async move {
         server
             .serve(listener, server_stop)
             .await
             .map_err(|_| HostError::ServerFailed)
-    });
+    }));
     let membership_share = Arc::clone(&share);
     let membership_stop = membership_cancel.clone();
     let membership_fatal = fatal_tx.clone();
-    let mut membership_task = tokio::spawn(async move {
+    let mut membership_task = Some(tokio::spawn(async move {
         membership_loop(membership_share, membership_stop, membership_fatal).await;
-    });
+    }));
     let runtime = NodeRuntime {
         reader: Arc::clone(&reader),
         writer: Arc::clone(&writer),
@@ -653,7 +806,7 @@ pub async fn run_search_node(
     let reconcile_endpoints = config.endpoints.clone();
     let reconcile_stop = reconcile_cancel.clone();
     let reconcile_fatal = fatal_tx.clone();
-    let mut reconcile_task = tokio::spawn(async move {
+    let mut reconcile_task = Some(tokio::spawn(async move {
         let mut runtime = runtime;
         reconcile_loop(
             reconcile_endpoints,
@@ -663,7 +816,7 @@ pub async fn run_search_node(
         )
         .await;
         runtime
-    });
+    }));
 
     let mut outcome = Ok(());
     tokio::select! {
@@ -672,7 +825,7 @@ pub async fn run_search_node(
         error = fatal_rx.recv() => {
             outcome = Err(error.unwrap_or(HostError::ControlFatal));
         }
-        result = &mut server_task => {
+        result = server_task.as_mut().expect("server task") => {
             if !server_cancel.is_cancelled() {
                 outcome = Err(match result {
                     Ok(Ok(())) => HostError::ServerFailed,
@@ -681,7 +834,7 @@ pub async fn run_search_node(
                 });
             }
         }
-        result = &mut membership_task => {
+        result = membership_task.as_mut().expect("membership task") => {
             if !membership_cancel.is_cancelled() {
                 outcome = Err(match result {
                     Ok(()) => HostError::ControlFatal,
@@ -701,81 +854,129 @@ pub async fn run_search_node(
     membership_cancel.cancel();
     reconcile_cancel.cancel();
 
-    let mut joined_clean = true;
-    match tokio::time::timeout(Duration::from_secs(6), &mut server_task).await {
-        Ok(Ok(Ok(()))) => {}
+    let mut all_joined = true;
+    match tokio::time::timeout(
+        Duration::from_secs(6),
+        server_task.as_mut().expect("server task"),
+    )
+    .await
+    {
+        Ok(Ok(Ok(()))) => {
+            server_task = None;
+        }
         Ok(Ok(Err(error))) => {
+            server_task = None;
             if outcome.is_ok() {
                 outcome = Err(error);
             }
-            joined_clean = false;
         }
         Ok(Err(_)) => {
+            server_task = None;
             if outcome.is_ok() {
                 outcome = Err(HostError::TaskFailed);
             }
-            joined_clean = false;
         }
         Err(_) => {
-            server_task.abort();
-            let _ = tokio::time::timeout(Duration::from_secs(2), &mut server_task).await;
+            server_task.as_mut().expect("server task").abort();
+            match tokio::time::timeout(
+                Duration::from_secs(2),
+                server_task.as_mut().expect("server task"),
+            )
+            .await
+            {
+                Ok(_) => {
+                    server_task = None;
+                }
+                Err(_) => all_joined = false,
+            }
             if outcome.is_ok() {
                 outcome = Err(HostError::TaskFailed);
             }
-            joined_clean = false;
         }
     }
-    match tokio::time::timeout(Duration::from_secs(2), &mut membership_task).await {
-        Ok(Ok(())) => {}
+    match tokio::time::timeout(
+        Duration::from_secs(2),
+        membership_task.as_mut().expect("membership task"),
+    )
+    .await
+    {
+        Ok(Ok(())) => {
+            membership_task = None;
+        }
         Ok(Err(_)) => {
+            membership_task = None;
             if outcome.is_ok() {
                 outcome = Err(HostError::TaskFailed);
             }
-            joined_clean = false;
         }
         Err(_) => {
-            membership_task.abort();
-            let _ = tokio::time::timeout(Duration::from_secs(2), &mut membership_task).await;
+            membership_task.as_mut().expect("membership task").abort();
+            match tokio::time::timeout(
+                Duration::from_secs(2),
+                membership_task.as_mut().expect("membership task"),
+            )
+            .await
+            {
+                Ok(_) => {
+                    membership_task = None;
+                }
+                Err(_) => all_joined = false,
+            }
             if outcome.is_ok() {
                 outcome = Err(HostError::TaskFailed);
             }
-            joined_clean = false;
         }
     }
-    let runtime = match tokio::time::timeout(Duration::from_secs(3), &mut reconcile_task).await {
-        Ok(Ok(runtime)) => Some(runtime),
+    let mut runtime = None;
+    match tokio::time::timeout(
+        Duration::from_secs(3),
+        reconcile_task.as_mut().expect("reconcile task"),
+    )
+    .await
+    {
+        Ok(Ok(runtime_result)) => {
+            runtime = Some(runtime_result);
+            reconcile_task = None;
+        }
         Ok(Err(_)) => {
+            reconcile_task = None;
             if outcome.is_ok() {
                 outcome = Err(HostError::TaskFailed);
             }
-            joined_clean = false;
-            None
         }
         Err(_) => {
-            reconcile_task.abort();
-            let _ = tokio::time::timeout(Duration::from_secs(2), &mut reconcile_task).await;
+            reconcile_task.as_mut().expect("reconcile task").abort();
+            match tokio::time::timeout(
+                Duration::from_secs(2),
+                reconcile_task.as_mut().expect("reconcile task"),
+            )
+            .await
+            {
+                Ok(Ok(runtime_result)) => {
+                    runtime = Some(runtime_result);
+                    reconcile_task = None;
+                }
+                Ok(Err(_)) => {
+                    reconcile_task = None;
+                }
+                Err(_) => all_joined = false,
+            }
             if outcome.is_ok() {
                 outcome = Err(HostError::TaskFailed);
             }
-            joined_clean = false;
-            None
         }
-    };
+    }
     let mut physically_settled = false;
-    if let Some(mut runtime) = runtime {
-        physically_settled = drain_runtime(&mut runtime, &service).await;
+    if all_joined && let Some(runtime_result) = runtime.as_mut() {
+        physically_settled = drain_runtime(runtime_result, &service).await;
         tracing::debug!(
             target: "quervant_distributed::host",
-            cycles = runtime.cycles,
-            report_attempts = runtime.report_attempts,
+            cycles = runtime_result.cycles,
+            report_attempts = runtime_result.report_attempts,
             event_kind = "search_node_stopped"
         );
     }
-    if !joined_clean || !physically_settled {
-        if outcome.is_ok() {
-            outcome = Err(HostError::TaskFailed);
-        }
-    } else {
+    if all_joined && physically_settled && runtime.is_some() {
         // Attempt leave only after verified physical settlement, and never
         // report a successful shutdown when leave is uncertain or failed.
         let leave = {
@@ -785,7 +986,702 @@ pub async fn run_search_node(
         if leave.is_err() && outcome.is_ok() {
             outcome = Err(HostError::TaskFailed);
         }
+        drop(lock);
+        return outcome;
     }
-    drop(lock);
+    if outcome.is_ok() {
+        outcome = Err(HostError::TaskFailed);
+    }
+    // Retain the lock together with every unjoined handle and recovered
+    // runtime in one process-owned quarantine task before returning failure.
+    let _quarantine = tokio::spawn(quarantine_owned_work(
+        QuarantineState {
+            lock: Some(lock),
+            server_task,
+            membership_task,
+            reconcile_task,
+            runtime,
+            service: Some(Arc::clone(&service)),
+        },
+        quarantine_early_drop_lock_for_test(),
+    ));
     outcome
+}
+
+fn quarantine_early_drop_lock_for_test() -> bool {
+    #[cfg(test)]
+    {
+        QUARANTINE_EARLY_DROP_LOCK.with(|flag| flag.get())
+    }
+    #[cfg(not(test))]
+    {
+        false
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static QUARANTINE_EARLY_DROP_LOCK: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use quervant_core::contract::document::Cardinality;
+    use quervant_core::contract::schema::{FieldDefinition, FieldOptions, Schema};
+    use quervant_core::contract::value::FieldType;
+    use quervant_objectstore::{
+        ByteRange, ContentDescriptor, FakeObjectStore, ObjectKey, ObjectMetadata, ObjectStore,
+        ObjectStoreCapabilities, ObjectStoreError, PutOutcome, PutPrecondition, TransferLimits,
+    };
+    use tokio::sync::oneshot;
+
+    use crate::capacity::{CapacityEntry, CapacityRoster, NodeShare};
+    use crate::catalog::codec::RecoveryControl;
+    use crate::catalog::{
+        CatalogVersion, ClusterId, IndexId, LogicalShardId, RoutingTopology, SchemaVersion,
+    };
+    use crate::control::placement::{SlotProbeRequest, SlotProbeResult};
+    use crate::control::{
+        Advertisement, AssignmentRevision, AssignmentRole, ControlView, FailureDomain,
+        GuardedReportOutcome, ManagedIndexView, NodeCapacity, NodeMode, NodeProfile, NodeStatus,
+        NodeView, PlacementPolicy, ReaderMode, ReaderPlacementView, RoleMask, ShardPlacementView,
+    };
+    use crate::local::{
+        LocalLeaseProof, LocalProofSource, ProofFailure, ProofSnapshot, ReaderEvidence,
+        ReaderLifecycle, ReaderObservation, RecoveryDomain, WriterAuthority,
+        WriterAuthorityFailure, WriterEvidence, WriterLifecycle,
+    };
+    use crate::publication::{
+        GrantId, InstalledOwner, OwnerEpoch, PublicationPointer, RecoveryGeneration, Transition,
+        pointer_key,
+    };
+
+    const NATIVE: u64 = 0x0102_0304_0506_0708;
+    const SCHEMA_SHA: [u8; 32] = [0x11; 32];
+
+    fn cid() -> ClusterId {
+        ClusterId::from_bytes([0x21; 16]).unwrap()
+    }
+
+    fn nid() -> NodeId {
+        NodeId::new(1).unwrap()
+    }
+
+    fn inc() -> Incarnation {
+        Incarnation::new(1).unwrap()
+    }
+
+    fn reader_assignment(shard: u32) -> Assignment {
+        Assignment::new(
+            shard_id(shard),
+            AssignmentRole::Reader,
+            nid(),
+            inc(),
+            AssignmentRevision::new(1).unwrap(),
+        )
+        .unwrap()
+    }
+
+    fn writer_assignment(shard: u32) -> Assignment {
+        Assignment::new(
+            shard_id(shard),
+            AssignmentRole::WriterIntent,
+            nid(),
+            inc(),
+            AssignmentRevision::new(1).unwrap(),
+        )
+        .unwrap()
+    }
+
+    fn shard_id(number: u32) -> LogicalShardId {
+        RoutingTopology::new(2)
+            .unwrap()
+            .shard(cid(), IndexId::new(1).unwrap(), number)
+            .unwrap()
+    }
+
+    fn policy() -> PlacementPolicy {
+        PlacementPolicy::new(1, 1, 1, 1, 1).unwrap()
+    }
+
+    fn profile() -> NodeProfile {
+        NodeProfile::new(
+            nid(),
+            FailureDomain::new(1).unwrap(),
+            RoleMask::BOTH,
+            NodeCapacity::new(2, 1, 1, 4096, 4096).unwrap(),
+        )
+        .unwrap()
+    }
+
+    fn share() -> NodeShare {
+        NodeShare::new(2, 1, 1, 32, 8192, 16384, 8, 128, 64).unwrap()
+    }
+
+    fn schema() -> Schema {
+        Schema::new(
+            vec![
+                FieldDefinition::new(
+                    "body",
+                    FieldType::Text,
+                    Cardinality::Single,
+                    FieldOptions::indexed_stored(),
+                )
+                .with_analyzer("standard_folded"),
+            ],
+            None,
+        )
+        .unwrap()
+    }
+
+    fn routing() -> RoutingTopology {
+        RoutingTopology::new(2).unwrap()
+    }
+
+    fn control_view(desired: &[Assignment]) -> ControlView {
+        let readers = |shard: LogicalShardId| {
+            desired
+                .iter()
+                .filter(|assignment| {
+                    assignment.role() == AssignmentRole::Reader && assignment.shard() == shard
+                })
+                .map(|assignment| ReaderPlacementView {
+                    assignment: *assignment,
+                    desired_mode: ReaderMode::Assign,
+                    observed: crate::control::ObservedReader::NotObserved,
+                })
+                .collect::<Vec<_>>()
+        };
+        let writer = |shard: LogicalShardId| {
+            desired.iter().copied().find(|assignment| {
+                assignment.role() == AssignmentRole::WriterIntent && assignment.shard() == shard
+            })
+        };
+        ControlView {
+            catalog_view: crate::catalog::CatalogView::new(
+                cid(),
+                NATIVE,
+                1,
+                CatalogVersion::new(0),
+            )
+            .unwrap(),
+            term: 1,
+            leader: None,
+            state_revision: 1,
+            last_writing_term: 1,
+            nodes: vec![NodeView {
+                profile: profile(),
+                mode: NodeMode::Enabled,
+                last_incarnation: Some(inc()),
+                live_incarnation: Some(inc()),
+                advertisement: Some(Advertisement::new(RoleMask::BOTH, 1, 0).unwrap()),
+                status: NodeStatus::Active,
+            }],
+            managed: vec![ManagedIndexView {
+                index_id: IndexId::new(1).unwrap(),
+                schema_version: SchemaVersion::INITIAL,
+                schema_sha: SCHEMA_SHA,
+                routing: routing(),
+                policy: policy(),
+                catalog_current: true,
+                shards: [shard_id(0), shard_id(1)]
+                    .into_iter()
+                    .map(|shard| ShardPlacementView {
+                        shard,
+                        writer: writer(shard),
+                        readers: readers(shard),
+                        diagnostics: Vec::new(),
+                    })
+                    .collect(),
+            }],
+        }
+    }
+
+    fn owner_pointer(shard: LogicalShardId) -> PublicationPointer {
+        let epoch = OwnerEpoch::new(1).unwrap();
+        let recovery = RecoveryGeneration::new(1).unwrap();
+        let owner = InstalledOwner::new(
+            nid(),
+            inc(),
+            epoch,
+            GrantId::from_parts(recovery, epoch),
+            recovery,
+        )
+        .unwrap();
+        match PublicationPointer::initial(shard)
+            .install_owner(
+                crate::publication::PointerRevision::new(1).unwrap(),
+                shard,
+                recovery,
+                owner,
+            )
+            .unwrap()
+        {
+            Transition::Changed(pointer) => pointer,
+            Transition::Unchanged => panic!("owner installation must change pointer"),
+        }
+    }
+
+    struct Pause {
+        arrived: oneshot::Sender<()>,
+        release: oneshot::Receiver<()>,
+    }
+
+    struct PauseStore {
+        inner: Arc<FakeObjectStore>,
+        pause: Mutex<Option<(String, Pause)>>,
+        gets: AtomicU64,
+    }
+
+    impl PauseStore {
+        fn new(inner: Arc<FakeObjectStore>) -> Self {
+            Self {
+                inner,
+                pause: Mutex::new(None),
+                gets: AtomicU64::new(0),
+            }
+        }
+
+        fn arm_get(&self, needle: &str) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+            let (arrived, arrived_rx) = oneshot::channel();
+            let (release_tx, release_rx) = oneshot::channel();
+            *self.pause.lock().unwrap() = Some((
+                needle.to_owned(),
+                Pause {
+                    arrived,
+                    release: release_rx,
+                },
+            ));
+            (arrived_rx, release_tx)
+        }
+    }
+
+    impl ObjectStore for PauseStore {
+        fn capabilities(&self) -> ObjectStoreCapabilities {
+            self.inner.capabilities()
+        }
+
+        async fn put(
+            &self,
+            key: &ObjectKey,
+            expected: &ContentDescriptor,
+            body: &[u8],
+            precondition: PutPrecondition,
+            limits: &TransferLimits,
+        ) -> Result<PutOutcome, ObjectStoreError> {
+            self.inner
+                .put(key, expected, body, precondition, limits)
+                .await
+        }
+
+        async fn get(
+            &self,
+            key: &ObjectKey,
+            range: Option<ByteRange>,
+            limits: &TransferLimits,
+        ) -> Result<Vec<u8>, ObjectStoreError> {
+            self.gets.fetch_add(1, Ordering::SeqCst);
+            let pause = {
+                let mut guard = self.pause.lock().unwrap();
+                match guard.as_ref() {
+                    Some((needle, _)) if key.as_str().contains(needle.as_str()) => {
+                        guard.take().map(|(_, pause)| pause)
+                    }
+                    _ => None,
+                }
+            };
+            if let Some(pause) = pause {
+                let _ = pause.arrived.send(());
+                let _ = pause.release.await;
+            }
+            self.inner.get(key, range, limits).await
+        }
+
+        async fn head(&self, key: &ObjectKey) -> Result<ObjectMetadata, ObjectStoreError> {
+            self.inner.head(key).await
+        }
+
+        async fn delete(&self, key: &ObjectKey) -> Result<(), ObjectStoreError> {
+            self.inner.delete(key).await
+        }
+    }
+
+    struct TestProof {
+        desired: Mutex<Vec<Assignment>>,
+    }
+
+    impl TestProof {
+        fn set_desired(&self, desired: Vec<Assignment>) {
+            *self.desired.lock().unwrap() = desired;
+        }
+
+        fn desired_arc(&self) -> Arc<[Assignment]> {
+            Arc::from(self.desired.lock().unwrap().clone().into_boxed_slice())
+        }
+
+        fn lease() -> LocalLeaseProof {
+            LocalLeaseProof::fixture(
+                nid(),
+                inc(),
+                tokio::time::Instant::now() + Duration::from_secs(3600),
+            )
+        }
+    }
+
+    impl LocalProofSource for TestProof {
+        fn observe(&self) -> Result<ProofSnapshot, ProofFailure> {
+            let desired = self.desired_arc();
+            Ok(ProofSnapshot::new(
+                Arc::new(control_view(&desired)),
+                desired,
+                Some(Self::lease()),
+            ))
+        }
+    }
+
+    impl crate::local::ReaderAuthority for TestProof {
+        fn observe_reader<'a>(
+            &'a self,
+            assignment: Assignment,
+        ) -> Pin<Box<dyn Future<Output = Result<ReaderEvidence, ProofFailure>> + Send + 'a>>
+        {
+            Box::pin(async move {
+                let desired = self.desired_arc();
+                let recovery = RecoveryControl::initial(assignment.shard());
+                let recovery = RecoveryDomain::from_control(assignment.shard(), &recovery);
+                Ok(ReaderEvidence::new(
+                    ProofSnapshot::new(
+                        Arc::new(control_view(&desired)),
+                        desired,
+                        Some(Self::lease()),
+                    ),
+                    schema(),
+                    SchemaVersion::INITIAL,
+                    SCHEMA_SHA,
+                    routing(),
+                    recovery,
+                    true,
+                ))
+            })
+        }
+    }
+
+    struct UnavailableWriterAuthority;
+
+    impl LocalProofSource for UnavailableWriterAuthority {
+        fn observe(&self) -> Result<ProofSnapshot, ProofFailure> {
+            Err(ProofFailure::SourceUnavailable)
+        }
+    }
+
+    impl WriterAuthority for UnavailableWriterAuthority {
+        fn observe_writer<'a>(
+            &'a self,
+            _assignment: Assignment,
+        ) -> Pin<Box<dyn Future<Output = Result<WriterEvidence, WriterAuthorityFailure>> + Send + 'a>>
+        {
+            Box::pin(async {
+                Err(WriterAuthorityFailure::Uncertain(
+                    ProofFailure::SourceUnavailable,
+                ))
+            })
+        }
+    }
+
+    struct RecordingReports {
+        reports: Mutex<Vec<(Assignment, ReaderObservation)>>,
+        clears: AtomicU64,
+    }
+
+    impl RecordingReports {
+        fn new() -> Self {
+            Self {
+                reports: Mutex::new(Vec::new()),
+                clears: AtomicU64::new(0),
+            }
+        }
+    }
+
+    impl NodeReportAuthority for RecordingReports {
+        fn report_status<'a, S: ObjectStore + 'static>(
+            &'a self,
+            lifecycle: &'a ReaderLifecycle<S>,
+            assignment: Assignment,
+        ) -> Pin<Box<dyn Future<Output = Result<GuardedReportOutcome, ReaderError>> + Send + 'a>>
+        {
+            Box::pin(async move {
+                self.reports
+                    .lock()
+                    .unwrap()
+                    .push((assignment, lifecycle.status(assignment).observation));
+                Ok(GuardedReportOutcome::Unchanged)
+            })
+        }
+
+        fn clear_completed(&self) {
+            self.clears.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    fn desired_work(
+        readers: Vec<(Assignment, ReaderMode)>,
+        writers: Vec<Assignment>,
+    ) -> DesiredWork {
+        DesiredWork {
+            readers: readers
+                .into_iter()
+                .map(|(assignment, mode)| (assignment_key(assignment), (assignment, mode)))
+                .collect(),
+            writers: writers
+                .into_iter()
+                .map(|assignment| (assignment_key(assignment), assignment))
+                .collect(),
+        }
+    }
+
+    fn workspace_entries(path: &std::path::Path) -> usize {
+        match std::fs::read_dir(path) {
+            Ok(entries) => entries.count(),
+            Err(_) => 0,
+        }
+    }
+
+    #[tokio::test]
+    async fn quarantine_lock_oracle_detects_early_drop_until_task_joins() {
+        let run = |early_drop: bool| async move {
+            let root = tempfile::Builder::new()
+                .prefix("quervant-host-f2-")
+                .tempdir()
+                .unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700))
+                    .unwrap();
+            }
+            let path = root.path().to_path_buf();
+            let lock = NodeRootLock::acquire(path.clone()).expect("first root lock");
+            let pending = tokio::spawn(async {
+                std::future::pending::<()>().await;
+            });
+            let state = QuarantineState::<FakeObjectStore, RecordingReports> {
+                lock: Some(lock),
+                server_task: None,
+                membership_task: Some(pending),
+                reconcile_task: None,
+                runtime: None,
+                service: None,
+            };
+            let quarantine = tokio::spawn(quarantine_owned_work(state, early_drop));
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+            let contested = NodeRootLock::acquire(path.clone());
+            quarantine.abort();
+            let _ = quarantine.await;
+            // The quarantine future retains the lock in a pending await; the
+            // temporary acquire result is returned after aborting the owner.
+            (contested.err(), root)
+        };
+        let (retained, _root) = run(false).await;
+        assert_eq!(
+            retained,
+            Some(HostError::LockBusy),
+            "non-early-drop quarantine must retain the root lock"
+        );
+        let (dropped, _root) = run(true).await;
+        assert!(
+            dropped.is_none(),
+            "early lock drop must make the contention oracle fail"
+        );
+    }
+
+    #[tokio::test]
+    async fn reconcile_fences_desired_drain_before_a_parked_earlier_assign_open() {
+        let root = tempfile::Builder::new()
+            .prefix("quervant-host-f1-")
+            .tempdir()
+            .unwrap();
+        let reader_root = root.path().join(READER_DIR);
+        let writer_root = root.path().join(WRITER_DIR);
+        let fake = Arc::new(FakeObjectStore::immutable());
+        for number in [0u32, 1] {
+            let shard = shard_id(number);
+            let key = pointer_key(shard).unwrap();
+            fake.insert_raw(&key, &owner_pointer(shard).encode().unwrap());
+        }
+        let store = Arc::new(PauseStore::new(Arc::clone(&fake)));
+        let proof = Arc::new(TestProof {
+            desired: Mutex::new(Vec::new()),
+        });
+        let roster = CapacityRoster::new(
+            cid(),
+            NATIVE,
+            vec![CapacityEntry::new(profile(), share(), 1, "/var/lib/quervant/node-1").unwrap()],
+        )
+        .unwrap();
+        let owner = Arc::new(LocalOwner::new(roster, nid(), proof.clone()).unwrap());
+        let reader = Arc::new(ReaderLifecycle::new(
+            Arc::clone(&owner),
+            proof.clone(),
+            Arc::clone(&store),
+            ReaderConfig::new(&reader_root),
+        ));
+        let writer = Arc::new(WriterLifecycle::new(
+            Arc::clone(&owner),
+            Arc::new(UnavailableWriterAuthority),
+            Arc::clone(&store),
+            WriterConfig::new(&writer_root),
+        ));
+        let reports = Arc::new(RecordingReports::new());
+        let mut runtime = NodeRuntime {
+            reader: Arc::clone(&reader),
+            writer: Arc::clone(&writer),
+            reader_authority: Arc::clone(&reports),
+            node: nid(),
+            incarnation: inc(),
+            known_readers: BTreeMap::new(),
+            known_writers: BTreeMap::new(),
+            desired_drains: Vec::new(),
+            cycles: 0,
+            report_attempts: 0,
+            enrolled_once: false,
+        };
+
+        let shard0 = reader_assignment(0);
+        let shard1 = reader_assignment(1);
+        proof.set_desired(vec![shard1]);
+        runtime
+            .reconcile_work(desired_work(vec![(shard1, ReaderMode::Assign)], Vec::new()))
+            .await
+            .unwrap();
+        let pin = reader
+            .pin(shard1)
+            .await
+            .expect("active pinned Drain target");
+        let pinned_status = reader.status(shard1);
+        let pinned_operation = pinned_status.operation.expect("installed operation");
+        let before = owner.snapshot();
+        assert_eq!(before.records, 1);
+        assert_eq!(before.pins, 1);
+
+        // The later shard1 Drain has an active held pin; shard0 Assign sorts
+        // first and is parked inside its QPUB provider read.
+        proof.set_desired(vec![shard0, shard1]);
+        let (arrived, release) = store.arm_get(pointer_key(shard_id(0)).unwrap().as_str());
+        let cycle = runtime.reconcile_work(desired_work(
+            vec![(shard0, ReaderMode::Assign), (shard1, ReaderMode::Drain)],
+            Vec::new(),
+        ));
+        let (cycle_result, ()) = tokio::join!(cycle, async {
+            arrived.await.expect("earlier Assign parked at QPUB GET");
+            // The Drain fence was installed synchronously before this await.
+            assert!(matches!(
+                reader.pin(shard1).await,
+                Err(ReaderError::Unavailable)
+            ));
+            assert_eq!(
+                reader.probe_slot(&SlotProbeRequest::new(NATIVE, shard1, None).unwrap()),
+                SlotProbeResult::Unavailable
+            );
+            assert_ne!(
+                reader.status(shard1).observation,
+                ReaderObservation::Released
+            );
+            let parked = owner.snapshot();
+            assert_eq!(parked.pins, 1, "old pin remains held while parked");
+            assert!(
+                parked.records >= before.records,
+                "old charge and identity remain retained"
+            );
+            assert!(
+                parked.held.reader_slots() >= before.held.reader_slots()
+                    && parked.held.workspace_mib() >= before.held.workspace_mib(),
+                "old charge remains held"
+            );
+            assert!(
+                owner
+                    .operation(pinned_operation)
+                    .is_some_and(|operation| operation.charged()),
+                "pinned operation retains its charge"
+            );
+            assert!(
+                !reports
+                    .reports
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|(assignment, observation)| *assignment == shard1
+                        && *observation == ReaderObservation::Released),
+                "no premature Released report"
+            );
+            drop(pin);
+            assert_ne!(
+                reader.status(shard1).observation,
+                ReaderObservation::Released,
+                "retirement remains pending until the earlier Assign completes"
+            );
+            release.send(()).expect("release parked Assign");
+        });
+        cycle_result.expect("parked Assign cycle completes");
+        // The drain row settled and reported Released in that cycle.
+        assert_eq!(
+            reader.status(shard1).observation,
+            ReaderObservation::Released
+        );
+        assert!(
+            reports
+                .reports
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(assignment, observation)| *assignment == shard1
+                    && *observation == ReaderObservation::Released),
+            "exact desired Drain Released was reported"
+        );
+        assert_eq!(runtime.desired_drains, vec![shard1]);
+        assert_eq!(owner.snapshot().records, 1, "only shard0 remains");
+        assert_eq!(workspace_entries(&reader_root), 0);
+
+        // Stable Assign control: no extra physical open or task.
+        let opens = reader.core_opens();
+        let tasks = owner.snapshot().tasks_started;
+        let entries = workspace_entries(&reader_root);
+        runtime
+            .reconcile_work(desired_work(
+                vec![(shard0, ReaderMode::Assign), (shard1, ReaderMode::Drain)],
+                Vec::new(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(reader.core_opens(), opens, "zero extra open");
+        assert_eq!(owner.snapshot().tasks_started, tasks, "zero extra task");
+        assert_eq!(workspace_entries(&reader_root), entries);
+
+        // Stale-writer prepass control: a writer identity removed before
+        // awaited work is fenced/retired with zero physical opens.
+        let writer0 = writer_assignment(0);
+        runtime
+            .reconcile_work(desired_work(
+                vec![(shard0, ReaderMode::Assign)],
+                vec![writer0],
+            ))
+            .await
+            .unwrap();
+        assert_eq!(writer.core_opens(), 0);
+        assert!(runtime.known_writers.contains_key(&assignment_key(writer0)));
+        runtime
+            .reconcile_work(desired_work(vec![(shard0, ReaderMode::Assign)], Vec::new()))
+            .await
+            .unwrap();
+        assert_eq!(writer.core_opens(), 0, "stale writer zero extra open");
+        assert!(!runtime.known_writers.contains_key(&assignment_key(writer0)));
+        let _ = (reader_root, writer_root);
+    }
 }
