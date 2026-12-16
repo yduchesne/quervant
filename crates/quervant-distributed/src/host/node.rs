@@ -503,10 +503,26 @@ async fn membership_loop<M: MembershipSource>(
             return;
         }
         #[cfg(test)]
-        super::test_support::record_membership_attempt();
+        let result = {
+            super::test_support::record_membership_attempt();
+            let attempt =
+                super::test_support::begin_loop_attempt(super::test_support::LoopKind::Membership);
+            let result = super::test_support::with_loop_attribution(
+                super::test_support::LoopKind::Membership,
+                attempt,
+                source.tick(),
+            )
+            .await;
+            super::test_support::record_membership_completion();
+            super::test_support::complete_loop_attempt(
+                super::test_support::LoopKind::Membership,
+                attempt,
+                super::test_support::membership_result_class(&result),
+            );
+            result
+        };
+        #[cfg(not(test))]
         let result = source.tick().await;
-        #[cfg(test)]
-        super::test_support::record_membership_completion();
         #[cfg(test)]
         let was_registered = matches!(result, Ok(NodeTick::Registered { .. }));
         match result {
@@ -593,16 +609,28 @@ async fn reconcile_loop<V: ReconcileViewSource, T: ReconcileCycle + ?Sized>(
             return;
         }
         #[cfg(test)]
-        {
+        let view = {
             super::test_support::record_reconcile_attempt();
             super::test_support::record_control_view_attempt();
-        }
-        let view = views.view().await;
-        #[cfg(test)]
-        {
+            let attempt =
+                super::test_support::begin_loop_attempt(super::test_support::LoopKind::View);
+            let view = super::test_support::with_loop_attribution(
+                super::test_support::LoopKind::View,
+                attempt,
+                views.view(),
+            )
+            .await;
             super::test_support::record_reconcile_completion();
             super::test_support::record_control_view_completion();
-        }
+            super::test_support::complete_loop_attempt(
+                super::test_support::LoopKind::View,
+                attempt,
+                super::test_support::view_result_class(&view),
+            );
+            view
+        };
+        #[cfg(not(test))]
+        let view = views.view().await;
         match view {
             Ok(view) => {
                 backoff.reset();
@@ -763,6 +791,77 @@ async fn quarantine_owned_work<
     std::future::pending::<()>().await;
 }
 
+/// One typed result from the node supervisor's one-time biased selection.
+#[derive(Debug)]
+enum NodeSelected<M, R> {
+    Shutdown,
+    Fatal(HostError),
+    Server(Result<Result<(), HostError>, tokio::task::JoinError>),
+    Membership(Result<M, tokio::task::JoinError>),
+    Reconcile(Result<R, tokio::task::JoinError>),
+}
+
+/// Wait once on shutdown, the fatal channel and the owned worker handles while
+/// preserving biased priority and consuming the selected handle exactly once.
+async fn select_node_worker<M, R>(
+    shutdown: &CancellationToken,
+    fatal_rx: &mut mpsc::Receiver<HostError>,
+    server_task: &mut Option<tokio::task::JoinHandle<Result<(), HostError>>>,
+    membership_task: &mut Option<tokio::task::JoinHandle<M>>,
+    reconcile_task: &mut Option<tokio::task::JoinHandle<R>>,
+) -> NodeSelected<M, R> {
+    let selected = tokio::select! {
+        biased;
+        () = shutdown.cancelled() => NodeSelected::Shutdown,
+        error = fatal_rx.recv() => NodeSelected::Fatal(error.unwrap_or(HostError::ControlFatal)),
+        result = server_task.as_mut().expect("server task"), if server_task.is_some() => {
+            NodeSelected::Server(result)
+        }
+        result = membership_task.as_mut().expect("membership task"), if membership_task.is_some() => {
+            NodeSelected::Membership(result)
+        }
+        result = reconcile_task.as_mut().expect("reconcile task"), if reconcile_task.is_some() => {
+            NodeSelected::Reconcile(result)
+        }
+    };
+    match &selected {
+        NodeSelected::Server(_) => *server_task = None,
+        NodeSelected::Membership(_) => *membership_task = None,
+        NodeSelected::Reconcile(_) => *reconcile_task = None,
+        NodeSelected::Shutdown | NodeSelected::Fatal(_) => {}
+    }
+    selected
+}
+
+/// Run the real lifecycle server task, optionally raced against the private
+/// one-shot test trigger at this spawned task boundary.
+async fn run_lifecycle_server_worker(
+    server: LifecycleServer,
+    listener: tokio::net::TcpListener,
+    stop: CancellationToken,
+) -> Result<(), HostError> {
+    #[cfg(test)]
+    if super::test_support::server_fault_enabled() {
+        let serve = server.serve(listener, stop);
+        tokio::pin!(serve);
+        return tokio::select! {
+            biased;
+            outcome = super::test_support::await_server_fault() => match outcome {
+                super::test_support::ServerTaskOutcome::Ok => Ok(()),
+                super::test_support::ServerTaskOutcome::Error => Err(HostError::ServerFailed),
+                super::test_support::ServerTaskOutcome::Panic => {
+                    panic!("scripted server worker panic")
+                }
+            },
+            result = &mut serve => result.map_err(|_| HostError::ServerFailed),
+        };
+    }
+    server
+        .serve(listener, stop)
+        .await
+        .map_err(|_| HostError::ServerFailed)
+}
+
 /// Build and run one Search Node host from its validated private config path.
 pub async fn run_search_node(
     config_path: &std::path::Path,
@@ -897,12 +996,11 @@ pub async fn run_search_node(
     let (fatal_tx, mut fatal_rx) = mpsc::channel(4);
 
     let server_stop = server_cancel.clone();
-    let mut server_task = Some(tokio::spawn(async move {
-        server
-            .serve(listener, server_stop)
-            .await
-            .map_err(|_| HostError::ServerFailed)
-    }));
+    let mut server_task = Some(tokio::spawn(run_lifecycle_server_worker(
+        server,
+        listener,
+        server_stop,
+    )));
     let membership_share = Arc::clone(&share);
     let membership_stop = membership_cancel.clone();
     let membership_fatal = fatal_tx.clone();
@@ -944,58 +1042,55 @@ pub async fn run_search_node(
 
     let mut outcome = Ok(());
     let mut runtime = None;
-    let mut server_selected = None;
-    let mut membership_selected = None;
-    let mut reconcile_selected = None;
-    tokio::select! {
-        biased;
-        () = shutdown.cancelled() => {}
-        error = fatal_rx.recv() => {
-            outcome = Err(error.unwrap_or(HostError::ControlFatal));
+    let selected = select_node_worker(
+        &shutdown,
+        &mut fatal_rx,
+        &mut server_task,
+        &mut membership_task,
+        &mut reconcile_task,
+    )
+    .await;
+    #[cfg(test)]
+    super::test_support::record_supervisor_selection(match &selected {
+        NodeSelected::Shutdown => super::test_support::SupervisorSelectionKind::Shutdown,
+        NodeSelected::Fatal(_) => super::test_support::SupervisorSelectionKind::Fatal,
+        NodeSelected::Server(_) => super::test_support::SupervisorSelectionKind::Server,
+        NodeSelected::Membership(_) => super::test_support::SupervisorSelectionKind::Membership,
+        NodeSelected::Reconcile(_) => super::test_support::SupervisorSelectionKind::Reconcile,
+    });
+    match selected {
+        NodeSelected::Shutdown => {}
+        NodeSelected::Fatal(error) => outcome = Err(error),
+        NodeSelected::Server(result) => {
+            if !server_cancel.is_cancelled() {
+                outcome = Err(match result {
+                    Ok(Ok(())) => HostError::ServerFailed,
+                    Ok(Err(error)) => error,
+                    Err(_) => HostError::TaskFailed,
+                });
+            }
         }
-        result = server_task.as_mut().expect("server task"), if server_task.is_some() => {
-            server_selected = Some(result);
+        NodeSelected::Membership(result) => {
+            if !membership_cancel.is_cancelled() {
+                outcome = Err(match result {
+                    Ok(()) => HostError::ControlFatal,
+                    Err(_) => HostError::TaskFailed,
+                });
+            }
         }
-        result = membership_task.as_mut().expect("membership task"), if membership_task.is_some() => {
-            membership_selected = Some(result);
-        }
-        result = reconcile_task.as_mut().expect("reconcile task"), if reconcile_task.is_some() => {
-            reconcile_selected = Some(result);
-        }
-    }
-
-    if let Some(result) = server_selected {
-        server_task = None;
-        if !server_cancel.is_cancelled() {
-            outcome = Err(match result {
-                Ok(Ok(())) => HostError::ServerFailed,
-                Ok(Err(error)) => error,
-                Err(_) => HostError::TaskFailed,
-            });
-        }
-    }
-    if let Some(result) = membership_selected {
-        membership_task = None;
-        if !membership_cancel.is_cancelled() {
-            outcome = Err(match result {
-                Ok(()) => HostError::ControlFatal,
-                Err(_) => HostError::TaskFailed,
-            });
-        }
-    }
-    if let Some(result) = reconcile_selected {
-        reconcile_task = None;
-        if !reconcile_cancel.is_cancelled() {
-            match result {
-                Ok(runtime_result) => {
-                    runtime = Some(runtime_result);
-                    if outcome.is_ok() {
-                        outcome = Err(HostError::TaskFailed);
+        NodeSelected::Reconcile(result) => {
+            if !reconcile_cancel.is_cancelled() {
+                match result {
+                    Ok(runtime_result) => {
+                        runtime = Some(runtime_result);
+                        if outcome.is_ok() {
+                            outcome = Err(HostError::TaskFailed);
+                        }
                     }
-                }
-                Err(_) => {
-                    if outcome.is_ok() {
-                        outcome = Err(HostError::TaskFailed);
+                    Err(_) => {
+                        if outcome.is_ok() {
+                            outcome = Err(HostError::TaskFailed);
+                        }
                     }
                 }
             }
@@ -1103,6 +1198,23 @@ pub async fn run_search_node(
             let mut agent = share.agent().lock_owned().await;
             agent.leave().await
         };
+        #[cfg(test)]
+        {
+            let owner = reader.owner().snapshot();
+            super::test_support::record_settlement(super::test_support::HostSettlementSnapshot {
+                clean: true,
+                settled: physically_settled,
+                records: owner.records,
+                queued: owner.queued,
+                unsettled_tasks: owner.unsettled_tasks,
+                pins: owner.pins,
+                predispatch_calls: owner.predispatch_calls,
+                active_calls: owner.active_calls,
+                service_active_work: service.active_work(),
+                leave_attempted: true,
+                leave_succeeded: leave.is_ok(),
+            });
+        }
         if leave.is_err() && outcome.is_ok() {
             outcome = Err(HostError::TaskFailed);
         }
@@ -1111,6 +1223,23 @@ pub async fn run_search_node(
     }
     if outcome.is_ok() {
         outcome = Err(HostError::TaskFailed);
+    }
+    #[cfg(test)]
+    {
+        let owner = reader.owner().snapshot();
+        super::test_support::record_settlement(super::test_support::HostSettlementSnapshot {
+            clean: false,
+            settled: false,
+            records: owner.records,
+            queued: owner.queued,
+            unsettled_tasks: owner.unsettled_tasks,
+            pins: owner.pins,
+            predispatch_calls: owner.predispatch_calls,
+            active_calls: owner.active_calls,
+            service_active_work: service.active_work(),
+            leave_attempted: false,
+            leave_succeeded: false,
+        });
     }
     // Retain the lock together with every unjoined handle and recovered
     // runtime in one process-owned quarantine task before returning failure.
@@ -2122,5 +2251,185 @@ mod tests {
         reconcile_loop(source, &mut runtime, CancellationToken::new(), fatal_tx).await;
         assert_eq!(fatal_rx.recv().await, Some(HostError::ControlFatal));
         assert_eq!(runtime.cycles, 0);
+    }
+    async fn wait_handle_ready<T>(handle: &tokio::task::JoinHandle<T>) {
+        for _ in 0..1024 {
+            if handle.is_finished() {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+        panic!("worker handle did not become ready");
+    }
+
+    #[tokio::test]
+    async fn node_supervisor_selection_priority_and_single_consumption() {
+        // Biased explicit shutdown wins a simultaneous ready worker set and
+        // leaves every handle pending for the caller's bounded join phase.
+        let shutdown = CancellationToken::new();
+        let (fatal_tx, mut fatal_rx) = mpsc::channel(2);
+        let _keep = fatal_tx;
+        let mut server_task = Some(tokio::spawn(async { Ok(()) }));
+        let mut membership_task = Some(tokio::spawn(async {}));
+        let mut reconcile_task = Some(tokio::spawn(async { 9u32 }));
+        wait_handle_ready(server_task.as_ref().unwrap()).await;
+        wait_handle_ready(membership_task.as_ref().unwrap()).await;
+        wait_handle_ready(reconcile_task.as_ref().unwrap()).await;
+        shutdown.cancel();
+        let selected = select_node_worker(
+            &shutdown,
+            &mut fatal_rx,
+            &mut server_task,
+            &mut membership_task,
+            &mut reconcile_task,
+        )
+        .await;
+        assert!(matches!(selected, NodeSelected::Shutdown));
+        assert!(server_task.is_some());
+        assert!(membership_task.is_some());
+        assert!(reconcile_task.is_some());
+        let _ = server_task.take().unwrap().await;
+        let _ = membership_task.take().unwrap().await;
+        let _ = reconcile_task.take().unwrap().await;
+
+        // A completed server worker selected before shutdown yields its typed
+        // failure and leaves pending ownership exactly once.
+        let shutdown = CancellationToken::new();
+        let (fatal_tx, mut fatal_rx) = mpsc::channel(2);
+        let _keep = fatal_tx;
+        let membership_stop = CancellationToken::new();
+        let reconcile_stop = CancellationToken::new();
+        let mut server_task = Some(tokio::spawn(async { Err(HostError::ServerFailed) }));
+        let membership_wait = membership_stop.clone();
+        let mut membership_task = Some(tokio::spawn(async move {
+            membership_wait.cancelled().await;
+        }));
+        let reconcile_wait = reconcile_stop.clone();
+        let mut reconcile_task = Some(tokio::spawn(async move {
+            reconcile_wait.cancelled().await;
+            5u32
+        }));
+        wait_handle_ready(server_task.as_ref().unwrap()).await;
+        let selected = select_node_worker(
+            &shutdown,
+            &mut fatal_rx,
+            &mut server_task,
+            &mut membership_task,
+            &mut reconcile_task,
+        )
+        .await;
+        match selected {
+            NodeSelected::Server(Ok(Err(HostError::ServerFailed))) => {}
+            other => panic!("unexpected selected worker result: {other:?}"),
+        }
+        assert!(
+            server_task.is_none(),
+            "selected server ownership consumed once"
+        );
+        assert!(
+            join_pending_task(
+                &mut server_task,
+                Duration::from_millis(50),
+                Duration::from_millis(50)
+            )
+            .await
+            .is_none()
+        );
+        assert!(membership_task.is_some());
+        assert!(reconcile_task.is_some());
+        membership_stop.cancel();
+        reconcile_stop.cancel();
+        assert!(matches!(
+            join_pending_task(
+                &mut membership_task,
+                Duration::from_secs(1),
+                Duration::from_secs(1)
+            )
+            .await,
+            Some(Ok(()))
+        ));
+        assert!(matches!(
+            join_pending_task(
+                &mut reconcile_task,
+                Duration::from_secs(1),
+                Duration::from_secs(1)
+            )
+            .await,
+            Some(Ok(5))
+        ));
+
+        // Fatal-channel selection preserves all pending handles and joins them
+        // under their shutdown tokens without treating them as selected.
+        let shutdown = CancellationToken::new();
+        let (fatal_tx, mut fatal_rx) = mpsc::channel(2);
+        let server_stop = CancellationToken::new();
+        let membership_stop = CancellationToken::new();
+        let reconcile_stop = CancellationToken::new();
+        let server_wait = server_stop.clone();
+        let mut server_task = Some(tokio::spawn(async move {
+            server_wait.cancelled().await;
+            Ok(())
+        }));
+        let membership_wait = membership_stop.clone();
+        let mut membership_task = Some(tokio::spawn(async move {
+            membership_wait.cancelled().await;
+        }));
+        let reconcile_wait = reconcile_stop.clone();
+        let mut reconcile_task = Some(tokio::spawn(async move {
+            reconcile_wait.cancelled().await;
+            11u32
+        }));
+        fatal_tx
+            .send(HostError::ControlFatal)
+            .await
+            .expect("fatal send");
+        let selected = select_node_worker(
+            &shutdown,
+            &mut fatal_rx,
+            &mut server_task,
+            &mut membership_task,
+            &mut reconcile_task,
+        )
+        .await;
+        assert!(matches!(
+            selected,
+            NodeSelected::Fatal(HostError::ControlFatal)
+        ));
+        assert!(server_task.is_some());
+        assert!(membership_task.is_some());
+        assert!(reconcile_task.is_some());
+        server_stop.cancel();
+        membership_stop.cancel();
+        reconcile_stop.cancel();
+        assert!(matches!(
+            join_pending_task(
+                &mut server_task,
+                Duration::from_secs(1),
+                Duration::from_secs(1)
+            )
+            .await,
+            Some(Ok(Ok(())))
+        ));
+        assert!(matches!(
+            join_pending_task(
+                &mut membership_task,
+                Duration::from_secs(1),
+                Duration::from_secs(1)
+            )
+            .await,
+            Some(Ok(()))
+        ));
+        assert!(matches!(
+            join_pending_task(
+                &mut reconcile_task,
+                Duration::from_secs(1),
+                Duration::from_secs(1)
+            )
+            .await,
+            Some(Ok(11))
+        ));
+        assert!(server_task.is_none());
+        assert!(membership_task.is_none());
+        assert!(reconcile_task.is_none());
     }
 }

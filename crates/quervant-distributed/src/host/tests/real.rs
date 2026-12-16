@@ -383,6 +383,15 @@ impl SelfChild {
         stdin.flush().await.expect("flush frame");
     }
 
+    async fn next_line(&mut self, limit: Duration) -> String {
+        let deadline = tokio::time::Instant::now() + limit;
+        tokio::time::timeout_at(deadline, self.stdout.next_line())
+            .await
+            .expect("timed out waiting for child line")
+            .expect("read child stdout")
+            .expect("child stdout closed")
+    }
+
     async fn next_prefixed_line(&mut self, prefix: &str, limit: Duration) -> String {
         let deadline = tokio::time::Instant::now() + limit;
         loop {
@@ -1709,8 +1718,103 @@ fn nonempty_workspace_files(root: &Path) -> usize {
 
 const R05_FULL_CASE: &str =
     "host::tests_real::host_real_r05_stable_cycles_and_coordinator_disconnection";
+
+async fn send_child_command(child: &mut SelfChild, command: &str) -> String {
+    child.send_line(command).await;
+    child
+        .next_prefixed_line("QVCMD", Duration::from_secs(5))
+        .await
+}
+
+async fn receive_capture(child: &mut SelfChild) -> super::test_support::HostCaptureSnapshot {
+    child.send_line("SNAP").await;
+    let header = child
+        .next_prefixed_line("QVCAP", Duration::from_secs(5))
+        .await;
+    let mut attempts = Vec::new();
+    loop {
+        let line = child.next_line(Duration::from_secs(5)).await;
+        if line.starts_with("QVATT\t") {
+            attempts.push(line);
+        } else if line.starts_with("QVEND\t") {
+            break;
+        }
+    }
+    super::test_support::HostCaptureSnapshot::parse_frames(&header, &attempts)
+        .expect("valid bounded capture frames")
+}
+
+fn loop_observed_failure_and_retry(
+    snapshot: &super::test_support::HostCaptureSnapshot,
+    kind: super::test_support::LoopKind,
+) -> bool {
+    let mut attempts = snapshot.loop_capture(kind).attempts.clone();
+    attempts.sort_by_key(|attempt| (attempt.started_us, attempt.id));
+    let Some(first) = attempts.iter().position(|attempt| {
+        attempt.class == super::test_support::LoopResultClass::Recoverable
+            && attempt.completed_us.is_some()
+    }) else {
+        return false;
+    };
+    let first_end = attempts[first].completed_us.expect("completed failure");
+    attempts
+        .iter()
+        .skip(first + 1)
+        .any(|attempt| attempt.started_us > first_end && attempt.completed_us.is_some())
+}
 const R06_FULL_CASE: &str =
     "host::tests_real::host_real_r06_slow_bootstrap_interrupted_residue_and_clean_quarantine";
+
+async fn r05_command_loop() {
+    use std::io::Write;
+    use tokio::io::AsyncBufReadExt;
+
+    let stdin = tokio::io::BufReader::new(tokio::io::stdin());
+    let mut lines = stdin.lines();
+    while let Ok(Some(line)) = lines.next_line().await {
+        match line.trim() {
+            "ARM" => {
+                super::test_support::arm_capture();
+                let mut stdout = std::io::stdout().lock();
+                writeln!(stdout, "QVCMD\tARM\tOK").expect("write arm ack");
+                stdout.flush().expect("flush arm ack");
+            }
+            "MARK\tBEGIN" => {
+                super::test_support::mark_restore_begin();
+                let mut stdout = std::io::stdout().lock();
+                writeln!(stdout, "QVCMD\tMARK\tBEGIN\tOK").expect("write begin ack");
+                stdout.flush().expect("flush begin ack");
+            }
+            "MARK\tEND" => {
+                super::test_support::mark_restore_end();
+                let mut stdout = std::io::stdout().lock();
+                writeln!(stdout, "QVCMD\tMARK\tEND\tOK").expect("write end ack");
+                stdout.flush().expect("flush end ack");
+            }
+            "SNAP" => {
+                let Some(snapshot) = super::test_support::capture_snapshot() else {
+                    let mut stdout = std::io::stdout().lock();
+                    writeln!(stdout, "QVCMD\tSNAP\tERR").expect("write snap error");
+                    stdout.flush().expect("flush snap error");
+                    continue;
+                };
+                let lines = snapshot.to_frames();
+                let attempts = snapshot.membership.attempts.len() + snapshot.view.attempts.len();
+                let mut stdout = std::io::stdout().lock();
+                for frame in lines {
+                    writeln!(stdout, "{frame}").expect("write capture frame");
+                }
+                writeln!(stdout, "QVEND\t{attempts}").expect("write capture end");
+                stdout.flush().expect("flush capture frames");
+            }
+            _ => {
+                let mut stdout = std::io::stdout().lock();
+                writeln!(stdout, "QVCMD\tUNKNOWN").expect("write command error");
+                stdout.flush().expect("flush command error");
+            }
+        }
+    }
+}
 
 async fn run_r05_child_host() {
     use std::io::Write;
@@ -1730,12 +1834,14 @@ async fn run_r05_child_host() {
             }
         }
     });
+    let command_task = tokio::spawn(r05_command_loop());
     let shutdown = tokio_util::sync::CancellationToken::new();
     let signal_shutdown = shutdown.clone();
     tokio::spawn(async move {
         crate::host::wait_for_shutdown_signal(signal_shutdown).await;
     });
     let result = crate::host::run_search_node(&config, shutdown).await;
+    command_task.abort();
     super::test_support::clear();
     monitor.abort();
     let mut stdout = std::io::stdout().lock();
@@ -1745,6 +1851,9 @@ async fn run_r05_child_host() {
     }
     stdout.flush().expect("flush done frame");
     assert!(result.is_ok(), "child host shutdown failed: {result:?}");
+    // The private stdin command reader may still own a blocking read; terminate
+    // this self-child directly after its complete sanitized frame was flushed.
+    std::process::exit(0);
 }
 
 async fn run_r08_child_host() -> ! {
@@ -1801,6 +1910,32 @@ async fn run_r06_pause_child_host() {
     stdout.flush().expect("flush pause frame");
 }
 
+async fn r10_command_loop() {
+    use std::io::Write;
+    use tokio::io::AsyncBufReadExt;
+
+    let stdin = tokio::io::BufReader::new(tokio::io::stdin());
+    let mut lines = stdin.lines();
+    while let Ok(Some(line)) = lines.next_line().await {
+        let parts: Vec<&str> = line.trim().split('\t').collect();
+        let outcome = match parts.as_slice() {
+            ["TRIGGER", "OK"] => Some(super::test_support::ServerTaskOutcome::Ok),
+            ["TRIGGER", "ERROR"] => Some(super::test_support::ServerTaskOutcome::Error),
+            ["TRIGGER", "PANIC"] => Some(super::test_support::ServerTaskOutcome::Panic),
+            _ => None,
+        };
+        let mut stdout = std::io::stdout().lock();
+        if let Some(outcome) = outcome
+            && super::test_support::trigger_server_fault(outcome)
+        {
+            writeln!(stdout, "QVCMD\tTRIGGER\tOK").expect("write trigger ack");
+        } else {
+            writeln!(stdout, "QVCMD\tTRIGGER\tERR").expect("write trigger error");
+        }
+        stdout.flush().expect("flush trigger ack");
+    }
+}
+
 async fn run_r10_child_host() -> ! {
     use std::io::Write;
 
@@ -1823,20 +1958,29 @@ async fn run_r10_child_host() -> ! {
         "membership-panic" => {
             hooks.with_membership_fault(fault, super::test_support::LoopFault::Panic)
         }
+        "server-ok" | "server-error" | "server-panic" => hooks.with_server_trigger(),
         _ => panic!("unknown r10 fault kind"),
     };
     super::test_support::install(Arc::new(hooks));
+    let command_task = tokio::spawn(r10_command_loop());
     let shutdown = tokio_util::sync::CancellationToken::new();
     let signal_shutdown = shutdown.clone();
     tokio::spawn(async move {
         crate::host::wait_for_shutdown_signal(signal_shutdown).await;
     });
     let result = crate::host::run_search_node(&config, shutdown).await;
+    command_task.abort();
+    let selection = super::test_support::supervisor_selection();
+    let settlement = super::test_support::settlement_snapshot().expect("r10 settlement snapshot");
     let mut stdout = std::io::stdout().lock();
-    match result {
-        Ok(()) => writeln!(stdout, "QVF1\tOK").expect("write f1 frame"),
-        Err(error) => writeln!(stdout, "QVF1\t{}", error.code()).expect("write f1 frame"),
-    }
+    let code = match result {
+        Ok(()) => "OK".to_owned(),
+        Err(error) => error.code().to_owned(),
+    };
+    let (branch, selections) =
+        selection.map_or(("NONE", 0), |(kind, count)| (kind.frame_tag(), count));
+    writeln!(stdout, "QVF1\t{code}\t{branch}\t{selections}").expect("write f1 frame");
+    writeln!(stdout, "{}", settlement.to_frame()).expect("write settlement frame");
     stdout.flush().expect("flush f1 frame");
     // Keep the process-owned runtime alive while the parent inspects lock
     // quarantine/release and stale report state.
@@ -2345,7 +2489,11 @@ async fn host_real_r05_stable_cycles_and_coordinator_disconnection() {
             .await;
         let snapshot =
             super::test_support::HostCycleSnapshot::parse_frame(&frame).expect("valid cycle frame");
-        if snapshot.cycles >= 1 {
+        if snapshot.cycles >= 1
+            && snapshot.membership_attempts >= 1
+            && snapshot.membership_completions >= 1
+            && snapshot.control_view_completions >= 1
+        {
             break snapshot;
         }
     };
@@ -2359,13 +2507,84 @@ async fn host_real_r05_stable_cycles_and_coordinator_disconnection() {
         .cloned()
         .expect("outage epoch before");
     let outage_enrollment_before = enrollment_records(&outage_before);
+    let outage_workspace_entries_before = (
+        directory_entry_count(&outage_workspace.join("reader")),
+        directory_entry_count(&outage_workspace.join("writer")),
+    );
+    let outage_reader_digest_before = proxied_workspace_digest(&outage_workspace.join("reader"));
+    let outage_writer_digest_before = proxied_workspace_digest(&outage_workspace.join("writer"));
+    let arm_ack = send_child_command(&mut outage_node, "ARM").await;
+    assert_eq!(arm_ack, "QVCMD\tARM\tOK", "capture armed before partition");
     etcd_proxy
         .partition()
         .await
         .expect("partition node etcd path");
-    tokio::time::sleep(Duration::from_millis(2600)).await;
+    let healthy_view = ControlReader::new(rig.cluster().endpoints(&rig.cluster().pki.observer))
+        .view()
+        .await
+        .expect("parent control fixture remains healthy during node partition");
+    assert!(
+        healthy_view
+            .managed()
+            .iter()
+            .any(|managed| managed.index_id() == index_id()),
+        "parent fixture remains readable while only the child path is partitioned"
+    );
+    let failure_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let snapshot = receive_capture(&mut outage_node).await;
+        let membership_ready =
+            loop_observed_failure_and_retry(&snapshot, super::test_support::LoopKind::Membership);
+        let view_ready =
+            loop_observed_failure_and_retry(&snapshot, super::test_support::LoopKind::View);
+        if membership_ready && view_ready {
+            assert!(
+                !snapshot.overflow,
+                "outage phase capture stayed within its bounded event capacity"
+            );
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < failure_deadline,
+            "expected completed membership and view failures plus a retry before restore"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let begin_ack = send_child_command(&mut outage_node, "MARK\tBEGIN").await;
+    assert_eq!(begin_ack, "QVCMD\tMARK\tBEGIN\tOK");
     etcd_proxy.restore().await.expect("restore node etcd path");
-    let recovery_deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    let end_ack = send_child_command(&mut outage_node, "MARK\tEND").await;
+    assert_eq!(end_ack, "QVCMD\tMARK\tEND\tOK");
+    let recovery_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let final_capture = loop {
+        let snapshot = receive_capture(&mut outage_node).await;
+        let restore_begin = snapshot.restore_begin_us.unwrap_or(u64::MAX);
+        let membership_success = snapshot.membership.attempts.iter().any(|attempt| {
+            attempt.class == super::test_support::LoopResultClass::Success
+                && attempt.started_us >= restore_begin
+                && attempt.completed_us.is_some()
+        });
+        let view_success = snapshot.view.attempts.iter().any(|attempt| {
+            attempt.class == super::test_support::LoopResultClass::Success
+                && attempt.started_us >= restore_begin
+                && attempt.completed_us.is_some()
+        });
+        if membership_success && view_success {
+            break snapshot;
+        }
+        assert!(
+            tokio::time::Instant::now() < recovery_deadline,
+            "membership and view did not succeed after relay restore"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    final_capture
+        .validate_phase()
+        .unwrap_or_else(|error| panic!("R05 phase bounds failed: {error}"));
+    assert_eq!(
+        final_capture.other_connects, 0,
+        "no unrelated control connect occurred during the outage/recovery phase"
+    );
     let outage_recovered = loop {
         let frame = outage_node
             .next_prefixed_line("QVCYCLE", Duration::from_secs(30))
@@ -2410,6 +2629,50 @@ async fn host_real_r05_stable_cycles_and_coordinator_disconnection() {
     assert!(
         outage_recovered.membership_attempts > outage_base.membership_attempts,
         "membership retried under the original identity"
+    );
+    assert_eq!(
+        outage_recovered.reader_qpub_reads, outage_base.reader_qpub_reads,
+        "no unexpected reader QPUB boundary work during outage or recovery"
+    );
+    assert_eq!(
+        outage_recovered.writer_qpub_reads, outage_base.writer_qpub_reads,
+        "no unexpected writer QPUB boundary work during outage or recovery"
+    );
+    assert_eq!(
+        outage_recovered.reader_core_opens, outage_base.reader_core_opens,
+        "no new physical reader Core open during outage or recovery"
+    );
+    assert_eq!(
+        outage_recovered.writer_core_opens, outage_base.writer_core_opens,
+        "no new physical writer Core open during outage or recovery"
+    );
+    assert_eq!(
+        outage_recovered.tasks_started, outage_base.tasks_started,
+        "no new physical task work during outage or recovery"
+    );
+    assert_eq!(
+        outage_recovered.authority_channels, outage_base.authority_channels,
+        "no new healthy Authority channel during outage or recovery"
+    );
+    assert_eq!(outage_recovered.queued, 0);
+    assert_eq!(outage_recovered.unsettled_tasks, 0);
+    assert_eq!(outage_recovered.pins, 0);
+    assert_eq!(
+        (
+            directory_entry_count(&outage_workspace.join("reader")),
+            directory_entry_count(&outage_workspace.join("writer")),
+        ),
+        outage_workspace_entries_before
+    );
+    assert_eq!(
+        proxied_workspace_digest(&outage_workspace.join("reader")),
+        outage_reader_digest_before,
+        "outage reader workspace bytes unchanged"
+    );
+    assert_eq!(
+        proxied_workspace_digest(&outage_workspace.join("writer")),
+        outage_writer_digest_before,
+        "outage writer workspace bytes unchanged"
     );
     let outage_after = rig.raw(b"/quervant/v1/").await;
     assert_eq!(
@@ -3351,19 +3614,13 @@ async fn host_real_r09_live_in_flight_bound_and_recovery() {
 const R10_FULL_CASE: &str =
     "host::tests_real::host_real_r10_supervisor_worker_completion_and_panic";
 
-async fn install_empty_owner(rig: &ParentRig, coord: &mut Coordinator) {
-    let grant = coord
-        .allocate_writer_grant(shard_id(0), &rig.fixture.authority_store(0))
-        .await
-        .expect("r10 grant");
-    coord
-        .install_owner(
-            shard_id(0),
-            grant.grant_id(),
-            &rig.fixture.authority_store(0),
-        )
-        .await
-        .expect("r10 install owner");
+#[derive(Clone, Copy)]
+struct R10Fault {
+    kind: &'static str,
+    expected_code: &'static str,
+    expected_branch: &'static str,
+    trigger: Option<&'static str>,
+    lost_runtime: bool,
 }
 
 async fn assert_released_lock(workspace: &Path) {
@@ -3380,251 +3637,137 @@ async fn assert_quarantined_lock(workspace: &Path) {
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "requires owned three-member etcd and pinned RustFS; run tests/distributed/run-publication.sh"]
-async fn host_real_r10_supervisor_worker_completion_and_panic() {
-    if std::env::var("QUERVANT_HOST_SELF_CHILD").ok().as_deref() == Some("r10") {
-        run_r10_child_host().await;
-    }
-
-    // Selected reconcile Ok(runtime) and selected membership Ok(): both are
-    // unexpected worker completions. The supervisor consumes each completed
-    // handle once, closes admission, drains/joins pending work, leaves and
-    // releases the lock while returning a typed host failure.
-    let (mut rig, mut coord, _) = prepare_rig("hostr10", true).await;
-    let workspace = rig.fresh_workspace("r10-node");
-    let config_dir = rig.fresh_dir("r10-config");
+async fn run_r10_case(
+    rig: &mut ParentRig,
+    coord: &mut Coordinator,
+    incarnation: Incarnation,
+    fault: R10Fault,
+) {
+    let workspace = rig.fresh_workspace(&format!("r10-{}-{}", fault.kind, incarnation.get()));
+    let config_dir = rig.fresh_dir(&format!("r10cfg-{}", fault.kind));
     let node_port = free_port();
     let authority_port = free_port();
     let node_config = write_node_config(
-        &rig,
+        rig,
         &config_dir,
-        "node-inc1",
-        Incarnation::new(1).unwrap(),
+        fault.kind,
+        incarnation,
         &workspace,
         node_port,
         authority_port,
     );
-    let node_config2 = write_node_config(
-        &rig,
-        &config_dir,
-        "node-inc2",
-        Incarnation::new(2).unwrap(),
-        &workspace,
-        free_port(),
-        authority_port,
-    );
-    let fault_file = config_dir.join("reconcile-return");
+    let fault_file = config_dir.join(format!("{}-trigger", fault.kind));
     let fault_text = fault_file.display().to_string();
-    let mut first = SelfChild::spawn(
+    let mut node_host = SelfChild::spawn(
         R10_FULL_CASE,
         "r10",
         &node_config,
         &[
             ("QUERVANT_HOST_FAULT_FILE", fault_text.as_str()),
-            ("QUERVANT_HOST_FAULT_KIND", "reconcile-return"),
+            ("QUERVANT_HOST_FAULT_KIND", fault.kind),
         ],
     );
-    wait_node_live(&rig, Incarnation::new(1).unwrap()).await;
-    enrol_live_node(&rig, &mut coord, Incarnation::new(1).unwrap()).await;
-    let (_, reader_assignment) =
-        wait_assignments(&rig, &mut coord, Incarnation::new(1).unwrap()).await;
-    install_empty_owner(&rig, &mut coord).await;
+    wait_node_live(rig, incarnation).await;
+    enrol_live_node(rig, coord, incarnation).await;
+    let enrollment_key = crate::enrollment::node_key(cid().as_bytes(), node(), incarnation);
+    let enrolled = rig.raw(b"/quervant/v1/").await;
+    assert!(
+        enrolled.contains_key(&enrollment_key),
+        "r10 {} incarnation {} enrollment binding missing",
+        fault.kind,
+        incarnation.get()
+    );
+    let (_, reader_assignment) = wait_assignments(rig, coord, incarnation).await;
+    if incarnation.get() != 1 {
+        let cert_role = NodeId::new(incarnation.get()).unwrap();
+        rig.cluster()
+            .grant_exact_recovery_read(cert_role, &recovery_key(shard_id(0)))
+            .await;
+        rig.cluster()
+            .grant_exact_writer_control_read(
+                cert_role,
+                &grant_key(shard_id(0)),
+                &recovery_key(shard_id(0)),
+            )
+            .await;
+    }
+    let grant = coord
+        .allocate_writer_grant(shard_id(0), &rig.fixture.authority_store(0))
+        .await
+        .expect("r10 grant");
+    coord
+        .install_owner(
+            shard_id(0),
+            grant.grant_id(),
+            &rig.fixture.authority_store(0),
+        )
+        .await
+        .expect("r10 install owner");
+    let (qpub_before, etag_before, pointer) = read_qpub(rig);
+    let owner = pointer.owner().expect("r10 installed owner");
+    assert_eq!(owner.node_id(), node());
+    assert_eq!(owner.incarnation(), incarnation);
     wait_reader_report(
-        &rig,
-        Incarnation::new(1).unwrap(),
-        |o| o == ObservedReader::ReportedEmpty,
-        "r10 positive reader activation",
+        rig,
+        incarnation,
+        |observed| observed == ObservedReader::ReportedEmpty,
+        &format!("r10 {} positive reader activation", fault.kind),
     )
     .await;
     let live_key = format!("/quervant/v1/control/nodes/{:016x}/live", node().get()).into_bytes();
     let epoch_key = format!("/quervant/v1/control/nodes/{:016x}/epoch", node().get()).into_bytes();
     let before_fault = rig.raw(b"/quervant/v1/").await;
-    let epoch_before = before_fault.get(&epoch_key).cloned().expect("epoch");
+    let live_before = before_fault.get(&live_key).cloned().expect("r10 live");
+    let epoch_before = before_fault.get(&epoch_key).cloned().expect("r10 epoch");
     let enrollment_before = enrollment_records(&before_fault);
-    write_private(&fault_file, b"trigger");
-    let frame = first
-        .next_prefixed_line("QVF1", Duration::from_secs(20))
-        .await;
-    assert_eq!(
-        frame, "QVF1\tHOST_TASK_FAILED",
-        "unexpected reconcile completion returns typed failure"
-    );
-    let leave_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    loop {
-        let records = rig.raw(b"/quervant/v1/").await;
-        if !records.contains_key(&live_key) {
-            break;
-        }
-        assert!(
-            tokio::time::Instant::now() < leave_deadline,
-            "drained reconcile completion did not issue leave"
+    if let Some(token) = fault.trigger {
+        let ack = send_child_command(&mut node_host, &format!("TRIGGER\t{token}")).await;
+        assert_eq!(
+            ack, "QVCMD\tTRIGGER\tOK",
+            "r10 {} server trigger was not armed through the child pipe",
+            fault.kind
         );
-        tokio::time::sleep(Duration::from_millis(50)).await;
+    } else {
+        write_private(&fault_file, b"trigger");
     }
-    let after_return = rig.raw(b"/quervant/v1/").await;
-    assert_eq!(
-        after_return.get(&epoch_key),
-        Some(&epoch_before),
-        "no new registration after worker completion"
-    );
-    assert_eq!(
-        enrollment_records(&after_return),
-        enrollment_before,
-        "no enrollment rewrite after worker completion"
-    );
-    assert_released_lock(&workspace).await;
-    let pki = rig.cluster().pki.clone();
-    let old_transport = lifecycle_transport(
-        &rig,
-        &pki.coord_a,
-        Incarnation::new(1).unwrap(),
-        pki.nodes[0].fingerprint,
-        node_port,
-    );
-    let old_probe = old_transport
-        .reader_slot_probe()
-        .probe(
-            &SlotProbeRequest::new(rig.cluster().native(), reader_assignment, None)
-                .expect("probe request"),
-        )
-        .await;
-    assert!(
-        matches!(
-            old_probe,
-            crate::control::placement::SlotProbeResult::Unavailable
-        ),
-        "closed host serves no stale positive probe: {old_probe:?}"
-    );
-
-    // Selected membership Ok() on the clean successor root.
-    let membership_fault = config_dir.join("membership-return");
-    let membership_text = membership_fault.display().to_string();
-    let mut second = SelfChild::spawn(
-        R10_FULL_CASE,
-        "r10",
-        &node_config2,
-        &[
-            ("QUERVANT_HOST_FAULT_FILE", membership_text.as_str()),
-            ("QUERVANT_HOST_FAULT_KIND", "membership-return"),
-        ],
-    );
-    wait_node_live(&rig, Incarnation::new(2).unwrap()).await;
-    let before_membership = rig.raw(b"/quervant/v1/").await;
-    let epoch2 = before_membership.get(&epoch_key).cloned().expect("epoch2");
-    write_private(&membership_fault, b"trigger");
-    let frame = second
+    let frame = node_host
         .next_prefixed_line("QVF1", Duration::from_secs(20))
         .await;
+    let parts: Vec<&str> = frame.split('\t').collect();
     assert_eq!(
-        frame, "QVF1\tHOST_CONTROL_FATAL",
-        "unexpected membership completion returns typed failure"
+        parts.len(),
+        4,
+        "unexpected r10 result frame for {}: {frame}",
+        fault.kind
     );
-    let leave_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    loop {
-        let records = rig.raw(b"/quervant/v1/").await;
-        if !records.contains_key(&live_key) {
-            break;
-        }
-        assert!(
-            tokio::time::Instant::now() < leave_deadline,
-            "membership completion did not issue leave"
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    let after_membership = rig.raw(b"/quervant/v1/").await;
+    assert_eq!(parts[0], "QVF1");
     assert_eq!(
-        after_membership.get(&epoch_key),
-        Some(&epoch2),
-        "membership completion does not rewrite epoch"
+        parts[1], fault.expected_code,
+        "r10 {} returned wrong typed failure",
+        fault.kind
     );
-    assert_released_lock(&workspace).await;
-    let _ = first.kill_abrupt().await;
-    let _ = second.kill_abrupt().await;
-    rig.finish().await;
-
-    // Selected reconcile panic loses the owned runtime: the supervisor must
-    // return TaskFailed and retain the root lock in process-owned quarantine,
-    // issue no leave and expose no stale positive probe.
-    let (mut rig, mut coord, _) = prepare_rig("hostr10panic", false).await;
-    let workspace = rig.fresh_workspace("r10-panic-node");
-    let config_dir = rig.fresh_dir("r10-panic-config");
-    let node_port = free_port();
-    let authority_port = free_port();
-    let node_config = write_node_config(
-        &rig,
-        &config_dir,
-        "node-panic",
-        Incarnation::new(1).unwrap(),
-        &workspace,
-        node_port,
-        authority_port,
+    assert_eq!(
+        parts[2], fault.expected_branch,
+        "r10 {} did not reach the expected selected branch",
+        fault.kind
     );
-    let fault_file = config_dir.join("reconcile-panic");
-    let fault_text = fault_file.display().to_string();
-    let mut first = SelfChild::spawn(
-        R10_FULL_CASE,
-        "r10",
-        &node_config,
-        &[
-            ("QUERVANT_HOST_FAULT_FILE", fault_text.as_str()),
-            ("QUERVANT_HOST_FAULT_KIND", "reconcile-panic"),
-        ],
+    assert_eq!(
+        parts[3], "1",
+        "r10 {} must record exactly one supervisor selection",
+        fault.kind
     );
-    wait_node_live(&rig, Incarnation::new(1).unwrap()).await;
-    enrol_live_node(&rig, &mut coord, Incarnation::new(1).unwrap()).await;
-    let (_, reader_assignment) =
-        wait_assignments(&rig, &mut coord, Incarnation::new(1).unwrap()).await;
-    install_empty_owner(&rig, &mut coord).await;
-    wait_reader_report(
-        &rig,
-        Incarnation::new(1).unwrap(),
-        |o| o == ObservedReader::ReportedEmpty,
-        "r10 panic activation",
-    )
-    .await;
-    let live_key = format!("/quervant/v1/control/nodes/{:016x}/live", node().get()).into_bytes();
-    let epoch_key = format!("/quervant/v1/control/nodes/{:016x}/epoch", node().get()).into_bytes();
-    let before_panic = rig.raw(b"/quervant/v1/").await;
-    let live_before = before_panic.get(&live_key).cloned().expect("live");
-    let epoch_before = before_panic.get(&epoch_key).cloned().expect("epoch");
-    let enrollment_before = enrollment_records(&before_panic);
-    write_private(&fault_file, b"trigger");
-    let frame = first
-        .next_prefixed_line("QVF1", Duration::from_secs(20))
+    let settlement_line = node_host
+        .next_prefixed_line("QVSETTLE", Duration::from_secs(10))
         .await;
-    assert_eq!(
-        frame, "QVF1\tHOST_TASK_FAILED",
-        "reconcile panic returns typed TaskFailed"
-    );
-    assert!(
-        first.child.try_wait().unwrap().is_none(),
-        "quarantine keeps the process-owned runtime alive"
-    );
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    let after_panic = rig.raw(b"/quervant/v1/").await;
-    assert_eq!(
-        after_panic.get(&live_key),
-        Some(&live_before),
-        "no leave, stale report rewrite or registration after panic"
-    );
-    assert_eq!(
-        after_panic.get(&epoch_key),
-        Some(&epoch_before),
-        "panic does not rewrite epoch"
-    );
-    assert_eq!(
-        enrollment_records(&after_panic),
-        enrollment_before,
-        "panic does not rewrite enrollment"
-    );
-    assert_quarantined_lock(&workspace).await;
+    let settlement = super::test_support::HostSettlementSnapshot::parse_frame(&settlement_line)
+        .expect("valid r10 settlement frame");
     let pki = rig.cluster().pki.clone();
+    let leaf_index = usize::try_from(incarnation.get() - 1).unwrap();
     let transport = lifecycle_transport(
-        &rig,
+        rig,
         &pki.coord_a,
-        Incarnation::new(1).unwrap(),
-        pki.nodes[0].fingerprint,
+        incarnation,
+        pki.nodes[leaf_index].fingerprint,
         node_port,
     );
     let probe = transport
@@ -3639,9 +3782,198 @@ async fn host_real_r10_supervisor_worker_completion_and_panic() {
             probe,
             crate::control::placement::SlotProbeResult::Unavailable
         ),
-        "panicked host exposes no stale positive probe: {probe:?}"
+        "r10 {} closed host serves no stale positive probe: {probe:?}",
+        fault.kind
     );
-    let _ = first.kill_abrupt().await;
-    assert_released_lock(&workspace).await;
+    if fault.lost_runtime {
+        assert!(!settlement.clean);
+        assert!(!settlement.settled);
+        assert!(!settlement.leave_attempted);
+        assert!(!settlement.leave_succeeded);
+        assert!(
+            node_host.child.try_wait().unwrap().is_none(),
+            "r10 {} quarantine keeps the process-owned runtime alive",
+            fault.kind
+        );
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let after = rig.raw(b"/quervant/v1/").await;
+        assert_eq!(
+            after.get(&live_key),
+            Some(&live_before),
+            "r10 {} lost runtime must not leave or publish a new report",
+            fault.kind
+        );
+        assert_eq!(
+            after.get(&epoch_key),
+            Some(&epoch_before),
+            "r10 {} lost runtime must not rewrite epoch",
+            fault.kind
+        );
+        assert_eq!(
+            enrollment_records(&after),
+            enrollment_before,
+            "r10 {} lost runtime must not rewrite enrollment",
+            fault.kind
+        );
+        let (qpub_after, etag_after, _) = read_qpub(rig);
+        assert_eq!(qpub_after, qpub_before);
+        assert_eq!(etag_after, etag_before);
+        assert_quarantined_lock(&workspace).await;
+        let _ = node_host.kill_abrupt().await;
+        assert_released_lock(&workspace).await;
+    } else {
+        assert!(settlement.clean, "r10 {} must settle cleanly", fault.kind);
+        assert!(settlement.settled);
+        assert_eq!(
+            settlement.records, 0,
+            "r10 {} owner records remain",
+            fault.kind
+        );
+        assert_eq!(settlement.queued, 0);
+        assert_eq!(settlement.unsettled_tasks, 0);
+        assert_eq!(settlement.pins, 0);
+        assert_eq!(settlement.predispatch_calls, 0);
+        assert_eq!(settlement.active_calls, 0);
+        assert_eq!(
+            settlement.service_active_work, 0,
+            "r10 {} service still owns active work",
+            fault.kind
+        );
+        assert!(settlement.leave_attempted);
+        assert!(settlement.leave_succeeded);
+        assert!(
+            node_host.child.try_wait().unwrap().is_none(),
+            "r10 {} clean child remains alive for post-settlement probe",
+            fault.kind
+        );
+        assert_released_lock(&workspace).await;
+        let leave_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let records = rig.raw(b"/quervant/v1/").await;
+            if !records.contains_key(&live_key) {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < leave_deadline,
+                "r10 {} clean settlement did not issue leave",
+                fault.kind
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let after = rig.raw(b"/quervant/v1/").await;
+        assert_eq!(
+            after.get(&epoch_key),
+            Some(&epoch_before),
+            "r10 {} must not rewrite epoch",
+            fault.kind
+        );
+        assert_eq!(
+            enrollment_records(&after),
+            enrollment_before,
+            "r10 {} must not rewrite enrollment",
+            fault.kind
+        );
+        assert!(
+            !after.contains_key(&live_key),
+            "r10 {} clean settlement must remove the live key",
+            fault.kind
+        );
+        let (qpub_after, etag_after, _) = read_qpub(rig);
+        assert_eq!(qpub_after, qpub_before);
+        assert_eq!(etag_after, etag_before);
+        let _ = node_host.kill_abrupt().await;
+    }
+}
+
+async fn run_r10_group(label: &str, faults: &[R10Fault]) {
+    assert!(!faults.is_empty() && faults.len() <= 2);
+    let (mut rig, mut coord, _) = prepare_rig(label, faults.len() > 1).await;
+    for (index, fault) in faults.iter().enumerate() {
+        let incarnation = Incarnation::new(u64::try_from(index + 1).unwrap()).unwrap();
+        run_r10_case(&mut rig, &mut coord, incarnation, *fault).await;
+    }
     rig.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires owned three-member etcd and pinned RustFS; run tests/distributed/run-publication.sh"]
+async fn host_real_r10_supervisor_worker_completion_and_panic() {
+    if std::env::var("QUERVANT_HOST_SELF_CHILD").ok().as_deref() == Some("r10") {
+        run_r10_child_host().await;
+    }
+
+    // Every selected node worker outcome (server Ok/error/panic, membership
+    // return/panic, reconciliation return/panic) runs through the production
+    // supervisor after verified activation on a fresh owned rig or incarnation.
+    run_r10_group(
+        "hostr10a",
+        &[
+            R10Fault {
+                kind: "server-ok",
+                expected_code: "HOST_SERVER_FAILED",
+                expected_branch: "SERVER",
+                trigger: Some("OK"),
+                lost_runtime: false,
+            },
+            R10Fault {
+                kind: "server-error",
+                expected_code: "HOST_SERVER_FAILED",
+                expected_branch: "SERVER",
+                trigger: Some("ERROR"),
+                lost_runtime: false,
+            },
+        ],
+    )
+    .await;
+    run_r10_group(
+        "hostr10b",
+        &[
+            R10Fault {
+                kind: "server-panic",
+                expected_code: "HOST_TASK_FAILED",
+                expected_branch: "SERVER",
+                trigger: Some("PANIC"),
+                lost_runtime: false,
+            },
+            R10Fault {
+                kind: "membership-return",
+                expected_code: "HOST_CONTROL_FATAL",
+                expected_branch: "MEMBERSHIP",
+                trigger: None,
+                lost_runtime: false,
+            },
+        ],
+    )
+    .await;
+    run_r10_group(
+        "hostr10c",
+        &[
+            R10Fault {
+                kind: "membership-panic",
+                expected_code: "HOST_TASK_FAILED",
+                expected_branch: "MEMBERSHIP",
+                trigger: None,
+                lost_runtime: false,
+            },
+            R10Fault {
+                kind: "reconcile-return",
+                expected_code: "HOST_TASK_FAILED",
+                expected_branch: "RECONCILE",
+                trigger: None,
+                lost_runtime: false,
+            },
+        ],
+    )
+    .await;
+    run_r10_group(
+        "hostr10d",
+        &[R10Fault {
+            kind: "reconcile-panic",
+            expected_code: "HOST_TASK_FAILED",
+            expected_branch: "RECONCILE",
+            trigger: None,
+            lost_runtime: true,
+        }],
+    )
+    .await;
 }
