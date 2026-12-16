@@ -13,6 +13,8 @@
 
 #[path = "../../../tests/control/fixture.rs"]
 mod cluster_fixture;
+#[path = "../../../tests/control/proxy.rs"]
+mod control_proxy;
 #[path = "../../../../quervant-objectstore/tests/support/credentials.rs"]
 mod credentials;
 #[path = "../../../../quervant-objectstore/tests/support/mod.rs"]
@@ -43,7 +45,7 @@ use quervant_core::remote::{
     RemoteBaseGeneration, RemoteConfig, RemoteGeneration, RemoteTransferConfig,
 };
 use quervant_core::search::{LexicalSearcher, SearchLimits};
-use quervant_objectstore::S3ObjectStore;
+use quervant_objectstore::{ObjectStore, S3ObjectStore};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout};
 
@@ -57,10 +59,10 @@ use crate::catalog::{
 use crate::control::lifecycle::EnrollmentFreshness;
 use crate::control::placement::SlotProbeRequest;
 use crate::control::{
-    Assignment, BeginOutcome, ChangeOutcome, ConfirmOutcome, ControlError, ControlReader,
-    Coordinator, CoordinatorId, CoordinatorTick, FailureDomain, FinishOutcome, Incarnation,
-    NodeCapacity, NodeId, NodeProfile, ObservedReader, PlacementPolicy, RoleMask,
-    bootstrap_control,
+    Assignment, AssignmentRevision, AssignmentRole, BeginOutcome, ChangeOutcome, ConfirmOutcome,
+    ControlError, ControlReader, Coordinator, CoordinatorId, CoordinatorTick, FailureDomain,
+    FinishOutcome, Incarnation, NodeCapacity, NodeId, NodeProfile, ObservedReader, PlacementPolicy,
+    RoleMask, bootstrap_control,
 };
 use crate::enrollment::{EnrollmentEntry, EnrollmentRoster};
 use crate::publication::{
@@ -1707,6 +1709,8 @@ fn nonempty_workspace_files(root: &Path) -> usize {
 
 const R05_FULL_CASE: &str =
     "host::tests_real::host_real_r05_stable_cycles_and_coordinator_disconnection";
+const R06_FULL_CASE: &str =
+    "host::tests_real::host_real_r06_slow_bootstrap_interrupted_residue_and_clean_quarantine";
 
 async fn run_r05_child_host() {
     use std::io::Write;
@@ -1771,6 +1775,236 @@ async fn run_r08_child_host() -> ! {
     }
 }
 
+async fn run_r06_pause_child_host() {
+    use std::io::Write;
+
+    let raw_config = std::env::var("QUERVANT_HOST_SELF_CONFIG").expect("child config path");
+    let config = PathBuf::from(raw_config);
+    let raw_pause = std::env::var("QUERVANT_HOST_PAUSE_FILE").expect("pause file");
+    let hooks = Arc::new(
+        super::test_support::HostTestHooks::new(None, None)
+            .with_membership_pause(PathBuf::from(raw_pause)),
+    );
+    super::test_support::install(hooks);
+    let shutdown = tokio_util::sync::CancellationToken::new();
+    let signal_shutdown = shutdown.clone();
+    tokio::spawn(async move {
+        crate::host::wait_for_shutdown_signal(signal_shutdown).await;
+    });
+    let result = crate::host::run_search_node(&config, shutdown).await;
+    super::test_support::clear();
+    let mut stdout = std::io::stdout().lock();
+    match result {
+        Ok(()) => writeln!(stdout, "QVPAUSE\tOK").expect("write pause frame"),
+        Err(error) => writeln!(stdout, "QVPAUSE\t{}", error.code()).expect("write pause frame"),
+    }
+    stdout.flush().expect("flush pause frame");
+}
+
+async fn run_r10_child_host() -> ! {
+    use std::io::Write;
+
+    let raw_config = std::env::var("QUERVANT_HOST_SELF_CONFIG").expect("child config path");
+    let config = PathBuf::from(raw_config);
+    let raw_fault = std::env::var("QUERVANT_HOST_FAULT_FILE").expect("fault file");
+    let fault = PathBuf::from(raw_fault);
+    let kind = std::env::var("QUERVANT_HOST_FAULT_KIND").expect("fault kind");
+    let hooks = super::test_support::HostTestHooks::new(None, None);
+    let hooks = match kind.as_str() {
+        "reconcile-return" => {
+            hooks.with_reconcile_fault(fault, super::test_support::LoopFault::Return)
+        }
+        "reconcile-panic" => {
+            hooks.with_reconcile_fault(fault, super::test_support::LoopFault::Panic)
+        }
+        "membership-return" => {
+            hooks.with_membership_fault(fault, super::test_support::LoopFault::Return)
+        }
+        "membership-panic" => {
+            hooks.with_membership_fault(fault, super::test_support::LoopFault::Panic)
+        }
+        _ => panic!("unknown r10 fault kind"),
+    };
+    super::test_support::install(Arc::new(hooks));
+    let shutdown = tokio_util::sync::CancellationToken::new();
+    let signal_shutdown = shutdown.clone();
+    tokio::spawn(async move {
+        crate::host::wait_for_shutdown_signal(signal_shutdown).await;
+    });
+    let result = crate::host::run_search_node(&config, shutdown).await;
+    let mut stdout = std::io::stdout().lock();
+    match result {
+        Ok(()) => writeln!(stdout, "QVF1\tOK").expect("write f1 frame"),
+        Err(error) => writeln!(stdout, "QVF1\t{}", error.code()).expect("write f1 frame"),
+    }
+    stdout.flush().expect("flush f1 frame");
+    // Keep the process-owned runtime alive while the parent inspects lock
+    // quarantine/release and stale report state.
+    loop {
+        std::future::pending::<()>().await;
+    }
+}
+
+async fn r09_command_loop() {
+    use std::io::Write;
+    use tokio::io::AsyncBufReadExt;
+
+    let stdin = tokio::io::BufReader::new(tokio::io::stdin());
+    let mut lines = stdin.lines();
+    while let Ok(Some(line)) = lines.next_line().await {
+        let parts: Vec<&str> = line.split('\t').collect();
+        if parts.first() != Some(&"HEAD") || parts.len() != 6 {
+            continue;
+        }
+        let write_frame = |text: String| {
+            let mut stdout = std::io::stdout().lock();
+            writeln!(stdout, "{text}").expect("write r09 frame");
+            stdout.flush().expect("flush r09 frame");
+        };
+        let parsed = (|| -> Result<_, ()> {
+            let index = IndexId::new(parts[1].parse::<u64>().map_err(|_| ())?).map_err(|_| ())?;
+            let shard_number = parts[2].parse::<u32>().map_err(|_| ())?;
+            let node_id = parts[3].parse::<u64>().map_err(|_| ())?;
+            let incarnation = parts[4].parse::<u64>().map_err(|_| ())?;
+            let revision = parts[5].parse::<u64>().map_err(|_| ())?;
+            Ok((index, shard_number, node_id, incarnation, revision))
+        })();
+        let Ok((index, shard_number, node_id, incarnation, revision)) = parsed else {
+            write_frame("QVR09\tERR\t0\t0\t0\t1".to_owned());
+            continue;
+        };
+        let shard = match RoutingTopology::new(2)
+            .and_then(|topology| topology.shard(cid(), index, shard_number))
+        {
+            Ok(shard) => shard,
+            Err(_) => {
+                write_frame("QVR09\tERR\t0\t0\t0\t1".to_owned());
+                continue;
+            }
+        };
+        let assignment = match (
+            NodeId::new(node_id),
+            Incarnation::new(incarnation),
+            AssignmentRevision::new(revision),
+        ) {
+            (Ok(node), Ok(incarnation), Ok(revision)) => {
+                Assignment::new(shard, AssignmentRole::Reader, node, incarnation, revision).ok()
+            }
+            _ => None,
+        };
+        let Some(assignment) = assignment else {
+            write_frame("QVR09\tERR\t0\t0\t0\t1".to_owned());
+            continue;
+        };
+        let start_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let resolved = loop {
+            if let Some((owner, reader, store)) = super::test_support::take_runtime_snapshot()
+                && let Some(operation) = reader.status(assignment).operation
+            {
+                break Some((owner, store, operation));
+            }
+            if tokio::time::Instant::now() >= start_deadline {
+                break None;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        let Some((owner, store, operation)) = resolved else {
+            write_frame("QVR09\tERR\t0\t0\t0\t1".to_owned());
+            continue;
+        };
+        let scope = match owner.store_scope(operation) {
+            Ok(scope) => scope,
+            Err(_) => {
+                write_frame("QVR09\tERR\t0\t0\t0\t1".to_owned());
+                continue;
+            }
+        };
+        let key = match crate::publication::pointer_key(shard) {
+            Ok(key) => key,
+            Err(_) => {
+                write_frame("QVR09\tERR\t0\t0\t0\t1".to_owned());
+                continue;
+            }
+        };
+        let wrapped = scope.wrap(Arc::clone(&store));
+        let baseline_active = owner.snapshot().active_calls;
+        let task = tokio::spawn(async move { wrapped.head(&key).await });
+        let sample_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let (snapshot, done) = loop {
+            let snapshot = owner.snapshot();
+            if snapshot.predispatch_calls > 0
+                || snapshot.active_calls > baseline_active
+                || task.is_finished()
+            {
+                break (snapshot, task.is_finished());
+            }
+            if tokio::time::Instant::now() >= sample_deadline {
+                break (snapshot, task.is_finished());
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        };
+        write_frame(format!(
+            "QVR09\tPRED\t{}\t{}\t{}\t{}",
+            snapshot.active_calls,
+            snapshot.predispatch_calls,
+            owner.available_provider_calls(),
+            u8::from(done)
+        ));
+        let outcome = task.await;
+        let settle_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let snapshot = loop {
+            let snapshot = owner.snapshot();
+            if (snapshot.active_calls == 0 && snapshot.predispatch_calls == 0)
+                || tokio::time::Instant::now() >= settle_deadline
+            {
+                break snapshot;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        };
+        let outcome_token = match outcome {
+            Ok(Ok(_)) => "OK",
+            _ => "ERR",
+        };
+        write_frame(format!(
+            "QVR09\tDONE\t{outcome_token}\t{}\t{}\t{}",
+            snapshot.active_calls,
+            snapshot.predispatch_calls,
+            owner.available_provider_calls()
+        ));
+    }
+}
+
+async fn run_r09_child_host() {
+    use std::io::Write;
+
+    let raw_config = std::env::var("QUERVANT_HOST_SELF_CONFIG").expect("child config path");
+    let config = PathBuf::from(raw_config);
+    let hooks = Arc::new(super::test_support::HostTestHooks::new(None, None));
+    super::test_support::install(Arc::clone(&hooks));
+    let shutdown = tokio_util::sync::CancellationToken::new();
+    let signal_shutdown = shutdown.clone();
+    tokio::spawn(async move {
+        crate::host::wait_for_shutdown_signal(signal_shutdown).await;
+    });
+    let command_task = tokio::spawn(r09_command_loop());
+    let result = crate::host::run_search_node(&config, shutdown).await;
+    command_task.abort();
+    super::test_support::clear();
+    let mut stdout = std::io::stdout().lock();
+    match result {
+        Ok(()) => writeln!(stdout, "QVDONE\tOK").expect("write done frame"),
+        Err(error) => writeln!(stdout, "QVDONE\t{}", error.code()).expect("write done frame"),
+    }
+    stdout.flush().expect("flush done frame");
+    if let Err(error) = result {
+        eprintln!("r09 child shutdown failed: {error:?}");
+        std::process::exit(1);
+    }
+    // The stdin command reader may still own a blocking read; terminate this
+    // self-child directly after its complete sanitized frame was flushed.
+    std::process::exit(0);
+}
+
 fn proxied_workspace_digest(path: &Path) -> [u8; 32] {
     use sha2::{Digest, Sha256};
 
@@ -1825,7 +2059,7 @@ async fn host_real_r05_stable_cycles_and_coordinator_disconnection() {
         run_r05_child_host().await;
         return;
     }
-    let (mut rig, mut coord, _) = prepare_rig("hostr05", false).await;
+    let (mut rig, mut coord, _) = prepare_rig("hostr05", true).await;
     let workspace = rig.fresh_workspace("r05-node");
     let config_dir = rig.fresh_dir("r05-config");
     let verification = rig.fresh_dir("r05-verify");
@@ -1843,6 +2077,7 @@ async fn host_real_r05_stable_cycles_and_coordinator_disconnection() {
     let (upstream_host, upstream_port) = endpoint_host_port(rig.fixture.http.endpoint());
     let proxy = objectstore_proxy::Proxy::start(&upstream_host, upstream_port).await;
     rewrite_s3_endpoint(&node_config, &proxy.endpoint);
+
     let coord_config = write_coordinator_config(
         &rig,
         &config_dir,
@@ -1975,6 +2210,30 @@ async fn host_real_r05_stable_cycles_and_coordinator_disconnection() {
         end_snapshot.authority_channels, base_snapshot.authority_channels,
         "no new healthy Authority channel"
     );
+    assert_eq!(
+        end_snapshot.control_view_attempts - base_snapshot.control_view_attempts,
+        cycles,
+        "exactly one control view attempt per completed stable cycle"
+    );
+    assert_eq!(
+        end_snapshot.control_view_completions - base_snapshot.control_view_completions,
+        cycles,
+        "each stable control view completed once"
+    );
+    assert_eq!(
+        end_snapshot.reconcile_attempts - base_snapshot.reconcile_attempts,
+        cycles
+    );
+    assert_eq!(
+        end_snapshot.reconcile_completions - base_snapshot.reconcile_completions,
+        cycles
+    );
+    let connect_delta =
+        end_snapshot.control_connect_attempts - base_snapshot.control_connect_attempts;
+    assert!(
+        connect_delta >= cycles,
+        "every stable view opened one actual EtcdFactory connect: {connect_delta} >= {cycles}"
+    );
     let reader_qpub = end_snapshot.reader_qpub_reads - base_snapshot.reader_qpub_reads;
     let writer_qpub = end_snapshot.writer_qpub_reads - base_snapshot.writer_qpub_reads;
     assert_eq!(reader_qpub, cycles, "exact reader QPUB boundary reads");
@@ -2047,6 +2306,140 @@ async fn host_real_r05_stable_cycles_and_coordinator_disconnection() {
         status.success(),
         "observer child host graceful shutdown failed: {status:?}"
     );
+
+    // Node-only control transport interruption on a fresh successor identity:
+    // partition only the child's TLS byte-forwarding etcd endpoint while the
+    // parent fixture stays available. The original guarded identity retries
+    // under the same lease proof with bounded attempts; no registration rewrite
+    // occurs and stable cycles recover after restore.
+    let outage_workspace = rig.fresh_workspace("r05-outage-node");
+    let outage_config = write_node_config(
+        &rig,
+        &config_dir,
+        "node-outage",
+        Incarnation::new(2).unwrap(),
+        &outage_workspace,
+        free_port(),
+        authority_port,
+    );
+    let etcd_proxy = control_proxy::Proxy::start_with_limit(rig.cluster().client_port_at(0), 512)
+        .await
+        .expect("etcd transport proxy");
+    {
+        let mut value: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&outage_config).unwrap()).unwrap();
+        let mut endpoint = value["etcd_endpoints"][0].clone();
+        endpoint["endpoint"] =
+            serde_json::json!(format!("https://127.0.0.1:{}", etcd_proxy.port()));
+        value["etcd_endpoints"] = serde_json::json!([endpoint]);
+        write_private(
+            &outage_config,
+            serde_json::to_vec(&value).unwrap().as_slice(),
+        );
+    }
+    let mut outage_node = SelfChild::spawn(R05_FULL_CASE, "r05", &outage_config, &[]);
+    wait_node_live(&rig, Incarnation::new(2).unwrap()).await;
+    let outage_base = loop {
+        let frame = outage_node
+            .next_prefixed_line("QVCYCLE", Duration::from_secs(30))
+            .await;
+        let snapshot =
+            super::test_support::HostCycleSnapshot::parse_frame(&frame).expect("valid cycle frame");
+        if snapshot.cycles >= 1 {
+            break snapshot;
+        }
+    };
+    let outage_before = rig.raw(b"/quervant/v1/").await;
+    let outage_live_before = outage_before
+        .get(&live_key)
+        .cloned()
+        .expect("outage live before");
+    let outage_epoch_before = outage_before
+        .get(&epoch_key)
+        .cloned()
+        .expect("outage epoch before");
+    let outage_enrollment_before = enrollment_records(&outage_before);
+    etcd_proxy
+        .partition()
+        .await
+        .expect("partition node etcd path");
+    tokio::time::sleep(Duration::from_millis(2600)).await;
+    etcd_proxy.restore().await.expect("restore node etcd path");
+    let recovery_deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    let outage_recovered = loop {
+        let frame = outage_node
+            .next_prefixed_line("QVCYCLE", Duration::from_secs(30))
+            .await;
+        let snapshot =
+            super::test_support::HostCycleSnapshot::parse_frame(&frame).expect("valid cycle frame");
+        let cycles_delta = snapshot.cycles.saturating_sub(outage_base.cycles);
+        let views_delta = snapshot
+            .control_view_attempts
+            .saturating_sub(outage_base.control_view_attempts);
+        if snapshot.cycles >= outage_base.cycles + 2 && views_delta > cycles_delta {
+            break snapshot;
+        }
+        assert!(
+            tokio::time::Instant::now() < recovery_deadline,
+            "node did not recover stable cycles after transport restore"
+        );
+    };
+    let outage_cycles = outage_recovered.cycles - outage_base.cycles;
+    let outage_views = outage_recovered.control_view_attempts - outage_base.control_view_attempts;
+    let outage_view_completions =
+        outage_recovered.control_view_completions - outage_base.control_view_completions;
+    let outage_connects =
+        outage_recovered.control_connect_attempts - outage_base.control_connect_attempts;
+    let outage_reconciles = outage_recovered.reconcile_attempts - outage_base.reconcile_attempts;
+    assert!(
+        outage_views > outage_cycles,
+        "outage produced bounded failed view attempts beyond completed cycles"
+    );
+    assert_eq!(
+        outage_view_completions, outage_views,
+        "each view attempt completed once"
+    );
+    assert_eq!(
+        outage_reconciles, outage_views,
+        "one view per reconcile attempt"
+    );
+    assert!(
+        outage_connects >= outage_views && outage_connects > 0,
+        "actual EtcdFactory connects counted separately from views: {outage_connects} >= {outage_views}"
+    );
+    assert!(
+        outage_recovered.membership_attempts > outage_base.membership_attempts,
+        "membership retried under the original identity"
+    );
+    let outage_after = rig.raw(b"/quervant/v1/").await;
+    assert_eq!(
+        outage_after.get(&live_key),
+        Some(&outage_live_before),
+        "same live identity/lease/revision, no registration rewrite"
+    );
+    assert_eq!(
+        outage_after.get(&epoch_key),
+        Some(&outage_epoch_before),
+        "same epoch after transport recovery"
+    );
+    assert_eq!(
+        enrollment_records(&outage_after),
+        outage_enrollment_before,
+        "no enrollment rewrite after transport recovery"
+    );
+    let (qpub_recovered, etag_recovered, _) = read_qpub(&rig);
+    assert_eq!(qpub_recovered, qpub_before);
+    assert_eq!(etag_recovered, etag_before);
+    assert!(
+        outage_node.child.try_wait().unwrap().is_none(),
+        "outage node remains live after transport recovery"
+    );
+    let status = outage_node.stop_graceful().await;
+    assert!(
+        status.success(),
+        "outage node graceful shutdown failed: {status:?}"
+    );
+    etcd_proxy.stop().await.expect("stop etcd proxy");
     proxy.stop().await;
     rig.finish().await;
 }
@@ -2056,6 +2449,10 @@ async fn host_real_r05_stable_cycles_and_coordinator_disconnection() {
 async fn host_real_r06_slow_bootstrap_interrupted_residue_and_clean_quarantine() {
     use sha2::Digest;
 
+    if std::env::var("QUERVANT_HOST_SELF_CHILD").ok().as_deref() == Some("r06-pause") {
+        run_r06_pause_child_host().await;
+        return;
+    }
     let (mut rig, mut coord, _) = prepare_rig("hostr06", true).await;
     let workspace = rig.fresh_workspace("r06-node");
     let config_dir = rig.fresh_dir("r06-config");
@@ -2090,26 +2487,50 @@ async fn host_real_r06_slow_bootstrap_interrupted_residue_and_clean_quarantine()
     let sentinel_before = rig.fixture.root_get(sentinel_key);
 
     // Empty same-root start and slow bootstrap: the node maintains its original
-    // independent membership lease while awaiting enrolment; no successor
-    // epoch, activation, workspace artifact, report rewrite or provider
-    // mutation occurs. The parent Coordinator keeps its own leader session
-    // alive during the controlled delay without enrolling the node.
-    let slow_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    // independent membership lease beyond the full 15-second etcd TTL while
+    // awaiting enrolment; no successor epoch, activation, workspace artifact,
+    // report rewrite or provider mutation occurs. The parent Coordinator keeps
+    // its own leader session alive during the controlled delay without
+    // enrolling the node.
+    assert!(live_before.lease > 0, "live record carries a real lease");
+    let lease_ttl_start = rig
+        .cluster_mut()
+        .root()
+        .lease_time_to_live(live_before.lease)
+        .await
+        .expect("fresh raw lease TTL before delay");
+    assert!(
+        lease_ttl_start > 0,
+        "positive lease TTL before slow bootstrap"
+    );
+    let slow_deadline = tokio::time::Instant::now() + Duration::from_secs(18);
     while tokio::time::Instant::now() < slow_deadline {
         let _ = coord.tick().await;
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
     let records_slow = rig.raw(b"/quervant/v1/").await;
     assert_eq!(
-        records_slow.get(&epoch_key).map(|record| &record.value),
-        Some(&epoch_before.value),
-        "slow bootstrap never creates a successor epoch"
+        records_slow.get(&epoch_key),
+        Some(&epoch_before),
+        "slow bootstrap never creates or rewrites the epoch record"
     );
     let live_slow = records_slow
         .get(&live_key)
         .expect("live during slow bootstrap");
-    assert_eq!(live_slow.value, live_before.value);
-    assert_eq!(live_slow.lease, live_before.lease);
+    assert_eq!(
+        live_slow, &live_before,
+        "original live identity, lease ID and full raw record survive beyond TTL"
+    );
+    let lease_ttl_after = rig
+        .cluster_mut()
+        .root()
+        .lease_time_to_live(live_before.lease)
+        .await
+        .expect("fresh raw lease TTL after delay");
+    assert!(
+        lease_ttl_after > 0,
+        "original lease remains positive after an interval longer than TTL"
+    );
     assert_eq!(directory_entry_count(&workspace.join("reader")), 0);
     assert_eq!(directory_entry_count(&workspace.join("writer")), 0);
     let (qpub_slow, etag_slow, _) = read_qpub(&rig);
@@ -2327,6 +2748,83 @@ async fn host_real_r06_slow_bootstrap_interrupted_residue_and_clean_quarantine()
         sentinel_committed.body
     );
     rig.finish().await;
+
+    // Negative control: pause membership immediately after the first
+    // registration on a fresh root. The same host, root and original live
+    // incarnation lose their real etcd lease beyond TTL, so the positive
+    // continuity oracle above must fail; the child then stops cleanly.
+    let (mut pause_rig, mut pause_coord, _) = prepare_rig("hostr06pause", false).await;
+    let pause_workspace = pause_rig.fresh_workspace("r06-pause-node");
+    let pause_config_dir = pause_rig.fresh_dir("r06-pause-config");
+    let pause_file = pause_config_dir.join("never-released-pause");
+    let pause_text = pause_file.display().to_string();
+    let pause_node_port = free_port();
+    let pause_authority_port = free_port();
+    let pause_config = write_node_config(
+        &pause_rig,
+        &pause_config_dir,
+        "node-pause",
+        Incarnation::new(1).unwrap(),
+        &pause_workspace,
+        pause_node_port,
+        pause_authority_port,
+    );
+    let pause_child = SelfChild::spawn(
+        R06_FULL_CASE,
+        "r06-pause",
+        &pause_config,
+        &[("QUERVANT_HOST_PAUSE_FILE", pause_text.as_str())],
+    );
+    wait_node_live(&pause_rig, Incarnation::new(1).unwrap()).await;
+    let pause_live_key =
+        format!("/quervant/v1/control/nodes/{:016x}/live", node().get()).into_bytes();
+    let pause_epoch_key =
+        format!("/quervant/v1/control/nodes/{:016x}/epoch", node().get()).into_bytes();
+    let pause_before = pause_rig.raw(b"/quervant/v1/").await;
+    let pause_live_before = pause_before
+        .get(&pause_live_key)
+        .cloned()
+        .expect("pause live before");
+    let pause_epoch_before = pause_before
+        .get(&pause_epoch_key)
+        .cloned()
+        .expect("pause epoch before");
+    let (pause_qpub_before, pause_etag_before, _) = read_qpub(&pause_rig);
+    let pause_objects_before = pause_rig.fixture.list_keys();
+    let pause_ttl_start = pause_rig
+        .cluster_mut()
+        .root()
+        .lease_time_to_live(pause_live_before.lease)
+        .await
+        .expect("positive pause lease TTL");
+    assert!(pause_ttl_start > 0);
+    let pause_deadline = tokio::time::Instant::now() + Duration::from_secs(18);
+    while tokio::time::Instant::now() < pause_deadline {
+        let _ = pause_coord.tick().await;
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    let pause_after = pause_rig.raw(b"/quervant/v1/").await;
+    assert!(
+        !pause_after.contains_key(&pause_live_key),
+        "paused membership beyond TTL loses the original raw live key"
+    );
+    assert_eq!(
+        pause_after.get(&pause_epoch_key),
+        Some(&pause_epoch_before),
+        "no successor epoch appears during paused membership"
+    );
+    assert_eq!(directory_entry_count(&pause_workspace.join("reader")), 0);
+    assert_eq!(directory_entry_count(&pause_workspace.join("writer")), 0);
+    let (pause_qpub_after, pause_etag_after, _) = read_qpub(&pause_rig);
+    assert_eq!(pause_qpub_after, pause_qpub_before);
+    assert_eq!(pause_etag_after, pause_etag_before);
+    assert_eq!(pause_rig.fixture.list_keys(), pause_objects_before);
+    let status = pause_child.stop_graceful().await;
+    assert!(
+        status.success(),
+        "paused disposable child stops cleanly after lease loss: {status:?}"
+    );
+    pause_rig.finish().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2681,10 +3179,14 @@ async fn host_real_r08_shutdown_quarantine_retains_lock_until_task_settlement() 
     rig.finish().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "requires owned three-member etcd and pinned RustFS; run tests/distributed/run-publication.sh"]
-async fn host_real_r09_live_in_flight_bound_and_recovery() {
-    let (mut rig, mut coord, _) = prepare_rig("hostr09", false).await;
+async fn run_r09_case(in_flight_calls: u32) {
+    assert!(in_flight_calls == 1 || in_flight_calls == 2);
+    let label = if in_flight_calls == 1 {
+        "hostr09one"
+    } else {
+        "hostr09two"
+    };
+    let (mut rig, mut coord, _) = prepare_rig(label, false).await;
     let workspace = rig.fresh_workspace("r09-node");
     let config_dir = rig.fresh_dir("r09-config");
     let node_port = free_port();
@@ -2703,7 +3205,7 @@ async fn host_real_r09_live_in_flight_bound_and_recovery() {
     let mut value: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&node_config).unwrap()).unwrap();
     value["s3_endpoint"] = serde_json::json!(proxy.endpoint);
-    value["capacity_roster"][0]["share"]["in_flight_calls"] = serde_json::json!(1);
+    value["capacity_roster"][0]["share"]["in_flight_calls"] = serde_json::json!(in_flight_calls);
     write_private(&node_config, serde_json::to_vec(&value).unwrap().as_slice());
     let target_key = rig.fixture.layouts[0].full("authority/CURRENT");
     let release = Arc::new(tokio::sync::Notify::new());
@@ -2714,11 +3216,11 @@ async fn host_real_r09_live_in_flight_bound_and_recovery() {
         fault: objectstore_proxy::Fault::DelayUntil(Arc::clone(&release)),
     });
 
-    let node_bin = host_binary("quervant-search-node", "QUERVANT_HOST_NODE_BIN");
-    let node_host = HostChild::spawn(&node_bin, &node_config);
+    let mut node_host = SelfChild::spawn(R09_FULL_CASE, "r09", &node_config, &[]);
     wait_node_live(&rig, Incarnation::new(1).unwrap()).await;
     enrol_live_node(&rig, &mut coord, Incarnation::new(1).unwrap()).await;
-    let _ = wait_assignments(&rig, &mut coord, Incarnation::new(1).unwrap()).await;
+    let (_, reader_assignment) =
+        wait_assignments(&rig, &mut coord, Incarnation::new(1).unwrap()).await;
     let parked_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
     while proxy.observed("GET", &target_key) == 0 {
         assert!(
@@ -2727,35 +3229,102 @@ async fn host_real_r09_live_in_flight_bound_and_recovery() {
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    // The single configured in-flight permit is held by the parked provider
-    // call; no second provider request may arrive before release.
-    tokio::time::sleep(Duration::from_millis(750)).await;
-    assert_eq!(
-        proxy.observed("GET", &target_key),
-        1,
-        "host in-flight-call bound prevented a concurrent provider call"
-    );
+    node_host
+        .send_line(&format!(
+            "HEAD\t{}\t{}\t{}\t{}\t{}",
+            index_id().get(),
+            reader_assignment.shard().shard(),
+            node().get(),
+            Incarnation::new(1).unwrap().get(),
+            reader_assignment.assignment_revision().get()
+        ))
+        .await;
+    let pred = node_host
+        .next_prefixed_line("QVR09\tPRED", Duration::from_secs(15))
+        .await;
+    let fields: Vec<&str> = pred.split('\t').collect();
+    assert_eq!(fields.len(), 6, "malformed PRED frame: {pred}");
+    let active: u32 = fields[2].parse().expect("active count");
+    let predispatch: u32 = fields[3].parse().expect("predispatch count");
+    let permits: usize = fields[4].parse().expect("available permits");
+    let done: u8 = fields[5].parse().expect("done flag");
+
+    if in_flight_calls == 1 {
+        assert_eq!(
+            proxy.observed("GET", &target_key),
+            1,
+            "one parked host GET attempt"
+        );
+        assert_eq!(
+            proxy.observed("HEAD", &target_key),
+            0,
+            "second host-owned HEAD never reaches proxy under one permit"
+        );
+        assert_eq!(active, 1, "one active provider call");
+        assert_eq!(predispatch, 1, "HEAD is a predispatch waiter");
+        assert_eq!(permits, 0, "no provider permit is available at limit one");
+        assert_eq!(done, 0, "HEAD cannot complete before GET release");
+        assert_eq!(
+            proxy.upstream_observed_status("GET", &target_key, 200),
+            0,
+            "parked GET has not reached upstream yet"
+        );
+    } else {
+        assert!(
+            proxy.observed("GET", &target_key) >= 1,
+            "first parked host GET attempt remains at the proxy"
+        );
+        let head_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while proxy.upstream_observed_status("HEAD", &target_key, 200) == 0 {
+            assert!(
+                tokio::time::Instant::now() < head_deadline,
+                "second HEAD did not forward under a separate two-permit share"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            proxy.observed("HEAD", &target_key) >= 1,
+            "second host-owned HEAD forwarded while the delayed GET is still parked"
+        );
+    }
 
     release.notify_one();
+    let done_frame = node_host
+        .next_prefixed_line("QVR09\tDONE", Duration::from_secs(15))
+        .await;
+    let done_fields: Vec<&str> = done_frame.split('\t').collect();
+    assert_eq!(done_fields.len(), 6, "malformed DONE frame: {done_frame}");
+    assert_eq!(done_fields[2], "OK", "forwarded HEAD outcome");
+    let settled_active: u32 = done_fields[3].parse().expect("settled active");
+    let settled_predispatch: u32 = done_fields[4].parse().expect("settled predispatch");
+    let settled_permits: usize = done_fields[5].parse().expect("settled permits");
+    assert_eq!(settled_active, 0);
+    assert_eq!(settled_predispatch, 0);
+    assert_eq!(
+        settled_permits,
+        usize::try_from(in_flight_calls).unwrap(),
+        "all configured permits released after settlement"
+    );
+    assert_eq!(
+        proxy.observed("HEAD", &target_key),
+        1,
+        "exactly one host-owned HEAD was forwarded"
+    );
+    assert_eq!(
+        proxy.upstream_observed_status("HEAD", &target_key, 200),
+        1,
+        "HEAD reached RustFS and succeeded"
+    );
     wait_reader_report(
         &rig,
         Incarnation::new(1).unwrap(),
         |o| o == ObservedReader::ReportedEmpty,
-        "reader empty after in-flight recovery",
+        "reader empty after in-flight release",
     )
     .await;
-    let recovered_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
-    let count_before = proxy.observed("GET", &target_key);
-    while proxy.observed("GET", &target_key) <= count_before {
-        assert!(
-            tokio::time::Instant::now() < recovered_deadline,
-            "released host did not resume provider calls"
-        );
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
     assert!(
-        proxy.observed("GET", &target_key) >= 2,
-        "both role paths recovered after the parked provider call"
+        proxy.upstream_observed_status("GET", &target_key, 200) >= 1,
+        "parked GET reached RustFS after release"
     );
     let status = node_host.stop_graceful().await;
     assert!(
@@ -2763,5 +3332,316 @@ async fn host_real_r09_live_in_flight_bound_and_recovery() {
         "recovered host should shut down cleanly: {status:?}"
     );
     proxy.stop().await;
+    rig.finish().await;
+}
+
+const R09_FULL_CASE: &str = "host::tests_real::host_real_r09_live_in_flight_bound_and_recovery";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires owned three-member etcd and pinned RustFS; run tests/distributed/run-publication.sh"]
+async fn host_real_r09_live_in_flight_bound_and_recovery() {
+    if std::env::var("QUERVANT_HOST_SELF_CHILD").ok().as_deref() == Some("r09") {
+        run_r09_child_host().await;
+        return;
+    }
+    run_r09_case(1).await;
+    run_r09_case(2).await;
+}
+
+const R10_FULL_CASE: &str =
+    "host::tests_real::host_real_r10_supervisor_worker_completion_and_panic";
+
+async fn install_empty_owner(rig: &ParentRig, coord: &mut Coordinator) {
+    let grant = coord
+        .allocate_writer_grant(shard_id(0), &rig.fixture.authority_store(0))
+        .await
+        .expect("r10 grant");
+    coord
+        .install_owner(
+            shard_id(0),
+            grant.grant_id(),
+            &rig.fixture.authority_store(0),
+        )
+        .await
+        .expect("r10 install owner");
+}
+
+async fn assert_released_lock(workspace: &Path) {
+    let lock = super::lock::NodeRootLock::acquire(workspace.to_path_buf())
+        .expect("verified settlement must release the root lock");
+    drop(lock);
+}
+
+async fn assert_quarantined_lock(workspace: &Path) {
+    assert_eq!(
+        super::lock::NodeRootLock::acquire(workspace.to_path_buf()).err(),
+        Some(crate::host::HostError::LockBusy),
+        "uncertain settlement must retain the root lock"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires owned three-member etcd and pinned RustFS; run tests/distributed/run-publication.sh"]
+async fn host_real_r10_supervisor_worker_completion_and_panic() {
+    if std::env::var("QUERVANT_HOST_SELF_CHILD").ok().as_deref() == Some("r10") {
+        run_r10_child_host().await;
+    }
+
+    // Selected reconcile Ok(runtime) and selected membership Ok(): both are
+    // unexpected worker completions. The supervisor consumes each completed
+    // handle once, closes admission, drains/joins pending work, leaves and
+    // releases the lock while returning a typed host failure.
+    let (mut rig, mut coord, _) = prepare_rig("hostr10", true).await;
+    let workspace = rig.fresh_workspace("r10-node");
+    let config_dir = rig.fresh_dir("r10-config");
+    let node_port = free_port();
+    let authority_port = free_port();
+    let node_config = write_node_config(
+        &rig,
+        &config_dir,
+        "node-inc1",
+        Incarnation::new(1).unwrap(),
+        &workspace,
+        node_port,
+        authority_port,
+    );
+    let node_config2 = write_node_config(
+        &rig,
+        &config_dir,
+        "node-inc2",
+        Incarnation::new(2).unwrap(),
+        &workspace,
+        free_port(),
+        authority_port,
+    );
+    let fault_file = config_dir.join("reconcile-return");
+    let fault_text = fault_file.display().to_string();
+    let mut first = SelfChild::spawn(
+        R10_FULL_CASE,
+        "r10",
+        &node_config,
+        &[
+            ("QUERVANT_HOST_FAULT_FILE", fault_text.as_str()),
+            ("QUERVANT_HOST_FAULT_KIND", "reconcile-return"),
+        ],
+    );
+    wait_node_live(&rig, Incarnation::new(1).unwrap()).await;
+    enrol_live_node(&rig, &mut coord, Incarnation::new(1).unwrap()).await;
+    let (_, reader_assignment) =
+        wait_assignments(&rig, &mut coord, Incarnation::new(1).unwrap()).await;
+    install_empty_owner(&rig, &mut coord).await;
+    wait_reader_report(
+        &rig,
+        Incarnation::new(1).unwrap(),
+        |o| o == ObservedReader::ReportedEmpty,
+        "r10 positive reader activation",
+    )
+    .await;
+    let live_key = format!("/quervant/v1/control/nodes/{:016x}/live", node().get()).into_bytes();
+    let epoch_key = format!("/quervant/v1/control/nodes/{:016x}/epoch", node().get()).into_bytes();
+    let before_fault = rig.raw(b"/quervant/v1/").await;
+    let epoch_before = before_fault.get(&epoch_key).cloned().expect("epoch");
+    let enrollment_before = enrollment_records(&before_fault);
+    write_private(&fault_file, b"trigger");
+    let frame = first
+        .next_prefixed_line("QVF1", Duration::from_secs(20))
+        .await;
+    assert_eq!(
+        frame, "QVF1\tHOST_TASK_FAILED",
+        "unexpected reconcile completion returns typed failure"
+    );
+    let leave_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let records = rig.raw(b"/quervant/v1/").await;
+        if !records.contains_key(&live_key) {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < leave_deadline,
+            "drained reconcile completion did not issue leave"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let after_return = rig.raw(b"/quervant/v1/").await;
+    assert_eq!(
+        after_return.get(&epoch_key),
+        Some(&epoch_before),
+        "no new registration after worker completion"
+    );
+    assert_eq!(
+        enrollment_records(&after_return),
+        enrollment_before,
+        "no enrollment rewrite after worker completion"
+    );
+    assert_released_lock(&workspace).await;
+    let pki = rig.cluster().pki.clone();
+    let old_transport = lifecycle_transport(
+        &rig,
+        &pki.coord_a,
+        Incarnation::new(1).unwrap(),
+        pki.nodes[0].fingerprint,
+        node_port,
+    );
+    let old_probe = old_transport
+        .reader_slot_probe()
+        .probe(
+            &SlotProbeRequest::new(rig.cluster().native(), reader_assignment, None)
+                .expect("probe request"),
+        )
+        .await;
+    assert!(
+        matches!(
+            old_probe,
+            crate::control::placement::SlotProbeResult::Unavailable
+        ),
+        "closed host serves no stale positive probe: {old_probe:?}"
+    );
+
+    // Selected membership Ok() on the clean successor root.
+    let membership_fault = config_dir.join("membership-return");
+    let membership_text = membership_fault.display().to_string();
+    let mut second = SelfChild::spawn(
+        R10_FULL_CASE,
+        "r10",
+        &node_config2,
+        &[
+            ("QUERVANT_HOST_FAULT_FILE", membership_text.as_str()),
+            ("QUERVANT_HOST_FAULT_KIND", "membership-return"),
+        ],
+    );
+    wait_node_live(&rig, Incarnation::new(2).unwrap()).await;
+    let before_membership = rig.raw(b"/quervant/v1/").await;
+    let epoch2 = before_membership.get(&epoch_key).cloned().expect("epoch2");
+    write_private(&membership_fault, b"trigger");
+    let frame = second
+        .next_prefixed_line("QVF1", Duration::from_secs(20))
+        .await;
+    assert_eq!(
+        frame, "QVF1\tHOST_CONTROL_FATAL",
+        "unexpected membership completion returns typed failure"
+    );
+    let leave_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let records = rig.raw(b"/quervant/v1/").await;
+        if !records.contains_key(&live_key) {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < leave_deadline,
+            "membership completion did not issue leave"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let after_membership = rig.raw(b"/quervant/v1/").await;
+    assert_eq!(
+        after_membership.get(&epoch_key),
+        Some(&epoch2),
+        "membership completion does not rewrite epoch"
+    );
+    assert_released_lock(&workspace).await;
+    let _ = first.kill_abrupt().await;
+    let _ = second.kill_abrupt().await;
+    rig.finish().await;
+
+    // Selected reconcile panic loses the owned runtime: the supervisor must
+    // return TaskFailed and retain the root lock in process-owned quarantine,
+    // issue no leave and expose no stale positive probe.
+    let (mut rig, mut coord, _) = prepare_rig("hostr10panic", false).await;
+    let workspace = rig.fresh_workspace("r10-panic-node");
+    let config_dir = rig.fresh_dir("r10-panic-config");
+    let node_port = free_port();
+    let authority_port = free_port();
+    let node_config = write_node_config(
+        &rig,
+        &config_dir,
+        "node-panic",
+        Incarnation::new(1).unwrap(),
+        &workspace,
+        node_port,
+        authority_port,
+    );
+    let fault_file = config_dir.join("reconcile-panic");
+    let fault_text = fault_file.display().to_string();
+    let mut first = SelfChild::spawn(
+        R10_FULL_CASE,
+        "r10",
+        &node_config,
+        &[
+            ("QUERVANT_HOST_FAULT_FILE", fault_text.as_str()),
+            ("QUERVANT_HOST_FAULT_KIND", "reconcile-panic"),
+        ],
+    );
+    wait_node_live(&rig, Incarnation::new(1).unwrap()).await;
+    enrol_live_node(&rig, &mut coord, Incarnation::new(1).unwrap()).await;
+    let (_, reader_assignment) =
+        wait_assignments(&rig, &mut coord, Incarnation::new(1).unwrap()).await;
+    install_empty_owner(&rig, &mut coord).await;
+    wait_reader_report(
+        &rig,
+        Incarnation::new(1).unwrap(),
+        |o| o == ObservedReader::ReportedEmpty,
+        "r10 panic activation",
+    )
+    .await;
+    let live_key = format!("/quervant/v1/control/nodes/{:016x}/live", node().get()).into_bytes();
+    let epoch_key = format!("/quervant/v1/control/nodes/{:016x}/epoch", node().get()).into_bytes();
+    let before_panic = rig.raw(b"/quervant/v1/").await;
+    let live_before = before_panic.get(&live_key).cloned().expect("live");
+    let epoch_before = before_panic.get(&epoch_key).cloned().expect("epoch");
+    let enrollment_before = enrollment_records(&before_panic);
+    write_private(&fault_file, b"trigger");
+    let frame = first
+        .next_prefixed_line("QVF1", Duration::from_secs(20))
+        .await;
+    assert_eq!(
+        frame, "QVF1\tHOST_TASK_FAILED",
+        "reconcile panic returns typed TaskFailed"
+    );
+    assert!(
+        first.child.try_wait().unwrap().is_none(),
+        "quarantine keeps the process-owned runtime alive"
+    );
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let after_panic = rig.raw(b"/quervant/v1/").await;
+    assert_eq!(
+        after_panic.get(&live_key),
+        Some(&live_before),
+        "no leave, stale report rewrite or registration after panic"
+    );
+    assert_eq!(
+        after_panic.get(&epoch_key),
+        Some(&epoch_before),
+        "panic does not rewrite epoch"
+    );
+    assert_eq!(
+        enrollment_records(&after_panic),
+        enrollment_before,
+        "panic does not rewrite enrollment"
+    );
+    assert_quarantined_lock(&workspace).await;
+    let pki = rig.cluster().pki.clone();
+    let transport = lifecycle_transport(
+        &rig,
+        &pki.coord_a,
+        Incarnation::new(1).unwrap(),
+        pki.nodes[0].fingerprint,
+        node_port,
+    );
+    let probe = transport
+        .reader_slot_probe()
+        .probe(
+            &SlotProbeRequest::new(rig.cluster().native(), reader_assignment, None)
+                .expect("probe request"),
+        )
+        .await;
+    assert!(
+        matches!(
+            probe,
+            crate::control::placement::SlotProbeResult::Unavailable
+        ),
+        "panicked host exposes no stale positive probe: {probe:?}"
+    );
+    let _ = first.kill_abrupt().await;
+    assert_released_lock(&workspace).await;
     rig.finish().await;
 }

@@ -7,6 +7,9 @@
 //! exclusive Coordinator turn. The Authority listener serves only the existing
 //! authenticated Search Node publication and reconciliation methods.
 
+#![allow(clippy::manual_async_fn)]
+
+use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -16,7 +19,7 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::control::placement::ObjectStorePointerReader;
-use crate::control::{Connector, ControlError, CoordinatorDriver, EtcdFactory};
+use crate::control::{ChangeOutcome, Connector, ControlError, CoordinatorDriver, EtcdFactory};
 use crate::publication::{GrantId, PublicationVerifier};
 use crate::rpc::authority::AuthorityServer;
 use crate::rpc::lifecycle::{EtcdEnrollmentFreshness, LifecycleEndpointConfig, LifecycleTransport};
@@ -216,22 +219,49 @@ pub(crate) async fn instruction_phase<C: Connector, S: ConditionalObjectStore + 
     }
 }
 
-pub(crate) async fn instruction_loop<C: Connector, S: ConditionalObjectStore + 'static>(
+trait InstructionSource: Send {
+    fn is_complete(&self) -> bool;
+    fn phase(&mut self) -> impl Future<Output = InstructionPhaseOutcome> + Send;
+    fn next_retry_delay(&mut self) -> Duration;
+}
+
+struct ServiceInstructionSource<C: Connector, S: ConditionalObjectStore + 'static> {
     service: Arc<PublicationService<C, S>>,
-    instructions: Vec<LocalInstruction>,
+    state: InstructionState,
+}
+
+impl<C, S> InstructionSource for ServiceInstructionSource<C, S>
+where
+    C: Connector + Send + Sync + 'static,
+    S: ConditionalObjectStore + Send + Sync + 'static,
+{
+    fn is_complete(&self) -> bool {
+        self.state.is_complete()
+    }
+
+    fn phase(&mut self) -> impl Future<Output = InstructionPhaseOutcome> + Send {
+        async move { instruction_phase(&self.service, &mut self.state).await }
+    }
+
+    fn next_retry_delay(&mut self) -> Duration {
+        self.state.backoff.next_delay()
+    }
+}
+
+async fn instruction_loop_with<I: InstructionSource>(
+    mut source: I,
     cancel: CancellationToken,
     fatal: mpsc::Sender<HostError>,
 ) {
-    let mut state = InstructionState::new(instructions);
     loop {
         if cancel.is_cancelled() {
             return;
         }
-        if state.is_complete() {
+        if source.is_complete() {
             cancel.cancelled().await;
             return;
         }
-        match instruction_phase(&service, &mut state).await {
+        match source.phase().await {
             InstructionPhaseOutcome::Completed | InstructionPhaseOutcome::Progressed => {
                 // One phase per turn; yield so the independent renewal route
                 // can mark itself Due and take priority at the next release.
@@ -241,7 +271,7 @@ pub(crate) async fn instruction_loop<C: Connector, S: ConditionalObjectStore + '
                 wait_or_cancel(&cancel, INSTRUCTION_WAIT).await;
             }
             InstructionPhaseOutcome::Retryable => {
-                let delay = state.backoff.next_delay();
+                let delay = source.next_retry_delay();
                 wait_or_cancel(&cancel, delay).await;
             }
             InstructionPhaseOutcome::Fatal => {
@@ -252,8 +282,34 @@ pub(crate) async fn instruction_loop<C: Connector, S: ConditionalObjectStore + '
     }
 }
 
-async fn renewal_loop(
-    service: Arc<PublicationService<EtcdFactory, S3ObjectStore>>,
+pub(crate) async fn instruction_loop<C, S>(
+    service: Arc<PublicationService<C, S>>,
+    instructions: Vec<LocalInstruction>,
+    cancel: CancellationToken,
+    fatal: mpsc::Sender<HostError>,
+) where
+    C: Connector + Send + Sync + 'static,
+    S: ConditionalObjectStore + Send + Sync + 'static,
+{
+    let source = ServiceInstructionSource {
+        service,
+        state: InstructionState::new(instructions),
+    };
+    instruction_loop_with(source, cancel, fatal).await;
+}
+
+trait RenewalSource: Send + Sync {
+    fn renew(&self) -> impl Future<Output = RenewalOutcome> + Send;
+}
+
+impl RenewalSource for PublicationService<EtcdFactory, S3ObjectStore> {
+    fn renew(&self) -> impl Future<Output = RenewalOutcome> + Send {
+        async move { PublicationService::renew(self).await }
+    }
+}
+
+async fn renewal_loop<S: RenewalSource + ?Sized>(
+    service: Arc<S>,
     cancel: CancellationToken,
     fatal: mpsc::Sender<HostError>,
 ) {
@@ -262,7 +318,7 @@ async fn renewal_loop(
         if cancel.is_cancelled() {
             return;
         }
-        match service.renew().await {
+        match RenewalSource::renew(service.as_ref()).await {
             RenewalOutcome::Renewed(_) => {
                 backoff.reset();
                 wait_or_cancel(&cancel, backoff.steady_delay()).await;
@@ -280,6 +336,261 @@ async fn renewal_loop(
                     let _ = fatal.send(HostError::ControlFatal).await;
                     return;
                 }
+            }
+        }
+    }
+}
+
+trait CoordinatorSettlement: Send + Sync {
+    fn close_service(&self);
+    fn active_application_work(&self) -> u64;
+    fn resign(&self) -> impl Future<Output = TrustedOutcome<ChangeOutcome>> + Send;
+}
+
+impl CoordinatorSettlement for PublicationService<EtcdFactory, S3ObjectStore> {
+    fn close_service(&self) {
+        self.close();
+    }
+
+    fn active_application_work(&self) -> u64 {
+        self.active_work()
+    }
+
+    fn resign(&self) -> impl Future<Output = TrustedOutcome<ChangeOutcome>> + Send {
+        async move { PublicationService::trusted_resign(self).await }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn supervise_coordinator<S: CoordinatorSettlement + 'static>(
+    service: Arc<S>,
+    mut server_task: Option<tokio::task::JoinHandle<Result<(), HostError>>>,
+    mut renewal_task: Option<tokio::task::JoinHandle<()>>,
+    mut instruction_task: Option<tokio::task::JoinHandle<()>>,
+    server_cancel: CancellationToken,
+    renewal_cancel: CancellationToken,
+    instruction_cancel: CancellationToken,
+    mut fatal_rx: mpsc::Receiver<HostError>,
+    shutdown: CancellationToken,
+) -> Result<(), HostError> {
+    let mut outcome = Ok(());
+    let mut joined_clean = true;
+    let mut server_selected = None;
+    let mut renewal_selected = None;
+    let mut instruction_selected = None;
+    tokio::select! {
+        biased;
+        () = shutdown.cancelled() => {}
+        error = fatal_rx.recv() => {
+            outcome = Err(error.unwrap_or(HostError::ControlFatal));
+        }
+        result = server_task.as_mut().expect("server task"), if server_task.is_some() => {
+            server_selected = Some(result);
+        }
+        result = renewal_task.as_mut().expect("renewal task"), if renewal_task.is_some() => {
+            renewal_selected = Some(result);
+        }
+        result = instruction_task.as_mut().expect("instruction task"), if instruction_task.is_some() => {
+            instruction_selected = Some(result);
+        }
+    }
+    if let Some(result) = server_selected {
+        server_task = None;
+        if !server_cancel.is_cancelled() {
+            match result {
+                Ok(Ok(())) => outcome = Err(HostError::ServerFailed),
+                Ok(Err(error)) => {
+                    joined_clean = false;
+                    outcome = Err(error);
+                }
+                Err(_) => {
+                    joined_clean = false;
+                    outcome = Err(HostError::TaskFailed);
+                }
+            }
+        }
+    }
+    if let Some(result) = renewal_selected {
+        renewal_task = None;
+        if !renewal_cancel.is_cancelled() {
+            match result {
+                Ok(()) => outcome = Err(HostError::ControlFatal),
+                Err(_) => {
+                    joined_clean = false;
+                    outcome = Err(HostError::TaskFailed);
+                }
+            }
+        }
+    }
+    if let Some(result) = instruction_selected {
+        instruction_task = None;
+        if !instruction_cancel.is_cancelled() {
+            match result {
+                Ok(()) => outcome = Err(HostError::ControlFatal),
+                Err(_) => {
+                    joined_clean = false;
+                    outcome = Err(HostError::TaskFailed);
+                }
+            }
+        }
+    }
+
+    service.close_service();
+    server_cancel.cancel();
+    renewal_cancel.cancel();
+    instruction_cancel.cancel();
+
+    if server_task.is_some() {
+        match join_pending_task(
+            &mut server_task,
+            Duration::from_secs(6),
+            Duration::from_secs(2),
+        )
+        .await
+        {
+            Some(Ok(Ok(()))) => {}
+            Some(Ok(Err(error))) => {
+                joined_clean = false;
+                if outcome.is_ok() {
+                    outcome = Err(error);
+                }
+            }
+            Some(Err(_)) => {
+                joined_clean = false;
+                if outcome.is_ok() {
+                    outcome = Err(HostError::TaskFailed);
+                }
+            }
+            None => {
+                joined_clean = false;
+                if outcome.is_ok() {
+                    outcome = Err(HostError::TaskFailed);
+                }
+            }
+        }
+    }
+    if renewal_task.is_some() {
+        match join_pending_task(
+            &mut renewal_task,
+            Duration::from_secs(3),
+            Duration::from_secs(2),
+        )
+        .await
+        {
+            Some(Ok(())) => {}
+            Some(Err(_)) => {
+                joined_clean = false;
+                if outcome.is_ok() {
+                    outcome = Err(HostError::TaskFailed);
+                }
+            }
+            None => {
+                joined_clean = false;
+                if outcome.is_ok() {
+                    outcome = Err(HostError::TaskFailed);
+                }
+            }
+        }
+    }
+    if instruction_task.is_some() {
+        match join_pending_task(
+            &mut instruction_task,
+            Duration::from_secs(12),
+            Duration::from_secs(2),
+        )
+        .await
+        {
+            Some(Ok(())) => {}
+            Some(Err(_)) => {
+                joined_clean = false;
+                if outcome.is_ok() {
+                    outcome = Err(HostError::TaskFailed);
+                }
+            }
+            None => {
+                joined_clean = false;
+                if outcome.is_ok() {
+                    outcome = Err(HostError::TaskFailed);
+                }
+            }
+        }
+    }
+    if joined_clean && service.active_application_work() == 0 {
+        match service.resign().await {
+            TrustedOutcome::Completed(_) => {}
+            TrustedOutcome::Deferred | TrustedOutcome::Failed(_) => {
+                if outcome.is_ok() {
+                    outcome = Err(HostError::TaskFailed);
+                }
+            }
+        }
+        return outcome;
+    }
+    if outcome.is_ok() {
+        outcome = Err(HostError::TaskFailed);
+    }
+    if server_task.is_none()
+        && renewal_task.is_none()
+        && instruction_task.is_none()
+        && service.active_application_work() == 0
+    {
+        return outcome;
+    }
+    // Any still-pending worker handle or active application call is owned by
+    // one exceptional process-lifetime settlement task. It never resigns or
+    // drops the closed service until actual joins and active_work == 0.
+    let _settlement = tokio::spawn(settle_coordinator_owned_work(
+        server_task,
+        renewal_task,
+        instruction_task,
+        Arc::clone(&service),
+    ));
+    outcome
+}
+
+async fn settle_coordinator_owned_work<S: CoordinatorSettlement + 'static>(
+    server_task: Option<tokio::task::JoinHandle<Result<(), HostError>>>,
+    renewal_task: Option<tokio::task::JoinHandle<()>>,
+    instruction_task: Option<tokio::task::JoinHandle<()>>,
+    service: Arc<S>,
+) {
+    if let Some(task) = server_task {
+        let _ = task.await;
+    }
+    if let Some(task) = renewal_task {
+        let _ = task.await;
+    }
+    if let Some(task) = instruction_task {
+        let _ = task.await;
+    }
+    while service.active_application_work() != 0 {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    // Keep the closed service owned until this point; never issue an uncertain
+    // resignation after an abort-join timeout.
+}
+
+async fn join_pending_task<T>(
+    task: &mut Option<tokio::task::JoinHandle<T>>,
+    primary: Duration,
+    abort_join: Duration,
+) -> Option<Result<T, tokio::task::JoinError>> {
+    let handle = task.as_mut()?;
+    match tokio::time::timeout(primary, handle).await {
+        Ok(result) => {
+            *task = None;
+            Some(result)
+        }
+        Err(_) => {
+            if let Some(handle) = task.as_mut() {
+                handle.abort();
+            }
+            match tokio::time::timeout(abort_join, task.as_mut()?).await {
+                Ok(result) => {
+                    *task = None;
+                    Some(result)
+                }
+                Err(_) => None,
             }
         }
     }
@@ -375,24 +686,24 @@ pub async fn run_coordinator(
     let server_cancel = CancellationToken::new();
     let renewal_cancel = CancellationToken::new();
     let instruction_cancel = CancellationToken::new();
-    let (fatal_tx, mut fatal_rx) = mpsc::channel(4);
+    let (fatal_tx, fatal_rx) = mpsc::channel(4);
     let server_stop = server_cancel.clone();
-    let mut server_task = tokio::spawn(async move {
+    let server_task = Some(tokio::spawn(async move {
         server
             .serve(listener, server_stop)
             .await
             .map_err(|_| HostError::ServerFailed)
-    });
+    }));
     let renewal_stop = renewal_cancel.clone();
     let renewal_fatal = fatal_tx.clone();
     let renewal_service = Arc::clone(&service);
-    let mut renewal_task = tokio::spawn(async move {
+    let renewal_task = Some(tokio::spawn(async move {
         renewal_loop(renewal_service, renewal_stop, renewal_fatal).await;
-    });
+    }));
     let instruction_stop = instruction_cancel.clone();
     let instruction_fatal = fatal_tx.clone();
     let instruction_service = Arc::clone(&service);
-    let mut instruction_task = tokio::spawn(async move {
+    let instruction_task = Some(tokio::spawn(async move {
         instruction_loop(
             instruction_service,
             instructions,
@@ -400,122 +711,26 @@ pub async fn run_coordinator(
             instruction_fatal,
         )
         .await;
-    });
+    }));
 
-    let mut outcome = Ok(());
-    tokio::select! {
-        biased;
-        () = shutdown.cancelled() => {}
-        error = fatal_rx.recv() => {
-            outcome = Err(error.unwrap_or(HostError::ControlFatal));
-        }
-        result = &mut server_task => {
-            if !server_cancel.is_cancelled() {
-                outcome = Err(match result {
-                    Ok(Ok(())) => HostError::ServerFailed,
-                    Ok(Err(error)) => error,
-                    Err(_) => HostError::TaskFailed,
-                });
-            }
-        }
-        result = &mut renewal_task => {
-            if !renewal_cancel.is_cancelled() {
-                outcome = Err(match result {
-                    Ok(()) => HostError::ControlFatal,
-                    Err(_) => HostError::TaskFailed,
-                });
-            }
-        }
-        result = &mut instruction_task => {
-            if !instruction_cancel.is_cancelled() {
-                outcome = Err(match result {
-                    Ok(()) => HostError::ControlFatal,
-                    Err(_) => HostError::TaskFailed,
-                });
-            }
-        }
-    }
-
-    service.close();
-    server_cancel.cancel();
-    renewal_cancel.cancel();
-    instruction_cancel.cancel();
-    let mut joined_clean = true;
-    match tokio::time::timeout(Duration::from_secs(6), &mut server_task).await {
-        Ok(Ok(Ok(()))) => {}
-        Ok(Ok(Err(error))) => {
-            if outcome.is_ok() {
-                outcome = Err(error);
-            }
-            joined_clean = false;
-        }
-        Ok(Err(_)) => {
-            if outcome.is_ok() {
-                outcome = Err(HostError::TaskFailed);
-            }
-            joined_clean = false;
-        }
-        Err(_) => {
-            server_task.abort();
-            let _ = tokio::time::timeout(Duration::from_secs(2), &mut server_task).await;
-            if outcome.is_ok() {
-                outcome = Err(HostError::TaskFailed);
-            }
-            joined_clean = false;
-        }
-    }
-    match tokio::time::timeout(Duration::from_secs(3), &mut renewal_task).await {
-        Ok(Ok(())) => {}
-        Ok(Err(_)) => {
-            if outcome.is_ok() {
-                outcome = Err(HostError::TaskFailed);
-            }
-            joined_clean = false;
-        }
-        Err(_) => {
-            renewal_task.abort();
-            let _ = tokio::time::timeout(Duration::from_secs(2), &mut renewal_task).await;
-            if outcome.is_ok() {
-                outcome = Err(HostError::TaskFailed);
-            }
-            joined_clean = false;
-        }
-    }
-    match tokio::time::timeout(Duration::from_secs(12), &mut instruction_task).await {
-        Ok(Ok(())) => {}
-        Ok(Err(_)) => {
-            if outcome.is_ok() {
-                outcome = Err(HostError::TaskFailed);
-            }
-            joined_clean = false;
-        }
-        Err(_) => {
-            instruction_task.abort();
-            let _ = tokio::time::timeout(Duration::from_secs(2), &mut instruction_task).await;
-            if outcome.is_ok() {
-                outcome = Err(HostError::TaskFailed);
-            }
-            joined_clean = false;
-        }
-    }
-    if joined_clean && service.active_work() == 0 {
-        match service.trusted_resign().await {
-            TrustedOutcome::Completed(_) => {}
-            TrustedOutcome::Deferred | TrustedOutcome::Failed(_) => {
-                if outcome.is_ok() {
-                    outcome = Err(HostError::TaskFailed);
-                }
-            }
-        }
-    } else if outcome.is_ok() {
-        outcome = Err(HostError::TaskFailed);
-    }
-    outcome
+    supervise_coordinator(
+        service,
+        server_task,
+        renewal_task,
+        instruction_task,
+        server_cancel,
+        renewal_cancel,
+        instruction_cancel,
+        fatal_rx,
+        shutdown,
+    )
+    .await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
 
     #[test]
     fn instruction_state_is_bounded_and_backoff_resets_only_on_completion() {
@@ -602,5 +817,559 @@ mod tests {
 
     fn instruction_retryable_fatal(error: ControlError) -> bool {
         !instruction_backoff_error(error) && !instruction_wait_error(error)
+    }
+    struct ScriptedRenewal {
+        results: Mutex<std::collections::VecDeque<RenewalOutcome>>,
+        started: tokio::time::Instant,
+        times: Arc<Mutex<Vec<Duration>>>,
+        in_flight: Arc<std::sync::atomic::AtomicU64>,
+        max_in_flight: Arc<std::sync::atomic::AtomicU64>,
+        done: Arc<tokio::sync::Notify>,
+        cancel: CancellationToken,
+    }
+
+    impl RenewalSource for ScriptedRenewal {
+        fn renew(&self) -> impl Future<Output = RenewalOutcome> + Send {
+            async move {
+                let current = self
+                    .in_flight
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                    + 1;
+                self.max_in_flight
+                    .fetch_max(current, std::sync::atomic::Ordering::SeqCst);
+                let next = self.results.lock().unwrap().pop_front();
+                let Some(outcome) = next else {
+                    self.in_flight
+                        .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                    self.cancel.cancelled().await;
+                    return RenewalOutcome::Failed(ControlError::Unavailable);
+                };
+                self.times
+                    .lock()
+                    .unwrap()
+                    .push(tokio::time::Instant::now().duration_since(self.started));
+                self.in_flight
+                    .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                if self.results.lock().unwrap().is_empty() {
+                    self.done.notify_one();
+                }
+                outcome
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn renewal_loop_exact_backoff_deferred_reset_and_fatal() {
+        use crate::control::{CoordinatorTick, LeadershipTerm};
+        let term = LeadershipTerm::new(1).unwrap();
+        let started = tokio::time::Instant::now();
+        let times = Arc::new(Mutex::new(Vec::new()));
+        let in_flight = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let max_in_flight = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let done = Arc::new(tokio::sync::Notify::new());
+        let cancel = CancellationToken::new();
+        let mut results = std::collections::VecDeque::new();
+        for _ in 0..6 {
+            results.push_back(RenewalOutcome::Failed(ControlError::Unavailable));
+        }
+        results.push_back(RenewalOutcome::Renewed(CoordinatorTick::Stable { term }));
+        results.push_back(RenewalOutcome::Deferred);
+        results.push_back(RenewalOutcome::Failed(ControlError::Unavailable));
+        results.push_back(RenewalOutcome::Renewed(CoordinatorTick::Stable { term }));
+        let source = Arc::new(ScriptedRenewal {
+            results: Mutex::new(results),
+            started,
+            times: Arc::clone(&times),
+            in_flight: Arc::clone(&in_flight),
+            max_in_flight: Arc::clone(&max_in_flight),
+            done: Arc::clone(&done),
+            cancel: cancel.clone(),
+        });
+        let (fatal_tx, mut fatal_rx) = mpsc::channel(2);
+        let stop = cancel.clone();
+        let service = Arc::clone(&source);
+        let task = tokio::spawn(async move {
+            renewal_loop(service, stop, fatal_tx).await;
+        });
+        done.notified().await;
+        tokio::time::advance(Duration::from_secs(2)).await;
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        cancel.cancel();
+        task.await.expect("renewal task");
+        assert!(fatal_rx.try_recv().is_err());
+        let recorded = times.lock().unwrap().clone();
+        let millis: Vec<u64> = recorded.iter().map(|d| d.as_millis() as u64).collect();
+        assert_eq!(
+            millis,
+            vec![
+                0, 1000, 3000, 7000, 12000, 17000, 22000, 23000, 23100, 24100
+            ],
+            "capped 1/2/4/5 retry spacing, Deferred 100ms wait and reset after success"
+        );
+        assert_eq!(
+            max_in_flight.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "one outstanding renewal attempt"
+        );
+
+        // A non-retryable failure terminates with the fixed fatal error.
+        let cancel = CancellationToken::new();
+        let source = Arc::new(ScriptedRenewal {
+            results: Mutex::new(std::collections::VecDeque::from([
+                RenewalOutcome::Failed(ControlError::PermissionDenied),
+                RenewalOutcome::Renewed(CoordinatorTick::Stable { term }),
+            ])),
+            started: tokio::time::Instant::now(),
+            times: Arc::new(Mutex::new(Vec::new())),
+            in_flight: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            max_in_flight: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            done: Arc::new(tokio::sync::Notify::new()),
+            cancel: cancel.clone(),
+        });
+        let (fatal_tx, mut fatal_rx) = mpsc::channel(2);
+        renewal_loop(source.clone(), cancel, fatal_tx).await;
+        assert_eq!(fatal_rx.recv().await, Some(HostError::ControlFatal));
+        assert_eq!(source.times.lock().unwrap().len(), 1);
+    }
+
+    struct ScriptedInstruction {
+        results: std::collections::VecDeque<InstructionPhaseOutcome>,
+        backoff: RetryBackoff,
+        started: tokio::time::Instant,
+        times: Arc<Mutex<Vec<Duration>>>,
+        done: Arc<tokio::sync::Notify>,
+    }
+
+    impl InstructionSource for ScriptedInstruction {
+        fn is_complete(&self) -> bool {
+            self.results.is_empty()
+        }
+
+        fn phase(&mut self) -> impl Future<Output = InstructionPhaseOutcome> + Send {
+            async move {
+                self.times
+                    .lock()
+                    .unwrap()
+                    .push(tokio::time::Instant::now().duration_since(self.started));
+                let outcome = self
+                    .results
+                    .pop_front()
+                    .unwrap_or(InstructionPhaseOutcome::Completed);
+                if outcome == InstructionPhaseOutcome::Completed {
+                    self.backoff.reset();
+                }
+                if self.results.is_empty() {
+                    self.done.notify_one();
+                }
+                outcome
+            }
+        }
+
+        fn next_retry_delay(&mut self) -> Duration {
+            self.backoff.next_delay()
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn instruction_loop_waits_yields_backoff_reset_and_fatal() {
+        let started = tokio::time::Instant::now();
+        let times = Arc::new(Mutex::new(Vec::new()));
+        let done = Arc::new(tokio::sync::Notify::new());
+        let cancel = CancellationToken::new();
+        let results = std::collections::VecDeque::from([
+            InstructionPhaseOutcome::Retryable,
+            InstructionPhaseOutcome::Retryable,
+            InstructionPhaseOutcome::Retryable,
+            InstructionPhaseOutcome::Retryable,
+            InstructionPhaseOutcome::Retryable,
+            InstructionPhaseOutcome::Retryable,
+            InstructionPhaseOutcome::Completed,
+            InstructionPhaseOutcome::Progressed,
+            InstructionPhaseOutcome::Retryable,
+            InstructionPhaseOutcome::Retryable,
+            InstructionPhaseOutcome::WaitForEvidence,
+            InstructionPhaseOutcome::Retryable,
+        ]);
+        let source = ScriptedInstruction {
+            results,
+            backoff: RetryBackoff::new(),
+            started,
+            times: Arc::clone(&times),
+            done: Arc::clone(&done),
+        };
+        let (fatal_tx, mut fatal_rx) = mpsc::channel(2);
+        let stop = cancel.clone();
+        let task = tokio::spawn(async move {
+            instruction_loop_with(source, stop, fatal_tx).await;
+        });
+        done.notified().await;
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        cancel.cancel();
+        task.await.expect("instruction task");
+        assert!(fatal_rx.try_recv().is_err());
+        let recorded = times.lock().unwrap().clone();
+        let millis: Vec<u64> = recorded.iter().map(|d| d.as_millis() as u64).collect();
+        assert_eq!(
+            millis,
+            vec![
+                0, 1000, 3000, 7000, 12000, 17000, 22000, 22000, 22000, 23000, 25000, 25100
+            ],
+            "capped retry backoff, completed reset, Progressed yield and WaitForEvidence wait"
+        );
+
+        let source = ScriptedInstruction {
+            results: std::collections::VecDeque::from([InstructionPhaseOutcome::Fatal]),
+            backoff: RetryBackoff::new(),
+            started: tokio::time::Instant::now(),
+            times: Arc::new(Mutex::new(Vec::new())),
+            done: Arc::new(tokio::sync::Notify::new()),
+        };
+        let (fatal_tx, mut fatal_rx) = mpsc::channel(2);
+        instruction_loop_with(source, CancellationToken::new(), fatal_tx).await;
+        assert_eq!(fatal_rx.recv().await, Some(HostError::ControlFatal));
+    }
+
+    struct FakeSettlement {
+        closed: std::sync::atomic::AtomicBool,
+        active: std::sync::atomic::AtomicU64,
+        resigns: std::sync::atomic::AtomicU64,
+    }
+
+    impl FakeSettlement {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                closed: std::sync::atomic::AtomicBool::new(false),
+                active: std::sync::atomic::AtomicU64::new(0),
+                resigns: std::sync::atomic::AtomicU64::new(0),
+            })
+        }
+    }
+
+    impl CoordinatorSettlement for FakeSettlement {
+        fn close_service(&self) {
+            self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        fn active_application_work(&self) -> u64 {
+            self.active.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        fn resign(&self) -> impl Future<Output = TrustedOutcome<ChangeOutcome>> + Send {
+            async move {
+                self.resigns
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                TrustedOutcome::Completed(ChangeOutcome::Changed)
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum Worker {
+        Server,
+        Renewal,
+        Instruction,
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum SelectedResult {
+        Ok,
+        TypedError,
+        Panic,
+    }
+
+    async fn selected_handles(
+        worker: Worker,
+        result: SelectedResult,
+        server_len: &CancellationToken,
+        renewal_len: &CancellationToken,
+        instruction_len: &CancellationToken,
+    ) -> (
+        Option<tokio::task::JoinHandle<Result<(), HostError>>>,
+        Option<tokio::task::JoinHandle<()>>,
+        Option<tokio::task::JoinHandle<()>>,
+    ) {
+        let pending_server = {
+            let stop = server_len.clone();
+            || {
+                tokio::spawn(async move {
+                    stop.cancelled().await;
+                    Ok(())
+                })
+            }
+        };
+        let pending_renewal = {
+            let stop = renewal_len.clone();
+            || {
+                tokio::spawn(async move {
+                    stop.cancelled().await;
+                })
+            }
+        };
+        let pending_instruction = {
+            let stop = instruction_len.clone();
+            || {
+                tokio::spawn(async move {
+                    stop.cancelled().await;
+                })
+            }
+        };
+        match worker {
+            Worker::Server => {
+                let handle = match result {
+                    SelectedResult::Ok => tokio::spawn(async { Ok(()) }),
+                    SelectedResult::TypedError => {
+                        tokio::spawn(async { Err(HostError::ServerFailed) })
+                    }
+                    SelectedResult::Panic => tokio::spawn(async {
+                        panic!("selected server panic");
+                        #[allow(unreachable_code)]
+                        Ok(())
+                    }),
+                };
+                (
+                    Some(handle),
+                    Some(pending_renewal()),
+                    Some(pending_instruction()),
+                )
+            }
+            Worker::Renewal => {
+                let handle = match result {
+                    SelectedResult::Ok => tokio::spawn(async {}),
+                    SelectedResult::TypedError | SelectedResult::Panic => tokio::spawn(async {
+                        panic!("selected renewal panic");
+                    }),
+                };
+                (
+                    Some(pending_server()),
+                    Some(handle),
+                    Some(pending_instruction()),
+                )
+            }
+            Worker::Instruction => {
+                let handle = match result {
+                    SelectedResult::Ok => tokio::spawn(async {}),
+                    SelectedResult::TypedError | SelectedResult::Panic => tokio::spawn(async {
+                        panic!("selected instruction panic");
+                    }),
+                };
+                (
+                    Some(pending_server()),
+                    Some(pending_renewal()),
+                    Some(handle),
+                )
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn coordinator_supervisor_consumes_each_selected_handle_once() {
+        for worker in [Worker::Server, Worker::Renewal, Worker::Instruction] {
+            for result in [
+                SelectedResult::Ok,
+                SelectedResult::TypedError,
+                SelectedResult::Panic,
+            ] {
+                if matches!(worker, Worker::Renewal | Worker::Instruction)
+                    && matches!(result, SelectedResult::TypedError)
+                {
+                    continue;
+                }
+                let service = FakeSettlement::new();
+                let server_len = CancellationToken::new();
+                let renewal_len = CancellationToken::new();
+                let instruction_len = CancellationToken::new();
+                let (server, renewal, instruction) =
+                    selected_handles(worker, result, &server_len, &renewal_len, &instruction_len)
+                        .await;
+                let (fatal_tx, fatal_rx) = mpsc::channel(2);
+                let _keep = fatal_tx;
+                let outcome = supervise_coordinator(
+                    Arc::clone(&service),
+                    server,
+                    renewal,
+                    instruction,
+                    server_len,
+                    renewal_len,
+                    instruction_len,
+                    fatal_rx,
+                    CancellationToken::new(),
+                )
+                .await;
+                assert!(service.closed.load(std::sync::atomic::Ordering::SeqCst));
+                let expected_resign = matches!(result, SelectedResult::Ok);
+                assert_eq!(
+                    service.resigns.load(std::sync::atomic::Ordering::SeqCst),
+                    u64::from(expected_resign),
+                    "unexpected resignation for {worker:?} {result:?}"
+                );
+                match (worker, result) {
+                    (Worker::Server, SelectedResult::Ok) => {
+                        assert_eq!(outcome, Err(HostError::ServerFailed))
+                    }
+                    (Worker::Server, SelectedResult::TypedError) => {
+                        assert_eq!(outcome, Err(HostError::ServerFailed))
+                    }
+                    (Worker::Renewal | Worker::Instruction, SelectedResult::Ok) => {
+                        assert_eq!(outcome, Err(HostError::ControlFatal))
+                    }
+                    _ => assert_eq!(outcome, Err(HostError::TaskFailed)),
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn coordinator_supervisor_fatal_and_shutdown_join_pending_once() {
+        let service = FakeSettlement::new();
+        let server_cancel = CancellationToken::new();
+        let renewal_cancel = CancellationToken::new();
+        let instruction_cancel = CancellationToken::new();
+        let (fatal_tx, fatal_rx) = mpsc::channel(2);
+        let pending = |token: CancellationToken| {
+            tokio::spawn(async move {
+                token.cancelled().await;
+            })
+        };
+        let server = Some(tokio::spawn({
+            let token = server_cancel.clone();
+            async move {
+                token.cancelled().await;
+                Ok(())
+            }
+        }));
+        let renewal = Some(pending(renewal_cancel.clone()));
+        let instruction = Some(pending(instruction_cancel.clone()));
+        fatal_tx
+            .send(HostError::ControlFatal)
+            .await
+            .expect("fatal send");
+        let outcome = supervise_coordinator(
+            Arc::clone(&service),
+            server,
+            renewal,
+            instruction,
+            server_cancel,
+            renewal_cancel,
+            instruction_cancel,
+            fatal_rx,
+            CancellationToken::new(),
+        )
+        .await;
+        assert_eq!(outcome, Err(HostError::ControlFatal));
+        assert_eq!(service.resigns.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        let service = FakeSettlement::new();
+        let server_cancel = CancellationToken::new();
+        let renewal_cancel = CancellationToken::new();
+        let instruction_cancel = CancellationToken::new();
+        let (fatal_tx, fatal_rx) = mpsc::channel(2);
+        let _keep = fatal_tx;
+        let server = Some(tokio::spawn({
+            let token = server_cancel.clone();
+            async move {
+                token.cancelled().await;
+                Ok(())
+            }
+        }));
+        let renewal = Some(tokio::spawn({
+            let token = renewal_cancel.clone();
+            async move { token.cancelled().await }
+        }));
+        let instruction = Some(tokio::spawn({
+            let token = instruction_cancel.clone();
+            async move { token.cancelled().await }
+        }));
+        let shutdown = CancellationToken::new();
+        shutdown.cancel();
+        let outcome = supervise_coordinator(
+            Arc::clone(&service),
+            server,
+            renewal,
+            instruction,
+            server_cancel,
+            renewal_cancel,
+            instruction_cancel,
+            fatal_rx,
+            shutdown,
+        )
+        .await;
+        assert_eq!(outcome, Ok(()));
+        assert_eq!(service.resigns.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn coordinator_supervisor_retains_nonjoining_handle_without_resignation() {
+        let service = FakeSettlement::new();
+        let weak = Arc::downgrade(&service);
+        let server_cancel = CancellationToken::new();
+        let renewal_cancel = CancellationToken::new();
+        let instruction_cancel = CancellationToken::new();
+        let (fatal_tx, fatal_rx) = mpsc::channel(2);
+        let _keep = fatal_tx;
+        let release = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let release_task = Arc::clone(&release);
+        let server: Option<tokio::task::JoinHandle<Result<(), HostError>>> =
+            Some(tokio::task::spawn_blocking(move || {
+                while !release_task.load(std::sync::atomic::Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Ok(())
+            }));
+        let renewal = Some(tokio::spawn({
+            let token = renewal_cancel.clone();
+            async move { token.cancelled().await }
+        }));
+        let instruction = Some(tokio::spawn({
+            let token = instruction_cancel.clone();
+            async move { token.cancelled().await }
+        }));
+        let shutdown = CancellationToken::new();
+        shutdown.cancel();
+        let supervisor = tokio::spawn(supervise_coordinator(
+            service,
+            server,
+            renewal,
+            instruction,
+            server_cancel,
+            renewal_cancel,
+            instruction_cancel,
+            fatal_rx,
+            shutdown,
+        ));
+        for _ in 0..16 {
+            if supervisor.is_finished() {
+                break;
+            }
+            tokio::time::advance(Duration::from_secs(8)).await;
+            tokio::task::yield_now().await;
+        }
+        let outcome = tokio::time::timeout(Duration::from_secs(1), supervisor)
+            .await
+            .expect("supervisor settles timeouts")
+            .expect("supervisor task");
+        assert_eq!(outcome, Err(HostError::TaskFailed));
+        let retained = weak.upgrade().expect("service retained by settlement task");
+        assert!(retained.closed.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(
+            retained.resigns.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "no uncertain resignation while a worker is live"
+        );
+        drop(retained);
+        release.store(true, std::sync::atomic::Ordering::SeqCst);
+        for _ in 0..1000 {
+            if weak.upgrade().is_none() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            weak.upgrade().is_none(),
+            "exceptional settlement releases service only after actual join"
+        );
     }
 }

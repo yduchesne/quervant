@@ -37,13 +37,20 @@ pub(crate) struct HostCycleSnapshot {
     pub(crate) writer_qpub_reads: u64,
     pub(crate) writer_evidence_observations: u64,
     pub(crate) authority_channels: u64,
+    pub(crate) control_view_attempts: u64,
+    pub(crate) control_view_completions: u64,
+    pub(crate) control_connect_attempts: u64,
+    pub(crate) membership_attempts: u64,
+    pub(crate) membership_completions: u64,
+    pub(crate) reconcile_attempts: u64,
+    pub(crate) reconcile_completions: u64,
 }
 
 impl HostCycleSnapshot {
     /// Render one fixed, bounded, tab-separated test frame line.
     pub(crate) fn to_frame(self) -> String {
         format!(
-            "QVCYCLE\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            "QVCYCLE\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
             self.cycles,
             self.report_attempts,
             self.records,
@@ -66,13 +73,20 @@ impl HostCycleSnapshot {
             self.writer_qpub_reads,
             self.writer_evidence_observations,
             self.authority_channels,
+            self.control_view_attempts,
+            self.control_view_completions,
+            self.control_connect_attempts,
+            self.membership_attempts,
+            self.membership_completions,
+            self.reconcile_attempts,
+            self.reconcile_completions,
         )
     }
 
     /// Parse one fixed test frame line; any malformed frame is `None`.
     pub(crate) fn parse_frame(line: &str) -> Option<Self> {
         let parts: Vec<&str> = line.split('\t').collect();
-        if parts.len() != 23 || parts[0] != "QVCYCLE" {
+        if parts.len() != 30 || parts[0] != "QVCYCLE" {
             return None;
         }
         let number = |index: usize| parts[index].parse::<u64>().ok();
@@ -99,6 +113,13 @@ impl HostCycleSnapshot {
             writer_qpub_reads: number(20)?,
             writer_evidence_observations: number(21)?,
             authority_channels: number(22)?,
+            control_view_attempts: number(23)?,
+            control_view_completions: number(24)?,
+            control_connect_attempts: number(25)?,
+            membership_attempts: number(26)?,
+            membership_completions: number(27)?,
+            reconcile_attempts: number(28)?,
+            reconcile_completions: number(29)?,
         })
     }
 }
@@ -109,11 +130,27 @@ pub(crate) enum BlockPoint {
     Reconcile,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LoopFault {
+    Return,
+    Panic,
+}
+
 pub(crate) struct HostTestHooks {
     pub(crate) block_membership_file: Option<PathBuf>,
     pub(crate) block_reconcile_file: Option<PathBuf>,
+    pub(crate) pause_membership_after_register: Option<PathBuf>,
+    membership_fault: Option<(PathBuf, LoopFault)>,
+    reconcile_fault: Option<(PathBuf, LoopFault)>,
     latest: watch::Sender<Option<HostCycleSnapshot>>,
     authority_channels: AtomicU64,
+    control_view_attempts: AtomicU64,
+    control_view_completions: AtomicU64,
+    control_connect_attempts: AtomicU64,
+    membership_attempts: AtomicU64,
+    membership_completions: AtomicU64,
+    reconcile_attempts: AtomicU64,
+    reconcile_completions: AtomicU64,
 }
 
 impl HostTestHooks {
@@ -125,9 +162,66 @@ impl HostTestHooks {
         Self {
             block_membership_file,
             block_reconcile_file,
+            pause_membership_after_register: None,
+            membership_fault: None,
+            reconcile_fault: None,
             latest,
             authority_channels: AtomicU64::new(0),
+            control_view_attempts: AtomicU64::new(0),
+            control_view_completions: AtomicU64::new(0),
+            control_connect_attempts: AtomicU64::new(0),
+            membership_attempts: AtomicU64::new(0),
+            membership_completions: AtomicU64::new(0),
+            reconcile_attempts: AtomicU64::new(0),
+            reconcile_completions: AtomicU64::new(0),
         }
+    }
+
+    pub(crate) fn with_membership_pause(mut self, path: PathBuf) -> Self {
+        self.pause_membership_after_register = Some(path);
+        self
+    }
+
+    pub(crate) fn with_membership_fault(mut self, path: PathBuf, fault: LoopFault) -> Self {
+        self.membership_fault = Some((path, fault));
+        self
+    }
+
+    pub(crate) fn with_reconcile_fault(mut self, path: PathBuf, fault: LoopFault) -> Self {
+        self.reconcile_fault = Some((path, fault));
+        self
+    }
+
+    fn counter(&self, value: &AtomicU64) -> u64 {
+        value.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn control_view_attempts(&self) -> u64 {
+        self.counter(&self.control_view_attempts)
+    }
+
+    pub(crate) fn control_view_completions(&self) -> u64 {
+        self.counter(&self.control_view_completions)
+    }
+
+    pub(crate) fn control_connect_attempts(&self) -> u64 {
+        self.counter(&self.control_connect_attempts)
+    }
+
+    pub(crate) fn membership_attempts(&self) -> u64 {
+        self.counter(&self.membership_attempts)
+    }
+
+    pub(crate) fn membership_completions(&self) -> u64 {
+        self.counter(&self.membership_completions)
+    }
+
+    pub(crate) fn reconcile_attempts(&self) -> u64 {
+        self.counter(&self.reconcile_attempts)
+    }
+
+    pub(crate) fn reconcile_completions(&self) -> u64 {
+        self.counter(&self.reconcile_completions)
     }
 
     pub(crate) fn subscribe(&self) -> watch::Receiver<Option<HostCycleSnapshot>> {
@@ -156,12 +250,42 @@ impl HostTestHooks {
 
 static ACTIVE: Mutex<Option<Arc<HostTestHooks>>> = Mutex::new(None);
 
+pub(crate) struct HostRuntimeAccess {
+    pub(crate) owner: Arc<crate::local::LocalOwner>,
+    pub(crate) reader: Arc<crate::local::ReaderLifecycle<quervant_objectstore::S3ObjectStore>>,
+    pub(crate) reader_store: Arc<quervant_objectstore::S3ObjectStore>,
+}
+
+static RUNTIME_ACCESS: Mutex<Option<HostRuntimeAccess>> = Mutex::new(None);
+
+pub(crate) fn install_runtime(access: HostRuntimeAccess) {
+    *RUNTIME_ACCESS.lock().expect("runtime access lock") = Some(access);
+}
+
+pub(crate) type HostRuntimeSnapshot = (
+    Arc<crate::local::LocalOwner>,
+    Arc<crate::local::ReaderLifecycle<quervant_objectstore::S3ObjectStore>>,
+    Arc<quervant_objectstore::S3ObjectStore>,
+);
+
+pub(crate) fn take_runtime_snapshot() -> Option<HostRuntimeSnapshot> {
+    let guard = RUNTIME_ACCESS.lock().expect("runtime access lock");
+    guard.as_ref().map(|access| {
+        (
+            Arc::clone(&access.owner),
+            Arc::clone(&access.reader),
+            Arc::clone(&access.reader_store),
+        )
+    })
+}
+
 pub(crate) fn install(hooks: Arc<HostTestHooks>) {
     *ACTIVE.lock().expect("host test hooks lock") = Some(hooks);
 }
 
 pub(crate) fn clear() {
     *ACTIVE.lock().expect("host test hooks lock") = None;
+    *RUNTIME_ACCESS.lock().expect("runtime access lock") = None;
 }
 
 pub(crate) fn active() -> Option<Arc<HostTestHooks>> {
@@ -171,6 +295,80 @@ pub(crate) fn active() -> Option<Arc<HostTestHooks>> {
 pub(crate) fn record_authority_channel() {
     if let Some(hooks) = active() {
         hooks.record_authority_channel();
+    }
+}
+
+pub(crate) fn record_control_view_attempt() {
+    if let Some(hooks) = active() {
+        hooks.control_view_attempts.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+pub(crate) fn record_control_view_completion() {
+    if let Some(hooks) = active() {
+        hooks
+            .control_view_completions
+            .fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+pub(crate) fn record_control_connect_attempt() {
+    if let Some(hooks) = active() {
+        hooks
+            .control_connect_attempts
+            .fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+pub(crate) fn record_membership_attempt() {
+    if let Some(hooks) = active() {
+        hooks.membership_attempts.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+pub(crate) fn record_membership_completion() {
+    if let Some(hooks) = active() {
+        hooks.membership_completions.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+pub(crate) fn record_reconcile_attempt() {
+    if let Some(hooks) = active() {
+        hooks.reconcile_attempts.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+pub(crate) fn record_reconcile_completion() {
+    if let Some(hooks) = active() {
+        hooks.reconcile_completions.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// Return a configured loop completion/panic fault once its trigger file exists.
+pub(crate) fn loop_fault(point: BlockPoint) -> Option<LoopFault> {
+    let hooks = active()?;
+    let spec = match point {
+        BlockPoint::Membership => hooks.membership_fault.as_ref(),
+        BlockPoint::Reconcile => hooks.reconcile_fault.as_ref(),
+    }?;
+    spec.0.exists().then_some(spec.1)
+}
+
+/// Test-only async pause after the first successful membership registration.
+pub(crate) async fn pause_membership_after_register(cancel: &tokio_util::sync::CancellationToken) {
+    let Some(path) = active().and_then(|hooks| hooks.pause_membership_after_register.clone())
+    else {
+        return;
+    };
+    loop {
+        if path.exists() || cancel.is_cancelled() {
+            return;
+        }
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => return,
+            () = tokio::time::sleep(Duration::from_millis(10)) => {}
+        }
     }
 }
 

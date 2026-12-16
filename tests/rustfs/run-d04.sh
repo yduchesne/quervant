@@ -31,7 +31,7 @@
 #   tests/rustfs/run-d04.sh --writer-smoke      D05-F R01 writer acceptance only
 #   tests/rustfs/run-d04.sh --writer-f2-smoke   D05-F2 publication/writer acceptance only
 #   tests/rustfs/run-d04.sh --lifecycle-smoke   D05-G real lifecycle RPC smoke
-#   tests/rustfs/run-d04.sh --host-smoke        D05-G2 host R1 smoke (verifies full host discovery)
+#   tests/rustfs/run-d04.sh --host-smoke        D05-G2 focused host supervisor/lease/resource smoke
 set -euo pipefail
 
 readonly SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -92,6 +92,14 @@ readonly -a HOST_REAL_LIB_TESTS=(
   host::tests_real::host_real_r07_wrong_scoped_credentials_fail_activation_and_matching_control_succeeds
   host::tests_real::host_real_r08_shutdown_quarantine_retains_lock_until_task_settlement
   host::tests_real::host_real_r09_live_in_flight_bound_and_recovery
+  host::tests_real::host_real_r10_supervisor_worker_completion_and_panic
+)
+readonly -a HOST_SMOKE_TESTS=(
+  host::tests_real::host_real_r05_stable_cycles_and_coordinator_disconnection
+  host::tests_real::host_real_r06_slow_bootstrap_interrupted_residue_and_clean_quarantine
+  host::tests_real::host_real_r08_shutdown_quarantine_retains_lock_until_task_settlement
+  host::tests_real::host_real_r09_live_in_flight_bound_and_recovery
+  host::tests_real::host_real_r10_supervisor_worker_completion_and_panic
 )
 readonly HOST_PROCESS_TARGET="host_process"
 readonly -a HOST_PROCESS_TESTS=(
@@ -885,7 +893,20 @@ if [[ "$mode" == "publication" || "$mode" == "publication-smoke" || "$mode" == "
     pass_exit "LIFECYCLE_SMOKE_PASSED"
   fi
   if [[ "$mode" == "host-smoke" ]]; then
-    run_distributed_lib_exact "D05-G2 host smoke" "${HOST_REAL_LIB_TESTS[0]}" || exit $?
+    if [[ "$(printf '%s\n' "${HOST_SMOKE_TESTS[@]}" | sort | uniq -d)" != "" ]]; then
+      test_fail INVALID_CASE_SELECTION "D05-G2 host smoke selection contains duplicate case names"
+    fi
+    if [[ "${#HOST_SMOKE_TESTS[@]}" -eq 0 ]]; then
+      test_fail INVALID_CASE_SELECTION "D05-G2 host smoke selection is empty"
+    fi
+    for name in "${HOST_SMOKE_TESTS[@]}"; do
+      if [[ "$(grep -Fxc "${name}: test" <<< "$g2_list")" != "1" ]]; then
+        test_fail MISSING_OR_DUPLICATE_CASE "D05-G2 lib target is missing or duplicating host smoke case ${name}"
+      fi
+    done
+    for name in "${HOST_SMOKE_TESTS[@]}"; do
+      run_distributed_lib_exact "D05-G2 host smoke" "$name" || exit $?
+    done
     log "D05-G2 host smoke passed"
     pass_exit "HOST_SMOKE_PASSED"
   fi

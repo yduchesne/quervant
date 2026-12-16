@@ -630,6 +630,8 @@ impl Connector for EtcdFactory {
         deadline: tokio::time::Instant,
     ) -> Pin<Box<dyn Future<Output = ControlResult<Self::Backend>> + Send + 'a>> {
         Box::pin(async move {
+            #[cfg(test)]
+            crate::host::test_support::record_control_connect_attempt();
             let config = self
                 .endpoints
                 .configs()

@@ -623,6 +623,13 @@ async fn host_cycle_snapshot_frame_and_test_hooks_are_bounded() {
         writer_qpub_reads: 8,
         writer_evidence_observations: 8,
         authority_channels: 0,
+        control_view_attempts: 11,
+        control_view_completions: 10,
+        control_connect_attempts: 9,
+        membership_attempts: 5,
+        membership_completions: 4,
+        reconcile_attempts: 3,
+        reconcile_completions: 2,
     };
     hooks.publish(snapshot);
     updates.changed().await.expect("snapshot watch update");

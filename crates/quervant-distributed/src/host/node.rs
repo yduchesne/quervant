@@ -6,6 +6,8 @@
 //! listener. The membership loop is independent of storage bootstrap and only
 //! schedules one second after each completed successful tick.
 
+#![allow(clippy::manual_async_fn)]
+
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
@@ -38,7 +40,6 @@ use super::backoff::{RetryBackoff, is_fatal_control, is_recoverable_transport};
 use super::build_s3_store;
 use super::config::{HostError, NodeConfig};
 use super::lock::NodeRootLock;
-use crate::control::ControlEndpoints;
 use std::time::Instant;
 
 const READER_DIR: &str = "reader";
@@ -326,6 +327,13 @@ impl<S: quervant_objectstore::ObjectStore + 'static, R: NodeReportAuthority> Nod
             writer_qpub_reads: self.writer.qpub_reads(),
             writer_evidence_observations: self.writer.evidence_observations(),
             authority_channels: hooks.authority_channels(),
+            control_view_attempts: hooks.control_view_attempts(),
+            control_view_completions: hooks.control_view_completions(),
+            control_connect_attempts: hooks.control_connect_attempts(),
+            membership_attempts: hooks.membership_attempts(),
+            membership_completions: hooks.membership_completions(),
+            reconcile_attempts: hooks.reconcile_attempts(),
+            reconcile_completions: hooks.reconcile_completions(),
         });
     }
 
@@ -452,24 +460,76 @@ fn node_error_fatal(error: crate::control::ControlError) -> bool {
     is_fatal_control(error) || !is_recoverable_transport(error)
 }
 
-async fn membership_loop(
+struct NodeMembershipSource {
     share: Arc<NodeProofShare>,
+}
+
+impl NodeMembershipSource {
+    fn new(share: Arc<NodeProofShare>) -> Self {
+        Self { share }
+    }
+}
+
+trait MembershipSource: Send {
+    fn tick(&mut self) -> impl Future<Output = crate::control::ControlResult<NodeTick>> + Send;
+    fn clear_completed(&mut self);
+}
+
+impl MembershipSource for NodeMembershipSource {
+    fn tick(&mut self) -> impl Future<Output = crate::control::ControlResult<NodeTick>> + Send {
+        async move {
+            let mut agent = self.share.agent().lock_owned().await;
+            agent.tick().await
+        }
+    }
+
+    fn clear_completed(&mut self) {
+        self.share.clear_completed();
+    }
+}
+
+async fn membership_loop<M: MembershipSource>(
+    mut source: M,
     cancel: CancellationToken,
     fatal: mpsc::Sender<HostError>,
 ) {
     #[cfg(test)]
     super::test_support::block_if_configured(super::test_support::BlockPoint::Membership);
     let mut backoff = RetryBackoff::new();
+    #[cfg(test)]
+    let mut paused_once = false;
     loop {
         if cancel.is_cancelled() {
             return;
         }
-        let result = {
-            let mut agent = share.agent().lock_owned().await;
-            agent.tick().await
-        };
+        #[cfg(test)]
+        super::test_support::record_membership_attempt();
+        let result = source.tick().await;
+        #[cfg(test)]
+        super::test_support::record_membership_completion();
+        #[cfg(test)]
+        let was_registered = matches!(result, Ok(NodeTick::Registered { .. }));
         match result {
             Ok(NodeTick::Registered { .. } | NodeTick::Renewed { .. }) => {
+                #[cfg(test)]
+                if was_registered && !paused_once {
+                    paused_once = true;
+                    super::test_support::pause_membership_after_register(&cancel).await;
+                    if cancel.is_cancelled() {
+                        return;
+                    }
+                }
+                #[cfg(test)]
+                if let Some(fault) =
+                    super::test_support::loop_fault(super::test_support::BlockPoint::Membership)
+                {
+                    match fault {
+                        super::test_support::LoopFault::Return => return,
+                        super::test_support::LoopFault::Panic => {
+                            panic!("scripted membership worker panic")
+                        }
+                    }
+                }
                 backoff.reset();
                 wait_or_cancel(&cancel, backoff.steady_delay()).await;
             }
@@ -477,7 +537,7 @@ async fn membership_loop(
                 wait_or_cancel(&cancel, backoff.next_delay()).await;
             }
             Err(error) => {
-                share.clear_completed();
+                source.clear_completed();
                 if node_error_fatal(error) || !is_recoverable_transport(error) {
                     let _ = fatal.send(HostError::ControlFatal).await;
                     return;
@@ -489,26 +549,77 @@ async fn membership_loop(
     }
 }
 
-async fn reconcile_loop<S: quervant_objectstore::ObjectStore + 'static, R: NodeReportAuthority>(
-    endpoints: ControlEndpoints,
-    runtime: &mut NodeRuntime<S, R>,
+trait ReconcileViewSource: Send {
+    fn view(&mut self) -> impl Future<Output = crate::control::ControlResult<ControlView>> + Send;
+}
+
+impl ReconcileViewSource for ControlReader {
+    fn view(&mut self) -> impl Future<Output = crate::control::ControlResult<ControlView>> + Send {
+        async move { ControlReader::view(self).await }
+    }
+}
+
+trait ReconcileCycle {
+    fn reconcile_cycle<'a>(
+        &'a mut self,
+        view: &'a ControlView,
+    ) -> impl Future<Output = Result<(), HostError>> + Send + 'a;
+}
+
+impl<S, R> ReconcileCycle for NodeRuntime<S, R>
+where
+    S: quervant_objectstore::ObjectStore + Send + Sync + 'static,
+    R: NodeReportAuthority + 'static,
+{
+    fn reconcile_cycle<'a>(
+        &'a mut self,
+        view: &'a ControlView,
+    ) -> impl Future<Output = Result<(), HostError>> + Send + 'a {
+        async move { NodeRuntime::reconcile_cycle(self, view).await }
+    }
+}
+
+async fn reconcile_loop<V: ReconcileViewSource, T: ReconcileCycle + ?Sized>(
+    mut views: V,
+    runtime: &mut T,
     cancel: CancellationToken,
     fatal: mpsc::Sender<HostError>,
 ) {
     #[cfg(test)]
     super::test_support::block_if_configured(super::test_support::BlockPoint::Reconcile);
-    let mut reader = ControlReader::new(endpoints);
     let mut backoff = RetryBackoff::new();
     loop {
         if cancel.is_cancelled() {
             return;
         }
-        match reader.view().await {
+        #[cfg(test)]
+        {
+            super::test_support::record_reconcile_attempt();
+            super::test_support::record_control_view_attempt();
+        }
+        let view = views.view().await;
+        #[cfg(test)]
+        {
+            super::test_support::record_reconcile_completion();
+            super::test_support::record_control_view_completion();
+        }
+        match view {
             Ok(view) => {
                 backoff.reset();
                 if let Err(error) = runtime.reconcile_cycle(&view).await {
                     let _ = fatal.send(error).await;
                     return;
+                }
+                #[cfg(test)]
+                if let Some(fault) =
+                    super::test_support::loop_fault(super::test_support::BlockPoint::Reconcile)
+                {
+                    match fault {
+                        super::test_support::LoopFault::Return => return,
+                        super::test_support::LoopFault::Panic => {
+                            panic!("scripted reconcile worker panic")
+                        }
+                    }
                 }
                 wait_or_cancel(&cancel, RECONCILE_DELAY).await;
             }
@@ -726,6 +837,14 @@ pub async fn run_search_node(
         Arc::clone(&reader_store),
         reader_config,
     ));
+    #[cfg(test)]
+    if super::test_support::active().is_some() {
+        super::test_support::install_runtime(super::test_support::HostRuntimeAccess {
+            owner: Arc::clone(&owner),
+            reader: Arc::clone(&reader),
+            reader_store: Arc::clone(&reader_store),
+        });
+    }
     let publisher = Arc::new(LazyAuthorityPublisher::new(&config));
     let mut writer_config = WriterConfig::new(lock.root().join(WRITER_DIR));
     writer_config.transfer = RemoteTransferConfig::default()
@@ -788,7 +907,12 @@ pub async fn run_search_node(
     let membership_stop = membership_cancel.clone();
     let membership_fatal = fatal_tx.clone();
     let mut membership_task = Some(tokio::spawn(async move {
-        membership_loop(membership_share, membership_stop, membership_fatal).await;
+        membership_loop(
+            NodeMembershipSource::new(membership_share),
+            membership_stop,
+            membership_fatal,
+        )
+        .await;
     }));
     let runtime = NodeRuntime {
         reader: Arc::clone(&reader),
@@ -809,7 +933,7 @@ pub async fn run_search_node(
     let mut reconcile_task = Some(tokio::spawn(async move {
         let mut runtime = runtime;
         reconcile_loop(
-            reconcile_endpoints,
+            ControlReader::new(reconcile_endpoints),
             &mut runtime,
             reconcile_stop,
             reconcile_fatal,
@@ -819,27 +943,61 @@ pub async fn run_search_node(
     }));
 
     let mut outcome = Ok(());
+    let mut runtime = None;
+    let mut server_selected = None;
+    let mut membership_selected = None;
+    let mut reconcile_selected = None;
     tokio::select! {
         biased;
         () = shutdown.cancelled() => {}
         error = fatal_rx.recv() => {
             outcome = Err(error.unwrap_or(HostError::ControlFatal));
         }
-        result = server_task.as_mut().expect("server task") => {
-            if !server_cancel.is_cancelled() {
-                outcome = Err(match result {
-                    Ok(Ok(())) => HostError::ServerFailed,
-                    Ok(Err(error)) => error,
-                    Err(_) => HostError::TaskFailed,
-                });
-            }
+        result = server_task.as_mut().expect("server task"), if server_task.is_some() => {
+            server_selected = Some(result);
         }
-        result = membership_task.as_mut().expect("membership task") => {
-            if !membership_cancel.is_cancelled() {
-                outcome = Err(match result {
-                    Ok(()) => HostError::ControlFatal,
-                    Err(_) => HostError::TaskFailed,
-                });
+        result = membership_task.as_mut().expect("membership task"), if membership_task.is_some() => {
+            membership_selected = Some(result);
+        }
+        result = reconcile_task.as_mut().expect("reconcile task"), if reconcile_task.is_some() => {
+            reconcile_selected = Some(result);
+        }
+    }
+
+    if let Some(result) = server_selected {
+        server_task = None;
+        if !server_cancel.is_cancelled() {
+            outcome = Err(match result {
+                Ok(Ok(())) => HostError::ServerFailed,
+                Ok(Err(error)) => error,
+                Err(_) => HostError::TaskFailed,
+            });
+        }
+    }
+    if let Some(result) = membership_selected {
+        membership_task = None;
+        if !membership_cancel.is_cancelled() {
+            outcome = Err(match result {
+                Ok(()) => HostError::ControlFatal,
+                Err(_) => HostError::TaskFailed,
+            });
+        }
+    }
+    if let Some(result) = reconcile_selected {
+        reconcile_task = None;
+        if !reconcile_cancel.is_cancelled() {
+            match result {
+                Ok(runtime_result) => {
+                    runtime = Some(runtime_result);
+                    if outcome.is_ok() {
+                        outcome = Err(HostError::TaskFailed);
+                    }
+                }
+                Err(_) => {
+                    if outcome.is_ok() {
+                        outcome = Err(HostError::TaskFailed);
+                    }
+                }
             }
         }
     }
@@ -855,114 +1013,76 @@ pub async fn run_search_node(
     reconcile_cancel.cancel();
 
     let mut all_joined = true;
-    match tokio::time::timeout(
-        Duration::from_secs(6),
-        server_task.as_mut().expect("server task"),
-    )
-    .await
-    {
-        Ok(Ok(Ok(()))) => {
-            server_task = None;
-        }
-        Ok(Ok(Err(error))) => {
-            server_task = None;
-            if outcome.is_ok() {
-                outcome = Err(error);
-            }
-        }
-        Ok(Err(_)) => {
-            server_task = None;
-            if outcome.is_ok() {
-                outcome = Err(HostError::TaskFailed);
-            }
-        }
-        Err(_) => {
-            server_task.as_mut().expect("server task").abort();
-            match tokio::time::timeout(
-                Duration::from_secs(2),
-                server_task.as_mut().expect("server task"),
-            )
-            .await
-            {
-                Ok(_) => {
-                    server_task = None;
+    if server_task.is_some() {
+        match join_pending_task(
+            &mut server_task,
+            Duration::from_secs(6),
+            Duration::from_secs(2),
+        )
+        .await
+        {
+            Some(Ok(Ok(()))) => {}
+            Some(Ok(Err(error))) => {
+                if outcome.is_ok() {
+                    outcome = Err(error);
                 }
-                Err(_) => all_joined = false,
             }
-            if outcome.is_ok() {
-                outcome = Err(HostError::TaskFailed);
+            Some(Err(_)) => {
+                if outcome.is_ok() {
+                    outcome = Err(HostError::TaskFailed);
+                }
+            }
+            None => {
+                all_joined = false;
+                if outcome.is_ok() {
+                    outcome = Err(HostError::TaskFailed);
+                }
             }
         }
     }
-    match tokio::time::timeout(
-        Duration::from_secs(2),
-        membership_task.as_mut().expect("membership task"),
-    )
-    .await
-    {
-        Ok(Ok(())) => {
-            membership_task = None;
-        }
-        Ok(Err(_)) => {
-            membership_task = None;
-            if outcome.is_ok() {
-                outcome = Err(HostError::TaskFailed);
-            }
-        }
-        Err(_) => {
-            membership_task.as_mut().expect("membership task").abort();
-            match tokio::time::timeout(
-                Duration::from_secs(2),
-                membership_task.as_mut().expect("membership task"),
-            )
-            .await
-            {
-                Ok(_) => {
-                    membership_task = None;
+    if membership_task.is_some() {
+        match join_pending_task(
+            &mut membership_task,
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+        )
+        .await
+        {
+            Some(Ok(())) => {}
+            Some(Err(_)) => {
+                if outcome.is_ok() {
+                    outcome = Err(HostError::TaskFailed);
                 }
-                Err(_) => all_joined = false,
             }
-            if outcome.is_ok() {
-                outcome = Err(HostError::TaskFailed);
+            None => {
+                all_joined = false;
+                if outcome.is_ok() {
+                    outcome = Err(HostError::TaskFailed);
+                }
             }
         }
     }
-    let mut runtime = None;
-    match tokio::time::timeout(
-        Duration::from_secs(3),
-        reconcile_task.as_mut().expect("reconcile task"),
-    )
-    .await
-    {
-        Ok(Ok(runtime_result)) => {
-            runtime = Some(runtime_result);
-            reconcile_task = None;
-        }
-        Ok(Err(_)) => {
-            reconcile_task = None;
-            if outcome.is_ok() {
-                outcome = Err(HostError::TaskFailed);
+    if reconcile_task.is_some() {
+        match join_pending_task(
+            &mut reconcile_task,
+            Duration::from_secs(3),
+            Duration::from_secs(2),
+        )
+        .await
+        {
+            Some(Ok(runtime_result)) => {
+                runtime = Some(runtime_result);
             }
-        }
-        Err(_) => {
-            reconcile_task.as_mut().expect("reconcile task").abort();
-            match tokio::time::timeout(
-                Duration::from_secs(2),
-                reconcile_task.as_mut().expect("reconcile task"),
-            )
-            .await
-            {
-                Ok(Ok(runtime_result)) => {
-                    runtime = Some(runtime_result);
-                    reconcile_task = None;
+            Some(Err(_)) => {
+                if outcome.is_ok() {
+                    outcome = Err(HostError::TaskFailed);
                 }
-                Ok(Err(_)) => {
-                    reconcile_task = None;
-                }
-                Err(_) => all_joined = false,
             }
-            if outcome.is_ok() {
-                outcome = Err(HostError::TaskFailed);
+            None => {
+                all_joined = false;
+                if outcome.is_ok() {
+                    outcome = Err(HostError::TaskFailed);
+                }
             }
         }
     }
@@ -1006,6 +1126,35 @@ pub async fn run_search_node(
         quarantine_early_drop_lock_for_test(),
     ));
     outcome
+}
+
+/// Poll one still-pending owned handle at most once per primary/abort-join
+/// budget. A completed handle is always cleared so it can never be polled a
+/// second time; an outstanding abort timeout retains the handle for quarantine.
+async fn join_pending_task<T>(
+    task: &mut Option<tokio::task::JoinHandle<T>>,
+    primary: Duration,
+    abort_join: Duration,
+) -> Option<Result<T, tokio::task::JoinError>> {
+    let handle = task.as_mut()?;
+    match tokio::time::timeout(primary, handle).await {
+        Ok(result) => {
+            *task = None;
+            Some(result)
+        }
+        Err(_) => {
+            if let Some(handle) = task.as_mut() {
+                handle.abort();
+            }
+            match tokio::time::timeout(abort_join, task.as_mut()?).await {
+                Ok(result) => {
+                    *task = None;
+                    Some(result)
+                }
+                Err(_) => None,
+            }
+        }
+    }
 }
 
 fn quarantine_early_drop_lock_for_test() -> bool {
@@ -1683,5 +1832,295 @@ mod tests {
         assert_eq!(writer.core_opens(), 0, "stale writer zero extra open");
         assert!(!runtime.known_writers.contains_key(&assignment_key(writer0)));
         let _ = (reader_root, writer_root);
+    }
+    struct ScriptedMembership {
+        results: std::collections::VecDeque<crate::control::ControlResult<NodeTick>>,
+        started: tokio::time::Instant,
+        times: Arc<Mutex<Vec<Duration>>>,
+        in_flight: Arc<AtomicU64>,
+        max_in_flight: Arc<AtomicU64>,
+        clears: Arc<AtomicU64>,
+        done: Arc<tokio::sync::Notify>,
+        cancel: CancellationToken,
+    }
+
+    impl MembershipSource for ScriptedMembership {
+        fn tick(&mut self) -> impl Future<Output = crate::control::ControlResult<NodeTick>> + Send {
+            async move {
+                let current = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                self.max_in_flight.fetch_max(current, Ordering::SeqCst);
+                let Some(result) = self.results.pop_front() else {
+                    self.in_flight.fetch_sub(1, Ordering::SeqCst);
+                    self.cancel.cancelled().await;
+                    return Err(crate::control::ControlError::Unavailable);
+                };
+                self.times
+                    .lock()
+                    .unwrap()
+                    .push(tokio::time::Instant::now().duration_since(self.started));
+                self.in_flight.fetch_sub(1, Ordering::SeqCst);
+                if self.results.is_empty() {
+                    self.done.notify_one();
+                }
+                result
+            }
+        }
+
+        fn clear_completed(&mut self) {
+            self.clears.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn membership_loop_exact_backoff_busy_reset_and_cancel() {
+        let started = tokio::time::Instant::now();
+        let times = Arc::new(Mutex::new(Vec::new()));
+        let in_flight = Arc::new(AtomicU64::new(0));
+        let max_in_flight = Arc::new(AtomicU64::new(0));
+        let clears = Arc::new(AtomicU64::new(0));
+        let done = Arc::new(tokio::sync::Notify::new());
+        let cancel = CancellationToken::new();
+        let mut results = std::collections::VecDeque::new();
+        for _ in 0..6 {
+            results.push_back(Err(crate::control::ControlError::Unavailable));
+        }
+        results.push_back(Ok(NodeTick::Registered { incarnation: inc() }));
+        results.push_back(Ok(NodeTick::Busy));
+        results.push_back(Err(crate::control::ControlError::Unavailable));
+        results.push_back(Ok(NodeTick::Renewed { incarnation: inc() }));
+        let source = ScriptedMembership {
+            results,
+            started,
+            times: Arc::clone(&times),
+            in_flight: Arc::clone(&in_flight),
+            max_in_flight: Arc::clone(&max_in_flight),
+            clears: Arc::clone(&clears),
+            done: Arc::clone(&done),
+            cancel: cancel.clone(),
+        };
+        let (fatal_tx, mut fatal_rx) = mpsc::channel(2);
+        let stop = cancel.clone();
+        let task = tokio::spawn(async move {
+            membership_loop(source, stop, fatal_tx).await;
+        });
+        done.notified().await;
+        // The scripted loop has consumed the last result; advance through its
+        // final steady wait so the following pending tick records the time.
+        tokio::time::advance(Duration::from_secs(2)).await;
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        cancel.cancel();
+        task.await.expect("membership task");
+        assert!(fatal_rx.try_recv().is_err(), "no fatal result");
+        let recorded = times.lock().unwrap().clone();
+        let seconds: Vec<u64> = recorded.iter().map(|elapsed| elapsed.as_secs()).collect();
+        assert_eq!(
+            seconds,
+            vec![0, 1, 3, 7, 12, 17, 22, 23, 24, 26],
+            "exact capped backoff, Busy spacing and reset after success"
+        );
+        assert_eq!(
+            clears.load(Ordering::SeqCst),
+            8,
+            "six failures, post-reset failure and the cancelled pending tick"
+        );
+        assert_eq!(
+            max_in_flight.load(Ordering::SeqCst),
+            1,
+            "one outstanding tick"
+        );
+        assert_eq!(in_flight.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn membership_loop_fatal_closes_without_retry_and_cancel_stops() {
+        let started = tokio::time::Instant::now();
+        let times = Arc::new(Mutex::new(Vec::new()));
+        let clears = Arc::new(AtomicU64::new(0));
+        let cancel = CancellationToken::new();
+        let source = ScriptedMembership {
+            results: std::collections::VecDeque::from([
+                Err(crate::control::ControlError::PermissionDenied),
+                Ok(NodeTick::Renewed { incarnation: inc() }),
+            ]),
+            started,
+            times: Arc::clone(&times),
+            in_flight: Arc::new(AtomicU64::new(0)),
+            max_in_flight: Arc::new(AtomicU64::new(0)),
+            clears: Arc::clone(&clears),
+            done: Arc::new(tokio::sync::Notify::new()),
+            cancel: cancel.clone(),
+        };
+        let (fatal_tx, mut fatal_rx) = mpsc::channel(2);
+        membership_loop(source, cancel.clone(), fatal_tx).await;
+        assert_eq!(fatal_rx.recv().await, Some(HostError::ControlFatal));
+        assert_eq!(times.lock().unwrap().len(), 1, "no retry after fatal");
+        assert_eq!(clears.load(Ordering::SeqCst), 1);
+
+        // Cancellation during the healthy steady wait exits without another tick.
+        let started = tokio::time::Instant::now();
+        let times = Arc::new(Mutex::new(Vec::new()));
+        let cancel = CancellationToken::new();
+        let source = ScriptedMembership {
+            results: std::collections::VecDeque::from([Ok(NodeTick::Renewed {
+                incarnation: inc(),
+            })]),
+            started,
+            times: Arc::clone(&times),
+            in_flight: Arc::new(AtomicU64::new(0)),
+            max_in_flight: Arc::new(AtomicU64::new(0)),
+            clears: Arc::new(AtomicU64::new(0)),
+            done: Arc::new(tokio::sync::Notify::new()),
+            cancel: cancel.clone(),
+        };
+        let (fatal_tx, mut fatal_rx) = mpsc::channel(2);
+        let stop = cancel.clone();
+        let task = tokio::spawn(async move {
+            membership_loop(source, stop, fatal_tx).await;
+        });
+        loop {
+            if !times.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        cancel.cancel();
+        task.await.expect("membership cancel");
+        assert!(fatal_rx.try_recv().is_err());
+        assert_eq!(times.lock().unwrap().len(), 1);
+    }
+
+    struct ScriptedView {
+        results: std::collections::VecDeque<crate::control::ControlResult<ControlView>>,
+        started: tokio::time::Instant,
+        times: Arc<Mutex<Vec<Duration>>>,
+        in_flight: Arc<AtomicU64>,
+        max_in_flight: Arc<AtomicU64>,
+        done: Arc<tokio::sync::Notify>,
+        cancel: CancellationToken,
+    }
+
+    impl ReconcileViewSource for ScriptedView {
+        fn view(
+            &mut self,
+        ) -> impl Future<Output = crate::control::ControlResult<ControlView>> + Send {
+            async move {
+                let current = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                self.max_in_flight.fetch_max(current, Ordering::SeqCst);
+                let Some(result) = self.results.pop_front() else {
+                    self.in_flight.fetch_sub(1, Ordering::SeqCst);
+                    self.cancel.cancelled().await;
+                    return Err(crate::control::ControlError::Unavailable);
+                };
+                self.times
+                    .lock()
+                    .unwrap()
+                    .push(tokio::time::Instant::now().duration_since(self.started));
+                self.in_flight.fetch_sub(1, Ordering::SeqCst);
+                if self.results.is_empty() {
+                    self.done.notify_one();
+                }
+                result
+            }
+        }
+    }
+
+    struct ScriptedRuntime {
+        cycles: u64,
+        fail_on_cycle: Option<u64>,
+    }
+
+    impl ReconcileCycle for ScriptedRuntime {
+        fn reconcile_cycle<'a>(
+            &'a mut self,
+            _view: &'a ControlView,
+        ) -> impl Future<Output = Result<(), HostError>> + Send + 'a {
+            async move {
+                self.cycles = self.cycles.saturating_add(1);
+                if self.fail_on_cycle == Some(self.cycles) {
+                    Err(HostError::TaskFailed)
+                } else {
+                    Ok(())
+                }
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reconcile_loop_exact_backoff_stable_attempts_and_fatal() {
+        let started = tokio::time::Instant::now();
+        let times = Arc::new(Mutex::new(Vec::new()));
+        let in_flight = Arc::new(AtomicU64::new(0));
+        let max_in_flight = Arc::new(AtomicU64::new(0));
+        let done = Arc::new(tokio::sync::Notify::new());
+        let cancel = CancellationToken::new();
+        let view = |number: u32| control_view(&[reader_assignment(number % 2)]);
+        let results = std::collections::VecDeque::from([
+            Err(crate::control::ControlError::Unavailable),
+            Err(crate::control::ControlError::Unavailable),
+            Err(crate::control::ControlError::Unavailable),
+            Err(crate::control::ControlError::Unavailable),
+            Ok(view(0)),
+            Ok(view(1)),
+            Ok(view(0)),
+        ]);
+        let source = ScriptedView {
+            results,
+            started,
+            times: Arc::clone(&times),
+            in_flight: Arc::clone(&in_flight),
+            max_in_flight: Arc::clone(&max_in_flight),
+            done: Arc::clone(&done),
+            cancel: cancel.clone(),
+        };
+        let mut runtime = ScriptedRuntime {
+            cycles: 0,
+            fail_on_cycle: None,
+        };
+        let (fatal_tx, mut fatal_rx) = mpsc::channel(2);
+        let stop = cancel.clone();
+        let task = tokio::spawn(async move {
+            reconcile_loop(source, &mut runtime, stop, fatal_tx).await;
+            runtime.cycles
+        });
+        done.notified().await;
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        cancel.cancel();
+        let cycles = task.await.expect("reconcile task");
+        assert!(fatal_rx.try_recv().is_err());
+        assert_eq!(cycles, 3, "one completed cycle per successful view");
+        let recorded = times.lock().unwrap().clone();
+        let millis: Vec<u64> = recorded.iter().map(|d| d.as_millis() as u64).collect();
+        assert_eq!(
+            millis,
+            vec![0, 1000, 3000, 7000, 12000, 12250, 12500],
+            "exact 1/2/4/5 backoff followed by 250ms stable cadence"
+        );
+        assert_eq!(max_in_flight.load(Ordering::SeqCst), 1);
+
+        // Fatal control error immediately signals the host without retry.
+        let started = tokio::time::Instant::now();
+        let source = ScriptedView {
+            results: std::collections::VecDeque::from([Err(
+                crate::control::ControlError::PermissionDenied,
+            )]),
+            started,
+            times: Arc::new(Mutex::new(Vec::new())),
+            in_flight: Arc::new(AtomicU64::new(0)),
+            max_in_flight: Arc::new(AtomicU64::new(0)),
+            done: Arc::new(tokio::sync::Notify::new()),
+            cancel: CancellationToken::new(),
+        };
+        let mut runtime = ScriptedRuntime {
+            cycles: 0,
+            fail_on_cycle: None,
+        };
+        let (fatal_tx, mut fatal_rx) = mpsc::channel(2);
+        reconcile_loop(source, &mut runtime, CancellationToken::new(), fatal_tx).await;
+        assert_eq!(fatal_rx.recv().await, Some(HostError::ControlFatal));
+        assert_eq!(runtime.cycles, 0);
     }
 }

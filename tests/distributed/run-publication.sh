@@ -264,7 +264,15 @@ readonly -a DELEGATED_HOST_CASES=(
   host::tests_real::host_real_r07_wrong_scoped_credentials_fail_activation_and_matching_control_succeeds
   host::tests_real::host_real_r08_shutdown_quarantine_retains_lock_until_task_settlement
   host::tests_real::host_real_r09_live_in_flight_bound_and_recovery
+  host::tests_real::host_real_r10_supervisor_worker_completion_and_panic
   host_process_r01_binaries_env_credentials_and_root_contention
+)
+readonly -a DELEGATED_HOST_SMOKE_CASES=(
+  host::tests_real::host_real_r05_stable_cycles_and_coordinator_disconnection
+  host::tests_real::host_real_r06_slow_bootstrap_interrupted_residue_and_clean_quarantine
+  host::tests_real::host_real_r08_shutdown_quarantine_retains_lock_until_task_settlement
+  host::tests_real::host_real_r09_live_in_flight_bound_and_recovery
+  host::tests_real::host_real_r10_supervisor_worker_completion_and_panic
 )
 child_aux="$work/rustfs-child-artifact"
 mkdir -m 700 "$child_aux"
@@ -369,7 +377,9 @@ if [[ "$mode" == "publication" || "$mode" == "full" ]]; then
     verify_delegated_case "$expected"
   done
 elif [[ "$mode" == "host-smoke" ]]; then
-  verify_delegated_case "host::tests_real::host_real_r01_node_reader_empty_commit_and_probe"
+  for expected in "${DELEGATED_HOST_SMOKE_CASES[@]}"; do
+    verify_delegated_case "$expected"
+  done
 fi
 record_case "rustfs_child_${mode}" PASS "" "tests/distributed/run-publication.sh" "delegated real-service runner passed"
 case "$mode" in

@@ -446,6 +446,7 @@ class SyntheticRunnerProtocolTests(unittest.TestCase):
       "    [[ \"${QA_OMIT_HOST_CASE:-}\" != host_real_r07_wrong_scoped_credentials_fail_activation_and_matching_control_succeeds ]] && echo 'host::tests_real::host_real_r07_wrong_scoped_credentials_fail_activation_and_matching_control_succeeds: test'\n"
       "    [[ \"${QA_OMIT_HOST_CASE:-}\" != host_real_r08_shutdown_quarantine_retains_lock_until_task_settlement ]] && echo 'host::tests_real::host_real_r08_shutdown_quarantine_retains_lock_until_task_settlement: test'\n"
       "    [[ \"${QA_OMIT_HOST_CASE:-}\" != host_real_r09_live_in_flight_bound_and_recovery ]] && echo 'host::tests_real::host_real_r09_live_in_flight_bound_and_recovery: test'\n"
+      "    [[ \"${QA_OMIT_HOST_CASE:-}\" != host_real_r10_supervisor_worker_completion_and_panic ]] && echo 'host::tests_real::host_real_r10_supervisor_worker_completion_and_panic: test'\n"
             '    [[ "${QA_DUPLICATE_HOST_CASE:-0}" == "1" ]] && echo "host::tests_real::host_real_r01_node_reader_empty_commit_and_probe: test"\n'
             '    [[ "${QA_DUPLICATE_LIFECYCLE_CASE:-0}" == "1" ]] && echo "control::tests::lifecycle_rpc_real::lifecycle_rpc_real_g01_reader_empty_commit_and_replacement: test"\n'
             "  fi\n"
@@ -722,19 +723,29 @@ class SyntheticRunnerProtocolTests(unittest.TestCase):
             assert_result_schema(self, artifact, "PASS", 0)
             cases = json.loads((artifact / "cases.json").read_text(encoding="utf-8"))
             ids = [case["id"] for case in cases["cases"]]
-            self.assertEqual(
-                ids.count("host::tests_real::host_real_r01_node_reader_empty_commit_and_probe"),
-                1,
+            smoke_cases = (
+                "host::tests_real::host_real_r05_stable_cycles_and_coordinator_disconnection",
+                "host::tests_real::host_real_r06_slow_bootstrap_interrupted_residue_and_clean_quarantine",
+                "host::tests_real::host_real_r08_shutdown_quarantine_retains_lock_until_task_settlement",
+                "host::tests_real::host_real_r09_live_in_flight_bound_and_recovery",
+                "host::tests_real::host_real_r10_supervisor_worker_completion_and_panic",
+            )
+            for name in smoke_cases:
+                self.assertEqual(ids.count(name), 1, ids)
+            self.assertNotIn(
+                "host::tests_real::host_real_r01_node_reader_empty_commit_and_probe",
+                ids,
             )
             calls = log.read_text(encoding="utf-8").splitlines()
             self.assertTrue(any("--bins" in call for call in calls), calls)
-            self.assertTrue(
-                any(
-                    "--exact host::tests_real::host_real_r01_node_reader_empty_commit_and_probe" in call
-                    for call in calls
-                ),
-                calls,
-            )
+            run_calls = [
+                call
+                for call in calls
+                if "--exact host::tests_real::" in call and "--list" not in call
+            ]
+            self.assertEqual(len(run_calls), len(smoke_cases), run_calls)
+            for name, call in zip(smoke_cases, run_calls):
+                self.assertIn(f"--exact {name}", call)
             self.assertEqual(list(tmp.iterdir()), [])
 
             for key, value in (

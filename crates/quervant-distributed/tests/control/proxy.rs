@@ -31,12 +31,32 @@ pub struct Proxy {
 
 impl Proxy {
     pub async fn start(upstream_port: u16) -> io::Result<Self> {
+        Self::start_inner(upstream_port, MAX_RELAYS, false).await
+    }
+
+    #[allow(dead_code)]
+    pub async fn start_with_limit(upstream_port: u16, max_relays: usize) -> io::Result<Self> {
+        Self::start_inner(upstream_port, max_relays, true).await
+    }
+
+    async fn start_inner(
+        upstream_port: u16,
+        max_relays: usize,
+        close_on_half_close: bool,
+    ) -> io::Result<Self> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let port = listener.local_addr()?.port();
         assert!(port != 0);
+        assert!(max_relays > 0);
         let upstream = SocketAddr::from(([127, 0, 0, 1], upstream_port));
         let (commands, receiver) = mpsc::channel(1);
-        let task = tokio::spawn(run(listener, upstream, receiver));
+        let task = tokio::spawn(run(
+            listener,
+            upstream,
+            receiver,
+            max_relays,
+            close_on_half_close,
+        ));
         Ok(Self {
             port,
             commands,
@@ -109,7 +129,13 @@ impl Drop for Proxy {
     }
 }
 
-async fn run(listener: TcpListener, upstream: SocketAddr, mut commands: mpsc::Receiver<Command>) {
+async fn run(
+    listener: TcpListener,
+    upstream: SocketAddr,
+    mut commands: mpsc::Receiver<Command>,
+    max_relays: usize,
+    close_on_half_close: bool,
+) {
     let mut enabled = true;
     let mut generation = CancellationToken::new();
     let mut relays: JoinSet<io::Result<()>> = JoinSet::new();
@@ -132,9 +158,9 @@ async fn run(listener: TcpListener, upstream: SocketAddr, mut commands: mpsc::Re
                     Ok((inbound, _)) => {
                         if !enabled {
                             drop(inbound);
-                        } else if relays.len() < MAX_RELAYS {
+                        } else if relays.len() < max_relays {
                             let token = generation.clone();
-                            relays.spawn(relay(inbound, upstream, token));
+                            relays.spawn(relay(inbound, upstream, token, close_on_half_close));
                         } else {
                             drop(inbound);
                         }
@@ -219,6 +245,7 @@ async fn relay(
     mut inbound: TcpStream,
     upstream: SocketAddr,
     token: CancellationToken,
+    close_on_half_close: bool,
 ) -> io::Result<()> {
     let connect = tokio::select! {
         biased;
@@ -228,6 +255,23 @@ async fn relay(
     let Ok(Ok(mut outbound)) = connect else {
         return Ok(());
     };
+    if close_on_half_close {
+        let (mut inbound_read, mut inbound_write) = inbound.into_split();
+        let (mut outbound_read, mut outbound_write) = outbound.into_split();
+        let client_to_server = async {
+            let _ = tokio::io::copy(&mut inbound_read, &mut outbound_write).await;
+        };
+        let server_to_client = async {
+            let _ = tokio::io::copy(&mut outbound_read, &mut inbound_write).await;
+        };
+        tokio::select! {
+            biased;
+            _ = token.cancelled() => {}
+            _ = client_to_server => {}
+            _ = server_to_client => {}
+        }
+        return Ok(());
+    }
     tokio::select! {
         biased;
         _ = token.cancelled() => {}
