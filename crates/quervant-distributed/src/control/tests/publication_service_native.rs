@@ -1685,6 +1685,32 @@ async fn publication_service_f1_not_leader_old_key_preserves_historical_and_reco
         "expected fresh Acquired proof, got {recovered:?}"
     );
     assert_eq!(rig.service.stats().renewals(), 1);
+    // Reacquisition restores admission only for the current owner; the
+    // superseded original owner remains refused before any D04 dispatch.
+    rig.objects.reset();
+    let etcd_after_reacquisition = rig.etcd_image();
+    let old_owner_dispatches = rig.service.stats().publish_dispatched();
+    let old_owner_refused = rig
+        .publish(
+            &rig.leaves[0].clone(),
+            &header(CAP_PUBLISH_GENERATION_V1, 0x4d),
+            attempt_current.clone(),
+        )
+        .await
+        .expect_err("superseded original owner cannot publish after reacquisition");
+    assert_eq!(
+        old_owner_refused.code(),
+        crate::service::ErrorCode::Forbidden
+    );
+    assert_eq!(
+        rig.service.stats().publish_dispatched(),
+        old_owner_dispatches,
+        "superseded owner refusal reaches no D04 dispatch"
+    );
+    assert_eq!(rig.objects.counts(), (0, 0, 0));
+    assert_eq!(rig.objects.mutations(), (0, 0, 0));
+    assert_eq!(rig.pointer_bytes(), pointer_before);
+    assert_eq!(rig.etcd_image(), etcd_after_reacquisition);
     let outcome = rig
         .publish(
             &rig.leaves[1].clone(),
@@ -3911,4 +3937,308 @@ async fn publication_service_configuration_is_exact_and_crate_internal() {
         NodeId::new(1).unwrap()
     );
     let _ = &mut rig;
+}
+
+// ---------------------------------------------------------------------------
+// D05-G2 F5 — trusted instruction admission, split allocation/install and
+// separate renewal scheduling controls.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn host_instruction_phase_defers_on_held_turn_and_splits_grant_install() {
+    use crate::host::LocalInstruction;
+    use crate::host::coordinator::{InstructionPhaseOutcome, InstructionState, instruction_phase};
+
+    let rig = NativeRig::ready("host-instruction-split").await;
+    let etcd_before = rig.etcd_image();
+    let pointer_before = rig.pointer_bytes();
+    rig.objects.reset();
+
+    // While the exclusive Coordinator turn is held, the instruction phase is
+    // deferred before any mutation and does not advance or consume backoff.
+    let guard = rig.service.coordinator_for_test().lock().await;
+    let mut state = InstructionState::new(vec![
+        LocalInstruction::AllocateGrant(shard()),
+        LocalInstruction::InstallOwner(shard()),
+    ]);
+    assert_eq!(
+        instruction_phase(&rig.service, &mut state).await,
+        InstructionPhaseOutcome::WaitForEvidence
+    );
+    assert_eq!(state.next(), 0);
+    assert_eq!(state.allocated(), None);
+    assert_eq!(rig.etcd_image(), etcd_before);
+    assert_eq!(rig.pointer_bytes(), pointer_before);
+    assert_eq!(rig.objects.mutations(), (0, 0, 0));
+    drop(guard);
+
+    // AllocateGrant replays the exact existing grant and retains its ID in one
+    // turn; it does not install in that same phase.
+    assert_eq!(
+        instruction_phase(&rig.service, &mut state).await,
+        InstructionPhaseOutcome::Completed
+    );
+    assert_eq!(state.next(), 1);
+    assert_eq!(state.allocated(), Some(grant(1)));
+    assert_eq!(
+        rig.etcd_image(),
+        etcd_before,
+        "allocation replay writes no etcd"
+    );
+    assert_eq!(
+        rig.pointer_bytes(),
+        pointer_before,
+        "no install in allocate turn"
+    );
+    assert_eq!(
+        rig.objects.mutations(),
+        (0, 0, 0),
+        "exact replay performs no CAS"
+    );
+
+    // InstallOwner consumes the retained exact GrantId in a later turn.
+    assert_eq!(
+        instruction_phase(&rig.service, &mut state).await,
+        InstructionPhaseOutcome::Completed
+    );
+    assert_eq!(state.next(), 2);
+    assert_eq!(state.allocated(), None);
+    assert_eq!(rig.etcd_image(), etcd_before);
+    assert_eq!(rig.pointer_bytes(), pointer_before);
+    assert_eq!(rig.objects.mutations(), (0, 0, 0));
+
+    // InstallOwner without a preceding allocation first allocates/replays and
+    // retains the ID, then installs only on the next independent phase.
+    let mut standalone = InstructionState::new(vec![LocalInstruction::InstallOwner(shard())]);
+    assert_eq!(
+        instruction_phase(&rig.service, &mut standalone).await,
+        InstructionPhaseOutcome::Progressed
+    );
+    assert_eq!(standalone.next(), 0);
+    assert_eq!(standalone.allocated(), Some(grant(1)));
+    assert_eq!(
+        instruction_phase(&rig.service, &mut standalone).await,
+        InstructionPhaseOutcome::Completed
+    );
+    assert_eq!(standalone.next(), 1);
+    assert_eq!(rig.objects.mutations(), (0, 0, 0));
+    assert_eq!(rig.pointer_bytes(), pointer_before);
+}
+
+#[tokio::test]
+async fn host_trusted_instruction_refuses_without_ready_renewal_proof() {
+    use crate::host::LocalInstruction;
+    use crate::host::coordinator::{InstructionPhaseOutcome, InstructionState, instruction_phase};
+    use crate::service::application::TrustedOutcome;
+
+    let rig = NativeRig::ready("host-instruction-proof").await;
+    rig.expire_leader_lease();
+    // Expiring only the remote lease leaves the local proof live until a fresh
+    // renewal observes NotLeader. A concrete instruction then fails closed
+    // with that typed error instead of mutating state without proof.
+    let before = rig.etcd_image();
+    let pointer_before = rig.pointer_bytes();
+    let mut state = InstructionState::new(vec![LocalInstruction::AllocateGrant(shard())]);
+    let outcome = instruction_phase(&rig.service, &mut state).await;
+    assert!(matches!(
+        outcome,
+        InstructionPhaseOutcome::Retryable | InstructionPhaseOutcome::WaitForEvidence
+    ));
+    assert_eq!(state.next(), 0);
+    assert_eq!(rig.etcd_image(), before);
+    assert_eq!(rig.pointer_bytes(), pointer_before);
+
+    // An exhausted renewal sequence keeps trusted methods deferred before any
+    // mutation and closes publication/reconciliation admission.
+    rig.service.exhaust_renewal_sequence_for_test();
+    assert_eq!(
+        rig.service.trusted_allocate_writer_grant(shard()).await,
+        TrustedOutcome::Deferred
+    );
+    assert_eq!(rig.etcd_image(), before);
+    assert_eq!(rig.pointer_bytes(), pointer_before);
+    assert_eq!(
+        rig.service.trusted_install_owner(shard(), grant(1)).await,
+        TrustedOutcome::Deferred
+    );
+    assert_eq!(rig.etcd_image(), before);
+    assert_eq!(rig.pointer_bytes(), pointer_before);
+}
+
+#[tokio::test]
+async fn host_trusted_turn_rechecks_due_renewal_after_acquiring_the_guard() {
+    use crate::service::application::TrustedOutcome;
+
+    let mut rig = NativeRig::ready("host-trusted-turn-recheck").await;
+    let node = NodeId::new(1).unwrap();
+    let inc_two = Incarnation::new(2).unwrap();
+
+    macro_rules! deferred_without_mutation {
+        ($call:expr) => {{
+            assert!(matches!(
+                rig.service.renew().await,
+                RenewalOutcome::Renewed(_)
+            ));
+            let etcd_before = rig.etcd_image();
+            let pointer_before = rig.pointer_bytes();
+            rig.objects.reset();
+            let (arrived, release) = rig.service.arm_trusted_turn_pause_for_test();
+            let (outcome, ()) = tokio::join!($call, async {
+                arrived.await.expect("trusted turn paused under guard");
+                // Renewal marks itself Due before trying the same held guard;
+                // it must defer and leave admission closed when released.
+                assert!(matches!(
+                    rig.service.renew().await,
+                    RenewalOutcome::Deferred
+                ));
+                release.send(()).expect("release trusted turn barrier");
+            });
+            assert!(
+                matches!(outcome, TrustedOutcome::Deferred),
+                "trusted call admitted under a Due renewal: {outcome:?}"
+            );
+            assert_eq!(rig.etcd_image(), etcd_before, "no etcd mutation");
+            assert_eq!(rig.pointer_bytes(), pointer_before, "no QPUB mutation");
+            assert_eq!(rig.objects.mutations(), (0, 0, 0), "no provider mutation");
+            assert_eq!(rig.objects.counts(), (0, 0, 0), "no provider op");
+        }};
+    }
+
+    // Every shared trusted mutation entry is fenced by the post-guard check.
+    deferred_without_mutation!(rig.service.trusted_bootstrap_enrollment());
+    assert!(matches!(
+        rig.service.renew().await,
+        RenewalOutcome::Renewed(_)
+    ));
+    assert!(matches!(
+        rig.service.trusted_bootstrap_enrollment().await,
+        TrustedOutcome::Completed(crate::control::ChangeOutcome::Unchanged)
+    ));
+
+    deferred_without_mutation!(rig.service.trusted_allocate_writer_grant(shard()));
+    assert!(matches!(
+        rig.service.renew().await,
+        RenewalOutcome::Renewed(_)
+    ));
+    match rig.service.trusted_allocate_writer_grant(shard()).await {
+        TrustedOutcome::Completed(granted) => assert_eq!(granted.grant_id(), grant(1)),
+        other => panic!("renewed allocation must complete once: {other:?}"),
+    }
+
+    deferred_without_mutation!(rig.service.trusted_install_owner(shard(), grant(1)));
+    assert!(matches!(
+        rig.service.renew().await,
+        RenewalOutcome::Renewed(_)
+    ));
+    match rig.service.trusted_install_owner(shard(), grant(1)).await {
+        TrustedOutcome::Completed(installed) => {
+            assert_eq!(installed.owner(), owner_at(1, 1, 1));
+        }
+        other => panic!("renewed installation must complete once: {other:?}"),
+    }
+
+    // Register the second roster incarnation so the enrollment instruction has
+    // a legitimate fresh mutation to apply after its admitted turn.
+    rig.node.leave().await.expect("leave inc1");
+    assert!(matches!(
+        rig.node.tick().await.expect("register inc2"),
+        crate::control::NodeTick::Registered { incarnation } if incarnation == inc_two
+    ));
+
+    deferred_without_mutation!(rig.service.trusted_enrol_node(node, inc_two));
+    assert!(matches!(
+        rig.service.renew().await,
+        RenewalOutcome::Renewed(_)
+    ));
+    match rig.service.trusted_enrol_node(node, inc_two).await {
+        TrustedOutcome::Completed(crate::control::ChangeOutcome::Changed) => {}
+        other => panic!("unexpected enrol outcome: {other:?}"),
+    }
+
+    deferred_without_mutation!(rig.service.trusted_revoke_node(node, inc_two));
+    assert!(matches!(
+        rig.service.renew().await,
+        RenewalOutcome::Renewed(_)
+    ));
+    match rig.service.trusted_revoke_node(node, inc_two).await {
+        TrustedOutcome::Completed(crate::control::ChangeOutcome::Changed) => {}
+        other => panic!("unexpected revoke outcome: {other:?}"),
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn host_instruction_worker_retries_1_2_4_5_without_resetting_on_successful_renewal() {
+    use crate::host::LocalInstruction;
+    use crate::host::coordinator::{InstructionState, instruction_loop};
+
+    let rig = NativeRig::ready("host-instruction-backoff").await;
+    let node = NodeId::new(1).unwrap();
+    let incarnation = Incarnation::new(1).unwrap();
+    for _ in 0..4 {
+        rig.connector.script().push(
+            ScriptInvocation::AnyEnrollmentTxn,
+            ScriptAction::KvFailure(crate::catalog::kv::KvFailure::Unavailable),
+        );
+    }
+    rig.connector
+        .script()
+        .push(ScriptInvocation::AnyEnrollmentTxn, ScriptAction::Delegate);
+    let before = count_invocations(&rig.connector, |inv| {
+        matches!(inv, ScriptInvocation::EnrollmentTxn(_))
+    });
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let (fatal_tx, mut fatal_rx) = tokio::sync::mpsc::channel(4);
+    let service = Arc::clone(&rig.service);
+    let stop = cancel.clone();
+    let task = tokio::spawn(async move {
+        instruction_loop(
+            service,
+            vec![LocalInstruction::RevokeNode(node, incarnation)],
+            stop,
+            fatal_tx,
+        )
+        .await;
+    });
+    let enrollment_calls = || {
+        count_invocations(&rig.connector, |inv| {
+            matches!(inv, ScriptInvocation::EnrollmentTxn(_))
+        }) - before
+    };
+    for _ in 0..1000 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        enrollment_calls(),
+        1,
+        "first attempt at the initial time; fatal={:?}",
+        fatal_rx.try_recv()
+    );
+    // Each recoverable instruction failure waits exactly 1, 2, 4 then 5s,
+    // and the independent renewal refreshes the same proof without resetting
+    // the consecutive instruction-failure backoff.
+    for (delay, expected) in [(1u64, 2usize), (2, 3), (4, 4)] {
+        tokio::time::advance(Duration::from_secs(delay)).await;
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(enrollment_calls(), expected, "retry after {delay}s");
+    }
+    // Refresh the original unexpired session before the 5s retry would cross
+    // the original 12-second local proof boundary.
+    assert!(matches!(
+        rig.service.renew().await,
+        RenewalOutcome::Renewed(_)
+    ));
+    tokio::time::advance(Duration::from_secs(5)).await;
+    for _ in 0..20 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(enrollment_calls(), 5, "fifth attempt succeeds after 5s cap");
+    assert!(fatal_rx.try_recv().is_err());
+    // The next instruction (already-bootstrapped enrollment) completes without
+    // a failure backoff from the previous instruction.
+    cancel.cancel();
+    let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+    rig.connector.script().assert_done();
+    let _ = InstructionState::new(vec![]);
 }

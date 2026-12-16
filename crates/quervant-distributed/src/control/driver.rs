@@ -1058,6 +1058,7 @@ pub(crate) async fn lookup_enrollment_fresh<C: Connector>(
 // Coordinator.
 // ---------------------------------------------------------------------------
 
+#[derive(Clone)]
 struct CoordinatorSession {
     term: LeadershipTerm,
     lease_id: i64,
@@ -1978,27 +1979,81 @@ impl<C: Connector> CoordinatorDriver<C> {
         session: CoordinatorSession,
         deadline: Instant,
     ) -> ControlResult<CoordinatorTick> {
-        let deadline = bounded(deadline, session.valid_until);
-        check_deadline(deadline)?;
-        let mut store = connect_store(&self.connector, self.selector, deadline).await?;
-        let snapshot = store.snapshot(deadline, None, None).await?;
-        self.validate_leader(&snapshot, &session)?;
-        let renew_start = Instant::now();
-        let lease = store.renew(deadline, session.lease_id).await?;
-        let valid_until = checked_renewal_until(renew_start, lease.ttl, deadline)?;
-        let deadline = bounded(deadline, valid_until);
-        check_deadline(deadline)?;
+        let guarded_original = if self.guarded.is_some() {
+            Some(session.clone())
+        } else {
+            None
+        };
+        let renewal = async {
+            let deadline = bounded(deadline, session.valid_until);
+            check_deadline(deadline)?;
+            let mut store = connect_store(&self.connector, self.selector, deadline).await?;
+            let snapshot = store.snapshot(deadline, None, None).await?;
+            self.validate_leader(&snapshot, &session)?;
+            let renew_start = Instant::now();
+            let lease = store.renew(deadline, session.lease_id).await?;
+            let valid_until = checked_renewal_until(renew_start, lease.ttl, deadline)?;
+            let deadline = bounded(deadline, valid_until);
+            check_deadline(deadline)?;
+            Ok::<_, ControlError>((store, snapshot, valid_until, deadline))
+        }
+        .await;
+        let (mut store, snapshot, valid_until, deadline) = match renewal {
+            Ok(renewal) => renewal,
+            Err(error) => {
+                if let Some(original) = guarded_original
+                    && matches!(
+                        error,
+                        ControlError::Unavailable
+                            | ControlError::Deadline
+                            | ControlError::SnapshotExpired
+                            | ControlError::Conflict
+                            | ControlError::AmbiguousWrite
+                            | ControlError::LeaseUncertain
+                    )
+                    && Instant::now() < original.valid_until
+                {
+                    // Retain only the original monotonic proof; the next tick
+                    // freshly reverifies leadership and renews that same lease
+                    // before any mutation.
+                    self.session = Some(original);
+                }
+                return Err(error);
+            }
+        };
         // Exactly one guarded decision path for every D05 mode entry. A
-        // roster-bearing Coordinator without the complete placement inputs may
-        // renew and run its separately authorized control operations, but it
-        // never falls through to the ungated D03 scheduler.
+        // roster-bearing Coordinator without the complete placement inputs
+        // may renew and run its separately authorized control operations,
+        // but it never falls through to the ungated D03 scheduler.
         let decision = if let Some(guarded) = self.guarded.as_ref() {
-            let view = snapshot.to_view()?;
-            let charges = super::placement::physical_charges(&snapshot)?;
-            let prepared = guarded.capacity.prepare(&view, charges)?;
-            let plan = GuardedPlan::new(&snapshot)?;
-            self.guarded_step(&mut store, &snapshot, &plan, &prepared, deadline)
-                .await?
+            let computed = async {
+                let view = snapshot.to_view()?;
+                let charges = super::placement::physical_charges(&snapshot)?;
+                let prepared = guarded.capacity.prepare(&view, charges)?;
+                let plan = GuardedPlan::new(&snapshot)?;
+                self.guarded_step(&mut store, &snapshot, &plan, &prepared, deadline)
+                    .await
+            }
+            .await;
+            match computed {
+                Ok(decision) => decision,
+                Err(error) => {
+                    if let Some(original) = guarded_original
+                        && matches!(
+                            error,
+                            ControlError::Unavailable
+                                | ControlError::SnapshotExpired
+                                | ControlError::Conflict
+                                | ControlError::AmbiguousWrite
+                                | ControlError::LeaseUncertain
+                        )
+                        && Instant::now() < original.valid_until
+                    {
+                        self.session = Some(original);
+                    }
+                    return Err(error);
+                }
+            }
         } else if self.roster.is_some() {
             None
         } else {
@@ -3025,6 +3080,20 @@ impl<C: Connector> CoordinatorDriver<C> {
                 Err(ControlError::Conflict)
             }
             Err(error) => {
+                if self.guarded.is_some()
+                    && matches!(
+                        error,
+                        ControlError::Unavailable
+                            | ControlError::Deadline
+                            | ControlError::SnapshotExpired
+                            | ControlError::AmbiguousWrite
+                            | ControlError::LeaseUncertain
+                    )
+                    && Instant::now() < deadline
+                {
+                    self.session = Some(session);
+                    return Err(error);
+                }
                 emit_lost(error);
                 self.maybe_rotate(error);
                 Err(error)
@@ -3085,6 +3154,20 @@ impl<C: Connector> CoordinatorDriver<C> {
                     }
                     return Err(ControlError::Conflict);
                 }
+                if self.guarded.is_some()
+                    && matches!(
+                        error,
+                        ControlError::Unavailable
+                            | ControlError::Deadline
+                            | ControlError::SnapshotExpired
+                            | ControlError::AmbiguousWrite
+                            | ControlError::LeaseUncertain
+                    )
+                    && Instant::now() < deadline
+                {
+                    self.session = Some(session);
+                    return Err(error);
+                }
                 emit_lost(error);
                 self.maybe_rotate(error);
                 Err(error)
@@ -3104,6 +3187,21 @@ impl<C: Connector> CoordinatorDriver<C> {
                 Err(ControlError::Conflict)
             }
             Err(error) => {
+                if !submitted
+                    && self.guarded.is_some()
+                    && matches!(
+                        error,
+                        ControlError::Unavailable
+                            | ControlError::Deadline
+                            | ControlError::SnapshotExpired
+                            | ControlError::AmbiguousWrite
+                            | ControlError::LeaseUncertain
+                    )
+                    && Instant::now() < deadline
+                {
+                    self.session = Some(session);
+                    return Err(error);
+                }
                 emit_lost(error);
                 self.maybe_rotate(error);
                 Err(error)
@@ -3164,6 +3262,20 @@ impl<C: Connector> CoordinatorDriver<C> {
                 Err(ControlError::Conflict)
             }
             Err(error) => {
+                if self.guarded.is_some()
+                    && matches!(
+                        error,
+                        ControlError::Unavailable
+                            | ControlError::Deadline
+                            | ControlError::SnapshotExpired
+                            | ControlError::AmbiguousWrite
+                            | ControlError::LeaseUncertain
+                    )
+                    && Instant::now() < deadline
+                {
+                    self.session = Some(session);
+                    return Err(error);
+                }
                 emit_lost(error);
                 self.maybe_rotate(error);
                 Err(error)
@@ -4805,6 +4917,20 @@ impl<C: Connector> CoordinatorDriver<C> {
                 Err(ControlError::Conflict)
             }
             Err(error) => {
+                if self.guarded.is_some()
+                    && matches!(
+                        error,
+                        ControlError::Unavailable
+                            | ControlError::Deadline
+                            | ControlError::SnapshotExpired
+                            | ControlError::AmbiguousWrite
+                            | ControlError::LeaseUncertain
+                    )
+                    && Instant::now() < deadline
+                {
+                    self.session = Some(session);
+                    return Err(error);
+                }
                 emit_lost(error);
                 self.maybe_rotate(error);
                 Err(error)
@@ -4940,14 +5066,40 @@ pub(crate) struct NodeWriterObservation {
     pub(crate) incarnation: Incarnation,
 }
 
+/// Explicit guarded-node lifecycle state.
+///
+/// Unguarded D03 fixtures retain their historical take-and-drop behaviour. A
+/// guarded D05 identity is either waiting to perform its one allowed initial
+/// registration, holding its original session, or permanently stopped; a
+/// stopped identity can never fall through to another registration.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum NodeGuardState {
+    Unguarded,
+    NeverRegistered(Incarnation),
+    Held(Incarnation),
+    Stopped,
+}
+
+impl NodeGuardState {
+    const fn is_guarded(self) -> bool {
+        !matches!(self, Self::Unguarded)
+    }
+
+    const fn expected(self) -> Option<Incarnation> {
+        match self {
+            Self::NeverRegistered(expected) | Self::Held(expected) => Some(expected),
+            Self::Unguarded | Self::Stopped => None,
+        }
+    }
+}
+
 pub(crate) struct NodeDriver<C: Connector> {
     connector: C,
     selector: usize,
     node: NodeId,
     advert: super::types::Advertisement,
     session: Option<NodeSession>,
-    guard: Option<Incarnation>,
-    guard_stopped: bool,
+    guard: NodeGuardState,
 }
 
 impl<C: Connector> NodeDriver<C> {
@@ -4958,8 +5110,7 @@ impl<C: Connector> NodeDriver<C> {
             node,
             advert,
             session: None,
-            guard: None,
-            guard_stopped: false,
+            guard: NodeGuardState::Unguarded,
         }
     }
 
@@ -4978,8 +5129,36 @@ impl<C: Connector> NodeDriver<C> {
             node,
             advert,
             session: None,
-            guard: Some(expected),
-            guard_stopped: false,
+            guard: NodeGuardState::NeverRegistered(expected),
+        }
+    }
+
+    fn stop_guard(&mut self) {
+        if self.guard.is_guarded() {
+            self.guard = NodeGuardState::Stopped;
+            self.session = None;
+        }
+    }
+
+    fn recoverable_guarded(error: ControlError, valid_until: Instant) -> bool {
+        matches!(
+            error,
+            ControlError::Unavailable
+                | ControlError::Deadline
+                | ControlError::SnapshotExpired
+                | ControlError::Conflict
+                | ControlError::AmbiguousWrite
+                | ControlError::LeaseUncertain
+        ) && Instant::now() < valid_until
+    }
+
+    fn restore_guarded_session(&mut self, session: NodeSession, error: ControlError) -> bool {
+        if Self::recoverable_guarded(error, session.valid_until) {
+            self.guard = NodeGuardState::Held(session.incarnation);
+            self.session = Some(session);
+            true
+        } else {
+            false
         }
     }
 
@@ -4992,11 +5171,17 @@ impl<C: Connector> NodeDriver<C> {
 
     /// Run one membership tick.
     pub async fn tick(&mut self) -> ControlResult<NodeTick> {
-        if self.guard_stopped {
+        if self.guard == NodeGuardState::Stopped {
             return Err(ControlError::LeaseLost);
         }
         let deadline = operation_deadline()?;
         let Some(session) = self.session.take() else {
+            if matches!(self.guard, NodeGuardState::Held(_)) {
+                // A held guarded identity whose session vanished must never
+                // re-enter registration.
+                self.stop_guard();
+                return Err(ControlError::LeaseLost);
+            }
             let result = self.register_inner(deadline).await;
             if let Err(error) = &result {
                 emit_node_lost(*error);
@@ -5006,14 +5191,75 @@ impl<C: Connector> NodeDriver<C> {
         };
         if Instant::now() >= session.valid_until {
             emit_node_lost(ControlError::LeaseLost);
+            if self.guard.is_guarded() {
+                self.stop_guard();
+            }
             return Err(ControlError::LeaseLost);
         }
-        let result = self.renew_inner(session, deadline).await;
+        let result = if self.guard.is_guarded() {
+            self.renew_guarded(session, deadline).await
+        } else {
+            self.renew_inner(session, deadline).await
+        };
         if let Err(error) = &result {
             emit_node_lost(*error);
             self.maybe_rotate(*error);
         }
         result
+    }
+
+    /// Guarded renewal under the original session and monotonic deadline.
+    ///
+    /// A recoverable pre-mutation or uncertain renewal failure restores only
+    /// the original session with its unchanged `valid_until`; the next attempt
+    /// performs a fresh snapshot and exact epoch/live/lease/advertisement
+    /// verification before renewing that same lease. A definitive proof loss,
+    /// expiry or fatal identity error permanently stops this guarded identity.
+    async fn renew_guarded(
+        &mut self,
+        session: NodeSession,
+        deadline: Instant,
+    ) -> ControlResult<NodeTick> {
+        let bound = bounded(deadline, session.valid_until);
+        if check_deadline(bound).is_err() {
+            self.stop_guard();
+            return Err(ControlError::LeaseLost);
+        }
+        let result = async {
+            let mut store = connect_store(&self.connector, self.selector, bound).await?;
+            let snapshot = store.snapshot(bound, None, None).await?;
+            self.validate_own(&snapshot, &session)?;
+            let started = Instant::now();
+            let lease = store.renew(bound, session.lease_id).await?;
+            let valid_until = checked_renewal_until(started, lease.ttl, bound)?;
+            Ok::<_, ControlError>((started, valid_until))
+        }
+        .await;
+        match result {
+            Ok((_started, valid_until)) => {
+                self.guard = NodeGuardState::Held(session.incarnation);
+                self.session = Some(NodeSession {
+                    incarnation: session.incarnation,
+                    lease_id: session.lease_id,
+                    valid_until,
+                });
+                Ok(NodeTick::Renewed {
+                    incarnation: session.incarnation,
+                })
+            }
+            Err(error) => {
+                if self.restore_guarded_session(session, error) {
+                    Err(error)
+                } else {
+                    self.stop_guard();
+                    Err(if error == ControlError::LeaseLost {
+                        ControlError::LeaseLost
+                    } else {
+                        error
+                    })
+                }
+            }
+        }
     }
 
     async fn register_inner(&mut self, deadline: Instant) -> ControlResult<NodeTick> {
@@ -5042,11 +5288,11 @@ impl<C: Connector> NodeDriver<C> {
             None => Incarnation::new(1)?,
             Some(current) => current.checked_next()?,
         };
-        if let Some(expected) = self.guard
+        if let Some(expected) = self.guard.expected()
             && incarnation != expected
         {
             // Never choose or accept a different successor.
-            self.guard_stopped = true;
+            self.stop_guard();
             return Err(ControlError::Conflict);
         }
         let started = Instant::now();
@@ -5122,21 +5368,38 @@ impl<C: Connector> NodeDriver<C> {
         let submit_deadline = bounded(deadline, valid_until);
         let outcome = match store.submit(submit_deadline, spec, snapshot.revision).await {
             Ok(outcome) => outcome,
-            Err(ControlError::AmbiguousWrite) if self.guard.is_some() => {
+            Err(ControlError::AmbiguousWrite) if self.guard.is_guarded() => {
                 return self
-                    .reconcile_guarded_registration(incarnation, lease.id, deadline)
+                    .reconcile_guarded_registration(incarnation, lease.id, deadline, valid_until)
                     .await;
             }
-            Err(error) => return Err(error),
+            Err(error) => {
+                if self.guard.is_guarded()
+                    && !matches!(
+                        error,
+                        ControlError::Unavailable
+                            | ControlError::Deadline
+                            | ControlError::SnapshotExpired
+                    )
+                {
+                    self.stop_guard();
+                }
+                return Err(error);
+            }
         };
         match outcome {
             super::store::CommitOutcome::Committed { .. } => {
                 if let Err(error) = check_committed(submit_deadline) {
-                    if self.guard.is_some() {
+                    if self.guard.is_guarded() {
                         // A committed-but-locally-uncertain guarded registration
                         // confirms only its own exact lease/live identity.
                         return self
-                            .reconcile_guarded_registration(incarnation, lease.id, deadline)
+                            .reconcile_guarded_registration(
+                                incarnation,
+                                lease.id,
+                                deadline,
+                                valid_until,
+                            )
                             .await;
                     }
                     return Err(error);
@@ -5146,6 +5409,9 @@ impl<C: Connector> NodeDriver<C> {
                     lease_id: lease.id,
                     valid_until,
                 });
+                if self.guard.is_guarded() {
+                    self.guard = NodeGuardState::Held(incarnation);
+                }
                 tracing::info!(
                     target: TELEMETRY_TARGET,
                     event_kind = "node_registered",
@@ -5156,8 +5422,8 @@ impl<C: Connector> NodeDriver<C> {
                 Ok(NodeTick::Registered { incarnation })
             }
             super::store::CommitOutcome::Conflict => {
-                if self.guard.is_some() {
-                    self.guard_stopped = true;
+                if self.guard.is_guarded() {
+                    self.stop_guard();
                 }
                 Err(ControlError::Conflict)
             }
@@ -5172,43 +5438,49 @@ impl<C: Connector> NodeDriver<C> {
         incarnation: Incarnation,
         lease_id: i64,
         operation_deadline: Instant,
+        valid_until: Instant,
     ) -> ControlResult<NodeTick> {
         let now = Instant::now();
         let Some(cap) = now.checked_add(Duration::from_secs(1)) else {
-            self.guard_stopped = true;
+            self.stop_guard();
             return Err(ControlError::AmbiguousWrite);
         };
-        let deadline = if operation_deadline < cap {
-            operation_deadline
-        } else {
-            cap
-        };
-        if now >= deadline {
-            self.guard_stopped = true;
+        // Bound only the confirmation reads by the one-second cap, the
+        // operation budget and the original conservative grant proof. The
+        // stored session keeps the original grant-derived proof deadline.
+        let read_deadline = operation_deadline.min(cap).min(valid_until);
+        if now >= read_deadline || now >= valid_until {
+            self.stop_guard();
             return Err(ControlError::AmbiguousWrite);
         }
-        let Ok(mut store) = connect_store(&self.connector, self.selector, deadline).await else {
-            self.guard_stopped = true;
+        let Ok(mut store) = connect_store(&self.connector, self.selector, read_deadline).await
+        else {
+            self.stop_guard();
             return Err(ControlError::AmbiguousWrite);
         };
-        let Ok(snapshot) = store.snapshot(deadline, None, Some(self.node)).await else {
-            self.guard_stopped = true;
+        let Ok(snapshot) = store.snapshot(read_deadline, None, Some(self.node)).await else {
+            self.stop_guard();
             return Err(ControlError::AmbiguousWrite);
         };
+        let current = Instant::now();
         let confirmed = snapshot.epoch(self.node) == Some(incarnation)
             && snapshot
                 .live(self.node)
                 .is_some_and(|live| live.incarnation == incarnation && live.lease_id == lease_id)
-            && Instant::now() < deadline;
+            && current < read_deadline
+            && current < valid_until;
         if !confirmed {
-            self.guard_stopped = true;
+            self.stop_guard();
             return Err(ControlError::AmbiguousWrite);
         }
         self.session = Some(NodeSession {
             incarnation,
             lease_id,
-            valid_until: deadline,
+            valid_until,
         });
+        if self.guard.is_guarded() {
+            self.guard = NodeGuardState::Held(incarnation);
+        }
         tracing::info!(
             target: TELEMETRY_TARGET,
             event_kind = "node_registered",
@@ -5505,7 +5777,7 @@ impl<C: Connector> NodeDriver<C> {
     /// A guarded D05 agent refuses every direct caller-supplied report: the
     /// crate-private lifecycle bridge is its only report route.
     pub async fn report(&mut self, request: ReportRequest) -> ControlResult<ChangeOutcome> {
-        if self.guard.is_some() {
+        if self.guard.is_guarded() {
             return Err(ControlError::InvalidTransition);
         }
         self.report_dispatch(request, false)
@@ -5530,7 +5802,7 @@ impl<C: Connector> NodeDriver<C> {
         &mut self,
         request: ReportRequest,
     ) -> ControlResult<GuardedReportOutcome> {
-        if self.guard.is_none() {
+        if !self.guard.is_guarded() {
             return Err(ControlError::InvalidTransition);
         }
         self.report_dispatch(request, true).await
@@ -5557,6 +5829,12 @@ impl<C: Connector> NodeDriver<C> {
                 if let Err(error) = check_committed(bound) {
                     emit_node_lost(error);
                     self.maybe_rotate(error);
+                    if guarded {
+                        if self.restore_guarded_session(session, error) {
+                            return Err(error);
+                        }
+                        self.stop_guard();
+                    }
                     return Err(error);
                 }
                 let incarnation = session.incarnation.get();
@@ -5586,6 +5864,9 @@ impl<C: Connector> NodeDriver<C> {
             Err(error) if keep_on_semantic(error) => {
                 if Instant::now() >= bound {
                     self.maybe_rotate(ControlError::Deadline);
+                    if guarded {
+                        self.stop_guard();
+                    }
                     return Err(ControlError::Deadline);
                 }
                 self.session = Some(session);
@@ -5594,12 +5875,20 @@ impl<C: Connector> NodeDriver<C> {
             Err(ControlError::Conflict) => {
                 if self.still_node(&session, deadline).await {
                     self.session = Some(session);
+                } else if guarded {
+                    self.stop_guard();
                 }
                 Err(ControlError::Conflict)
             }
             Err(error) => {
                 emit_node_lost(error);
                 self.maybe_rotate(error);
+                if guarded {
+                    if self.restore_guarded_session(session, error) {
+                        return Err(error);
+                    }
+                    self.stop_guard();
+                }
                 Err(error)
             }
         }
@@ -5792,8 +6081,12 @@ impl<C: Connector> NodeDriver<C> {
     pub async fn leave(&mut self) -> ControlResult<ChangeOutcome> {
         let deadline = operation_deadline()?;
         let Some(session) = self.session.take() else {
+            if self.guard.is_guarded() {
+                self.stop_guard();
+            }
             return Err(ControlError::LeaseLost);
         };
+        let guarded = self.guard.is_guarded();
         let bound = bounded(deadline, session.valid_until);
         let result = match self.leave_inner(&session, deadline).await {
             Ok(_) => check_committed(bound).map(|_| ChangeOutcome::Changed),
@@ -5801,6 +6094,9 @@ impl<C: Connector> NodeDriver<C> {
         };
         match result {
             Ok(outcome) => {
+                if guarded {
+                    self.stop_guard();
+                }
                 tracing::info!(
                     target: TELEMETRY_TARGET,
                     event_kind = "node_left",
@@ -5812,6 +6108,12 @@ impl<C: Connector> NodeDriver<C> {
             Err(error) => {
                 emit_node_lost(error);
                 self.maybe_rotate(error);
+                if guarded {
+                    if self.restore_guarded_session(session, error) {
+                        return Err(error);
+                    }
+                    self.stop_guard();
+                }
                 Err(error)
             }
         }

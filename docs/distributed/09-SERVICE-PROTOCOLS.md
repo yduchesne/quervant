@@ -238,3 +238,54 @@ role matrix.
   mutates the pointer. This transport exposes no arbitrary-history, pointer-image,
   provider-token, credential, grant, enrollment or recovery RPC and does not close
   G2 host-supervision, arbitrary-provider or out-of-band rollback residual risks.
+
+## DS-001-12 — D05-G2 production host supervision (implemented)
+
+D05-G2 composes the delivered D01/D03/D04/D05 components into two separately
+launched production OS processes:
+
+- `quervant-search-node` locks one operator-owned private persistent root with a
+  nonblocking exclusive `flock` on a stable private inode, validates its strict
+  version-1 JSON configuration before binding the capability-5 lifecycle
+  listener, runs one guarded membership task, and reconciles only the current
+  bounded desired reader/writer assignments through one shared guarded node
+  authority and one local owner. It does not hold the agent mutex across Core or
+  ObjectStore I/O. Guarded renewal failures retain only the original unexpired
+  session and its monotonic deadline for fresh epoch/live/lease reverification;
+  a stopped identity never registers again. Removed assignments and every
+  desired `Drain` identity close exact admission synchronously before any
+  awaited replacement work while pins and charges persist until physical
+  release, and only an exact desired `Drain` reports `Released` after observed
+  settlement. Shutdown fails closed unless all owned tasks, calls, pins,
+  workspace cleanup and service work are verifiably settled; when a task or
+  physical cleanup remains unsettled, the root lock and remaining owned work
+  move into one process-owned quarantine task that releases only after verified
+  settlement, never issues leave or success while uncertain, and otherwise
+  retains process ownership until OS termination. Node TLS leaves at every
+  configured use are bound to the exact enrolled fingerprint before network or
+  listener work. Missing enrollment defers activation; verified revocation
+  closes admission and terminates the process identity.
+- `quervant-coordinator` builds one guarded `CoordinatorDriver` with the
+  immutable enrollment/capacity rosters, scoped authority pointer reader and
+  authenticated pinned lifecycle probes, and drives the sole
+  `PublicationService::renew` route with no parallel legacy scheduler. Explicit
+  local configuration instructions may call only the existing fenced enrollment,
+  grant and owner-installation methods through the exclusive Coordinator turn;
+  every trusted mutation acquires that exclusive turn first and rechecks
+  renewal admission plus live local proof under the guard before any mutation;
+  no enrollment, grant, recovery or administration RPC is added. One
+  independently scheduled instruction worker executes at most one phase per
+  exclusive Coordinator turn, retains exact allocated grant IDs across turns,
+  defers when renewal is due/failed or proof is absent, and keeps its own
+  capped 1/2/4/5-second failure backoff separate from renewal. Recoverable
+  host connection failures use 1, 2, 4, then 5-second capped backoff reset on
+  success without extending the original proof.
+- Node configuration carries only its scoped Reader/Writer S3 credentials,
+  node-control etcd identity and pinned Authority client material; Authority or
+  root credentials never enter the node process. Both binaries reject
+  unrecognized inherited environment names before config parsing or provider
+  work, and the Search Node test launcher uses an explicit clean environment.
+
+The G2 host serves Provisioned indexes only, each Coordinator host binds one
+configured Authority shard scope, and no public mutation/query, activation,
+retention, general administration or arbitrary-provider guarantee is introduced.

@@ -1398,3 +1398,142 @@ evidence is limited to the pinned single-instance RustFS and owned three-member
 etcd fixture; no throughput or latency claim is made. An authenticated
 observation can become stale immediately, so D05-D2 still rechecks authority and
 D05-H2 owns activation evidence.
+
+## D05-G2 host supervision and process acceptance
+
+D05-G2 adds the production `quervant-search-node` and `quervant-coordinator`
+binaries over the typed `host` composition module. Each binary accepts one
+absolute operator-owned private JSON version-1 config path, rejects unknown
+fields and any unrecognized inherited environment name before reading config,
+validates identities, rosters, scoped credentials, TLS pins and resource limits
+before binding a listener, and then owns one bounded supervisor task set.
+
+Deterministic native host tests cover strict config and trust validation
+including exact enrollment-fingerprint binding of every node TLS leaf, private
+config/root paths, stable-inode nonblocking exclusive `flock` root ownership,
+symlink and replacement refusal, bounded residue accounting, shutdown
+settlement, 100 completed stable reader/writer cycles with zero extra physical
+opens or workspace churn, and the 1/2/4/5-second capped retry backoff with
+separate instruction and renewal scheduling. A parked-open host regression
+proves that absent keys and every desired reader `Drain` identity close new
+admission synchronously before any awaited replacement work while held pins and
+charges remain until physical release; a controlled early-drop quarantine
+control proves the lock-contention oracle detects a premature release. The
+shared trusted Coordinator mutation entries acquire the exclusive turn before
+rechecking renewal admission and live proof, so a Due transition between an
+earlier check and lock acquisition defers with zero etcd/provider mutation.
+The Search Node refactor shares one guarded `NodeAgent` mutex and one completed
+proof source across the reader and writer authorities; only the dedicated
+membership task drives `NodeAgent::tick`, one second after each completed
+successful tick. Stable reconciliation reuses installed handles and channels
+without physical opens or hydration; capacity, queue and cleanup accounting
+remain in the local owner and never discount unresolved residue. Shutdown
+settles within the bounded join budgets and, when a task or physical cleanup
+remains unsettled, moves the root lock with the remaining owned tasks/runtime
+into one process-owned quarantine task that releases only after verified
+settlement, never issues leave or success while uncertain, and otherwise keeps
+process ownership until OS termination.
+
+Real host cases run in the existing combined runner
+(`tests/distributed/run-publication.sh`) through `tests/rustfs/run-d04.sh` with
+the owned three-member etcd fixture, pinned RustFS fixture, mTLS PKI and an
+independent Core document oracle. R1 starts both production binaries as separate
+OS processes and observes reader Empty, installed writer Empty, first commit and
+committed reader evidence over actual host mTLS, plus an independent scoped Core
+reader. R2 verifies concurrent-root refusal with no etcd side effect, proof-loss
+termination without silent re-registration, and a fresh successor principal,
+certificate and incarnation. R3 verifies enrollment revocation closes admission
+and settles owned local cleanup without touching remote data or QPUB. R4
+verifies a restarted Coordinator requires fresh probes before elective placement
+mutation. R5 uses a private self-spawned observer child running the same
+`run_search_node` implementation and bounded latest-snapshot frames to await 100
+actually completed host reconciliations, checking exact owner/task/peak, reader
+and writer open/QPUB/evidence counters, forwarded proxy provider calls,
+workspace byte identity, healthy-channel counts and zero added physical
+`Endpoint::connect` dials once each active per-endpoint factory slot is warm,
+before the Coordinator disconnection/restart corroboration; its real node-only
+etcd transport outage phase also checks completed retries, separate logical
+connector and physical-dial attribution, cached RPC failures that add no dial,
+bounded spacing and unchanged identity. Two additional real R05 control cases
+run the same outage child path in isolated one-shot modes armed only after a
+completed recoverable view failure and retry: one forces the selected reconnect
+slot to miss and performs an extra genuine authenticated `Endpoint::connect`
+attempt, and the other omits exactly one real reconcile wait; the selected
+capture must reject them with the specific late per-attempt physical-dial or
+`DelayTooShort` oracle while live/epoch/enrollment, QPUB/ETag, physical handles
+and workspace effects remain unchanged. R6 starts from an empty same-root child,
+proves slow-bootstrap lease continuity without activation, publishes a real
+generation and waits for the child's own nonempty committed workspace artifact,
+kills that child, retains and byte-verifies the residue across a fresh enrolled
+incarnation on the same root while proving no positive report/probe or new
+physical admission, and keeps independent QPUB/object/sentinel observations
+unchanged. R7 provisions a valid second Writer principal scoped only to shard 1,
+proves its permitted shard-1 access and direct RustFS `AccessDenied` on target
+shard-0 CURRENT, routes the production child through the byte-forwarding proxy
+to require an actual forwarded upstream 403 with zero writer activation and
+unchanged remote state, then verifies matching scoped credentials activate
+through the same proxy. R8 runs an owned reconcile task whose blocking section
+survives Tokio abort past the shutdown budget while a second OS Search Node
+observes `HOST_ROOT_LOCK_BUSY` with no registration/leave, then verifies clean
+quarantine settlement or retained lock until process death and a fresh
+incarnation on the same root. R9 configures one in-flight provider call, parks
+the first forwarded CURRENT GET, proves a second provider call does not arrive
+until release, and verifies both role paths recover without quarantine. R10 runs
+the seven selected worker completion/panic outcomes only after an exact
+authenticated pre-fault `SlotProbeResult::Empty` check with a nonzero operation
+generation, re-probes immediately before each trigger, rejects a mismatched
+operation generation while the real `ReportedEmpty` remains visible, rejects a
+post-fault positive probe, and closes a bounded exact-live-key transition watch
+at a fresh raw etcd revision barrier to reject new positive reports while
+accepting only contract-valid nonpositive transitions and the expected clean
+leave DELETE. An isolated owned test-only key watch control verifies that a
+copied positive live-record PUT is rejected as `PositiveReport` while a legal
+release PUT and clean DELETE pass. The
+integration target `host_process` additionally launches both binaries with
+clean environments, proves privileged inherited environment rejection,
+wrong-role leaf rejection and the separate configuration-level one-over
+resource-limit rejection before listener/registration side effects, root
+contention, and verifies both processes can share the authenticated etcd control
+plane; runtime resource bounds are exercised by the live host cases.
+`--host-smoke` verifies all G2 discovery and executes exactly R05, both R05
+negative controls, R06, R08, R09, R10 and the stalled cached-control-channel
+recovery case.
+
+The crate-internal real case
+`control::tests::etcd_channel_real::etcd_channel_real_stalled_transport_invalidates_cached_generation`
+uses the production `EtcdFactory` and `Store` over the owned authenticated
+three-member etcd fixture and the opaque loopback TLS relay with a bounded
+one-shot downstream hold. It proves a warm read reuses one installed generation
+with zero physical dials and matches the independent raw etcd record. A pending
+read whose response is held past the caller deadline preserves the original
+`Deadline`, and the next read performs exactly one new authenticated physical
+dial and returns unchanged authoritative bytes; pre-dispatch invalid input adds
+no dial. A submitted transaction timed out with its acknowledgment held keeps
+`AmbiguousWrite`, applies exactly one raw-observed mutation (record version one,
+one revision advance), and reconciles read-only with no replay. A stalled lease
+renewal keeps the original granted lease id and positive raw TTL/live record,
+rewrites no live report, registers no fresh node authority, and forces exactly
+one redial for the next read-only proof. The case's oracle is limited to this
+pinned etcd topology and proxy boundary; deterministic native tests separately
+cover pending timeout/task-cancel generation matching, stale guard races,
+pre-dispatch/unpolled drops, completed-response deadline checks, cold-miss
+serialization and mapped transport/authentication failures.
+
+The combined runner fails closed on empty, missing, duplicate, skipped or failed
+G2 selections, preserves every inherited D04/D05 case and retains the private
+artifact protocol. When sanitized Cargo output names exactly the selected failed
+test and one allowlisted repository-relative Rust panic source location, the
+runner records that exact safe case ID with `ASSERTION_FAILED`, stores the path
+and line/column as sanitized per-case evidence, prints a concise fixed-code
+summary and classifies the demonstrated test/source panic as `TEST_FAILURE`; a
+bare libtest `FAILED` line, ambiguous ordinary Cargo exit, timeout, signal or
+command-launch failure remains `UNKNOWN`, and evidenced prerequisite or
+infrastructure failures remain `ENVIRONMENT_FAILURE`. The
+parent gives its delegated RustFS child a separate
+validated private auxiliary artifact directory, ingests the child's sanitized
+per-case outcomes and exact result instead of inferring PASS entries, and keeps
+transient raw files only until safe diagnostics are retained. This qualification is for the pinned single-instance RustFS
+and owned etcd fixture only; each Coordinator host serves one configured
+Authority shard scope, and no public mutation/query, enrollment, recovery,
+general administration, Active lifecycle, arbitrary S3 provider or throughput
+claim is included.

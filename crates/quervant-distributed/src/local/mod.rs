@@ -115,17 +115,18 @@ use crate::control::{
 };
 
 pub(crate) use reader::RecoveryDomain;
-#[cfg(test)]
-pub(crate) use reader::{GuardedReaderAuthority, ReaderAuthority, ReaderConfig};
 #[allow(unused_imports)]
-pub(crate) use reader::{InProcessReaderProbe, ReaderLifecycle, ReaderPin};
-pub(crate) use store::{ScopeRenewal, ScopedObjectStore, StoreGate, StoreScope};
-#[cfg(test)]
-pub(crate) use writer::{
-    GuardedWriterAuthority, WriterAuthority, WriterConfig, WriterPublicationTransport,
+pub(crate) use reader::{
+    GuardedReaderAuthority, InProcessReaderProbe, LocalReaderTarget, ReaderAuthority, ReaderConfig,
+    ReaderError, ReaderEvidence, ReaderLifecycle, ReaderObservation, ReaderPin,
 };
+pub(crate) use store::{ScopeRenewal, ScopedObjectStore, StoreGate, StoreScope};
 #[allow(unused_imports)]
-pub(crate) use writer::{WriterLifecycle, WriterWorkGuard};
+pub(crate) use writer::{
+    GuardedWriterAuthority, WriterAuthority, WriterAuthorityFailure, WriterConfig, WriterError,
+    WriterEvidence, WriterLifecycle, WriterObservation, WriterPublicationTransport,
+    WriterWorkGuard,
+};
 
 /// Maximum retained reader records (matches the D05-B reader ceiling).
 pub(crate) const MAX_READER_RECORDS: usize = 16;
@@ -381,6 +382,53 @@ impl ProofSnapshot {
 pub(crate) trait LocalProofSource: Send + Sync {
     /// Observe the current view, desired assignments and local lease proof.
     fn observe(&self) -> Result<ProofSnapshot, ProofFailure>;
+}
+
+/// One shared guarded-node proof owner used by both the reader and writer
+/// authority adapters of a single production Search Node host.
+///
+/// Both adapters share one `Arc<tokio::sync::Mutex<NodeAgent>>` and one
+/// completed snapshot source, so one host has exactly one membership session
+/// and one proof observation cache. The synchronous view remains bounded and
+/// every lifecycle boundary still performs its own fresh async observation.
+pub(crate) struct NodeProofShare {
+    agent: Arc<tokio::sync::Mutex<crate::control::NodeAgent>>,
+    completed: Mutex<Option<ProofSnapshot>>,
+}
+
+impl NodeProofShare {
+    pub(crate) fn new(agent: crate::control::NodeAgent) -> Self {
+        Self {
+            agent: Arc::new(tokio::sync::Mutex::new(agent)),
+            completed: Mutex::new(None),
+        }
+    }
+
+    pub(crate) fn agent(&self) -> Arc<tokio::sync::Mutex<crate::control::NodeAgent>> {
+        Arc::clone(&self.agent)
+    }
+
+    pub(crate) fn clear_completed(&self) {
+        if let Ok(mut completed) = self.completed.lock() {
+            *completed = None;
+        }
+    }
+
+    pub(crate) fn completed(&self) -> Result<ProofSnapshot, ProofFailure> {
+        let completed = self
+            .completed
+            .lock()
+            .map_err(|_| ProofFailure::SourceUnavailable)?;
+        completed.clone().ok_or(ProofFailure::SourceUnavailable)
+    }
+
+    pub(crate) fn store_completed(&self, snapshot: ProofSnapshot) -> Result<(), ProofFailure> {
+        *self
+            .completed
+            .lock()
+            .map_err(|_| ProofFailure::SourceUnavailable)? = Some(snapshot);
+        Ok(())
+    }
 }
 
 /// The closed local lifecycle failure set.

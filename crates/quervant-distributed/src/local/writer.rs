@@ -933,6 +933,7 @@ struct WriterLifecycleState<S: ObjectStore + 'static> {
     known: Vec<KnownWriter>,
     drained: Vec<Assignment>,
     fenced: Vec<Assignment>,
+    retiring: Vec<Assignment>,
     draining: bool,
 }
 
@@ -946,6 +947,7 @@ impl<S: ObjectStore + 'static> Default for WriterLifecycleState<S> {
             known: Vec::new(),
             drained: Vec::new(),
             fenced: Vec::new(),
+            retiring: Vec::new(),
             draining: false,
         }
     }
@@ -970,6 +972,29 @@ impl<S: ObjectStore + 'static> WriterLifecycleState<S> {
 
     fn is_fenced(&self, assignment: Assignment) -> bool {
         self.fenced.contains(&assignment)
+    }
+
+    fn is_retiring(&self, assignment: Assignment) -> bool {
+        self.retiring.contains(&assignment)
+    }
+
+    fn mark_retiring(&mut self, assignment: Assignment, live: impl Fn(Assignment) -> bool) {
+        if self.retiring.contains(&assignment) {
+            return;
+        }
+        if self.retiring.len() >= MAX_WRITER_RECORDS {
+            match self.retiring.iter().position(|retiring| !live(*retiring)) {
+                Some(position) => {
+                    self.retiring.remove(position);
+                }
+                None if !live(assignment) => return,
+                None => {
+                    debug_assert!(false, "live writer retirements exceeded the bound");
+                    return;
+                }
+            }
+        }
+        self.retiring.push(assignment);
     }
 
     fn tracks_live(&self, assignment: Assignment) -> bool {
@@ -1599,6 +1624,16 @@ impl<S: ObjectStore + 'static> WriterLifecycle<S> {
         &self.owner
     }
 
+    /// Whether this lifecycle's private workspace has no owned residue and can
+    /// still be read safely. A workspace that was already dirty at construction
+    /// remains quarantined for this process lifetime.
+    pub(crate) fn verified_workspace_clean(&self) -> bool {
+        if self.workspace_residue {
+            return false;
+        }
+        scan_writer_workspace(&self.config.workspace_root).is_clean()
+    }
+
     pub(crate) fn core_opens(&self) -> u64 {
         self.counters.core_opens.load(Ordering::SeqCst)
     }
@@ -1852,7 +1887,10 @@ impl<S: ObjectStore + 'static> WriterLifecycle<S> {
                 target: diagnostic_target,
             };
         }
-        if state.is_fenced(assignment) || state.blocked_binding(assignment).is_some() {
+        if state.is_fenced(assignment)
+            || state.is_retiring(assignment)
+            || state.blocked_binding(assignment).is_some()
+        {
             return WriterStatus {
                 observation: WriterObservation::Unavailable,
                 operation: first,
@@ -1950,6 +1988,7 @@ impl<S: ObjectStore + 'static> WriterLifecycle<S> {
         }
         if state.draining
             || state.is_fenced(assignment)
+            || state.is_retiring(assignment)
             || state.blocked_binding(assignment).is_some()
             || state.pending_publication(assignment).is_some()
             || self.owner.pending_cleanup(assignment).is_some()
@@ -2071,6 +2110,14 @@ impl<S: ObjectStore + 'static> WriterLifecycle<S> {
         assignment: Assignment,
     ) -> Result<WriterObservation, WriterError> {
         self.prune();
+        if self
+            .state
+            .lock()
+            .expect("writer state lock")
+            .is_retiring(assignment)
+        {
+            return Err(WriterError::Unavailable);
+        }
         let evidence = match self.observe_evidence(assignment).await {
             Ok(evidence) => evidence,
             Err(rejection) => return Err(self.reject_evidence(assignment, rejection)),
@@ -2213,13 +2260,15 @@ impl<S: ObjectStore + 'static> WriterLifecycle<S> {
                                         .mark_fenced(assignment);
                                     Err(error)
                                 } else {
-                                    let draining =
-                                        self.state.lock().expect("writer state lock").draining;
+                                    let (draining, retiring) = {
+                                        let state = self.state.lock().expect("writer state lock");
+                                        (state.draining, state.is_retiring(assignment))
+                                    };
                                     let active = self
                                         .owner
                                         .operation(operation)
                                         .is_some_and(|snapshot| snapshot.phase == Phase::Active);
-                                    if draining || !active {
+                                    if draining || retiring || !active {
                                         Ok(None)
                                     } else {
                                         let installed_matches = self
@@ -2308,8 +2357,11 @@ impl<S: ObjectStore + 'static> WriterLifecycle<S> {
         let cell: ScopedWriterCell<S> = Arc::new(Mutex::new(WriterOperationCell::new()));
         let operation = {
             let _transition = self.transition.lock().expect("writer transition lock");
-            let draining = self.state.lock().expect("writer state lock").draining;
-            if draining {
+            let (draining, retiring) = {
+                let state = self.state.lock().expect("writer state lock");
+                (state.draining, state.is_retiring(assignment))
+            };
+            if draining || retiring {
                 return Err(WriterError::Unavailable);
             }
             let admitted = match selected
@@ -2460,12 +2512,15 @@ impl<S: ObjectStore + 'static> WriterLifecycle<S> {
                     ) {
                         Err(error) => PublicationOutcome::Floor(error),
                         Ok(()) => {
-                            let draining = self.state.lock().expect("writer state lock").draining;
+                            let (draining, retiring) = {
+                                let state = self.state.lock().expect("writer state lock");
+                                (state.draining, state.is_retiring(assignment))
+                            };
                             let active = self
                                 .owner
                                 .operation(operation)
                                 .is_some_and(|snapshot| snapshot.phase == Phase::Active);
-                            if draining || !active {
+                            if draining || retiring || !active {
                                 PublicationOutcome::Published(false)
                             } else {
                                 let mut state = self.state.lock().expect("writer state lock");
@@ -2560,8 +2615,11 @@ impl<S: ObjectStore + 'static> WriterLifecycle<S> {
         assignment: Assignment,
     ) -> Result<WriterWorkGuard<S>, WriterError> {
         self.prune();
-        if self.state.lock().expect("writer state lock").draining {
-            return Err(WriterError::Unavailable);
+        {
+            let state = self.state.lock().expect("writer state lock");
+            if state.draining || state.is_retiring(assignment) {
+                return Err(WriterError::Unavailable);
+            }
         }
         if self.owner.pending_cleanup(assignment).is_some() {
             return Err(WriterError::CleanupPending);
@@ -2687,8 +2745,11 @@ impl<S: ObjectStore + 'static> WriterLifecycle<S> {
             {
                 floor_error = Some(error);
             } else {
-                let draining = self.state.lock().expect("writer state lock").draining;
-                if draining {
+                let (draining, retiring) = {
+                    let state = self.state.lock().expect("writer state lock");
+                    (state.draining, state.is_retiring(assignment))
+                };
+                if draining || retiring {
                     drop(pin);
                     return Err(WriterError::Unavailable);
                 }
@@ -3769,12 +3830,19 @@ impl<S: ObjectStore + 'static> WriterLifecycle<S> {
         outcome
     }
 
-    /// Cancel and retire every retained operation for one assignment.
-    ///
-    /// Exact cancellation is marked under the transition lock so no newer
-    /// admission can interleave, then Core close and workspace removal run
-    /// after that lock is released.
-    pub(crate) fn cancel(&self, assignment: Assignment) -> Result<(), WriterError> {
+    /// Close new admission for one exact assignment while retaining its
+    /// installed handle, pins, operation and capacity charge.
+    pub(crate) fn fence_assignment(&self, assignment: Assignment) {
+        let _transition = self.transition.lock().expect("writer transition lock");
+        let mut state = self.state.lock().expect("writer state lock");
+        state.mark_retiring(assignment, |candidate| {
+            self.owner.operation_retained(candidate)
+        });
+    }
+
+    /// Drive exact physical retirement for one fenced assignment. Retained pins
+    /// or failed cleanup keep the identity and its charge.
+    pub(crate) fn retire_assignment(&self, assignment: Assignment) -> Result<(), WriterError> {
         let mut operations = [None; MAX_LOCAL_RECORDS];
         let mut drive = [false; MAX_LOCAL_RECORDS];
         let mut request_errors: [Option<WriterError>; MAX_LOCAL_RECORDS] =
@@ -3821,6 +3889,15 @@ impl<S: ObjectStore + 'static> WriterLifecycle<S> {
             Some(error) => Err(error),
             None => Ok(()),
         }
+    }
+
+    /// Cancel and retire every retained operation for one assignment.
+    ///
+    /// Exact cancellation is marked under the transition lock so no newer
+    /// admission can interleave, then Core close and workspace removal run
+    /// after that lock is released.
+    pub(crate) fn cancel(&self, assignment: Assignment) -> Result<(), WriterError> {
+        self.retire_assignment(assignment)
     }
 
     /// Retry the exact quarantined cleanup of one assignment.
@@ -4238,6 +4315,9 @@ impl<S: ObjectStore + 'static> WriterLifecycle<S> {
             let drained = std::mem::take(&mut state.drained);
             state.fenced.retain(|assignment| {
                 self.owner.operation_retained(*assignment) || drained.contains(assignment)
+            });
+            state.retiring.retain(|assignment| {
+                self.owner.operation_retained(*assignment) || !drained.contains(assignment)
             });
             state.drained = drained;
             {
@@ -4891,25 +4971,44 @@ fn classify_writer_control_error(error: crate::control::ControlError) -> WriterA
 
 /// Production fresh writer evidence derived from an actual guarded NodeAgent.
 pub(crate) struct GuardedWriterAuthority {
-    agent: tokio::sync::Mutex<crate::control::NodeAgent>,
-    completed: Mutex<Option<ProofSnapshot>>,
+    shared: Arc<super::NodeProofShare>,
     enrollment: EnrollmentEntry,
+    tick_on_observe: bool,
 }
 
 impl GuardedWriterAuthority {
     pub(crate) fn new(agent: crate::control::NodeAgent, enrollment: EnrollmentEntry) -> Self {
-        Self {
-            agent: tokio::sync::Mutex::new(agent),
-            completed: Mutex::new(None),
+        Self::from_share(
+            Arc::new(super::NodeProofShare::new(agent)),
             enrollment,
+            true,
+        )
+    }
+
+    /// Bind one role adapter to the host-shared guarded node proof owner. The
+    /// dedicated host membership task owns all `NodeAgent::tick` calls.
+    pub(crate) fn shared(shared: Arc<super::NodeProofShare>, enrollment: EnrollmentEntry) -> Self {
+        Self::from_share(shared, enrollment, false)
+    }
+
+    fn from_share(
+        shared: Arc<super::NodeProofShare>,
+        enrollment: EnrollmentEntry,
+        tick_on_observe: bool,
+    ) -> Self {
+        Self {
+            shared,
+            enrollment,
+            tick_on_observe,
         }
     }
 
     /// Withdraw the guarded node live session for process-handoff tests.
     #[cfg(test)]
     pub(crate) async fn leave(&self) {
-        let mut agent = self.agent.lock().await;
+        let mut agent = self.shared.agent().lock_owned().await;
         let _ = agent.leave().await;
+        self.clear_completed();
     }
 
     #[cfg(test)]
@@ -4917,7 +5016,11 @@ impl GuardedWriterAuthority {
         &self,
         probe: Arc<crate::control::ControlReadProbe>,
     ) {
-        self.agent.lock().await.install_control_read_probe(probe);
+        self.shared
+            .agent
+            .lock()
+            .await
+            .install_control_read_probe(probe);
     }
 
     #[cfg(test)]
@@ -4926,7 +5029,7 @@ impl GuardedWriterAuthority {
         entered: tokio::sync::oneshot::Sender<()>,
         release: tokio::sync::oneshot::Receiver<()>,
     ) {
-        let _agent = self.agent.lock().await;
+        let _agent = self.shared.agent.lock().await;
         let _ = entered.send(());
         let _ = release.await;
     }
@@ -4937,7 +5040,8 @@ impl GuardedWriterAuthority {
         shard: LogicalShardId,
         enrollment: &EnrollmentEntry,
     ) -> Result<(), crate::control::ControlError> {
-        self.agent
+        self.shared
+            .agent
             .lock()
             .await
             .writer_observation(shard, enrollment)
@@ -4946,13 +5050,11 @@ impl GuardedWriterAuthority {
     }
 
     fn clear_completed(&self) {
-        if let Ok(mut completed) = self.completed.lock() {
-            *completed = None;
-        }
+        self.shared.clear_completed();
     }
 
     pub(crate) async fn refresh(&self) {
-        let mut agent = self.agent.lock().await;
+        let mut agent = self.shared.agent.lock().await;
         if !matches!(
             agent.tick().await,
             Ok(crate::control::NodeTick::Registered { .. }
@@ -4967,30 +5069,36 @@ impl GuardedWriterAuthority {
         assignment: Assignment,
     ) -> Result<WriterEvidence, WriterAuthorityFailure> {
         let shard = assignment.shard();
-        let mut agent = self.agent.lock().await;
-        match agent.tick().await {
-            Ok(
-                crate::control::NodeTick::Registered { .. }
-                | crate::control::NodeTick::Renewed { .. },
-            ) => {}
-            Err(error) => {
-                self.clear_completed();
-                return Err(classify_writer_control_error(error));
-            }
-            Ok(_) => {
-                self.clear_completed();
-                return Err(WriterAuthorityFailure::Uncertain(
-                    ProofFailure::SourceUnavailable,
-                ));
+        let mut agent = self.shared.agent.lock().await;
+        if self.tick_on_observe {
+            match agent.tick().await {
+                Ok(
+                    crate::control::NodeTick::Registered { .. }
+                    | crate::control::NodeTick::Renewed { .. },
+                ) => {}
+                Err(error) => {
+                    drop(agent);
+                    self.clear_completed();
+                    return Err(classify_writer_control_error(error));
+                }
+                Ok(_) => {
+                    drop(agent);
+                    self.clear_completed();
+                    return Err(WriterAuthorityFailure::Uncertain(
+                        ProofFailure::SourceUnavailable,
+                    ));
+                }
             }
         }
         let observation = match agent.writer_observation(shard, &self.enrollment).await {
             Ok(observation) => observation,
             Err(error) => {
+                drop(agent);
                 self.clear_completed();
                 return Err(classify_writer_control_error(error));
             }
         };
+        drop(agent);
         if self.enrollment.incarnation() != observation.incarnation {
             self.clear_completed();
             return Err(WriterAuthorityFailure::Uncertain(
@@ -5017,7 +5125,18 @@ impl GuardedWriterAuthority {
                 .view
                 .managed()
                 .iter()
-                .flat_map(|index| index.shards().iter().filter_map(|shard| shard.writer()))
+                .flat_map(|index| {
+                    index.shards().iter().flat_map(|shard| {
+                        shard
+                            .writer()
+                            .into_iter()
+                            .chain(shard.readers().iter().map(|reader| *reader.assignment()))
+                    })
+                })
+                .filter(|candidate| {
+                    candidate.node_id() == self.enrollment.node()
+                        && candidate.incarnation() == observation.incarnation
+                })
                 .collect::<Vec<Assignment>>()
                 .into_boxed_slice(),
         );
@@ -5036,11 +5155,9 @@ impl GuardedWriterAuthority {
             }
         };
         let snapshot = ProofSnapshot::new(Arc::new(observation.view), desired, Some(lease));
-        *self
-            .completed
-            .lock()
-            .map_err(|_| WriterAuthorityFailure::Uncertain(ProofFailure::SourceUnavailable))? =
-            Some(snapshot.clone());
+        self.shared
+            .store_completed(snapshot.clone())
+            .map_err(|_| WriterAuthorityFailure::Uncertain(ProofFailure::SourceUnavailable))?;
         Ok(WriterEvidence::new(
             snapshot,
             schema,
@@ -5057,11 +5174,7 @@ impl GuardedWriterAuthority {
 
 impl super::LocalProofSource for GuardedWriterAuthority {
     fn observe(&self) -> Result<ProofSnapshot, ProofFailure> {
-        let completed = self
-            .completed
-            .lock()
-            .map_err(|_| ProofFailure::SourceUnavailable)?;
-        completed.clone().ok_or(ProofFailure::SourceUnavailable)
+        self.shared.completed()
     }
 }
 

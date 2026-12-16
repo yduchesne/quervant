@@ -40,6 +40,7 @@ const MAX_ENCODING_BYTES: usize = 512 * 1024;
 const COMPACTED_MESSAGE: &str = "etcdserver: mvcc: required revision has been compacted";
 
 /// Trusted operator configuration for one logical catalog cluster.
+#[derive(Clone)]
 pub struct EtcdCatalogConfig {
     endpoint: String,
     tls: ClientTlsMaterial,
@@ -265,6 +266,8 @@ pub(crate) async fn connect_etcd_client(
         .initial_connection_window_size(262_144)
         .http2_adaptive_window(false);
     let channel = super::store::with_deadline(deadline, async {
+        #[cfg(test)]
+        crate::host::test_support::record_control_physical_dial();
         endpoint.connect().await.map_err(|_| KvFailure::Unavailable)
     })
     .await

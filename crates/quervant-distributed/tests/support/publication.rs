@@ -74,6 +74,9 @@ pub struct PublicationFixture {
     pub writer: Creds,
     /// Scoped read-only Reader credentials.
     pub reader: Creds,
+    /// Second valid create-only Writer principal whose policy covers only
+    /// shard 1 when the fixture has two shards; never a root/Authority credential.
+    pub writer_shard1: Option<Creds>,
     /// Owned bucket name.
     pub bucket: String,
     /// Exact catalog cluster identity.
@@ -301,6 +304,19 @@ impl PublicationFixture {
             &short,
             &mut cleanup,
         );
+        let writer_shard1 = if layouts.len() == 2 {
+            let second_short = format!("{short}1");
+            Some(provision_role(
+                &http,
+                &env.root,
+                &layouts[1..2],
+                Role::Writer,
+                &second_short,
+                &mut cleanup,
+            ))
+        } else {
+            None
+        };
 
         let fixture = Self {
             http: http.clone(),
@@ -308,6 +324,7 @@ impl PublicationFixture {
             authority,
             writer,
             reader,
+            writer_shard1,
             bucket,
             cluster,
             index,
@@ -597,6 +614,41 @@ impl PublicationFixture {
             ),
         )
         .expect("valid scoped writer configuration")
+    }
+
+    /// A create-only immutable-data `S3ObjectStore` bound to explicit scoped
+    /// credentials for one covered shard (fixture negative/positive controls).
+    #[must_use]
+    pub fn writer_store_with(&self, credentials: &Creds, shard: usize) -> S3ObjectStore {
+        assert!(shard < self.layouts.len(), "covered shard");
+        S3ObjectStore::new(
+            S3Config::new(
+                self.http.endpoint().to_owned(),
+                self.http.region().to_owned(),
+                self.bucket.clone(),
+                credentials.access.clone(),
+                credentials.secret.clone(),
+            )
+            .with_capabilities(rustfs_reference_capabilities())
+            .with_timeouts(
+                std::time::Duration::from_secs(3),
+                std::time::Duration::from_secs(20),
+            ),
+        )
+        .expect("valid explicit scoped writer configuration")
+    }
+
+    /// One signed raw request using explicit scoped credentials against an
+    /// exact full fixture key (no root credential is involved).
+    #[must_use]
+    pub fn request_as(&self, credentials: &Creds, method: &str, full_key: &str) -> RawResponse {
+        self.http.request(
+            credentials,
+            method,
+            &format!("/{}/{}", self.bucket, encode_key(full_key)),
+            &[],
+            None,
+        )
     }
 
     /// A read-only `S3ObjectStore` scoped to one covered shard.

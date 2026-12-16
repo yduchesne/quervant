@@ -106,6 +106,7 @@ pub mod capacity;
 pub mod catalog;
 pub mod control;
 pub mod enrollment;
+pub mod host;
 // B2 has no production proof issuer, host or physical activation route; every
 // item is crate-private and exercised by the native in-module tests. D05-C/F and
 // G2 wire the real sources before this module gains a production caller.
