@@ -98,9 +98,21 @@ finish_exit() {
       reason="UNCLASSIFIED_FAILURE"
       exit_code="$status"
     else
-      cleanup_artifact_temp
-      exit "$status"
+      outcome="UNKNOWN"
+      reason="ABNORMAL_RUNNER_EXIT"
+      exit_code=3
     fi
+  fi
+  if [[ "$outcome" == "PASS" ]]; then
+    if [[ "$exit_code" -ne 0 ]]; then
+      outcome="UNKNOWN"
+      reason="ABNORMAL_RUNNER_EXIT"
+      exit_code=3
+    fi
+  elif [[ "$exit_code" -lt 1 || "$exit_code" -gt 123 ]]; then
+    outcome="UNKNOWN"
+    reason="ABNORMAL_RUNNER_EXIT"
+    exit_code=3
   fi
   local write_status=0
   if [[ -s "$case_log" ]]; then
@@ -221,9 +233,16 @@ etcdctl_bin="$(printf '%s\n' "$install_out" | sed -n 's/^etcdctl_bin=//p')"
 }
 
 echo "== resolve pinned vendored protoc =="
-if run_sanitized cargo fetch --locked; then
-  :
-else
+fetch_status=0
+run_sanitized cargo fetch --locked || fetch_status=$?
+if [[ "$fetch_status" -ne 0 ]]; then
+  if [[ "$fetch_status" -lt 1 || "$fetch_status" -gt 123 ]]; then
+    printf 'run-publication.sh: cargo fetch --locked failed with abnormal status %s\n' "$fetch_status" >&2
+    result_outcome="UNKNOWN"
+    result_reason="ABNORMAL_CHILD_EXIT"
+    result_exit=3
+    exit 3
+  fi
   RESULT_REASON=CARGO_FETCH_FAILED env_fail "cargo fetch --locked failed"
 fi
 if ! expected_protoc="$(python3 tests/etcd/protoc-path.py 2>/dev/null)"; then
@@ -296,6 +315,7 @@ child_status=0
 child_outcome=""
 child_exit=""
 child_reason=""
+child_result_valid=0
 case "$mode" in
   integration-smoke)
     run_child_sanitized env -u CODEGRINDER_CHECK_ARTIFACT_DIR bash tests/rustfs/run-d04.sh --publication-smoke --artifact-dir "$child_aux" || child_status=$?
@@ -330,6 +350,7 @@ case "$mode" in
 esac
 if [[ -f "$child_aux/result.json" ]]; then
   if child_result="$(python3 tests/qa/run_artifact.py read-result --dir "$child_aux" 2>/dev/null)"; then
+    child_result_valid=1
     IFS=$'\t' read -r child_outcome child_exit child_reason <<< "$child_result"
   fi
 fi
@@ -337,12 +358,31 @@ child_cases_ok=1
 child_cases_text=""
 if [[ -f "$child_aux/cases.json" ]]; then
   if child_cases_text="$(python3 tests/qa/run_artifact.py emit-cases --dir "$child_aux")"; then
-    printf '%s\n' "$child_cases_text" >> "$case_log"
+    :
   else
     child_cases_ok=0
   fi
 fi
 if [[ "$child_status" -ne 0 ]]; then
+  if [[ "$child_status" -lt 1 || "$child_status" -gt 123 ]]; then
+    record_case "rustfs_child_${mode}" FAIL "CHILD_EXIT_${child_status}" "tests/distributed/run-publication.sh" "delegated real-service runner failed abnormally"
+    printf 'run-publication.sh: delegated RustFS child failed with abnormal status %s\n' "$child_status" >&2
+    result_outcome="UNKNOWN"
+    result_reason="ABNORMAL_CHILD_EXIT"
+    result_exit=3
+    exit 3
+  fi
+  if [[ "$child_result_valid" -ne 1 || "$child_exit" != "$child_status" || -z "$child_outcome" || -z "$child_reason" ]]; then
+    record_case "rustfs_child_${mode}" FAIL "CHILD_RESULT_MISMATCH" "tests/distributed/run-publication.sh" "delegated result artifact missing or exit mismatch"
+    printf 'run-publication.sh: delegated RustFS child result artifact is missing, invalid or mismatched (status %s)\n' "$child_status" >&2
+    result_outcome="UNKNOWN"
+    result_reason="CHILD_RESULT_MISMATCH"
+    result_exit=3
+    exit 3
+  fi
+  if [[ "$child_cases_ok" -eq 1 ]]; then
+    printf '%s\n' "$child_cases_text" >> "$case_log"
+  fi
   record_case "rustfs_child_${mode}" FAIL "CHILD_EXIT_${child_status}" "tests/distributed/run-publication.sh" "delegated real-service runner failed"
   printf 'run-publication.sh: delegated RustFS child failed with status %s\n' "$child_status" >&2
   case "$child_outcome" in
@@ -362,13 +402,16 @@ if [[ "$child_status" -ne 0 ]]; then
   result_exit="$child_status"
   exit "$child_status"
 fi
-if [[ "$child_cases_ok" -ne 1 || "$child_outcome" != "PASS" || "$child_exit" != "0" || -z "$child_reason" ]]; then
+if [[ "$child_cases_ok" -ne 1 || "$child_result_valid" -ne 1 || "$child_outcome" != "PASS" || "$child_exit" != "0" || -z "$child_reason" ]]; then
   record_case "rustfs_child_${mode}" FAIL "CHILD_RESULT_INVALID" "tests/distributed/run-publication.sh" "delegated result artifact invalid"
   result_outcome="TEST_FAILURE"
   result_reason="CHILD_RESULT_INVALID"
   result_exit=1
   printf 'run-publication.sh: delegated RustFS child result artifact is missing or invalid\n' >&2
   exit 1
+fi
+if [[ "$child_cases_ok" -eq 1 ]]; then
+  printf '%s\n' "$child_cases_text" >> "$case_log"
 fi
 verify_delegated_case() {
   local expected="$1"

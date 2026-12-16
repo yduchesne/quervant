@@ -238,6 +238,11 @@ result_outcome="UNSET"
 result_reason="UNSET"
 result_exit=0
 case_log=""
+capture_file=""
+capture_output=""
+capture_child_status=0
+capture_filter_failed=0
+captured_listing=""
 artifact_dir=""
 standalone_artifact_dir=""
 readiness_config=""
@@ -278,6 +283,13 @@ test_fail() {
 unknown_fail() {
   local reason="$1" code="$2"
   shift 2
+  if [[ "$code" -lt 1 || "$code" -gt 123 ]]; then
+    printf '[rustfs-d04] ERROR: %s\n' "$*" >&2
+    result_outcome="UNKNOWN"
+    result_reason="ABNORMAL_CHILD_EXIT"
+    result_exit=3
+    exit 3
+  fi
   result_outcome="UNKNOWN"
   result_reason="$reason"
   result_exit="$code"
@@ -307,6 +319,9 @@ cleanup_artifact_temp() {
   if [[ -n "$case_log" ]]; then
     rm -f -- "$case_log" || true
   fi
+  if [[ -n "$capture_file" ]]; then
+    rm -f -- "$capture_file" || true
+  fi
   if [[ -n "$standalone_artifact_dir" ]]; then
     rm -rf -- "$standalone_artifact_dir" || true
   fi
@@ -331,9 +346,21 @@ finish_exit() {
       reason="UNCLASSIFIED_FAILURE"
       exit_code="$status"
     else
-      cleanup_artifact_temp
-      exit "$status"
+      outcome="UNKNOWN"
+      reason="ABNORMAL_RUNNER_EXIT"
+      exit_code=3
     fi
+  fi
+  if [[ "$outcome" == "PASS" ]]; then
+    if [[ "$exit_code" -ne 0 ]]; then
+      outcome="UNKNOWN"
+      reason="ABNORMAL_RUNNER_EXIT"
+      exit_code=3
+    fi
+  elif [[ "$exit_code" -lt 1 || "$exit_code" -gt 123 ]]; then
+    outcome="UNKNOWN"
+    reason="ABNORMAL_RUNNER_EXIT"
+    exit_code=3
   fi
   local write_status=0
   if [[ -s "$case_log" ]]; then
@@ -367,108 +394,133 @@ run_sanitized() {
   return "${pipeline_status[0]:-1}"
 }
 run_sanitized_capture() {
-  local output status
+  local -a pipeline_status
+  local filter_status
+  : > "$capture_file"
   set +e
-  output="$("$@" 2>&1 | python3 "${REPO_ROOT}/tests/qa/run_artifact.py" filter-output)"
-  status=$?
+  "$@" 2>&1 | python3 "${REPO_ROOT}/tests/qa/run_artifact.py" filter-output > "$capture_file"
+  pipeline_status=("${PIPESTATUS[@]}")
   set -e
-  printf '%s\n' "$output"
-  return "$status"
+  capture_child_status="${pipeline_status[0]:-1}"
+  filter_status="${pipeline_status[1]:-1}"
+  capture_output="$(<"$capture_file")"
+  if [[ "$filter_status" -ne 0 ]]; then
+    capture_filter_failed=1
+    printf '[rustfs-d04] ERROR: sanitized output filter failed (status %s)\n' "$filter_status" >&2
+    return 1
+  fi
+  capture_filter_failed=0
+  return "$capture_child_status"
 }
 if ! case_log="$(umask 077 && mktemp "${TMPDIR:-/tmp}/quervant-d04-cases.XXXXXX")"; then
   printf '[rustfs-d04] ERROR: could not create private case evidence file\n' >&2
   exit 2
 fi
 chmod 600 "$case_log" || true
+if ! capture_file="$(umask 077 && mktemp "${TMPDIR:-/tmp}/quervant-d04-capture.XXXXXX")"; then
+  cleanup_artifact_temp
+  printf '[rustfs-d04] ERROR: could not create private sanitized capture file\n' >&2
+  exit 2
+fi
+chmod 600 "$capture_file" || true
 
 mode="full"
 mode_selected=0
 child_artifact_arg=""
+usage_error=0
 usage_text="usage: $0 [--artifact-dir DIR] [--credential-smoke|--credential-boundary-smoke|--core-preparation-smoke|--metadata-smoke|--standalone-counter-regression|--publication|--publication-smoke|--authority-smoke|--authority-rpc-smoke|--reader-smoke|--writer-smoke|--writer-f2-smoke|--lifecycle-smoke|--host-smoke|--active-smoke]"
 while [[ "$#" -gt 0 ]]; do
   case "$1" in
     --artifact-dir)
-      [[ "$#" -ge 2 ]] || usage_fail "$usage_text"
-      child_artifact_arg="$2"
-      shift 2
+      if [[ "$#" -ge 2 ]]; then
+        child_artifact_arg="$2"
+        shift 2
+      else
+        usage_error=1
+        shift
+      fi
       ;;
     --artifact-dir=*)
       child_artifact_arg="${1#*=}"
       shift
       ;;
     --credential-smoke)
-      [[ "$mode_selected" -eq 0 ]] || usage_fail "$usage_text"
-      mode="credential-smoke"; mode_selected=1; shift ;;
+      if [[ "$mode_selected" -eq 0 ]]; then mode="credential-smoke"; mode_selected=1; else usage_error=1; fi
+      shift ;;
     --credential-boundary-smoke)
-      [[ "$mode_selected" -eq 0 ]] || usage_fail "$usage_text"
-      mode="credential-boundary-smoke"; mode_selected=1; shift ;;
+      if [[ "$mode_selected" -eq 0 ]]; then mode="credential-boundary-smoke"; mode_selected=1; else usage_error=1; fi
+      shift ;;
     --core-preparation-smoke)
-      [[ "$mode_selected" -eq 0 ]] || usage_fail "$usage_text"
-      mode="core-preparation-smoke"; mode_selected=1; shift ;;
+      if [[ "$mode_selected" -eq 0 ]]; then mode="core-preparation-smoke"; mode_selected=1; else usage_error=1; fi
+      shift ;;
     --metadata-smoke)
-      [[ "$mode_selected" -eq 0 ]] || usage_fail "$usage_text"
-      mode="metadata-smoke"; mode_selected=1; shift ;;
+      if [[ "$mode_selected" -eq 0 ]]; then mode="metadata-smoke"; mode_selected=1; else usage_error=1; fi
+      shift ;;
     --standalone-counter-regression)
-      [[ "$mode_selected" -eq 0 ]] || usage_fail "$usage_text"
-      mode="standalone-counter-regression"; mode_selected=1; shift ;;
+      if [[ "$mode_selected" -eq 0 ]]; then mode="standalone-counter-regression"; mode_selected=1; else usage_error=1; fi
+      shift ;;
     --publication)
-      [[ "$mode_selected" -eq 0 ]] || usage_fail "$usage_text"
-      mode="publication"; mode_selected=1; shift ;;
+      if [[ "$mode_selected" -eq 0 ]]; then mode="publication"; mode_selected=1; else usage_error=1; fi
+      shift ;;
     --publication-smoke)
-      [[ "$mode_selected" -eq 0 ]] || usage_fail "$usage_text"
-      mode="publication-smoke"; mode_selected=1; shift ;;
+      if [[ "$mode_selected" -eq 0 ]]; then mode="publication-smoke"; mode_selected=1; else usage_error=1; fi
+      shift ;;
     --authority-smoke)
-      [[ "$mode_selected" -eq 0 ]] || usage_fail "$usage_text"
-      mode="authority-smoke"; mode_selected=1; shift ;;
+      if [[ "$mode_selected" -eq 0 ]]; then mode="authority-smoke"; mode_selected=1; else usage_error=1; fi
+      shift ;;
     --authority-rpc-smoke)
-      [[ "$mode_selected" -eq 0 ]] || usage_fail "$usage_text"
-      mode="authority-rpc-smoke"; mode_selected=1; shift ;;
+      if [[ "$mode_selected" -eq 0 ]]; then mode="authority-rpc-smoke"; mode_selected=1; else usage_error=1; fi
+      shift ;;
     --reader-smoke)
-      [[ "$mode_selected" -eq 0 ]] || usage_fail "$usage_text"
-      mode="reader-smoke"; mode_selected=1; shift ;;
+      if [[ "$mode_selected" -eq 0 ]]; then mode="reader-smoke"; mode_selected=1; else usage_error=1; fi
+      shift ;;
     --writer-smoke)
-      [[ "$mode_selected" -eq 0 ]] || usage_fail "$usage_text"
-      mode="writer-smoke"; mode_selected=1; shift ;;
+      if [[ "$mode_selected" -eq 0 ]]; then mode="writer-smoke"; mode_selected=1; else usage_error=1; fi
+      shift ;;
     --writer-f2-smoke)
-      [[ "$mode_selected" -eq 0 ]] || usage_fail "$usage_text"
-      mode="writer-f2-smoke"; mode_selected=1; shift ;;
+      if [[ "$mode_selected" -eq 0 ]]; then mode="writer-f2-smoke"; mode_selected=1; else usage_error=1; fi
+      shift ;;
     --lifecycle-smoke)
-      [[ "$mode_selected" -eq 0 ]] || usage_fail "$usage_text"
-      mode="lifecycle-smoke"; mode_selected=1; shift ;;
+      if [[ "$mode_selected" -eq 0 ]]; then mode="lifecycle-smoke"; mode_selected=1; else usage_error=1; fi
+      shift ;;
     --host-smoke)
-      [[ "$mode_selected" -eq 0 ]] || usage_fail "$usage_text"
-      mode="host-smoke"; mode_selected=1; shift ;;
+      if [[ "$mode_selected" -eq 0 ]]; then mode="host-smoke"; mode_selected=1; else usage_error=1; fi
+      shift ;;
     --active-smoke)
-      [[ "$mode_selected" -eq 0 ]] || usage_fail "$usage_text"
-      mode="active-smoke"; mode_selected=1; shift ;;
+      if [[ "$mode_selected" -eq 0 ]]; then mode="active-smoke"; mode_selected=1; else usage_error=1; fi
+      shift ;;
     *)
-      usage_fail "$usage_text"
+      usage_error=1
+      shift
       ;;
   esac
 done
-trap finish_exit EXIT
 if [[ -n "${CODEGRINDER_CHECK_ARTIFACT_DIR:-}" ]]; then
   artifact_dir="${CODEGRINDER_CHECK_ARTIFACT_DIR}"
   if ! python3 "${REPO_ROOT}/tests/qa/run_artifact.py" validate-dir "$artifact_dir"; then
-    rm -f -- "$case_log" || true
+    cleanup_artifact_temp
     printf '[rustfs-d04] ERROR: CODEGRINDER_CHECK_ARTIFACT_DIR is not an owned private directory\n' >&2
     exit 2
   fi
 elif [[ -n "$child_artifact_arg" ]]; then
   artifact_dir="$child_artifact_arg"
   if ! python3 "${REPO_ROOT}/tests/qa/run_artifact.py" validate-dir "$artifact_dir"; then
-    rm -f -- "$case_log" || true
+    cleanup_artifact_temp
     printf '[rustfs-d04] ERROR: --artifact-dir is not an owned private directory\n' >&2
     exit 2
   fi
 else
   if ! standalone_artifact_dir="$(umask 077 && mktemp -d "${TMPDIR:-/tmp}/quervant-d04-artifact.XXXXXX")"; then
-    rm -f -- "$case_log" || true
+    cleanup_artifact_temp
     printf '[rustfs-d04] ERROR: could not create private standalone artifact directory\n' >&2
     exit 2
   fi
   chmod 700 "$standalone_artifact_dir"
   artifact_dir="$standalone_artifact_dir"
+fi
+trap finish_exit EXIT
+if [[ "$usage_error" -eq 1 ]]; then
+  usage_fail "$usage_text"
 fi
 
 required_env=(
@@ -606,12 +658,14 @@ run_core_target() {
 require_core_case() {
   local target="$1"
   local name="$2"
-  local listing status
+  local listing status=0
   log "verifying ${target} has executable test ${name}"
-  if listing="$(run_sanitized_capture cargo test --locked -p quervant-core --all-features --test "$target" -- --list --ignored)"; then
-    status=0
-  else
-    status=$?
+  run_sanitized_capture cargo test --locked -p quervant-core --all-features --test "$target" -- --list --ignored || status=$?
+  listing="$capture_output"
+  if [[ "$capture_filter_failed" -ne 0 ]]; then
+    unknown_fail OUTPUT_FILTER_FAILED 3 "${target} discovery output filter failed"
+  fi
+  if [[ "$status" -ne 0 ]]; then
     unknown_fail DISCOVERY_FAILED "$status" "${target} discovery failed with status ${status}"
   fi
   if [[ "$(grep -Fxc "${name}: test" <<< "$listing")" != "1" ]]; then
@@ -635,12 +689,14 @@ run_distributed_target() {
 require_distributed_case() {
   local target="$1"
   local name="$2"
-  local listing status
+  local listing status=0
   log "verifying ${target} has executable test ${name}"
-  if listing="$(run_sanitized_capture cargo test --locked -p quervant-distributed --all-features --test "$target" -- --list --ignored)"; then
-    status=0
-  else
-    status=$?
+  run_sanitized_capture cargo test --locked -p quervant-distributed --all-features --test "$target" -- --list --ignored || status=$?
+  listing="$capture_output"
+  if [[ "$capture_filter_failed" -ne 0 ]]; then
+    unknown_fail OUTPUT_FILTER_FAILED 3 "${target} discovery output filter failed"
+  fi
+  if [[ "$status" -ne 0 ]]; then
     unknown_fail DISCOVERY_FAILED "$status" "${target} discovery failed with status ${status}"
   fi
   if [[ "$(grep -Fxc "${name}: test" <<< "$listing")" != "1" ]]; then
@@ -648,11 +704,30 @@ require_distributed_case() {
   fi
 }
 
+discover_listing_or_fail() {
+  local message="$1"
+  shift
+  local status=0
+  run_sanitized_capture "$@" || status=$?
+  captured_listing="$capture_output"
+  if [[ "$capture_filter_failed" -ne 0 ]]; then
+    unknown_fail OUTPUT_FILTER_FAILED 3 "${message} (output filter failed)"
+  fi
+  if [[ "$status" -ne 0 ]]; then
+    unknown_fail DISCOVERY_FAILED "$status" "${message} with status ${status}"
+  fi
+}
+
 # Resolve and check the pinned vendored protoc before a Distributed target.
 require_pinned_protoc() {
   local resolved
   log "resolving and checking the pinned vendored protoc"
-  if ! run_sanitized cargo fetch --locked >/dev/null 2>&1; then
+  local fetch_status=0
+  run_sanitized cargo fetch --locked >/dev/null 2>&1 || fetch_status=$?
+  if [[ "$fetch_status" -ne 0 ]]; then
+    if [[ "$fetch_status" -lt 1 || "$fetch_status" -gt 123 ]]; then
+      unknown_fail ABNORMAL_CHILD_EXIT 3 "cargo fetch --locked failed with abnormal status ${fetch_status}"
+    fi
     RESULT_REASON=CARGO_FETCH_FAILED env_fail "cargo fetch --locked failed while resolving the pinned vendored protoc"
   fi
   if ! resolved="$(python3 tests/etcd/protoc-path.py 2>/dev/null)"; then
@@ -738,14 +813,19 @@ run_distributed_lib_exact() {
   local name="$2"
   local output status=0 passed failed
   log "running ${label} ${name} serially"
-  if output="$(run_sanitized_capture cargo test --locked -p quervant-distributed --all-features --lib -- \
-    --ignored --test-threads=1 --exact "$name")"; then
-    status=0
-  else
-    status=$?
-  fi
+  run_sanitized_capture cargo test --locked -p quervant-distributed --all-features --lib -- \
+    --ignored --test-threads=1 --exact "$name" || status=$?
+  output="$capture_output"
   printf '%s\n' "$output"
+  if [[ "$capture_filter_failed" -ne 0 ]]; then
+    record_case "$name" ERROR "OUTPUT_FILTER_FAILED" "tests/rustfs/run-d04.sh" "$label output filter failed"
+    unknown_fail OUTPUT_FILTER_FAILED 3 "${label} ${name} output filter failed"
+  fi
   if [[ "$status" -ne 0 ]]; then
+    if [[ "$status" -lt 1 || "$status" -gt 123 ]]; then
+      record_case "$name" FAIL "EXIT_${status}" "tests/rustfs/run-d04.sh" "$label"
+      unknown_fail ABNORMAL_CHILD_EXIT 3 "${label} ${name} failed with abnormal status ${status}"
+    fi
     classify_exact_failed_case "$label" "$name" "$status" "$output"
     record_case "$name" FAIL "EXIT_${status}" "tests/rustfs/run-d04.sh" "$label"
     unknown_fail CASE_COMMAND_UNKNOWN "$status" "${label} ${name} failed with status ${status}"
@@ -769,14 +849,19 @@ run_distributed_test_exact() {
   local name="$3"
   local output status=0 passed failed
   log "running ${label} ${name} serially"
-  if output="$(run_sanitized_capture cargo test --locked -p quervant-distributed --all-features --test "$target" -- \
-    --ignored --test-threads=1 --exact "$name")"; then
-    status=0
-  else
-    status=$?
-  fi
+  run_sanitized_capture cargo test --locked -p quervant-distributed --all-features --test "$target" -- \
+    --ignored --test-threads=1 --exact "$name" || status=$?
+  output="$capture_output"
   printf '%s\n' "$output"
+  if [[ "$capture_filter_failed" -ne 0 ]]; then
+    record_case "$name" ERROR "OUTPUT_FILTER_FAILED" "tests/rustfs/run-d04.sh" "$label output filter failed"
+    unknown_fail OUTPUT_FILTER_FAILED 3 "${label} ${name} output filter failed"
+  fi
   if [[ "$status" -ne 0 ]]; then
+    if [[ "$status" -lt 1 || "$status" -gt 123 ]]; then
+      record_case "$name" FAIL "EXIT_${status}" "tests/rustfs/run-d04.sh" "$label"
+      unknown_fail ABNORMAL_CHILD_EXIT 3 "${label} ${name} failed with abnormal status ${status}"
+    fi
     classify_exact_failed_case "$label" "$name" "$status" "$output"
     record_case "$name" FAIL "EXIT_${status}" "tests/rustfs/run-d04.sh" "$label"
     unknown_fail CASE_COMMAND_UNKNOWN "$status" "${label} ${name} failed with status ${status}"
@@ -802,13 +887,10 @@ if [[ "$mode" == "publication" || "$mode" == "publication-smoke" || "$mode" == "
   require_pinned_protoc
   if [[ "$mode" == "publication" || "$mode" == "active-smoke" ]]; then
     log "verifying ${PUBLICATION_TARGET} has every executable case"
-    if publication_list="$(run_sanitized_capture cargo test --locked -p quervant-distributed --all-features \
-      --test "$PUBLICATION_TARGET" -- --list --ignored)"; then
-      :
-    else
-      status=$?
-      unknown_fail DISCOVERY_FAILED "$status" "${PUBLICATION_TARGET} discovery failed with status ${status}"
-    fi
+    discover_listing_or_fail "${PUBLICATION_TARGET} discovery failed" \
+      cargo test --locked -p quervant-distributed --all-features \
+      --test "$PUBLICATION_TARGET" -- --list --ignored
+    publication_list="$captured_listing"
     if [[ "$mode" == "publication" ]]; then
       for name in "${PUBLICATION_TESTS[@]}"; do
         if [[ "$(grep -Fxc "${name}: test" <<< "$publication_list")" != "1" ]]; then
@@ -822,13 +904,10 @@ if [[ "$mode" == "publication" || "$mode" == "publication-smoke" || "$mode" == "
     fi
   fi
   log "verifying the crate-internal publication cases"
-  if g2_list="$(run_sanitized_capture cargo test --locked -p quervant-distributed --all-features \
-    --lib -- --list --ignored)"; then
-    :
-  else
-    status=$?
-    unknown_fail DISCOVERY_FAILED "$status" "publication lib discovery failed with status ${status}"
-  fi
+  discover_listing_or_fail "publication lib discovery failed" \
+    cargo test --locked -p quervant-distributed --all-features \
+    --lib -- --list --ignored
+  g2_list="$captured_listing"
   if [[ "$mode" == "publication" ]]; then
     for name in "${PUBLICATION_G2_LIB_TESTS[@]}"; do
       if [[ "$(grep -Fc -- "${name}: test" <<< "$g2_list")" != "1" ]]; then
@@ -855,13 +934,10 @@ if [[ "$mode" == "publication" || "$mode" == "publication-smoke" || "$mode" == "
       test_fail INVALID_CASE_SELECTION "D05-G2 host process selection is empty"
     fi
     log "verifying ${HOST_PROCESS_TARGET} has every executable host case"
-    if host_process_list="$(run_sanitized_capture cargo test --locked -p quervant-distributed --all-features \
-      --test "$HOST_PROCESS_TARGET" -- --list --ignored)"; then
-      :
-    else
-      status=$?
-      unknown_fail DISCOVERY_FAILED "$status" "${HOST_PROCESS_TARGET} discovery failed with status ${status}"
-    fi
+    discover_listing_or_fail "${HOST_PROCESS_TARGET} discovery failed" \
+      cargo test --locked -p quervant-distributed --all-features \
+      --test "$HOST_PROCESS_TARGET" -- --list --ignored
+    host_process_list="$captured_listing"
     for name in "${HOST_PROCESS_TESTS[@]}"; do
       if [[ "$(grep -Fxc "${name}: test" <<< "$host_process_list")" != "1" ]]; then
         test_fail MISSING_OR_DUPLICATE_CASE "D05-G2 ${HOST_PROCESS_TARGET} target is missing or duplicating executable test ${name}"

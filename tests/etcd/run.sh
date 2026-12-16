@@ -10,6 +10,11 @@ result_outcome="UNSET"
 result_reason="UNSET"
 result_exit=0
 case_log=""
+capture_file=""
+capture_output=""
+capture_child_status=0
+capture_filter_failed=0
+discovered_listing=""
 artifact_dir=""
 standalone_artifact_dir=""
 work=""
@@ -34,6 +39,10 @@ unknown_fail() {
   local reason="$1" code="$2"
   shift 2
   printf 'run.sh: %s\n' "$*" >&2
+  if [[ "$code" -lt 1 || "$code" -gt 123 ]]; then
+    reason="ABNORMAL_CHILD_EXIT"
+    code=3
+  fi
   result_outcome="UNKNOWN"
   result_reason="$reason"
   result_exit="$code"
@@ -74,6 +83,9 @@ cleanup_artifact_temp() {
   if [[ -n "$case_log" ]]; then
     rm -f -- "$case_log" || true
   fi
+  if [[ -n "$capture_file" ]]; then
+    rm -f -- "$capture_file" || true
+  fi
   if [[ -n "$standalone_artifact_dir" ]]; then
     rm -rf -- "$standalone_artifact_dir" || true
   fi
@@ -98,9 +110,21 @@ finish_exit() {
       reason="UNCLASSIFIED_FAILURE"
       exit_code="$status"
     else
-      cleanup_artifact_temp
-      exit "$status"
+      outcome="UNKNOWN"
+      reason="ABNORMAL_RUNNER_EXIT"
+      exit_code=3
     fi
+  fi
+  if [[ "$outcome" == "PASS" ]]; then
+    if [[ "$exit_code" -ne 0 ]]; then
+      outcome="UNKNOWN"
+      reason="ABNORMAL_RUNNER_EXIT"
+      exit_code=3
+    fi
+  elif [[ "$exit_code" -lt 1 || "$exit_code" -gt 123 ]]; then
+    outcome="UNKNOWN"
+    reason="ABNORMAL_RUNNER_EXIT"
+    exit_code=3
   fi
   local write_status=0
   if [[ -s "$case_log" ]]; then
@@ -134,13 +158,23 @@ run_sanitized() {
   return "${pipeline_status[0]:-1}"
 }
 run_sanitized_capture() {
-  local output status
+  local -a pipeline_status
+  local filter_status
+  : > "$capture_file"
   set +e
-  output="$("$@" 2>&1 | python3 "${repo_root}/tests/qa/run_artifact.py" filter-output)"
-  status=$?
+  "$@" 2>&1 | python3 "${repo_root}/tests/qa/run_artifact.py" filter-output > "$capture_file"
+  pipeline_status=("${PIPESTATUS[@]}")
   set -e
-  printf '%s\n' "$output"
-  return "$status"
+  capture_child_status="${pipeline_status[0]:-1}"
+  filter_status="${pipeline_status[1]:-1}"
+  capture_output="$(<"$capture_file")"
+  if [[ "$filter_status" -ne 0 ]]; then
+    capture_filter_failed=1
+    printf 'run.sh: sanitized output filter failed (status %s)\n' "$filter_status" >&2
+    return 1
+  fi
+  capture_filter_failed=0
+  return "$capture_child_status"
 }
 
 # Select exactly one discovered full test name for a smoke leaf. The complete
@@ -221,15 +255,21 @@ run_exact_selected() {
   local -a cmd=(cargo test --locked -p quervant-distributed "$@" "$name")
   cmd+=(-- --ignored --exact --test-threads=1)
   local output status=0 passed failed ignored
-  output="$(run_sanitized_capture "${cmd[@]}")" || status=$?
+  run_sanitized_capture "${cmd[@]}" || status=$?
+  output="$capture_output"
   printf '%s\n' "$output"
+  if [[ "$capture_filter_failed" -ne 0 ]]; then
+    record_case "$name" ERROR "OUTPUT_FILTER_FAILED" "tests/etcd/run.sh" "$label output filter failed"
+    unknown_fail OUTPUT_FILTER_FAILED 3 "${label} ${name} output filter failed"
+  fi
   if [[ "$status" -ne 0 ]]; then
+    if [[ "$status" -lt 1 || "$status" -gt 123 ]]; then
+      record_case "$name" FAIL "EXIT_${status}" "tests/etcd/run.sh" "$label"
+      unknown_fail ABNORMAL_CHILD_EXIT 3 "${label} ${name} failed with abnormal status ${status}"
+    fi
     classify_failed_target "$label" "$name" "$status" "$output"
     record_case "$name" FAIL "EXIT_${status}" "tests/etcd/run.sh" "$label"
-    if [[ "$status" -ge 1 && "$status" -le 123 ]]; then
-      unknown_fail CASE_COMMAND_UNKNOWN "$status" "${label} ${name} failed with status ${status}"
-    fi
-    exit "$status"
+    unknown_fail CASE_COMMAND_UNKNOWN "$status" "${label} ${name} failed with status ${status}"
   fi
   passed="$(printf '%s\n' "$output" \
     | sed -n 's/^test result: ok\. \([0-9][0-9]*\) passed; \([0-9][0-9]*\) failed;.*/\1/p' \
@@ -264,15 +304,32 @@ discover_ignored() {
   local label="$1"
   shift
   local -a cmd=(cargo test --locked -p quervant-distributed "$@" -- --list --ignored)
-  local output status=0
-  output="$(run_sanitized_capture "${cmd[@]}")" || status=$?
-  if [[ "$status" -ne 0 ]]; then
-    if [[ "$status" -ge 1 && "$status" -le 123 ]]; then
-      unknown_fail DISCOVERY_FAILED "$status" "${label} discovery failed with status ${status}"
-    fi
-    exit "$status"
+  local status=0
+  : "$label"
+  run_sanitized_capture "${cmd[@]}" || status=$?
+  discovered_listing="$capture_output"
+  return "$status"
+}
+
+require_discovery_status() {
+  local message="$1" status="$2"
+  if [[ "$capture_filter_failed" -ne 0 ]]; then
+    unknown_fail OUTPUT_FILTER_FAILED 3 "${message} (output filter failed)"
   fi
-  printf '%s\n' "$output"
+  if [[ "$status" -ne 0 ]]; then
+    if [[ "$status" -lt 1 || "$status" -gt 123 ]]; then
+      unknown_fail ABNORMAL_CHILD_EXIT 3 "${message} with abnormal status ${status}"
+    fi
+    unknown_fail DISCOVERY_FAILED "$status" "${message} with status ${status}"
+  fi
+}
+
+run_discovery_required() {
+  local label="$1" message="$2"
+  shift 2
+  local status=0
+  discover_ignored "$label" "$@" || status=$?
+  require_discovery_status "$message" "$status"
 }
 
 check_nonempty_unique_cases() {
@@ -292,12 +349,16 @@ run_broad_target() {
   shift 2
   local -a cmd=(cargo test --locked -p quervant-distributed "$@")
   local output status=0
-  output="$(run_sanitized_capture "${cmd[@]}")" || status=$?
+  run_sanitized_capture "${cmd[@]}" || status=$?
+  output="$capture_output"
   printf '%s\n' "$output"
   local expected_count ok_count failed_count ignored_count summary_passed summary_failed summary_ignored
   expected_count="$(printf '%s\n' "$expected" | sed '/^$/d' | wc -l | tr -d ' ')"
+  if [[ "$capture_filter_failed" -ne 0 ]]; then
+    record_case "${label}_target" ERROR "OUTPUT_FILTER_FAILED" "tests/etcd/run.sh" "$label output filter failed"
+    unknown_fail OUTPUT_FILTER_FAILED 3 "${label} output filter failed"
+  fi
   if [[ "$status" -ne 0 ]]; then
-    classify_failed_target "$label" "" "$status" "$output"
     local failed_names failed_name
     failed_names="$(extract_failed_cases "$output")"
     if [[ -n "$failed_names" ]]; then
@@ -308,10 +369,10 @@ run_broad_target() {
     else
       record_case "${label}_target" FAIL "EXIT_${status}" "tests/etcd/run.sh" "$label"
     fi
-    if [[ "$status" -ge 1 && "$status" -le 123 ]]; then
-      unknown_fail TARGET_COMMAND_UNKNOWN "$status" "${label} failed with status ${status}"
+    if [[ "$status" -lt 1 || "$status" -gt 123 ]]; then
+      unknown_fail ABNORMAL_CHILD_EXIT 3 "${label} failed with abnormal status ${status}"
     fi
-    exit "$status"
+    unknown_fail TARGET_COMMAND_UNKNOWN "$status" "${label} failed with status ${status}"
   fi
   ok_count="$(printf '%s\n' "$output" | sed -n 's/^test [A-Za-z0-9_.:-]* \.\.\. ok$//p' | wc -l | tr -d ' ')"
   failed_count="$(printf '%s\n' "$output" | sed -n 's/^test [A-Za-z0-9_.:-]* \.\.\. FAILED$/x/p' | wc -l | tr -d ' ')"
@@ -358,16 +419,22 @@ main() {
     exit 2
   fi
   chmod 600 "$case_log" || true
+  if ! capture_file="$(umask 077 && mktemp "${TMPDIR:-/tmp}/quervant-etcd-capture.XXXXXX")"; then
+    rm -f -- "$case_log" || true
+    printf 'run.sh: could not create private sanitized capture file\n' >&2
+    exit 2
+  fi
+  chmod 600 "$capture_file" || true
   if [[ -n "${CODEGRINDER_CHECK_ARTIFACT_DIR:-}" ]]; then
     artifact_dir="${CODEGRINDER_CHECK_ARTIFACT_DIR}"
     if ! python3 tests/qa/run_artifact.py validate-dir "$artifact_dir"; then
-      rm -f -- "$case_log" || true
+      cleanup_artifact_temp
       printf 'run.sh: CODEGRINDER_CHECK_ARTIFACT_DIR is not an owned private directory\n' >&2
       exit 2
     fi
   else
     if ! standalone_artifact_dir="$(umask 077 && mktemp -d "${TMPDIR:-/tmp}/quervant-etcd-artifact.XXXXXX")"; then
-      rm -f -- "$case_log" || true
+      cleanup_artifact_temp
       printf 'run.sh: could not create private standalone artifact directory\n' >&2
       exit 2
     fi
@@ -415,7 +482,12 @@ main() {
   [ -n "$etcdctl_bin" ] || env_fail ETCD_INSTALL_FAILED "missing etcdctl_bin"
 
   echo "== resolve pinned vendored protoc =="
-  if ! run_sanitized cargo fetch --locked >/dev/null; then
+  local fetch_status=0
+  run_sanitized cargo fetch --locked >/dev/null || fetch_status=$?
+  if [[ "$fetch_status" -ne 0 ]]; then
+    if [[ "$fetch_status" -lt 1 || "$fetch_status" -gt 123 ]]; then
+      unknown_fail ABNORMAL_CHILD_EXIT 3 "cargo fetch --locked failed with abnormal status ${fetch_status}"
+    fi
     env_fail CARGO_FETCH_FAILED "cargo fetch --locked failed"
   fi
   local expected_protoc
@@ -443,7 +515,8 @@ main() {
   if [ "$mode" != active-smoke ]; then
   echo "== Real etcd catalog integration tests =="
   local catalog_listing catalog_cases active_catalog_case
-  catalog_listing="$(discover_ignored "catalog" --test catalog_etcd)" || return 1
+  run_discovery_required "catalog" "catalog discovery failed" --test catalog_etcd
+  catalog_listing="$discovered_listing"
   catalog_cases="$(extract_listed_cases "$catalog_listing")"
   check_nonempty_unique_cases "catalog_etcd target" "$catalog_cases" MISSING_OR_DUPLICATE_CASE
   active_catalog_case="$(select_d05_case "$catalog_cases" \
@@ -457,11 +530,11 @@ main() {
   # the broad serial control suite executes it. Ordinary (non-ignored) listing
   # entries are not an execution proof and must not satisfy this selection.
   echo "== Discover D05-D real reader-report case =="
-  local control_listing control_cases control_all_cases control_count
-  if ! control_listing="$(cargo test --locked -p quervant-distributed --test control_etcd \
-    -- --list --ignored 2>&1 | python3 "${repo_root}/tests/qa/run_artifact.py" filter-output)"; then
-    test_fail DISCOVERY_FAILED "D05-D control case discovery failed"
-  fi
+  local control_listing control_cases control_all_cases control_count control_status=0
+  run_sanitized_capture cargo test --locked -p quervant-distributed --test control_etcd \
+    -- --list --ignored || control_status=$?
+  control_listing="$capture_output"
+  require_discovery_status "D05-D control case discovery failed" "$control_status"
   control_all_cases="$(extract_listed_cases "$control_listing")"
   control_cases="$(printf '%s\n' "$control_all_cases" \
     | grep -E '(^|::)reader_report_real_etcd_tag4_replay_stale_and_lease_loss$' || true)"
@@ -481,8 +554,8 @@ main() {
 
   echo "== Real etcd provisioning integration tests =="
   local provisioning_listing provisioning_cases
-  provisioning_listing="$(discover_ignored "provisioning" --test provisioning_etcd)" \
-    || return 1
+  run_discovery_required "provisioning" "provisioning discovery failed" --test provisioning_etcd
+  provisioning_listing="$discovered_listing"
   provisioning_cases="$(extract_listed_cases "$provisioning_listing")"
   check_nonempty_unique_cases "provisioning_etcd target" "$provisioning_cases" \
     MISSING_OR_DUPLICATE_CASE
@@ -491,7 +564,8 @@ main() {
 
   echo "== Real etcd writer-grant allocation integration tests =="
   local grant_listing grant_cases active_grant_case
-  grant_listing="$(discover_ignored "grant" --test grant_etcd)" || return 1
+  run_discovery_required "grant" "grant discovery failed" --test grant_etcd
+  grant_listing="$discovered_listing"
   grant_cases="$(extract_listed_cases "$grant_listing")"
   check_nonempty_unique_cases "grant_etcd target" "$grant_cases" \
     MISSING_OR_DUPLICATE_CASE
@@ -506,11 +580,11 @@ main() {
   # the integration target and the in-crate real fault target before serial
   # execution. Either missing/zero discovery result is a hard failure.
   echo "== Discover D05 enrolment integration cases =="
-  local enrollment_listing enrollment_cases case_name duplicates
-  if ! enrollment_listing="$(cargo test --locked -p quervant-distributed \
-    --test enrollment_etcd -- --list --ignored 2>&1 | python3 "${repo_root}/tests/qa/run_artifact.py" filter-output)"; then
-    test_fail DISCOVERY_FAILED "enrolment case discovery failed"
-  fi
+  local enrollment_listing enrollment_cases case_name duplicates enrollment_status=0
+  run_sanitized_capture cargo test --locked -p quervant-distributed \
+    --test enrollment_etcd -- --list --ignored || enrollment_status=$?
+  enrollment_listing="$capture_output"
+  require_discovery_status "enrolment case discovery failed" "$enrollment_status"
   enrollment_cases="$(printf '%s\n' "$enrollment_listing" \
     | sed -n 's/^\(.*enrollment_real_[A-Za-z0-9_]*\): test$/\1/p')"
   [ -n "$enrollment_cases" ] \
@@ -521,11 +595,11 @@ main() {
   printf '%s\n' "$enrollment_cases"
 
   echo "== Discover D05 in-crate real fault cases =="
-  local lib_listing lib_cases
-  if ! lib_listing="$(cargo test --locked -p quervant-distributed \
-    --lib -- --list --ignored 2>&1 | python3 "${repo_root}/tests/qa/run_artifact.py" filter-output)"; then
-    test_fail DISCOVERY_FAILED "in-crate enrolment case discovery failed"
-  fi
+  local lib_listing lib_cases lib_status=0
+  run_sanitized_capture cargo test --locked -p quervant-distributed \
+    --lib -- --list --ignored || lib_status=$?
+  lib_listing="$capture_output"
+  require_discovery_status "in-crate enrolment case discovery failed" "$lib_status"
   lib_cases="$(printf '%s\n' "$lib_listing" \
     | sed -n 's/^\(.*enrollment_real_[A-Za-z0-9_]*\): test$/\1/p')"
   [ -n "$lib_cases" ] \
@@ -574,16 +648,16 @@ main() {
   if [ "$mode" = active-smoke ]; then
     local active_catalog_listing active_catalog_cases active_catalog_case
     local active_grant_listing active_grant_cases active_grant_case
-    active_catalog_listing="$(discover_ignored "D05-H catalog case" --test catalog_etcd)" \
-      || return 1
+    run_discovery_required "D05-H catalog case" "D05-H catalog case discovery failed" --test catalog_etcd
+    active_catalog_listing="$discovered_listing"
     active_catalog_cases="$(extract_listed_cases "$active_catalog_listing")"
     check_nonempty_unique_cases "D05-H catalog target" "$active_catalog_cases" \
       MISSING_ACTIVE_CASE
     active_catalog_case="$(select_d05_case "$active_catalog_cases" \
       active_real_catalog_views_rename_and_refusals "active catalog smoke case")" \
       || test_fail MISSING_ACTIVE_CASE "active catalog case is missing or duplicated"
-    active_grant_listing="$(discover_ignored "D05-H grant case" --test grant_etcd)" \
-      || return 1
+    run_discovery_required "D05-H grant case" "D05-H grant case discovery failed" --test grant_etcd
+    active_grant_listing="$discovered_listing"
     active_grant_cases="$(extract_listed_cases "$active_grant_listing")"
     check_nonempty_unique_cases "D05-H grant target" "$active_grant_cases" \
       MISSING_ACTIVE_CASE
