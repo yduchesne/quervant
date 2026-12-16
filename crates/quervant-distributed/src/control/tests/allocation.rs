@@ -15,7 +15,7 @@ use quervant_objectstore::{
     ObjectVersion, PutOutcome, PutPrecondition, TransferLimits, VersionedObject,
 };
 
-use crate::catalog::store::{grant_key, provisioning_key, recovery_key};
+use crate::catalog::store::{grant_key, op_key, provisioning_key, recovery_key};
 use crate::catalog::{
     EntryVersion, IndexId, LogicalShardId, OperationId, ProvisioningOperationId, RoutingTopology,
 };
@@ -306,6 +306,58 @@ impl Fixture {
             FinishOutcome::Provisioned
         );
         self
+    }
+
+    /// Rewrite only the validated index lifecycle byte to tag 6 and reseal the
+    /// format-1 QCAT checksum (fixture-only; no production path produces Active).
+    fn seed_active(&self) {
+        let key = index_key(1);
+        let mut value = self.value(&key).expect("seeded index record");
+        let name_len = usize::from(value[12 + 16 + 8]);
+        let lifecycle_offset = 12 + 16 + 8 + 1 + name_len;
+        assert_eq!(value[lifecycle_offset], 5, "fixture starts Provisioned");
+        value[lifecycle_offset] = 6;
+        let body_len = value.len() - 32;
+        let mut hasher = Sha256::new();
+        hasher.update(b"quervant-catalog-record-v1\0");
+        hasher.update(&value[..body_len]);
+        value.truncate(body_len);
+        value.extend_from_slice(&hasher.finalize());
+        let at = self.revision() + 1;
+        self.model.lock().unwrap().put_at(at, key, value, 0);
+        assert_eq!(
+            crate::catalog::codec::IndexRecord::decode(&self.value(&index_key(1)).unwrap())
+                .unwrap()
+                .lifecycle,
+            IndexLifecycle::Active
+        );
+    }
+
+    fn raw_progress(&self, bitmap: &[u8], schema_sha: [u8; 32]) -> Vec<u8> {
+        let operation = provisioning_op(ALLOCATION_OP);
+        let mut body = Vec::new();
+        body.extend_from_slice(&CID_BYTES);
+        body.extend_from_slice(&1u64.to_be_bytes());
+        body.extend_from_slice(operation.as_bytes());
+        body.extend_from_slice(&self.seed.schema_version.to_be_bytes());
+        body.extend_from_slice(&schema_sha);
+        body.extend_from_slice(&self.count.to_be_bytes());
+        body.extend_from_slice(&1u16.to_be_bytes());
+        body.extend_from_slice(&1u64.to_be_bytes());
+        body.extend_from_slice(&u16::try_from(bitmap.len()).unwrap().to_be_bytes());
+        body.extend_from_slice(bitmap);
+        qcat(6, &body)
+    }
+
+    fn current_entry_version(&self) -> EntryVersion {
+        crate::catalog::codec::IndexRecord::decode(&self.value(&index_key(1)).unwrap())
+            .unwrap()
+            .entry_version
+    }
+
+    fn receipt(&self, operation: OperationId) -> crate::catalog::codec::ReceiptRecord {
+        crate::catalog::codec::ReceiptRecord::decode(&self.value(&op_key(operation)).unwrap())
+            .unwrap()
     }
 
     pub(super) fn shard(&self, ordinal: u32) -> LogicalShardId {
@@ -1389,6 +1441,383 @@ async fn g7_epoch_max_is_allocated_once_then_overflow_is_terminal() {
     assert_eq!(fixture.objects.conditional_write_calls(), 0);
     assert_eq!(fixture.objects.versioned_read_calls(), 0);
     assert!(fixture.objects.get_calls() >= 1);
+}
+
+// ===========================================================================
+// D05-H — format-1 Active admission parity and provisioning refusals.
+// ===========================================================================
+
+#[tokio::test]
+async fn active_t3_provisioning_operations_refuse_without_writing_and_receipts_stay_readable() {
+    let mut fixture = Fixture::ready(2).await;
+    fixture.seed_active();
+    let operation = provisioning_op(ALLOCATION_OP);
+    let begin_receipt = fixture.receipt(operation.operation_id());
+    let finish_receipt = fixture.receipt(op(FINISH_OP));
+    assert_eq!(begin_receipt.command_kind, 6);
+    assert_eq!(
+        begin_receipt.resulting_lifecycle,
+        IndexLifecycle::Provisioning
+    );
+    assert_eq!(finish_receipt.command_kind, 7);
+    assert_eq!(
+        finish_receipt.resulting_lifecycle,
+        IndexLifecycle::Provisioned
+    );
+    let begin_bytes = fixture.value(&op_key(operation.operation_id())).unwrap();
+    let finish_bytes = fixture.value(&op_key(op(FINISH_OP))).unwrap();
+
+    let before = model_image(&fixture.model.lock().unwrap());
+    let revision = fixture.revision();
+    let txns = count_invocations(&fixture.connector, |invocation| {
+        matches!(invocation, ScriptInvocation::Provisioning(_))
+    });
+    let entry_version = fixture.current_entry_version();
+    // A fresh Begin on Active is rejected before any plan/submission.
+    assert_eq!(
+        fixture
+            .coord
+            .begin_provisioning(id1(), entry_version, provisioning_op(0x63))
+            .await
+            .unwrap_err(),
+        ControlError::InvalidLifecycle
+    );
+    // An old Begin receipt cannot authorize a replay write on Active either.
+    assert_eq!(
+        fixture
+            .coord
+            .begin_provisioning(id1(), EntryVersion::new(1).unwrap(), operation)
+            .await
+            .unwrap_err(),
+        ControlError::InvalidLifecycle
+    );
+    assert_eq!(
+        fixture
+            .coord
+            .confirm_provisioning_shard(id1(), operation, 0, &fixture.objects)
+            .await
+            .unwrap_err(),
+        ControlError::InvalidLifecycle
+    );
+    assert_eq!(
+        fixture
+            .coord
+            .finish_provisioning(id1(), operation, op(FINISH_OP), &fixture.objects)
+            .await
+            .unwrap_err(),
+        ControlError::InvalidLifecycle
+    );
+    assert_eq!(fixture.revision(), revision, "no provisioning write");
+    assert_eq!(
+        count_invocations(&fixture.connector, |invocation| matches!(
+            invocation,
+            ScriptInvocation::Provisioning(_)
+        )),
+        txns,
+        "no provisioning transaction submitted"
+    );
+    assert_eq!(model_image(&fixture.model.lock().unwrap()), before);
+    assert_eq!(
+        fixture.value(&op_key(operation.operation_id())).unwrap(),
+        begin_bytes,
+        "historical Begin receipt is unchanged"
+    );
+    assert_eq!(
+        fixture.value(&op_key(op(FINISH_OP))).unwrap(),
+        finish_bytes,
+        "historical Finish receipt is unchanged"
+    );
+    assert_eq!(
+        fixture
+            .receipt(operation.operation_id())
+            .resulting_lifecycle,
+        IndexLifecycle::Provisioning
+    );
+    assert_eq!(
+        fixture.receipt(op(FINISH_OP)).resulting_lifecycle,
+        IndexLifecycle::Provisioned
+    );
+}
+
+#[tokio::test]
+async fn active_t3_missing_progress_grant_recovery_or_binding_fails_closed() {
+    // Positive control: a complete Active fixture allocates exactly one grant,
+    // matching the Provisioned control's durable bytes and provider work.
+    let mut provisioned = Fixture::ready(2).await;
+    let grant_get_before = provisioned.objects.get_calls();
+    let provisioned_grant = provisioned
+        .allocate(0)
+        .await
+        .expect("Provisioned allocation");
+    let provisioned_gets = provisioned.objects.get_calls() - grant_get_before;
+    assert_eq!(provisioned.connector.grant_txn_calls(), 1);
+
+    let mut active = Fixture::ready(2).await;
+    active.seed_active();
+    let key = grant_key(active.shard(0));
+    let before = model_image(&active.model.lock().unwrap());
+    let get_before = active.objects.get_calls();
+    let grant = active.allocate(0).await.expect("Active allocation");
+    assert_eq!(grant, provisioned_grant);
+    assert_eq!(active.objects.get_calls() - get_before, provisioned_gets);
+    assert_eq!(active.connector.grant_txn_calls(), 1);
+    let after = model_image(&active.model.lock().unwrap());
+    assert_eq!(after.0, before.0 + 1);
+    let changed: Vec<Vec<u8>> = after
+        .1
+        .iter()
+        .filter(|(k, v)| before.1.get(*k) != Some(*v))
+        .map(|(k, _)| k.clone())
+        .collect();
+    assert_eq!(changed, vec![key.clone()]);
+
+    // Incomplete progress bitmap is corruption with no write or domain repair.
+    for bitmap in [[0b01u8], [0b10u8], [0b00u8]] {
+        let mut fixture = Fixture::ready(2).await;
+        fixture.seed_active();
+        let progress = provisioning_key(id1());
+        let bytes = fixture.raw_progress(&bitmap, fixture.seed.sha);
+        let at = fixture.revision() + 1;
+        fixture
+            .model
+            .lock()
+            .unwrap()
+            .put_at(at, progress.clone(), bytes.clone(), 0);
+        let before = model_image(&fixture.model.lock().unwrap());
+        let txns = fixture.connector.grant_txn_calls();
+        assert_eq!(
+            fixture.allocate(0).await.unwrap_err(),
+            ControlError::CorruptMetadata,
+            "bitmap {bitmap:?}"
+        );
+        assert_eq!(fixture.connector.grant_txn_calls(), txns);
+        assert_eq!(model_image(&fixture.model.lock().unwrap()), before);
+        assert_eq!(fixture.value(&progress).unwrap(), bytes);
+    }
+
+    // Frozen binding mismatch between the complete progress record and the
+    // Active index is corruption, never a rewrite or a fresh provisioning op.
+    let mut fixture = Fixture::ready(2).await;
+    fixture.seed_active();
+    let progress = provisioning_key(id1());
+    let bytes = fixture.raw_progress(&[0b11], [0x99; 32]);
+    let at = fixture.revision() + 1;
+    fixture
+        .model
+        .lock()
+        .unwrap()
+        .put_at(at, progress.clone(), bytes.clone(), 0);
+    let before = model_image(&fixture.model.lock().unwrap());
+    assert_eq!(
+        fixture.allocate(0).await.unwrap_err(),
+        ControlError::CorruptMetadata
+    );
+    assert_eq!(fixture.connector.grant_txn_calls(), 0);
+    assert_eq!(model_image(&fixture.model.lock().unwrap()), before);
+    assert_eq!(fixture.value(&progress).unwrap(), bytes);
+
+    // Missing allocation domain: refusal without creating it.
+    let mut fixture = Fixture::ready(2).await;
+    fixture.seed_active();
+    let key = grant_key(fixture.shard(0));
+    let at = fixture.revision() + 1;
+    fixture.model.lock().unwrap().delete_at(at, &key);
+    let before = model_image(&fixture.model.lock().unwrap());
+    assert_eq!(
+        fixture.allocate(0).await.unwrap_err(),
+        ControlError::MissingAuthority
+    );
+    assert_eq!(fixture.connector.grant_txn_calls(), 0);
+    assert_eq!(model_image(&fixture.model.lock().unwrap()), before);
+    assert_eq!(fixture.value(&key), None, "missing grant is not recreated");
+
+    // Missing recovery gate: refusal without creating it.
+    let mut fixture = Fixture::ready(2).await;
+    fixture.seed_active();
+    let gate = recovery_key(fixture.shard(0));
+    let at = fixture.revision() + 1;
+    fixture.model.lock().unwrap().delete_at(at, &gate);
+    let before = model_image(&fixture.model.lock().unwrap());
+    assert_eq!(
+        fixture.allocate(0).await.unwrap_err(),
+        ControlError::MissingAuthority
+    );
+    assert_eq!(fixture.connector.grant_txn_calls(), 0);
+    assert_eq!(model_image(&fixture.model.lock().unwrap()), before);
+    assert_eq!(fixture.value(&gate), None, "missing gate is not recreated");
+}
+
+#[tokio::test]
+async fn active_t4_t6_paired_allocation_placement_and_observation_parity() {
+    let enrollment = super::enrollment::entry(1, 1);
+    let mut provisioned = Fixture::d05_ready(1, vec![enrollment.clone()]).await;
+    let provisioned_grant = provisioned.allocate(0).await.expect("Provisioned grant");
+    let shard = provisioned.shard(0);
+    let objects_before = (
+        provisioned.objects.get_calls(),
+        provisioned.objects.put_calls(),
+        provisioned.objects.conditional_write_calls(),
+    );
+    let reads_before = provisioned.connector.invocations().len();
+    let p_writer = provisioned
+        .node
+        .writer_observation(shard, &enrollment)
+        .await
+        .expect("Provisioned writer observation");
+    let p_writer_reads = provisioned.connector.invocations().len() - reads_before;
+    let p_reader_before = provisioned.connector.invocations().len();
+    let p_reader = provisioned
+        .node
+        .reader_observation(shard, &enrollment)
+        .await
+        .expect("Provisioned reader observation");
+    let p_reader_reads = provisioned.connector.invocations().len() - p_reader_before;
+    // Repeating the same observation performs the same bounded work and no
+    // provider mutation.
+    let repeat_before = provisioned.connector.invocations().len();
+    let p_writer_repeat = provisioned
+        .node
+        .writer_observation(shard, &enrollment)
+        .await
+        .expect("Provisioned repeat writer observation");
+    let p_repeat_reads = provisioned.connector.invocations().len() - repeat_before;
+    assert_eq!(p_writer.grant, p_writer_repeat.grant);
+    assert_eq!(
+        (
+            provisioned.objects.get_calls(),
+            provisioned.objects.put_calls(),
+            provisioned.objects.conditional_write_calls(),
+        ),
+        objects_before,
+        "observations never touch the ObjectStore"
+    );
+
+    let mut active = Fixture::d05_ready(1, vec![enrollment.clone()]).await;
+    active.seed_active();
+    // Placement is preserved: desired binding, policy and catalog_current.
+    let view = read_view(&active.connector).await;
+    let managed = &view.managed()[0];
+    assert!(managed.catalog_current());
+    assert_eq!(managed.index_id(), id1());
+    let active_grant = active.allocate(0).await.expect("Active grant");
+    assert_eq!(active_grant, provisioned_grant);
+    assert_eq!(active.connector.grant_txn_calls(), 1);
+
+    let active_objects_before = (
+        active.objects.get_calls(),
+        active.objects.put_calls(),
+        active.objects.conditional_write_calls(),
+    );
+    let active_writer_before = active.connector.invocations().len();
+    let a_writer = active
+        .node
+        .writer_observation(shard, &enrollment)
+        .await
+        .expect("Active writer observation");
+    let a_writer_reads = active.connector.invocations().len() - active_writer_before;
+    let active_reader_before = active.connector.invocations().len();
+    let a_reader = active
+        .node
+        .reader_observation(shard, &enrollment)
+        .await
+        .expect("Active reader observation");
+    let a_reader_reads = active.connector.invocations().len() - active_reader_before;
+    let active_repeat_before = active.connector.invocations().len();
+    let a_writer_repeat = active
+        .node
+        .writer_observation(shard, &enrollment)
+        .await
+        .expect("Active repeat writer observation");
+    let a_repeat_reads = active.connector.invocations().len() - active_repeat_before;
+
+    assert_eq!(a_writer_reads, p_writer_reads);
+    assert_eq!(a_reader_reads, p_reader_reads);
+    assert_eq!(a_repeat_reads, p_repeat_reads);
+    assert_eq!(a_writer.grant, p_writer.grant);
+    assert_eq!(a_writer.assignment, p_writer.assignment);
+    assert_eq!(a_writer.schema_version, p_writer.schema_version);
+    assert_eq!(a_writer.schema_sha, p_writer.schema_sha);
+    assert_eq!(a_writer.routing, p_writer.routing);
+    assert_eq!(a_writer_repeat.grant, p_writer_repeat.grant);
+    assert_eq!(a_reader.schema_version, p_reader.schema_version);
+    assert_eq!(a_reader.schema.sha(), p_reader.schema.sha());
+    assert_eq!(a_reader.enrollment_current, p_reader.enrollment_current);
+    assert!(a_reader.enrollment_current);
+    assert!(a_reader.recovery.is_some());
+    assert!(a_writer.recovery.is_some());
+    assert_eq!(
+        (
+            active.objects.get_calls(),
+            active.objects.put_calls(),
+            active.objects.conditional_write_calls(),
+        ),
+        active_objects_before,
+        "Active observations add no provider calls"
+    );
+
+    // Owner installation on Active produces the same exact QPUB bytes and one
+    // CAS as the Provisioned control.
+    let p_before = provisioned.etcd_image();
+    let p_store = provisioned.guarded();
+    provisioned
+        .coord
+        .install_owner(shard, provisioned_grant.grant_id(), &p_store)
+        .await
+        .expect("Provisioned owner install");
+    assert_eq!(provisioned.etcd_image(), p_before);
+    let a_before = active.etcd_image();
+    let a_store = active.guarded();
+    active
+        .coord
+        .install_owner(shard, active_grant.grant_id(), &a_store)
+        .await
+        .expect("Active owner install");
+    assert_eq!(active.etcd_image(), a_before);
+    assert_eq!(active.pointer_object(0), provisioned.pointer_object(0));
+    assert_eq!((a_store.swaps(), a_store.mutation_counts()), (1, (0, 0, 0)));
+
+    // Stale assignment: retiring the writer row makes both observations refuse
+    // after the same bounded read path with no provider call.
+    let mut stale = Fixture::d05_ready(1, vec![enrollment.clone()]).await;
+    stale.seed_active();
+    stale.allocate(0).await.expect("Active grant before stale");
+    rewrite_state(&stale.model, |state| {
+        state.managed[0].shards[0].writer = None;
+    });
+    let objects_before = (
+        stale.objects.get_calls(),
+        stale.objects.put_calls(),
+        stale.objects.conditional_write_calls(),
+    );
+    assert_eq!(
+        stale
+            .node
+            .writer_observation(shard, &enrollment)
+            .await
+            .err(),
+        Some(ControlError::StaleAssignment)
+    );
+    assert_eq!(
+        (
+            stale.objects.get_calls(),
+            stale.objects.put_calls(),
+            stale.objects.conditional_write_calls(),
+        ),
+        objects_before
+    );
+
+    // Wrong incarnation/enrollment identity is refused before any control read.
+    let wrong = super::enrollment::entry(1, 2);
+    let before = stale.connector.invocations().len();
+    assert_eq!(
+        stale.node.writer_observation(shard, &wrong).await.err(),
+        Some(ControlError::LeaseLost)
+    );
+    assert_eq!(
+        stale.node.reader_observation(shard, &wrong).await.err(),
+        Some(ControlError::LeaseLost)
+    );
+    assert_eq!(stale.connector.invocations().len(), before);
 }
 
 // ===========================================================================

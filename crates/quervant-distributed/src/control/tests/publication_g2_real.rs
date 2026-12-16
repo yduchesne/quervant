@@ -49,8 +49,8 @@ use quervant_core::search::{LexicalSearcher, SearchLimits};
 use quervant_core::segment::{Manifest, SegmentLimits};
 
 use quervant_distributed::catalog::{
-    EtcdCatalog, IndexId, IndexName, LogicalShardId, OperationId, ProvisioningOperationId,
-    RoutingTopology,
+    EtcdCatalog, IndexId, IndexLifecycle, IndexName, LogicalShardId, OperationId,
+    ProvisioningOperationId, RoutingTopology,
 };
 use quervant_distributed::control::{
     Advertisement, BeginOutcome, ConfirmOutcome, ControlError, ControlReader, Coordinator,
@@ -229,9 +229,11 @@ fn closed_gate_record(index: IndexId, shard: u32) -> Vec<u8> {
     let mut body = CID_BYTES.to_vec();
     body.extend_from_slice(&index.get().to_be_bytes());
     body.extend_from_slice(&shard.to_be_bytes());
+    body.extend_from_slice(&1u64.to_be_bytes());
+    body.push(2); // FENCING
+    body.push(1); // operation present
+    body.extend_from_slice(&1u64.to_be_bytes());
     body.extend_from_slice(&2u64.to_be_bytes());
-    body.push(2);
-    body.push(0);
     qcat(8, &body)
 }
 
@@ -602,6 +604,87 @@ impl<S: ConditionalObjectStore> ConditionalObjectStore for GuardedStore<S> {
         }
         result
     }
+}
+
+/// Reseal one format-1 QCAT frame after its validated lifecycle byte changed.
+fn reseal_qcat(mut value: Vec<u8>) -> Vec<u8> {
+    assert_eq!(&value[..4], b"QCAT");
+    let body_len = u32::from_be_bytes(value[8..12].try_into().unwrap()) as usize;
+    assert_eq!(value.len(), 12 + body_len + 32);
+    let mut hasher = Sha256::new();
+    hasher.update(b"quervant-catalog-record-v1\0");
+    hasher.update(&value[..12 + body_len]);
+    value.truncate(12 + body_len);
+    value.extend_from_slice(&hasher.finalize());
+    value
+}
+
+/// Seed format-1 Active only after a real completed Provisioned fixture: copy
+/// the validated index body, change only lifecycle to tag 6, reseal the QCAT
+/// checksum and write through the fixture-only root client.
+async fn seed_active_etcd(cluster: &mut ClusterFixture, index: IndexId) -> Vec<u8> {
+    let key = format!("/quervant/v1/catalog/indexes/{:016x}", index.get()).into_bytes();
+    let before = cluster.root().snapshot(b"/quervant/v1/").await;
+    let provisioned = before
+        .records
+        .get(&key)
+        .expect("seeded index record")
+        .value
+        .clone();
+    let name_len = usize::from(provisioned[12 + 16 + 8]);
+    let offset = 12 + 16 + 8 + 1 + name_len;
+    assert_eq!(provisioned[offset], 5, "fixture starts Provisioned");
+    let mut active = provisioned.clone();
+    active[offset] = 6;
+    let active = reseal_qcat(active);
+    cluster
+        .root()
+        .try_put(&key, &active)
+        .await
+        .expect("Active seed put");
+    let after = cluster.root().snapshot(b"/quervant/v1/").await;
+    assert_eq!(after.revision, before.revision + 1);
+    assert_eq!(after.records.len(), before.records.len());
+    for (other_key, before_record) in &before.records {
+        let after_record = after
+            .records
+            .get(other_key)
+            .unwrap_or_else(|| panic!("missing record after Active seed {other_key:?}"));
+        if *other_key == key {
+            assert_eq!(before_record.value, provisioned);
+            assert_eq!(after_record.value, active);
+        } else {
+            assert_eq!(
+                before_record, after_record,
+                "Active seed changed {other_key:?}"
+            );
+        }
+    }
+    assert_eq!(
+        cluster
+            .root()
+            .try_exact(&key)
+            .await
+            .expect("raw Active read")
+            .expect("present")
+            .value,
+        active
+    );
+    let mut catalog = EtcdCatalog::open(cluster.config(&cluster.pki.catalog_writer))
+        .await
+        .expect("catalog open");
+    let view = catalog.view().await.expect("catalog view");
+    assert_eq!(
+        catalog
+            .get_by_id(&view, index)
+            .await
+            .expect("Active entry")
+            .expect("present")
+            .metadata()
+            .lifecycle(),
+        IndexLifecycle::Active
+    );
+    active
 }
 
 // ---------------------------------------------------------------------------
@@ -3413,6 +3496,405 @@ async fn publication_g2_real_r10_reconcile_acknowledgment_loss() {
         crate::control::RecoveryOutcome::Reopened
     );
     assert!(rig.allocation().await.is_empty());
+    rig.finish().await;
+}
+
+// ===========================================================================
+// D05-H — format-1 Active owner, publication, history and recovery barrier.
+// ===========================================================================
+
+#[tokio::test]
+#[ignore = "requires owned three-member etcd and pinned RustFS; run tests/distributed/run-publication.sh"]
+async fn active_real_publication_recovery_barrier() {
+    let mut rig = integrated_real_rig("active-real").await;
+    let index = rig.index;
+    let shard = rig.shard();
+    let pointer_path = rig.pointer_path();
+    seed_active_etcd(&mut rig.cluster, index).await;
+
+    let etcd_before_publish = rig.etcd_image().await;
+    let initial = rig.fixture.root_get(&pointer_path);
+    assert_eq!(initial.body, owner_qpub(shard, 2, 1, 1, 1));
+    let initial_etag = initial.etag().expect("initial ETag");
+
+    // Generation one through the real sealed caller on Active.
+    let alpha = rig
+        .prepare_text(RemoteBaseGeneration::Empty, "alpha", "alpha")
+        .await;
+    let first_attempt = rig.attempt(2, RemoteBaseGeneration::Empty, &alpha, 0xa1, 1);
+    let first_intent = rig.intent(&first_attempt, 1, 1, 1);
+    let caller = rig.caller(1, 1);
+    rig.store.reset();
+    assert_eq!(
+        rig.publish(&caller, first_attempt.clone()).await.unwrap(),
+        ReconcileOutcome::CommittedCurrent
+    );
+    assert_eq!(rig.store.counts().1, 1, "one publication CAS");
+    assert_eq!(rig.store.counts().2, 0, "publication never deletes");
+    let first_intent_bytes = rig.fixture.root_get(&rig.intent_path(&first_intent)).body;
+    assert_eq!(
+        first_intent_bytes,
+        first_intent.encode().expect("canonical QINT")
+    );
+    let expected_first = committed_owner_qpub(
+        shard,
+        3,
+        1,
+        1,
+        1,
+        1,
+        &rig.manifest_bytes(alpha.candidate()),
+        *first_intent.publication_id().as_bytes(),
+        &first_intent_bytes,
+    );
+    let first_pointer = rig.fixture.root_get(&pointer_path);
+    assert_eq!(first_pointer.body, expected_first);
+    let first_etag = first_pointer.etag().expect("first ETag");
+    assert_ne!(first_etag, initial_etag);
+    assert_ne!(
+        rig.fixture.root_get(&rig.history_path(1)).status,
+        200,
+        "generation one writes no predecessor history"
+    );
+
+    // Generation two under an applied-but-unacknowledged provider CAS.
+    let beta = rig
+        .prepare_text(
+            RemoteBaseGeneration::Committed(alpha.candidate().clone()),
+            "beta",
+            "beta",
+        )
+        .await;
+    let second_attempt = rig.attempt(
+        3,
+        RemoteBaseGeneration::Committed(alpha.candidate().clone()),
+        &beta,
+        0xa2,
+        1,
+    );
+    let second_intent = rig.intent(&second_attempt, 1, 1, 1);
+    rig.store.reset();
+    rig.store
+        .uncertain_cas_applied
+        .store(true, Ordering::SeqCst);
+    assert_eq!(
+        rig.publish(&caller, second_attempt.clone()).await.unwrap(),
+        ReconcileOutcome::CommittedCurrent
+    );
+    assert_eq!(rig.store.counts().1, 1, "exactly one CAS under lost ack");
+    let second_intent_bytes = rig.fixture.root_get(&rig.intent_path(&second_intent)).body;
+    assert_eq!(
+        second_intent_bytes,
+        second_intent.encode().expect("canonical QINT")
+    );
+    let history = PublicationHistory::new(shard, first_intent.committed().unwrap()).unwrap();
+    assert_eq!(
+        rig.fixture.root_get(&rig.history_path(1)).body,
+        history.encode().expect("canonical QHIS")
+    );
+    let expected_second = committed_owner_qpub(
+        shard,
+        4,
+        1,
+        1,
+        1,
+        2,
+        &rig.manifest_bytes(beta.candidate()),
+        *second_intent.publication_id().as_bytes(),
+        &second_intent_bytes,
+    );
+    let second_pointer = rig.fixture.root_get(&pointer_path);
+    assert_eq!(second_pointer.body, expected_second);
+    let second_etag = second_pointer.etag().expect("second ETag");
+    assert_ne!(second_etag, first_etag);
+    assert_eq!(
+        rig.etcd_image().await,
+        etcd_before_publish,
+        "publication writes no etcd"
+    );
+    let committed_two = rig.pointer().committed().expect("committed gen2");
+    assert_eq!(committed_two.generation().get(), 2);
+    let reader = rig.open_reader(&remote_of(committed_two)).await;
+    assert_match_all(&rig, &reader, &["alpha", "beta"]);
+    assert_term_hits(&rig, &reader, "alpha", &["alpha"]);
+    assert_term_hits(&rig, &reader, "beta", &["beta"]);
+    assert_term_hits(&rig, &reader, "gamma", &[]);
+
+    // Historical reconciliation remains read-only and independent of Active.
+    rig.store.reset();
+    assert_eq!(
+        rig.coord
+            .reconcile_publication(&caller, &first_intent, rig.store.as_ref())
+            .await
+            .unwrap(),
+        ReconcileOutcome::CommittedHistorical
+    );
+    assert_eq!(rig.store.counts(), (0, 0, 0));
+    assert_eq!(rig.fixture.root_get(&pointer_path).body, expected_second);
+    assert_eq!(
+        rig.fixture.root_etag(&pointer_path).as_deref(),
+        Some(second_etag.as_str())
+    );
+    assert_eq!(rig.etcd_image().await, etcd_before_publish);
+
+    // Corrupt and missing history retain typed read-only errors.
+    let history_path = rig.history_path(1);
+    let history_bytes = rig.fixture.root_get(&history_path).body;
+    let mut corrupt_history = history_bytes.clone();
+    let middle = corrupt_history.len() / 2;
+    corrupt_history[middle] ^= 0xff;
+    assert_eq!(
+        rig.fixture.root_put(&history_path, &corrupt_history).status,
+        200
+    );
+    let corrupt_outcome = rig
+        .coord
+        .reconcile_publication(&caller, &first_intent, rig.store.as_ref())
+        .await;
+    assert!(
+        matches!(
+            corrupt_outcome,
+            Err(PublishError::Metadata(
+                MetadataError::CorruptRecord | MetadataError::InvalidInput
+            ))
+        ),
+        "corrupt history is typed: {corrupt_outcome:?}"
+    );
+    assert_eq!(rig.fixture.root_delete(&history_path).status, 204);
+    assert!(matches!(
+        rig.coord
+            .reconcile_publication(&caller, &first_intent, rig.store.as_ref())
+            .await,
+        Err(PublishError::Metadata(MetadataError::MissingMetadata))
+    ));
+    assert_eq!(
+        rig.fixture.root_put(&history_path, &history_bytes).status,
+        200
+    );
+    assert_eq!(rig.fixture.root_get(&pointer_path).body, expected_second);
+
+    // Generation three candidate remains uncommitted through every refusal.
+    let gamma = rig
+        .prepare_text(
+            RemoteBaseGeneration::Committed(beta.candidate().clone()),
+            "gamma",
+            "gamma",
+        )
+        .await;
+    let gamma_attempt = rig.attempt(
+        4,
+        RemoteBaseGeneration::Committed(beta.candidate().clone()),
+        &gamma,
+        0xb3,
+        1,
+    );
+    rig.store.reset();
+    let foreign = rig.caller(2, 1);
+    assert_not_admitted(
+        rig.publish(&foreign, gamma_attempt.clone()).await,
+        AdmissionFailure::Incarnation,
+    );
+    assert!(
+        rig.store.get_keys().is_empty(),
+        "denied caller forwards no scoped GET"
+    );
+    assert_eq!(rig.store.counts(), (0, 0, 0));
+    let wrong_grant_attempt = PublishAttempt::new(
+        shard,
+        recovery(1),
+        GrantId::from_parts(recovery(1), epoch(2)),
+        revision(4),
+        RemoteBaseGeneration::Committed(beta.candidate().clone()),
+        gamma.candidate().clone(),
+        publication(0xb4),
+    )
+    .unwrap();
+    assert_not_admitted(
+        rig.publish(&caller, wrong_grant_attempt).await,
+        AdmissionFailure::Assignment,
+    );
+    assert_eq!(rig.store.counts(), (0, 0, 0));
+    assert_eq!(rig.fixture.root_get(&pointer_path).body, expected_second);
+    assert_eq!(
+        rig.fixture.root_etag(&pointer_path).as_deref(),
+        Some(second_etag.as_str())
+    );
+
+    // A closed recovery pointer refuses publication before any provider
+    // submission; restoring the exact Normal pointer restores admission.
+    let current = rig.pointer();
+    let closed_operation = RecoveryOperationId::from_source(recovery(1)).unwrap();
+    let recovering = match current
+        .begin_recovery(current.revision(), shard, recovery(1), closed_operation)
+        .unwrap()
+    {
+        Transition::Changed(pointer) => pointer,
+        Transition::Unchanged => panic!("recovery must change pointer"),
+    };
+    let recovering_bytes = recovering.encode().unwrap();
+    assert_eq!(
+        rig.fixture
+            .root_put(&pointer_path, &recovering_bytes)
+            .status,
+        200
+    );
+    rig.store.reset();
+    match rig.publish(&caller, gamma_attempt.clone()).await {
+        Err(PublishError::NotAdmitted(AdmissionFailure::Gate)) => {}
+        other => panic!("closed pointer must refuse typed, got {other:?}"),
+    }
+    assert_eq!(rig.store.counts(), (0, 0, 0));
+    assert_eq!(rig.fixture.root_get(&pointer_path).body, recovering_bytes);
+    assert_eq!(
+        rig.fixture.root_put(&pointer_path, &expected_second).status,
+        200
+    );
+    assert_eq!(rig.fixture.root_get(&pointer_path).body, expected_second);
+    assert_eq!(
+        rig.fixture.root_etag(&pointer_path).as_deref(),
+        Some(second_etag.as_str())
+    );
+
+    // Corrupt and missing QPUB refuse before any mutation and are left intact.
+    assert_eq!(
+        rig.fixture
+            .root_put(&pointer_path, b"corrupted-authority")
+            .status,
+        200
+    );
+    rig.store.reset();
+    assert!(matches!(
+        rig.publish(&caller, gamma_attempt.clone()).await,
+        Err(PublishError::Metadata(MetadataError::CorruptRecord))
+    ));
+    assert_eq!(rig.store.counts(), (0, 0, 0));
+    assert_eq!(
+        rig.fixture.root_get(&pointer_path).body,
+        b"corrupted-authority"
+    );
+    assert_eq!(rig.fixture.root_delete(&pointer_path).status, 204);
+    rig.store.reset();
+    assert!(matches!(
+        rig.publish(&caller, gamma_attempt.clone()).await,
+        Err(PublishError::Metadata(MetadataError::MissingAuthority))
+    ));
+    assert_eq!(rig.store.counts(), (0, 0, 0));
+    assert_ne!(rig.fixture.root_get(&pointer_path).status, 200);
+    assert_eq!(
+        rig.fixture.root_put(&pointer_path, &expected_second).status,
+        200
+    );
+    assert_eq!(
+        rig.fixture.root_etag(&pointer_path).as_deref(),
+        Some(second_etag.as_str()),
+        "restored pointer preserves its exact ETag"
+    );
+
+    // Real recovery barrier on Active preserves the committed winner, resets
+    // only the allocation/gate domains and reopens generation two.
+    let operation = RecoveryOperationId::from_source(recovery(1)).unwrap();
+    let etcd_before_recovery = rig.etcd_image().await;
+    rig.store.reset();
+    assert_eq!(
+        rig.recover(operation).await.unwrap(),
+        crate::control::RecoveryOutcome::Reopened
+    );
+    let reopened = rig.pointer();
+    assert_eq!(reopened.state(), PointerState::Normal);
+    assert_eq!(reopened.recovery_generation(), recovery(2));
+    assert_eq!(reopened.owner(), None);
+    assert_eq!(reopened.committed(), Some(committed_two));
+    let gate = rig.gate().await;
+    assert_eq!(gate.phase, crate::catalog::codec::PHASE_NORMAL);
+    assert_eq!(gate.effective_generation, 2);
+    let allocation = rig.allocation().await;
+    assert_eq!(allocation.recovery_generation, 2);
+    assert!(allocation.is_empty());
+    let changed = changed_etcd_keys(&etcd_before_recovery, &rig.etcd_image().await);
+    let mut sorted = changed.clone();
+    sorted.sort();
+    let mut expected_changed = vec![grant_key(index, 0), recovery_key(index, 0)];
+    expected_changed.sort();
+    assert_eq!(sorted, expected_changed);
+    assert_eq!(rig.store.counts().2, 0, "recovery never deletes objects");
+    let reopened_pointer = rig.fixture.root_get(&pointer_path);
+    assert_ne!(reopened_pointer.body, expected_second);
+    assert_ne!(
+        reopened_pointer.etag(),
+        Some(second_etag.clone()),
+        "recovery advances the pointer ETag"
+    );
+
+    let fresh = rig
+        .coord
+        .allocate_writer_grant(shard, rig.store.as_ref())
+        .await
+        .expect("generation-two grant");
+    assert_eq!(fresh.recovery_generation(), recovery(2));
+    assert_eq!(fresh.epoch().get(), 1);
+    rig.coord
+        .install_owner(shard, fresh.grant_id(), rig.store.as_ref())
+        .await
+        .expect("generation-two owner");
+    let pointer = rig.pointer();
+    let gamma_attempt_two = PublishAttempt::new(
+        shard,
+        recovery(2),
+        fresh.grant_id(),
+        pointer.revision(),
+        RemoteBaseGeneration::Committed(beta.candidate().clone()),
+        gamma.candidate().clone(),
+        publication(0xb3),
+    )
+    .unwrap();
+    assert_eq!(
+        rig.publish(&caller, gamma_attempt_two).await.unwrap(),
+        ReconcileOutcome::CommittedCurrent
+    );
+    let committed_three = rig.pointer().committed().expect("committed gen3");
+    assert_eq!(committed_three.generation().get(), 3);
+    let final_reader = rig.open_reader(&remote_of(committed_three)).await;
+    assert_match_all(&rig, &final_reader, &["alpha", "beta", "gamma"]);
+    assert_term_hits(&rig, &final_reader, "alpha", &["alpha"]);
+    assert_term_hits(&rig, &final_reader, "beta", &["beta"]);
+    assert_term_hits(&rig, &final_reader, "gamma", &["gamma"]);
+    assert_eq!(
+        rig.fixture.root_get(&rig.history_path(2)).status,
+        200,
+        "generation-three publication preserves generation-two history"
+    );
+
+    // A closed durable recovery gate refuses typed with no provider mutation;
+    // this terminal fixture mutation is not restored because the test ends.
+    let gate_key = recovery_key(index, 0);
+    let final_pointer = rig.pointer();
+    let final_bytes = rig.fixture.root_get(&pointer_path).body;
+    let final_etag = rig.fixture.root_etag(&pointer_path);
+    let closed_attempt = PublishAttempt::new(
+        shard,
+        recovery(2),
+        fresh.grant_id(),
+        final_pointer.revision(),
+        RemoteBaseGeneration::Committed(beta.candidate().clone()),
+        gamma.candidate().clone(),
+        publication(0xb6),
+    )
+    .unwrap();
+    rig.cluster
+        .root()
+        .try_put(&gate_key, &closed_gate_record(index, 0))
+        .await
+        .expect("close gate");
+    let etcd_closed = rig.etcd_image().await;
+    rig.store.reset();
+    match rig.publish(&caller, closed_attempt).await {
+        Err(PublishError::NotAdmitted(AdmissionFailure::Gate)) => {}
+        other => panic!("closed gate must refuse typed, got {other:?}"),
+    }
+    assert_eq!(rig.store.counts(), (0, 0, 0));
+    assert_eq!(rig.fixture.root_get(&pointer_path).body, final_bytes);
+    assert_eq!(rig.fixture.root_etag(&pointer_path), final_etag);
+    assert_eq!(rig.etcd_image().await, etcd_closed);
     rig.finish().await;
 }
 

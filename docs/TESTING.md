@@ -1383,21 +1383,31 @@ temporary workspace/result and remove it on exit. Synthetic QA children construc
 a private environment copy with `CODEGRINDER_CHECK_ARTIFACT_DIR` removed rather
 than forwarding the parent check's directory. The combined publication runner
 invokes its RustFS child without forwarding that variable, so the child uses its
-own private standalone output and cannot overwrite the parent result; its
-no-argument full mode, like `--lifecycle-smoke`, records the delegated G01–G03
-cases individually once after a successful child and never infers G PASS after
-child failure. Child output is drained incrementally through a bounded
+own private standalone output and cannot overwrite the parent result. Every
+delegated mode, including `--integration-smoke`, requires a readable private
+child `cases.json` and compares the validated rows in one pass against that
+mode's complete expected case roster (1 integration, 1 authority, 1 authority
+RPC, 9 reader, 7 writer, 8 writer-F2, 3 lifecycle, 8 host, 3 Active and 99 full
+publication cases); the parent copies child rows only after checking that every
+expected ID appears exactly once with `PASS` and no unexpected, duplicate,
+failed, error or unrun row exists. A zero-exit child with an absent, malformed
+or incomplete proof yields `TEST_FAILURE` with safe diagnostics; a nonzero child
+propagates `TEST_FAILURE` or `ENVIRONMENT_FAILURE` only when its private result
+matches the observed exit and its case evidence is valid, otherwise the parent
+reports `UNKNOWN`/3. Child output is drained incrementally through a bounded
 allowlisted sanitizer, so raw credential-bearing output is absent from retained
 stdout/stderr and artifacts while safe case IDs, outcome counts and fixed
-failure summaries remain. Outcomes distinguish `PASS`, explicit source/harness
-`TEST_FAILURE` (missing, duplicate or zero mandatory cases or a wrong selected
-case count), explicit prerequisite `ENVIRONMENT_FAILURE` (including invalid CLI
-usage) and `UNKNOWN` for unmarked ordinary exits or a child failure without
-independent cause evidence, with the actual process exit preserved. Real
-evidence is limited to the pinned single-instance RustFS and owned three-member
-etcd fixture; no throughput or latency claim is made. An authenticated
-observation can become stale immediately, so D05-D2 still rechecks authority and
-D05-H2 owns activation evidence.
+failure summaries remain. A failed output sanitizer is always
+`UNKNOWN`/`OUTPUT_FILTER_FAILED`/3 and stops dependent execution before any
+child status is interpreted. Outcomes distinguish `PASS`, explicit
+source/harness `TEST_FAILURE` (missing, duplicate or zero mandatory cases or a
+wrong selected case count), explicit prerequisite `ENVIRONMENT_FAILURE`
+(including invalid CLI usage) and `UNKNOWN` for unmarked ordinary exits or a
+child failure without independent cause evidence, with the actual process exit
+preserved. Real evidence is limited to the pinned single-instance RustFS and
+owned three-member etcd fixture; no throughput or latency claim is made. An
+authenticated observation can become stale immediately, so D05-D2 still
+rechecks authority and D05-H2 owns activation evidence.
 
 ## D05-G2 host supervision and process acceptance
 
@@ -1537,3 +1547,56 @@ and owned etcd fixture only; each Coordinator host serves one configured
 Authority shard scope, and no public mutation/query, enrollment, recovery,
 general administration, Active lifecycle, arbitrary S3 provider or throughput
 claim is included.
+
+## D05-H format-1 Active compatibility and real-runner artifacts
+
+D05-H decodes the reserved format-1 `Active` lifecycle tag (6) and
+`(ACTIVATE, Active)` receipt pair without adding any production transition or
+producer. Readers and control admission accept `Active` only where completed
+`Provisioned` authority is required and still require the exact schema/routing
+binding, grant, owner, enrollment, credential, recovery gate and recovery
+generation evidence. Activation evidence and the production cutover remain
+separate later work.
+
+The real etcd and RustFS runners select the ignored Active cases explicitly and
+fail closed when a selected case is missing, duplicated, skipped or not
+executed exactly once:
+
+- `tests/etcd/run.sh` selects
+  `active_real_catalog_views_rename_and_refusals` and
+  `active_real_grant_allocation_and_missing_domain`; its optional
+  `--active-smoke` mode runs only those two cases with the same owned pinned
+  etcd/protoc setup while preserving `--enrollment-smoke` and the no-argument
+  suite selection.
+- `tests/rustfs/run-d04.sh --publication` selects
+  `active_real_owner_transfer_publication_and_history` plus the in-crate
+  `control::tests::publication_g2_real::active_real_publication_recovery_barrier`
+  and `local::reader_real::active_real_reader_writer_observation` cases;
+  `--active-smoke` runs only those three Active cases with the same owned
+  etcd/RustFS fixture. `tests/distributed/run-publication.sh --active-smoke`
+  delegates to that mode and checks the child's individual sanitized case
+  outcomes rather than inferring PASS from the child exit status.
+
+Both `tests/etcd/run.sh` and the existing RustFS/combined runners use
+`tests/qa/run_artifact.py` for private directory validation, allowlisted child
+output filtering, private per-case `cases.json` evidence and an atomic
+single-link mode-0600 `result.json` containing exactly `version`, `outcome`,
+`exit_code` and `reason_code`. The private case artifact is bounded to 65,536
+bytes and the result to 16,384 bytes. When `CODEGRINDER_CHECK_ARTIFACT_DIR` is
+supplied it is used as-is and earlier evidence is never overwritten; otherwise a
+private standalone directory is created and removed after the exit result is
+recorded. Successful Cargo test commands in the RustFS runner are validated in
+one bounded pass against the exact expected roster: exactly one complete libtest
+summary whose passed count equals the unique executed `ok` identities, zero
+failed/ignored/measured cases, no failed/ignored case lines, no sanitizer
+suppression marker and no missing, duplicate, wrong or additional identity. The
+legacy credential, core-preparation, metadata, standalone-counter and default
+D04 modes pin the current target's mandatory names from source, resolve one
+discovery listing per target (cached across required names), and compare
+whole-target runs with the discovered ignored set. A sanitizer failure is
+`UNKNOWN`/`OUTPUT_FILTER_FAILED`/3 before any child status is interpreted.
+Missing, duplicate, skipped, ignored or failed mandatory cases never report
+PASS; an exact allowlisted repository panic location may classify as
+`TEST_FAILURE`, while a bare failed line, timeout, signal or ambiguous Cargo
+exit remains `UNKNOWN` unless an independent prerequisite failure establishes
+`ENVIRONMENT_FAILURE`.

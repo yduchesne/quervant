@@ -2795,6 +2795,12 @@ impl GuardedReaderAuthority {
         self.clear_completed();
     }
 
+    /// Share the live guarded node proof with another role adapter in tests.
+    #[cfg(test)]
+    pub(crate) fn proof_share_for_test(&self) -> Arc<super::NodeProofShare> {
+        Arc::clone(&self.shared)
+    }
+
     /// Attach the test-only control exact-read probe to the owned agent.
     #[cfg(test)]
     pub(crate) async fn install_control_read_probe(

@@ -175,8 +175,9 @@ def build_result(outcome: str, exit_code: int, reason_code: str) -> dict[str, ob
 def _write_bytes_no_replace(dir_fd: int, name: str, data: bytes) -> None:
     if name not in ("result.json", "cases.json"):
         raise ArtifactError("unsupported artifact name")
-    if len(data) > MAX_RESULT_BYTES and name == "result.json":
-        raise ArtifactError("result exceeds maximum size")
+    max_bytes = MAX_RESULT_BYTES if name == "result.json" else MAX_CASE_FILE_BYTES
+    if len(data) > max_bytes:
+        raise ArtifactError("artifact exceeds maximum size")
     try:
         os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
     except FileNotFoundError:
@@ -229,7 +230,7 @@ def _write_bytes_no_replace(dir_fd: int, name: str, data: bytes) -> None:
             or st.st_nlink != 1
             or st.st_uid != os.geteuid()
             or st.st_mode & 0o777 != 0o600
-            or st.st_size > MAX_RESULT_BYTES
+            or st.st_size > max_bytes
         ):
             raise ArtifactError("installed artifact verification failed")
         final_fd = os.open(
@@ -243,10 +244,10 @@ def _write_bytes_no_replace(dir_fd: int, name: str, data: bytes) -> None:
                 not stat.S_ISREG(fst.st_mode)
                 or fst.st_nlink != 1
                 or fst.st_size != len(data)
-                or fst.st_size > MAX_RESULT_BYTES
+                or fst.st_size > max_bytes
             ):
                 raise ArtifactError("installed artifact content verification failed")
-            installed = os.read(final_fd, MAX_RESULT_BYTES + 1)
+            installed = os.read(final_fd, max_bytes + 1)
             if installed != data:
                 raise ArtifactError("installed artifact bytes differ")
         finally:

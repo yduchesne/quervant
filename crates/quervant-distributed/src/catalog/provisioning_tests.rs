@@ -169,11 +169,12 @@ fn lifecycle_tags_preserve_history_and_add_the_two_authorized_states() {
         (3, IndexLifecycle::Deleted),
         (4, IndexLifecycle::Provisioning),
         (5, IndexLifecycle::Provisioned),
+        (6, IndexLifecycle::Active),
     ] {
         assert_eq!(lifecycle.tag(), tag);
         assert_eq!(IndexLifecycle::from_tag(tag).unwrap(), lifecycle);
     }
-    for tag in [0u8, 6, 7, 255] {
+    for tag in [0u8, 7, 255] {
         assert_eq!(
             IndexLifecycle::from_tag(tag).unwrap_err(),
             CatalogError::CorruptMetadata
@@ -182,11 +183,13 @@ fn lifecycle_tags_preserve_history_and_add_the_two_authorized_states() {
     assert_eq!(IndexLifecycle::Creating.to_string(), "Creating");
     assert_eq!(IndexLifecycle::Provisioning.to_string(), "Provisioning");
     assert_eq!(IndexLifecycle::Provisioned.to_string(), "Provisioned");
+    assert_eq!(IndexLifecycle::Active.to_string(), "Active");
 
     for lifecycle in [
         IndexLifecycle::Creating,
         IndexLifecycle::Provisioning,
         IndexLifecycle::Provisioned,
+        IndexLifecycle::Active,
     ] {
         assert!(lifecycle.admits_placement());
     }
@@ -202,6 +205,8 @@ fn lifecycle_tags_preserve_history_and_add_the_two_authorized_states() {
     assert!(IndexLifecycle::Creating.admits_unprovisioned_delete());
     assert!(!IndexLifecycle::Provisioning.admits_schema_replacement());
     assert!(!IndexLifecycle::Provisioned.admits_schema_replacement());
+    assert!(!IndexLifecycle::Active.admits_schema_replacement());
+    assert!(!IndexLifecycle::Active.admits_unprovisioned_delete());
 }
 
 #[test]
@@ -855,7 +860,37 @@ fn receipt_lifecycle_pairs_admit_only_the_authorized_transitions() {
         (command_tag::RENAME, IndexLifecycle::Creating, true),
         (command_tag::RENAME, IndexLifecycle::Provisioning, true),
         (command_tag::RENAME, IndexLifecycle::Provisioned, true),
+        (command_tag::RENAME, IndexLifecycle::Active, true),
         (command_tag::RENAME, IndexLifecycle::Deleted, false),
+        // Activate pairs only with Active.
+        (command_tag::ACTIVATE, IndexLifecycle::Active, true),
+        (command_tag::ACTIVATE, IndexLifecycle::Provisioned, false),
+        (command_tag::ACTIVATE, IndexLifecycle::Provisioning, false),
+        (command_tag::ACTIVATE, IndexLifecycle::Creating, false),
+        // Every old tag keeps its original lifecycle pairing and never
+        // acquires Active.
+        (command_tag::CREATE, IndexLifecycle::Active, false),
+        (command_tag::REPLACE_SCHEMA, IndexLifecycle::Active, false),
+        (
+            command_tag::BEGIN_DELETE_UNPROVISIONED,
+            IndexLifecycle::Active,
+            false,
+        ),
+        (
+            command_tag::FINISH_DELETE_UNPROVISIONED,
+            IndexLifecycle::Active,
+            false,
+        ),
+        (
+            command_tag::BEGIN_PROVISIONING,
+            IndexLifecycle::Active,
+            false,
+        ),
+        (
+            command_tag::FINISH_PROVISIONING,
+            IndexLifecycle::Active,
+            false,
+        ),
         // Old receipts keep exactly their historical pairing.
         (command_tag::CREATE, IndexLifecycle::Creating, true),
         (command_tag::CREATE, IndexLifecycle::Provisioning, false),
@@ -897,6 +932,312 @@ fn receipt_lifecycle_pairs_admit_only_the_authorized_transitions() {
             ok,
             "kind {kind} lifecycle {lifecycle} expected ok={ok}"
         );
+    }
+}
+
+fn raw_index_body(lifecycle: u8, entry_version: u64) -> Vec<u8> {
+    let name = b"alpha";
+    let mut body = Vec::new();
+    body.extend_from_slice(&CID_BYTES);
+    body.extend_from_slice(&1u64.to_be_bytes());
+    body.push(u8::try_from(name.len()).unwrap());
+    body.extend_from_slice(name);
+    body.push(lifecycle);
+    body.extend_from_slice(&entry_version.to_be_bytes());
+    body.extend_from_slice(&1u64.to_be_bytes());
+    body.extend_from_slice(&SCHEMA_SHA);
+    body.extend_from_slice(&16u32.to_be_bytes());
+    body.extend_from_slice(&1u16.to_be_bytes());
+    body.extend_from_slice(&1u64.to_be_bytes());
+    body
+}
+
+#[allow(clippy::too_many_arguments)]
+fn raw_receipt_body(
+    operation: u8,
+    command_kind: u8,
+    catalog_version: u64,
+    index: u64,
+    name: &str,
+    lifecycle: u8,
+    schema_version: u64,
+) -> Vec<u8> {
+    let mut body = Vec::new();
+    body.extend_from_slice(&CID_BYTES);
+    body.extend_from_slice(&[operation; 16]);
+    body.push(command_kind);
+    body.extend_from_slice(&SCHEMA_SHA);
+    body.extend_from_slice(&catalog_version.to_be_bytes());
+    body.extend_from_slice(&index.to_be_bytes());
+    body.push(u8::try_from(name.len()).unwrap());
+    body.extend_from_slice(name.as_bytes());
+    body.push(lifecycle);
+    body.extend_from_slice(&schema_version.to_be_bytes());
+    body.extend_from_slice(&SCHEMA_SHA);
+    body
+}
+
+#[test]
+fn active_index_and_receipt_golden_bytes_preserve_format_one() {
+    use super::codec::{IndexRecord, ReceiptRecord};
+    use super::types::{IndexName, command_tag};
+
+    // Hand-assembled kind-2 body with lifecycle tag 6.
+    let active_bytes = qcat(2, &raw_index_body(6, 2));
+    let active = IndexRecord {
+        cluster_id: cid(),
+        index_id: index(1),
+        name: IndexName::new("alpha").unwrap(),
+        lifecycle: IndexLifecycle::Active,
+        entry_version: EntryVersion::new(2).unwrap(),
+        schema_version: SchemaVersion::INITIAL,
+        schema_sha: SCHEMA_SHA,
+        routing: routing(16),
+    };
+    assert_eq!(active.encode().unwrap(), active_bytes);
+    let decoded = IndexRecord::decode(&active_bytes).unwrap();
+    assert_eq!(decoded, active);
+    assert_eq!(decoded.encode().unwrap(), active_bytes);
+
+    // Legacy tags 1..5 keep their exact bytes and round-trip unchanged.
+    for tag in 1u8..=5 {
+        let bytes = qcat(2, &raw_index_body(tag, 2));
+        let record = IndexRecord::decode(&bytes).unwrap();
+        assert_eq!(record.lifecycle.tag(), tag);
+        assert_eq!(record.encode().unwrap(), bytes);
+    }
+
+    // Unknown lifecycle tags, truncations and checksum corruption fail closed.
+    for tag in [0u8, 7, 255] {
+        let bytes = qcat(2, &raw_index_body(tag, 2));
+        assert_eq!(
+            IndexRecord::decode(&bytes).unwrap_err(),
+            CatalogError::CorruptMetadata
+        );
+    }
+    for cut in 0..active_bytes.len() {
+        assert!(
+            IndexRecord::decode(&active_bytes[..cut]).is_err(),
+            "cut={cut}"
+        );
+    }
+    let mut corrupt = active_bytes.clone();
+    let last = corrupt.len() - 1;
+    corrupt[last] ^= 0xff;
+    assert_eq!(
+        IndexRecord::decode(&corrupt).unwrap_err(),
+        CatalogError::CorruptMetadata
+    );
+
+    // Hand-assembled kind-5 Activate receipt: `(8, Active)` is the only new
+    // accepted pair and preserves every historical field independently.
+    let active_receipt_bytes = qcat(5, &raw_receipt_body(0x31, 8, 9, 1, "alpha", 6, 1));
+    let active_receipt = ReceiptRecord {
+        cluster_id: cid(),
+        operation_id: OperationId::from_bytes([0x31; 16]).unwrap(),
+        command_kind: command_tag::ACTIVATE,
+        command_sha: SCHEMA_SHA,
+        catalog_version: super::types::CatalogVersion::new(9),
+        index_id: index(1),
+        resulting_name: IndexName::new("alpha").unwrap(),
+        resulting_lifecycle: IndexLifecycle::Active,
+        resulting_schema_version: SchemaVersion::INITIAL,
+        resulting_schema_sha: SCHEMA_SHA,
+    };
+    assert_eq!(active_receipt.encode().unwrap(), active_receipt_bytes);
+    let decoded = ReceiptRecord::decode(&active_receipt_bytes).unwrap();
+    assert_eq!(decoded, active_receipt);
+    assert_eq!(decoded.resulting_lifecycle, IndexLifecycle::Active);
+    assert_eq!(decoded.resulting_name.as_str(), "alpha");
+    assert_eq!(decoded.resulting_schema_version, SchemaVersion::INITIAL);
+    assert_eq!(decoded.resulting_schema_sha, SCHEMA_SHA);
+
+    // Every old receipt tag keeps its exact bytes and historical lifecycle.
+    for (tag, lifecycle, tag_value) in [
+        (1u8, IndexLifecycle::Creating, 1u8),
+        (2, IndexLifecycle::Provisioned, 5),
+        (3, IndexLifecycle::Creating, 1),
+        (4, IndexLifecycle::DeletingUnprovisioned, 2),
+        (5, IndexLifecycle::Deleted, 3),
+        (6, IndexLifecycle::Provisioning, 4),
+        (7, IndexLifecycle::Provisioned, 5),
+    ] {
+        let bytes = qcat(5, &raw_receipt_body(0x31, tag, 9, 1, "alpha", tag_value, 1));
+        let record = ReceiptRecord::decode(&bytes).unwrap();
+        assert_eq!(record.command_kind, tag);
+        assert_eq!(record.resulting_lifecycle, lifecycle);
+        assert_eq!(record.encode().unwrap(), bytes);
+    }
+
+    // Illegal pairs fail decode (and encode): Activate+Provisioned, old tags
+    // with Active, and unknown receipt/lifecycle tags.
+    let illegal = [
+        raw_receipt_body(0x31, command_tag::ACTIVATE, 9, 1, "alpha", 5, 1),
+        raw_receipt_body(0x31, command_tag::CREATE, 9, 1, "alpha", 6, 1),
+        raw_receipt_body(0x31, command_tag::REPLACE_SCHEMA, 9, 1, "alpha", 6, 1),
+        raw_receipt_body(
+            0x31,
+            command_tag::BEGIN_DELETE_UNPROVISIONED,
+            9,
+            1,
+            "alpha",
+            6,
+            1,
+        ),
+        raw_receipt_body(
+            0x31,
+            command_tag::FINISH_DELETE_UNPROVISIONED,
+            9,
+            1,
+            "alpha",
+            6,
+            1,
+        ),
+        raw_receipt_body(0x31, command_tag::BEGIN_PROVISIONING, 9, 1, "alpha", 6, 1),
+        raw_receipt_body(0x31, command_tag::FINISH_PROVISIONING, 9, 1, "alpha", 6, 1),
+        raw_receipt_body(0x31, command_tag::ACTIVATE, 9, 1, "alpha", 0, 1),
+        raw_receipt_body(0x31, command_tag::ACTIVATE, 9, 1, "alpha", 7, 1),
+        raw_receipt_body(0x31, command_tag::CREATE, 9, 1, "alpha", 255, 1),
+        raw_receipt_body(0x31, 9, 9, 1, "alpha", 4, 1),
+    ];
+    for body in illegal {
+        let bytes = qcat(5, &body);
+        assert_eq!(
+            ReceiptRecord::decode(&bytes).unwrap_err(),
+            CatalogError::CorruptMetadata
+        );
+    }
+    assert_eq!(
+        ReceiptRecord {
+            command_kind: command_tag::ACTIVATE,
+            resulting_lifecycle: IndexLifecycle::Provisioned,
+            ..active_receipt.clone()
+        }
+        .encode()
+        .unwrap_err(),
+        CatalogError::CorruptMetadata
+    );
+    assert_eq!(
+        ReceiptRecord {
+            command_kind: command_tag::CREATE,
+            resulting_lifecycle: IndexLifecycle::Active,
+            ..active_receipt.clone()
+        }
+        .encode()
+        .unwrap_err(),
+        CatalogError::CorruptMetadata
+    );
+    let mut corrupt_receipt = active_receipt_bytes.clone();
+    let last = corrupt_receipt.len() - 1;
+    corrupt_receipt[last] ^= 0xff;
+    assert_eq!(
+        ReceiptRecord::decode(&corrupt_receipt).unwrap_err(),
+        CatalogError::CorruptMetadata
+    );
+    for cut in 0..active_receipt_bytes.len() {
+        assert!(
+            ReceiptRecord::decode(&active_receipt_bytes[..cut]).is_err(),
+            "cut={cut}"
+        );
+    }
+}
+
+#[test]
+fn activate_digest_is_canonical_and_bounded() {
+    use super::store::activate_digest;
+    use super::types::command_tag;
+
+    let operation = OperationId::from_bytes([0x41; 16]).unwrap();
+    let provisioning = ProvisioningOperationId::from_bytes([0x42; 16]).unwrap();
+    let actual = activate_digest(cid(), operation, index(7), provisioning);
+
+    let mut body = Vec::new();
+    body.extend_from_slice(b"quervant-catalog-command-v1\0");
+    body.extend_from_slice(&CID_BYTES);
+    body.extend_from_slice(operation.as_bytes());
+    body.push(command_tag::ACTIVATE);
+    body.extend_from_slice(&7u64.to_be_bytes());
+    body.extend_from_slice(provisioning.as_bytes());
+    let mut hasher = Sha256::new();
+    hasher.update(&body);
+    let mut expected = [0u8; 32];
+    expected.copy_from_slice(&hasher.finalize());
+    assert_eq!(actual, expected);
+    assert_eq!(
+        body.len(),
+        b"quervant-catalog-command-v1\0".len() + 16 + 16 + 1 + 8 + 16
+    );
+    assert_ne!(
+        actual,
+        activate_digest(cid(), operation, index(8), provisioning)
+    );
+    assert_ne!(
+        actual,
+        activate_digest(
+            cid(),
+            operation,
+            index(7),
+            ProvisioningOperationId::new(operation)
+        )
+    );
+}
+
+#[test]
+fn production_sources_never_produce_active_or_activate_receipts() {
+    use std::path::Path;
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    fn walk(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                let name = path.file_name().unwrap().to_string_lossy();
+                if name != "tests" {
+                    walk(&path, out);
+                }
+            } else if path.extension().is_some_and(|ext| ext == "rs") {
+                let name = path.file_name().unwrap().to_string_lossy();
+                if name != "tests.rs" && !name.ends_with("_tests.rs") {
+                    out.push(path);
+                }
+            }
+        }
+    }
+    walk(&root, &mut files);
+    assert!(!files.is_empty());
+    for path in files {
+        let text = std::fs::read_to_string(&path).unwrap();
+        let production = text.split("#[cfg(test)]").next().unwrap_or(&text);
+        assert!(
+            !production.contains("lifecycle: IndexLifecycle::Active"),
+            "production source must not construct Active: {}",
+            path.display()
+        );
+        assert!(
+            !production.contains("resulting_lifecycle: IndexLifecycle::Active"),
+            "production source must not construct an Active receipt: {}",
+            path.display()
+        );
+        assert!(
+            !production.contains("command_kind: command_tag::ACTIVATE"),
+            "production source must not construct an Activate receipt: {}",
+            path.display()
+        );
+        if production.contains("IndexLifecycle::Active") {
+            assert!(
+                path.ends_with("catalog/types.rs")
+                    || path.ends_with("catalog/codec.rs")
+                    || path.ends_with("catalog/store.rs")
+                    || path.ends_with("control/driver.rs")
+                    || path.ends_with("control/store.rs")
+                    || path.ends_with("catalog/selection.rs")
+                    || path.ends_with("catalog/mod.rs")
+                    || path.ends_with("local/writer.rs"),
+                "unexpected production Active consumer: {}",
+                path.display()
+            );
+        }
     }
 }
 

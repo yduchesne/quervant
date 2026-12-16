@@ -604,10 +604,12 @@ impl LogicalShardId {
 
 /// The explicit, metadata-only index lifecycle.
 ///
-/// The authorized order is `Creating -> Provisioning -> Provisioned`; the
-/// metadata-only `Creating -> DeletingUnprovisioned -> Deleted` tombstone path
-/// is retained. `Provisioning` and `Provisioned` never return to `Creating`.
-/// No variant asserts readiness, activation, publication or grant allocation.
+/// The authorized order is `Creating -> Provisioning -> Provisioned -> Active`;
+/// the metadata-only `Creating -> DeletingUnprovisioned -> Deleted` tombstone
+/// path is retained. `Provisioning`, `Provisioned` and `Active` never return to
+/// `Creating`. `Active` records are decoded for format-1 compatibility only:
+/// no production catalog, control or service path produces or transitions to
+/// `Active`, and no variant asserts readiness or publication.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub enum IndexLifecycle {
     /// Name and schema may still change; never provisioned.
@@ -622,6 +624,9 @@ pub enum IndexLifecycle {
     /// Initialization completed: every shard has a confirmed initial authority
     /// and both explicit domain records. Not ready and not activated.
     Provisioned,
+    /// Format-1 compatibility state for an activated index. Decoded only;
+    /// production code never constructs or transitions to it.
+    Active,
 }
 
 impl IndexLifecycle {
@@ -634,6 +639,7 @@ impl IndexLifecycle {
             Self::Deleted => 3,
             Self::Provisioning => 4,
             Self::Provisioned => 5,
+            Self::Active => 6,
         }
     }
 
@@ -645,18 +651,19 @@ impl IndexLifecycle {
             3 => Ok(Self::Deleted),
             4 => Ok(Self::Provisioning),
             5 => Ok(Self::Provisioned),
+            6 => Ok(Self::Active),
             _ => Err(CatalogError::CorruptMetadata),
         }
     }
 
     /// Whether this lifecycle still admits desired placement when the frozen
-    /// schema and routing match. `Creating`, `Provisioning` and `Provisioned`
-    /// are placement-valid; the tombstone states remove placement.
+    /// schema and routing match. `Creating`, `Provisioning`, `Provisioned` and
+    /// `Active` are placement-valid; the tombstone states remove placement.
     #[must_use]
     pub const fn admits_placement(self) -> bool {
         matches!(
             self,
-            Self::Creating | Self::Provisioning | Self::Provisioned
+            Self::Creating | Self::Provisioning | Self::Provisioned | Self::Active
         )
     }
 
@@ -681,6 +688,7 @@ impl fmt::Display for IndexLifecycle {
             Self::Deleted => "Deleted",
             Self::Provisioning => "Provisioning",
             Self::Provisioned => "Provisioned",
+            Self::Active => "Active",
         })
     }
 }
@@ -976,4 +984,6 @@ pub(crate) mod command_tag {
     pub(crate) const FINISH_DELETE_UNPROVISIONED: u8 = 5;
     pub(crate) const BEGIN_PROVISIONING: u8 = 6;
     pub(crate) const FINISH_PROVISIONING: u8 = 7;
+    /// Reserved format-1 command tag for a future activation transaction.
+    pub(crate) const ACTIVATE: u8 = 8;
 }

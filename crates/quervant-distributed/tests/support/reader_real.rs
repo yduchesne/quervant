@@ -81,7 +81,10 @@ use super::reader::{
     GuardedReaderAuthority, InProcessReaderProbe, ReaderConfig, ReaderError, ReaderLifecycle,
     ReaderObservation,
 };
-use super::{LocalOwner, LocalProofSource, ProofFailure};
+use super::{
+    GuardedWriterAuthority, LocalOwner, LocalProofSource, ProofFailure, WriterConfig,
+    WriterLifecycle, WriterObservation,
+};
 
 const CID_BYTES: [u8; 16] = [0x21; 16];
 fn principal_name() -> String {
@@ -2036,6 +2039,84 @@ async fn assert_reader_cannot_write(rig: &RealReaderRig) {
     );
 }
 
+fn reseal_qcat_lifecycle(mut value: Vec<u8>) -> Vec<u8> {
+    let body_len = value.len() - 32;
+    let mut hasher = sha2::Sha256::new();
+    use sha2::Digest;
+    hasher.update(b"quervant-catalog-record-v1\0");
+    hasher.update(&value[..body_len]);
+    value.truncate(body_len);
+    value.extend_from_slice(&hasher.finalize());
+    value
+}
+
+/// Seed format-1 Active only after a real completed Provisioned fixture: copy
+/// the validated index body, change only lifecycle to tag 6 and reseal QCAT.
+async fn seed_active_fixture(cluster: &mut ClusterFixture, index: IndexId) -> Vec<u8> {
+    let key = format!("/quervant/v1/catalog/indexes/{:016x}", index.get()).into_bytes();
+    let before = cluster.root().snapshot(b"/quervant/v1/").await;
+    let provisioned = before
+        .records
+        .get(&key)
+        .expect("seeded index record")
+        .value
+        .clone();
+    let name_len = usize::from(provisioned[12 + 16 + 8]);
+    let offset = 12 + 16 + 8 + 1 + name_len;
+    assert_eq!(provisioned[offset], 5, "fixture starts Provisioned");
+    let mut active = provisioned.clone();
+    active[offset] = 6;
+    let active = reseal_qcat_lifecycle(active);
+    cluster
+        .root()
+        .try_put(&key, &active)
+        .await
+        .expect("Active seed put");
+    let after = cluster.root().snapshot(b"/quervant/v1/").await;
+    assert_eq!(after.revision, before.revision + 1);
+    assert_eq!(after.records.len(), before.records.len());
+    for (other_key, before_record) in &before.records {
+        let after_record = after
+            .records
+            .get(other_key)
+            .unwrap_or_else(|| panic!("missing record after Active seed {other_key:?}"));
+        if *other_key == key {
+            assert_eq!(before_record.value, provisioned);
+            assert_eq!(after_record.value, active);
+        } else {
+            assert_eq!(
+                before_record, after_record,
+                "Active seed changed unrelated {other_key:?}"
+            );
+        }
+    }
+    assert_eq!(
+        cluster
+            .root()
+            .try_exact(&key)
+            .await
+            .expect("raw Active read")
+            .expect("present")
+            .value,
+        active
+    );
+    let mut catalog = EtcdCatalog::open(cluster.config(&cluster.pki.catalog_writer))
+        .await
+        .expect("catalog open");
+    let view = catalog.view().await.expect("catalog view");
+    assert_eq!(
+        catalog
+            .get_by_id(&view, index)
+            .await
+            .expect("Active entry")
+            .expect("present")
+            .metadata()
+            .lifecycle(),
+        IndexLifecycle::Active
+    );
+    active
+}
+
 // ---------------------------------------------------------------------------
 // R01 — Empty, first commit and actual documents.
 // ---------------------------------------------------------------------------
@@ -3919,6 +4000,264 @@ async fn rewrite_reader_assignment_revision(rig: &RealReaderRig, node: NodeId) -
     let bytes = crate::control::encode_state(&CID_BYTES, rig.cluster.native(), &state);
     raw.try_put(&key, &bytes).await.expect("seed reassignment");
     assignment
+}
+
+#[tokio::test]
+#[ignore = "requires owned three-member etcd and pinned RustFS; run tests/distributed/run-publication.sh"]
+async fn active_real_reader_writer_observation() {
+    let mut rig = RealReaderRig::start("d05h-active-rw", 2).await;
+    let index = rig.shard().index();
+    seed_active_fixture(&mut rig.cluster, index).await;
+    let assignment = rig.assignment();
+    let mut reader = ControlReader::new(rig.cluster.endpoints(&rig.cluster.pki.observer));
+    let view = reader.view().await.expect("independent view");
+    let writer_assignment = view.managed()[0].shards()[0]
+        .writer()
+        .expect("writer assignment on Active");
+    assert!(view.managed()[0].catalog_current());
+
+    // Build a real writer local owner over the same guarded node session and
+    // scoped Writer credential, using a counter-wrapped provider store.
+    let writer_authority = Arc::new(GuardedWriterAuthority::shared(
+        rig.authority.proof_share_for_test(),
+        rig.enrollment.clone(),
+    ));
+    let writer_workspace = temp_workspace("d05h-active-rw-writer");
+    std::fs::create_dir_all(&writer_workspace).unwrap();
+    let writer_store = Arc::new(PauseStore::new(rig.fixture.writer_store(0)));
+    let writer_owner = Arc::new(
+        LocalOwner::new(
+            rig.capacity.clone(),
+            node(),
+            writer_authority.clone() as Arc<dyn LocalProofSource>,
+        )
+        .expect("Active writer owner"),
+    );
+    let writer_lifecycle = Arc::new(WriterLifecycle::new(
+        writer_owner,
+        writer_authority.clone() as Arc<dyn super::WriterAuthority>,
+        Arc::clone(&writer_store),
+        WriterConfig::new(&writer_workspace),
+    ));
+
+    // The writer role additionally needs its exact assigned grant+recovery
+    // point reads; the reader fixture otherwise grants only the recovery gate.
+    rig.cluster
+        .grant_exact_writer_control_read(
+            node(),
+            &quervant_distributed::catalog::store::grant_key(rig.shard()),
+            &quervant_distributed::catalog::store::recovery_key(rig.shard()),
+        )
+        .await;
+
+    // Empty bases on Active through both existing local owner paths.
+    assert_eq!(
+        rig.reconcile(assignment)
+            .await
+            .expect("Active Empty reader"),
+        ReaderObservation::Empty
+    );
+    assert_eq!(rig.lifecycle.core_opens(), 0);
+    rig.keepalive().await;
+    assert_eq!(
+        writer_lifecycle
+            .reconcile(writer_assignment)
+            .await
+            .expect("Active Empty writer"),
+        WriterObservation::Empty
+    );
+    assert_eq!(writer_lifecycle.core_opens(), 1);
+    assert_eq!(writer_store.data_gets(), 0);
+
+    // A committed base is published through the real production path, then
+    // observed by both the reader and writer local owners.
+    let prepared = rig.open_committed("active-t6", "alpha").await;
+    let committed = rig.pointer().committed().expect("committed generation");
+    assert_eq!(committed.generation().get(), 1);
+    assert_eq!(committed.manifest(), prepared.candidate().manifest());
+
+    let reader_opens = rig.lifecycle.core_opens();
+    let reader_data = rig.reader.data_gets();
+    assert_eq!(
+        rig.reconcile(assignment)
+            .await
+            .expect("Active committed reader"),
+        ReaderObservation::Ready
+    );
+    assert_eq!(rig.lifecycle.core_opens(), reader_opens + 1);
+    assert!(rig.reader.data_gets() > reader_data);
+    let pin = rig.pin(assignment).await.expect("Active committed pin");
+    assert_eq!(
+        query(pin.snapshot().unwrap(), "alpha"),
+        vec!["active-t6".to_owned()]
+    );
+    drop(pin);
+
+    // Stable repeated reader observation performs one fresh QPUB read and no
+    // physical Core open or data GET beyond the existing valid path.
+    rig.reader.reset();
+    let opens = rig.lifecycle.core_opens();
+    let data_gets = rig.reader.data_gets();
+    let qpub = rig.lifecycle.qpub_reads();
+    for _ in 0..2 {
+        assert_eq!(
+            rig.reconcile(assignment)
+                .await
+                .expect("stable Active reader"),
+            ReaderObservation::Ready
+        );
+    }
+    assert_eq!(rig.lifecycle.core_opens(), opens, "no extra Core open");
+    assert_eq!(rig.reader.data_gets(), data_gets, "no extra data GET");
+    assert_eq!(rig.lifecycle.qpub_reads(), qpub + 2);
+    assert_eq!(
+        rig.reader
+            .get_keys()
+            .iter()
+            .filter(|key| key.ends_with("/authority/CURRENT"))
+            .count(),
+        2
+    );
+    assert_eq!(rig.reader.deletes.load(Ordering::SeqCst), 0);
+
+    rig.keepalive().await;
+    writer_store.reset();
+    let writer_opens = writer_lifecycle.core_opens();
+    let writer_qpub = writer_lifecycle.qpub_reads();
+    assert_eq!(
+        writer_lifecycle
+            .reconcile(writer_assignment)
+            .await
+            .expect("Active committed writer"),
+        WriterObservation::Ready
+    );
+    assert_eq!(writer_lifecycle.core_opens(), writer_opens + 1);
+    assert!(writer_lifecycle.qpub_reads() > writer_qpub);
+    assert!(writer_store.data_gets() > 0, "committed base hydrated");
+    let guard = writer_lifecycle
+        .begin_new_work(writer_assignment)
+        .await
+        .expect("Active writer new-work gate");
+    assert_eq!(
+        guard.target().generation().map(|value| value.get()),
+        Some(1)
+    );
+    guard
+        .with_writer(|writer| {
+            assert_eq!(
+                query(&writer.reader().unwrap(), "alpha"),
+                vec!["active-t6".to_owned()]
+            );
+        })
+        .expect("Active writer document verification");
+    drop(guard);
+
+    // Stable repeated writer observation adds no Core open or data download;
+    // it performs only the existing one QPUB GET per observation.
+    writer_store.reset();
+    let opens = writer_lifecycle.core_opens();
+    let data_gets = writer_store.data_gets();
+    let qpub = writer_lifecycle.qpub_reads();
+    for _ in 0..2 {
+        rig.keepalive().await;
+        assert_eq!(
+            writer_lifecycle
+                .reconcile(writer_assignment)
+                .await
+                .expect("stable Active writer"),
+            WriterObservation::Ready
+        );
+    }
+    assert_eq!(writer_lifecycle.core_opens(), opens, "no extra Core open");
+    assert_eq!(writer_store.data_gets(), data_gets, "no data GET");
+    assert_eq!(writer_store.deletes.load(Ordering::SeqCst), 0);
+    assert_eq!(writer_lifecycle.qpub_reads(), qpub + 2);
+    assert_eq!(
+        writer_store
+            .get_keys()
+            .iter()
+            .filter(|key| key.ends_with("/authority/CURRENT"))
+            .count(),
+        2
+    );
+
+    // Missing recovery gate: both owners refuse without a new physical open.
+    let gate_key = quervant_distributed::catalog::store::recovery_key(rig.shard());
+    let gate = rig
+        .cluster
+        .root()
+        .try_exact(&gate_key)
+        .await
+        .expect("gate read")
+        .expect("gate present");
+    rig.cluster
+        .root()
+        .try_delete(&gate_key)
+        .await
+        .expect("delete gate");
+    let reader_opens = rig.lifecycle.core_opens();
+    let reader_data = rig.reader.data_gets();
+    let writer_opens = writer_lifecycle.core_opens();
+    let writer_data = writer_store.data_gets();
+    assert!(rig.reconcile(assignment).await.is_err());
+    rig.keepalive().await;
+    assert!(writer_lifecycle.reconcile(writer_assignment).await.is_err());
+    assert_eq!(rig.lifecycle.core_opens(), reader_opens);
+    assert_eq!(rig.reader.data_gets(), reader_data);
+    assert_eq!(writer_lifecycle.core_opens(), writer_opens);
+    assert_eq!(writer_store.data_gets(), writer_data);
+    assert!(!matches!(
+        rig.lifecycle.status(assignment).observation,
+        ReaderObservation::Ready | ReaderObservation::Empty
+    ));
+    assert!(!matches!(
+        writer_lifecycle.status(writer_assignment).observation,
+        WriterObservation::Ready | WriterObservation::Empty
+    ));
+    rig.cluster
+        .root()
+        .try_put(&gate_key, &gate.value)
+        .await
+        .expect("restore gate");
+    assert_eq!(
+        rig.reconcile(assignment)
+            .await
+            .expect("restored Active reader"),
+        ReaderObservation::Ready
+    );
+    assert_eq!(rig.lifecycle.core_opens(), reader_opens, "no reopen");
+
+    // Revoked participant/wrong credential refuses both observations without
+    // a new physical open or positive report.
+    rig.revoke_enrollment().await;
+    let reader_opens = rig.lifecycle.core_opens();
+    let reader_data = rig.reader.data_gets();
+    let writer_opens = writer_lifecycle.core_opens();
+    let writer_data = writer_store.data_gets();
+    assert!(rig.reconcile(assignment).await.is_err());
+    assert!(writer_lifecycle.reconcile(writer_assignment).await.is_err());
+    assert_eq!(rig.lifecycle.core_opens(), reader_opens);
+    assert_eq!(rig.reader.data_gets(), reader_data);
+    assert_eq!(writer_lifecycle.core_opens(), writer_opens);
+    assert_eq!(writer_store.data_gets(), writer_data);
+    assert!(!matches!(
+        rig.lifecycle.status(assignment).observation,
+        ReaderObservation::Ready | ReaderObservation::Empty
+    ));
+    assert!(!matches!(
+        writer_lifecycle.status(writer_assignment).observation,
+        WriterObservation::Ready | WriterObservation::Empty
+    ));
+
+    let _ = writer_lifecycle.cancel(writer_assignment);
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    while tokio::time::Instant::now() < deadline && writer_lifecycle.owner().snapshot().records != 0
+    {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(writer_lifecycle.owner().snapshot().records, 0);
+    let _ = std::fs::remove_dir_all(&writer_workspace);
+    rig.finish().await;
 }
 
 // ---------------------------------------------------------------------------

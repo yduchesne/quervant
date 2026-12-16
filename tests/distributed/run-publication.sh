@@ -18,6 +18,7 @@
 #   tests/distributed/run-publication.sh --writer-f2-smoke
 #   tests/distributed/run-publication.sh --lifecycle-smoke
 #   tests/distributed/run-publication.sh --host-smoke
+#   tests/distributed/run-publication.sh --active-smoke
 #
 # The no-argument form is the mandatory combined runner. The optional
 # `--integration-smoke` form uses the same owned-service and toolchain setup but
@@ -57,7 +58,7 @@ env_fail() {
   exit 2
 }
 usage_fail() {
-  printf '%s\n' "usage: run-publication.sh [--integration-smoke|--authority-smoke|--authority-rpc-smoke|--reader-smoke|--writer-smoke|--writer-f2-smoke|--lifecycle-smoke|--host-smoke]" >&2
+  printf '%s\n' "usage: run-publication.sh [--integration-smoke|--authority-smoke|--authority-rpc-smoke|--reader-smoke|--writer-smoke|--writer-f2-smoke|--lifecycle-smoke|--host-smoke|--active-smoke]" >&2
   result_outcome="ENVIRONMENT_FAILURE"
   result_reason="INVALID_USAGE"
   result_exit=2
@@ -97,9 +98,21 @@ finish_exit() {
       reason="UNCLASSIFIED_FAILURE"
       exit_code="$status"
     else
-      cleanup_artifact_temp
-      exit "$status"
+      outcome="UNKNOWN"
+      reason="ABNORMAL_RUNNER_EXIT"
+      exit_code=3
     fi
+  fi
+  if [[ "$outcome" == "PASS" ]]; then
+    if [[ "$exit_code" -ne 0 ]]; then
+      outcome="UNKNOWN"
+      reason="ABNORMAL_RUNNER_EXIT"
+      exit_code=3
+    fi
+  elif [[ "$exit_code" -lt 1 || "$exit_code" -gt 123 ]]; then
+    outcome="UNKNOWN"
+    reason="ABNORMAL_RUNNER_EXIT"
+    exit_code=3
   fi
   local write_status=0
   if [[ -s "$case_log" ]]; then
@@ -124,15 +137,21 @@ repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$repo_root"
 run_sanitized() {
   local -a pipeline_status
+  local child_status filter_status
   set +e
   "$@" 2>&1 | python3 tests/qa/run_artifact.py filter-output
   pipeline_status=("${PIPESTATUS[@]}")
   set -e
-  if [[ "${pipeline_status[1]:-1}" -ne 0 ]]; then
-    printf 'run-publication.sh: sanitized output filter failed\n' >&2
-    return "${pipeline_status[1]:-1}"
+  child_status="${pipeline_status[0]:-1}"
+  filter_status="${pipeline_status[1]:-1}"
+  if [[ "$filter_status" -ne 0 ]]; then
+    printf 'run-publication.sh: sanitized output filter failed (status %s)\n' "$filter_status" >&2
+    result_outcome="UNKNOWN"
+    result_reason="OUTPUT_FILTER_FAILED"
+    result_exit=3
+    exit 3
   fi
-  return "${pipeline_status[0]:-1}"
+  return "$child_status"
 }
 run_child_sanitized() {
   run_sanitized "$@"
@@ -174,6 +193,7 @@ if [ "$#" -eq 1 ]; then
     --writer-f2-smoke) mode="writer-f2-smoke" ;;
     --lifecycle-smoke) mode="lifecycle-smoke" ;;
     --host-smoke) mode="host-smoke" ;;
+    --active-smoke) mode="active-smoke" ;;
     *)
       usage_fail
       ;;
@@ -219,9 +239,16 @@ etcdctl_bin="$(printf '%s\n' "$install_out" | sed -n 's/^etcdctl_bin=//p')"
 }
 
 echo "== resolve pinned vendored protoc =="
-if run_sanitized cargo fetch --locked; then
-  :
-else
+fetch_status=0
+run_sanitized cargo fetch --locked || fetch_status=$?
+if [[ "$fetch_status" -ne 0 ]]; then
+  if [[ "$fetch_status" -lt 1 || "$fetch_status" -gt 123 ]]; then
+    printf 'run-publication.sh: cargo fetch --locked failed with abnormal status %s\n' "$fetch_status" >&2
+    result_outcome="UNKNOWN"
+    result_reason="ABNORMAL_CHILD_EXIT"
+    result_exit=3
+    exit 3
+  fi
   RESULT_REASON=CARGO_FETCH_FAILED env_fail "cargo fetch --locked failed"
 fi
 if ! expected_protoc="$(python3 tests/etcd/protoc-path.py 2>/dev/null)"; then
@@ -249,6 +276,140 @@ run_sanitized "$etcd_bin" --version || {
 }
 
 echo "== D04-P2/D04-I publication initialization (owned etcd + RustFS) =="
+readonly -a DELEGATED_I_SMOKE_CASES=(
+  control::tests::publication_g2_real::publication_i_real_r02_owner_takeover_preserves_generation_and_opens_both_views
+)
+readonly -a DELEGATED_AUTHORITY_SMOKE_CASES=(
+  control::tests::publication_g2_real::publication_service_real::publication_service_real_r1_publishes_and_historically_reconciles
+)
+readonly -a DELEGATED_AUTHORITY_RPC_SMOKE_CASES=(
+  control::tests::publication_g2::authority_rpc_real::authority_rpc_real_t7_cross_process_publish_takeover_and_reconcile
+)
+readonly -a DELEGATED_READER_SMOKE_CASES=(
+  local::reader_real::reader_real_r01_empty_first_commit_actual_docs
+  local::reader_real::reader_real_r05b_two_slot_overlap_and_private_parents
+  local::reader_real::reader_real_r07_provisioning_refuses_then_first_commit_opens
+  local::reader_real::reader_real_r08_completed_proof_survives_agent_lock_but_not_lease_loss
+  local::reader_real::reader_real_r09_foreign_desire_cannot_fence_local_reader
+  local::reader_real::reader_real_r10_reopened_recovery_gate_reuses_reader_and_document
+  local::reader_real::reader_real_r11_valid_stale_gate_cannot_approve_generation_two_qpub
+  local::reader_real::reader_report_real_t7_empty_first_commit_and_stable_replay
+  local::reader_real::reader_report_real_t8_stale_identity_and_divergent_pointer
+)
+readonly -a DELEGATED_WRITER_SMOKE_CASES=(
+  local::writer_real::writer_real_r01_empty_install_cold_open_and_healthy_reconcile
+  local::writer_real::writer_real_r02_committed_open_restores_documents_and_mutation_state
+  local::writer_real::writer_real_r03_denied_allocation_install_and_single_evidence_refusals
+  local::writer_real::writer_real_r04_parked_get_gate_change_discards_and_cleans
+  local::writer_real::writer_real_r05_response_boundary_cancel_retains_charge_until_cleanup
+  local::writer_real::writer_real_r06_post_open_stale_grant_recovery_rejects_and_cleans
+  local::writer_real::writer_real_r07_valid_recovery_rollover_preserves_empty_and_committed_base
+)
+readonly -a DELEGATED_WRITER_F2_SMOKE_CASES=(
+  local::writer_real::writer_real_f2_r08_publication_confirmation_reopen_replay_and_quiet
+  local::writer_real::writer_real_f2_r09_lost_ack_reconciliation_and_predispatch_timeout
+  local::writer_real::writer_real_f2_r10_false_success_refuses_confirmation_and_positive_control_confirms
+  local::writer_real::writer_real_f2_r11_missing_and_corrupt_qpub_refuse_then_restore_confirms
+  local::writer_real::writer_real_f2_r12_takeover_owner_change_and_recovery_handoff
+  local::writer_real::writer_real_f2_r13_materialization_limit_and_same_shard_serialization
+  local::writer_real::writer_real_f2_r14_cancellation_after_submission_and_cleanup_quarantine
+  local::writer_real::writer_real_f2_r15_recovery_barrier_invalidates_grant_and_preserves_state
+)
+readonly -a DELEGATED_PUBLICATION_TARGET_CASES=(
+  publication_initialization_creates_exact_authority_on_real_services
+  publication_initialization_never_overwrites_invalid_authority
+  publication_initialization_reconciles_a_lost_create_acknowledgment
+  publication_initialization_resumes_after_crash_between_create_and_progress
+  publication_initialization_rejects_unadmitted_real_services
+  publication_initialization_overlaps_on_real_services
+  publication_initialization_preserves_partial_domains_on_real_services
+  publication_initialization_rejects_bad_domains_on_real_services
+  publication_finish_checks_complete_authority_on_real_services
+  publication_grant_allocation_is_cross_store_safe_on_real_services
+  publication_owner_installation_is_cross_store_safe_on_real_services
+  publication_owner_installation_cas_order_preserves_final_owner_on_real_services
+  publication_owner_installation_stale_grant_and_leadership_rejects_on_real_services
+  publication_owner_installation_lost_ack_is_reconciled_once_on_real_services
+)
+readonly -a DELEGATED_G2_CASES=(
+  control::tests::publication_g2_real::publication_g2_real_r01_publishes_two_generations_on_real_services
+  control::tests::publication_g2_real::publication_g2_real_r02_takeover_and_closed_gate_fence_the_single_cas
+  control::tests::publication_g2_real::publication_g2_real_r03_lost_acknowledgments_reconcile_against_root_observations
+  control::tests::publication_g2_real::publication_g2_real_r04_corrupt_candidate_is_rejected_before_any_cas
+  control::tests::publication_g2_real::publication_g2_real_r05_recovery_generation_barrier_preserves_and_advances
+  control::tests::publication_g2_real::publication_g2_real_r06_publication_before_begin_preserves_the_winner
+  control::tests::publication_g2_real::publication_g2_real_r07_post_barrier_faults_never_reset_and_resume
+  control::tests::publication_g2_real::publication_g2_real_r08_closed_phases_refuse_and_resume
+  control::tests::publication_g2_real::publication_g2_real_r09_begin_and_finish_acknowledgment_loss
+  control::tests::publication_g2_real::publication_g2_real_r10_reconcile_acknowledgment_loss
+  control::tests::publication_g2_real::publication_g2_real_r11_revision_exhaustion_never_submits_pointer_cas
+  control::tests::publication_g2_real::publication_g2_real_r12_reconciling_requires_exact_recovering_authority
+)
+readonly -a DELEGATED_I_CASES=(
+  control::tests::publication_g2_real::publication_i_real_r01_initial_domains_precede_grants
+  control::tests::publication_g2_real::publication_i_real_r02_owner_takeover_preserves_generation_and_opens_both_views
+  control::tests::publication_g2_real::publication_i_real_r03_single_winner_per_base_in_both_legal_orders
+  control::tests::publication_g2_real::publication_i_real_r04_ambiguous_submission_reconciles_exact_history
+  control::tests::publication_g2_real::publication_i_real_r05_failover_resumes_exact_recovery_operation
+  control::tests::publication_g2_real::publication_i_real_r06_barrier_fences_both_orders_and_reopens_exactly
+)
+readonly -a DELEGATED_SERVICE_CASES=(
+  control::tests::publication_g2_real::publication_service_real::publication_service_real_r1_publishes_and_historically_reconciles
+  control::tests::publication_g2_real::publication_service_real::publication_service_real_r2_refuses_before_any_dispatch_or_cas
+  control::tests::publication_g2_real::publication_service_real::publication_service_real_r3_uncertainty_conflict_and_corrupt_history
+  control::tests::publication_g2_real::publication_service_real::publication_service_real_r4_exclusive_turn_and_due_renewal
+  control::tests::publication_g2_real::publication_service_real::publication_service_real_r5_failed_renewal_reconciles_historical_before_reacquisition
+)
+readonly -a DELEGATED_AUTHORITY_RPC_CASES=(
+  control::tests::publication_g2::authority_rpc_real::authority_rpc_real_t7_cross_process_publish_takeover_and_reconcile
+)
+readonly -a DELEGATED_READER_CASES=(
+  local::reader_real::reader_real_r01_empty_first_commit_actual_docs
+  local::reader_real::reader_real_r02_exact_cold_wrong_manifest_generation
+  local::reader_real::reader_real_r03_owner_only_and_divergent_equal_generation
+  local::reader_real::reader_real_r04_interrupted_bootstrap_and_stale_completion
+  local::reader_real::reader_real_r05_pins_overlap_and_full_capacity_rollover
+  local::reader_real::reader_real_r05b_two_slot_overlap_and_private_parents
+  local::reader_real::reader_real_r06_closed_gate_lost_enrollment_and_drain
+  local::reader_real::reader_real_r07_provisioning_refuses_then_first_commit_opens
+  local::reader_real::reader_real_r08_completed_proof_survives_agent_lock_but_not_lease_loss
+  local::reader_real::reader_real_r09_foreign_desire_cannot_fence_local_reader
+  local::reader_real::reader_real_r10_reopened_recovery_gate_reuses_reader_and_document
+  local::reader_real::reader_real_r11_valid_stale_gate_cannot_approve_generation_two_qpub
+  local::reader_real::reader_report_real_t7_empty_first_commit_and_stable_replay
+  local::reader_real::reader_report_real_t8_stale_identity_and_divergent_pointer
+  local::reader_real::reader_report_real_t9_drain_cleanup_and_lease_loss
+  local::reader_real::placement_real_d2_guarded_drain_uses_real_owner_and_authority
+  local::reader_real::placement_real_d2_p3_committed_replacement_uses_fresh_authority
+  local::reader_real::placement_real_d2_release_requires_settled_owner
+  local::reader_real::placement_real_d2_target_two_owners_and_probes
+  local::reader_real::placement_real_d2_assignment_revision_reassignment_requires_exact_owner
+  local::reader_real::placement_real_d2_lost_incarnation_is_not_selected
+  local::reader_real::placement_real_d2_duplicate_domain_rejects_new_placement
+  local::reader_real::placement_real_d2_distinct_domain_admits_new_placement
+  local::reader_real::placement_real_d2_revocation_between_probe_and_cas_conflicts
+  local::reader_real::placement_real_d2_leader_lease_loss_and_failover_recover
+  local::reader_real::placement_real_d2_majority_quorum_loss_never_commits
+)
+readonly -a DELEGATED_WRITER_CASES=(
+  local::writer_real::writer_real_r01_empty_install_cold_open_and_healthy_reconcile
+  local::writer_real::writer_real_r02_committed_open_restores_documents_and_mutation_state
+  local::writer_real::writer_real_r03_denied_allocation_install_and_single_evidence_refusals
+  local::writer_real::writer_real_r04_parked_get_gate_change_discards_and_cleans
+  local::writer_real::writer_real_r05_response_boundary_cancel_retains_charge_until_cleanup
+  local::writer_real::writer_real_r06_post_open_stale_grant_recovery_rejects_and_cleans
+  local::writer_real::writer_real_r07_valid_recovery_rollover_preserves_empty_and_committed_base
+)
+readonly -a DELEGATED_WRITER_F2_CASES=(
+  local::writer_real::writer_real_f2_r08_publication_confirmation_reopen_replay_and_quiet
+  local::writer_real::writer_real_f2_r09_lost_ack_reconciliation_and_predispatch_timeout
+  local::writer_real::writer_real_f2_r10_false_success_refuses_confirmation_and_positive_control_confirms
+  local::writer_real::writer_real_f2_r11_missing_and_corrupt_qpub_refuse_then_restore_confirms
+  local::writer_real::writer_real_f2_r12_takeover_owner_change_and_recovery_handoff
+  local::writer_real::writer_real_f2_r13_materialization_limit_and_same_shard_serialization
+  local::writer_real::writer_real_f2_r14_cancellation_after_submission_and_cleanup_quarantine
+  local::writer_real::writer_real_f2_r15_recovery_barrier_invalidates_grant_and_preserves_state
+)
 readonly -a DELEGATED_LIFECYCLE_CASES=(
   control::tests::lifecycle_rpc_real::lifecycle_rpc_real_g01_reader_empty_commit_and_replacement
   control::tests::lifecycle_rpc_real::lifecycle_rpc_real_g02_writer_confirmation_handoff_and_release
@@ -268,7 +429,6 @@ readonly -a DELEGATED_HOST_CASES=(
   host::tests_real::host_real_r09_live_in_flight_bound_and_recovery
   host::tests_real::host_real_r10_supervisor_worker_completion_and_panic
   control::tests::etcd_channel_real::etcd_channel_real_stalled_transport_invalidates_cached_generation
-  host_process_r01_binaries_env_credentials_and_root_contention
 )
 readonly -a DELEGATED_HOST_SMOKE_CASES=(
   host::tests_real::host_real_r05_stable_cycles_and_coordinator_disconnection
@@ -280,6 +440,114 @@ readonly -a DELEGATED_HOST_SMOKE_CASES=(
   host::tests_real::host_real_r10_supervisor_worker_completion_and_panic
   control::tests::etcd_channel_real::etcd_channel_real_stalled_transport_invalidates_cached_generation
 )
+readonly -a DELEGATED_HOST_PROCESS_CASES=(
+  host_process_r01_binaries_env_credentials_and_root_contention
+)
+readonly -a DELEGATED_ACTIVE_CASES=(
+  active_real_owner_transfer_publication_and_history
+  control::tests::publication_g2_real::active_real_publication_recovery_barrier
+  local::reader_real::active_real_reader_writer_observation
+)
+
+validate_delegated_roster() {
+  local roster_label="$1"
+  shift
+  local -a expected=("$@")
+  local roster_directives
+  roster_directives="$(
+    printf '%s\n' "$child_cases_text" | awk -F '\t' '
+      BEGIN {
+        exp_n=0; exp_dup=0
+        for (i=1; i<ARGC; i++) {
+          id=ARGV[i]; ARGV[i]=""
+          if (id=="") continue
+          if (id in expected) exp_dup=1
+          else { expected[id]=1; order[++exp_n]=id }
+        }
+        rows=0; missing=0; duplicate=0; unexpected=0
+        badstatus=0; malformed=0; details=0
+      }
+      {
+        if (NF != 5) {
+          malformed++
+          if (details < 64) { print "malformed\trow"; details++ }
+          next
+        }
+        rows++
+        id=$1; status=$2
+        if (!(id in expected)) {
+          unexpected++
+          if (details < 64) { print "unexpected\t" id; details++ }
+          next
+        }
+        if (id in seen) {
+          duplicate++
+          if (details < 64) { print "duplicate\t" id; details++ }
+          next
+        }
+        seen[id]=1
+        if (status != "PASS") {
+          badstatus++
+          if (details < 64) { print "badstatus\t" id "\t" status; details++ }
+        }
+      }
+      END {
+        for (i=1; i<=exp_n; i++) {
+          if (!(order[i] in seen)) {
+            missing++
+            if (details < 64) { print "missing\t" order[i]; details++ }
+          }
+        }
+        printf "summary\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\n", rows, exp_n, missing, duplicate, unexpected, badstatus, malformed, exp_dup
+      }
+    ' "${expected[@]}"
+  )"
+  local directive
+  local -a fields
+  local rows=0 exp_n=0 missing=0 duplicate=0 unexpected=0 badstatus=0 malformed=0 exp_dup=0
+  while IFS= read -r directive; do
+    [[ -n "$directive" ]] || continue
+    IFS=$'\t' read -r -a fields <<< "$directive"
+    case "${fields[0]:-}" in
+      summary)
+        rows="${fields[1]:-0}"
+        exp_n="${fields[2]:-0}"
+        missing="${fields[3]:-0}"
+        duplicate="${fields[4]:-0}"
+        unexpected="${fields[5]:-0}"
+        badstatus="${fields[6]:-0}"
+        malformed="${fields[7]:-0}"
+        exp_dup="${fields[8]:-0}"
+        ;;
+      missing)
+        record_case "${fields[1]:-delegated_case}" NOT_RUN "MISSING_DELEGATED_CASE" \
+          "tests/distributed/run-publication.sh" "delegated child omitted required case"
+        ;;
+      duplicate)
+        record_case "${fields[1]:-delegated_case}" FAIL "MISSING_DELEGATED_CASE" \
+          "tests/distributed/run-publication.sh" "delegated child duplicated case"
+        ;;
+      unexpected)
+        record_case "${fields[1]:-delegated_case}" FAIL "UNEXPECTED_DELEGATED_CASE" \
+          "tests/distributed/run-publication.sh" "delegated child reported unexpected case"
+        ;;
+      badstatus)
+        record_case "${fields[1]:-delegated_case}" FAIL "DELEGATED_CASE_NOT_PASS" \
+          "tests/distributed/run-publication.sh" "delegated child case status ${fields[2]:-UNKNOWN}"
+        ;;
+    esac
+  done <<< "$roster_directives"
+  if [[ "$missing" -ne 0 || "$duplicate" -ne 0 || "$unexpected" -ne 0 \
+    || "$badstatus" -ne 0 || "$malformed" -ne 0 || "$exp_dup" -ne 0 \
+    || "$rows" -ne "$exp_n" || "$exp_n" -ne "${#expected[@]}" ]]; then
+    printf 'run-publication.sh: %s delegated case roster mismatch (expected=%s rows=%s missing=%s duplicate=%s unexpected=%s nonpass=%s malformed=%s)\n' \
+      "$roster_label" "${#expected[@]}" "$rows" "$missing" "$duplicate" \
+      "$unexpected" "$badstatus" "$malformed" >&2
+    return 1
+  fi
+  return 0
+}
+
 child_aux="$work/rustfs-child-artifact"
 mkdir -m 700 "$child_aux"
 if ! python3 tests/qa/run_artifact.py validate-dir "$child_aux"; then
@@ -289,6 +557,10 @@ child_status=0
 child_outcome=""
 child_exit=""
 child_reason=""
+child_result_valid=0
+child_cases_present=0
+child_cases_valid=0
+child_cases_text=""
 case "$mode" in
   integration-smoke)
     run_child_sanitized env -u CODEGRINDER_CHECK_ARTIFACT_DIR bash tests/rustfs/run-d04.sh --publication-smoke --artifact-dir "$child_aux" || child_status=$?
@@ -314,25 +586,60 @@ case "$mode" in
   host-smoke)
     run_child_sanitized env -u CODEGRINDER_CHECK_ARTIFACT_DIR bash tests/rustfs/run-d04.sh --host-smoke --artifact-dir "$child_aux" || child_status=$?
     ;;
+  active-smoke)
+    run_child_sanitized env -u CODEGRINDER_CHECK_ARTIFACT_DIR bash tests/rustfs/run-d04.sh --active-smoke --artifact-dir "$child_aux" || child_status=$?
+    ;;
   *)
     run_child_sanitized env -u CODEGRINDER_CHECK_ARTIFACT_DIR bash tests/rustfs/run-d04.sh --publication --artifact-dir "$child_aux" || child_status=$?
     ;;
 esac
 if [[ -f "$child_aux/result.json" ]]; then
   if child_result="$(python3 tests/qa/run_artifact.py read-result --dir "$child_aux" 2>/dev/null)"; then
+    child_result_valid=1
     IFS=$'\t' read -r child_outcome child_exit child_reason <<< "$child_result"
   fi
 fi
-child_cases_ok=1
-child_cases_text=""
-if [[ -f "$child_aux/cases.json" ]]; then
+if [[ -e "$child_aux/cases.json" || -L "$child_aux/cases.json" ]]; then
+  child_cases_present=1
   if child_cases_text="$(python3 tests/qa/run_artifact.py emit-cases --dir "$child_aux")"; then
-    printf '%s\n' "$child_cases_text" >> "$case_log"
-  else
-    child_cases_ok=0
+    child_cases_valid=1
   fi
 fi
 if [[ "$child_status" -ne 0 ]]; then
+  if [[ "$child_status" -lt 1 || "$child_status" -gt 123 ]]; then
+    record_case "rustfs_child_${mode}" FAIL "CHILD_EXIT_${child_status}" "tests/distributed/run-publication.sh" "delegated real-service runner failed abnormally"
+    printf 'run-publication.sh: delegated RustFS child failed with abnormal status %s\n' "$child_status" >&2
+    result_outcome="UNKNOWN"
+    result_reason="ABNORMAL_CHILD_EXIT"
+    result_exit=3
+    exit 3
+  fi
+  if [[ "$child_result_valid" -ne 1 || "$child_exit" != "$child_status" || -z "$child_outcome" || -z "$child_reason" ]]; then
+    record_case "rustfs_child_${mode}" FAIL "CHILD_RESULT_MISMATCH" "tests/distributed/run-publication.sh" "delegated result artifact missing or exit mismatch"
+    printf 'run-publication.sh: delegated RustFS child result artifact is missing, invalid or mismatched (status %s)\n' "$child_status" >&2
+    result_outcome="UNKNOWN"
+    result_reason="CHILD_RESULT_MISMATCH"
+    result_exit=3
+    exit 3
+  fi
+  child_case_evidence_ok=1
+  if [[ "$child_cases_present" -eq 1 && "$child_cases_valid" -ne 1 ]]; then
+    child_case_evidence_ok=0
+  fi
+  if [[ "$child_cases_present" -eq 0 && "$child_outcome" == "TEST_FAILURE" ]]; then
+    child_case_evidence_ok=0
+  fi
+  if [[ "$child_case_evidence_ok" -ne 1 ]]; then
+    record_case "rustfs_child_${mode}" FAIL "CHILD_CASES_INVALID" "tests/distributed/run-publication.sh" "delegated child lacks valid private case evidence"
+    printf 'run-publication.sh: delegated RustFS child result lacks valid private case evidence (status %s)\n' "$child_status" >&2
+    result_outcome="UNKNOWN"
+    result_reason="CHILD_CASES_INVALID"
+    result_exit=3
+    exit 3
+  fi
+  if [[ "$child_cases_valid" -eq 1 ]]; then
+    printf '%s\n' "$child_cases_text" >> "$case_log"
+  fi
   record_case "rustfs_child_${mode}" FAIL "CHILD_EXIT_${child_status}" "tests/distributed/run-publication.sh" "delegated real-service runner failed"
   printf 'run-publication.sh: delegated RustFS child failed with status %s\n' "$child_status" >&2
   case "$child_outcome" in
@@ -352,7 +659,15 @@ if [[ "$child_status" -ne 0 ]]; then
   result_exit="$child_status"
   exit "$child_status"
 fi
-if [[ "$child_cases_ok" -ne 1 || "$child_outcome" != "PASS" || "$child_exit" != "0" || -z "$child_reason" ]]; then
+if [[ "$child_cases_present" -ne 1 || "$child_cases_valid" -ne 1 ]]; then
+  record_case "rustfs_child_${mode}" FAIL "CHILD_RESULT_INVALID" "tests/distributed/run-publication.sh" "delegated private cases artifact missing or invalid"
+  result_outcome="TEST_FAILURE"
+  result_reason="CHILD_RESULT_INVALID"
+  result_exit=1
+  printf 'run-publication.sh: delegated RustFS child private cases artifact is missing or invalid\n' >&2
+  exit 1
+fi
+if [[ "$child_result_valid" -ne 1 || "$child_outcome" != "PASS" || "$child_exit" != "0" || -z "$child_reason" ]]; then
   record_case "rustfs_child_${mode}" FAIL "CHILD_RESULT_INVALID" "tests/distributed/run-publication.sh" "delegated result artifact invalid"
   result_outcome="TEST_FAILURE"
   result_reason="CHILD_RESULT_INVALID"
@@ -360,33 +675,61 @@ if [[ "$child_cases_ok" -ne 1 || "$child_outcome" != "PASS" || "$child_exit" != 
   printf 'run-publication.sh: delegated RustFS child result artifact is missing or invalid\n' >&2
   exit 1
 fi
-verify_delegated_case() {
-  local expected="$1"
-  local count
-  count="$(printf '%s\n' "$child_cases_text" | awk -F '\t' -v id="$expected" '$1 == id {n += 1} END {print n + 0}')"
-  if [[ "$count" != "1" ]]; then
-    record_case "rustfs_child_${mode}" FAIL "MISSING_DELEGATED_CASE" "tests/distributed/run-publication.sh" "delegated case inventory mismatch"
-    result_outcome="TEST_FAILURE"
-    result_reason="MISSING_DELEGATED_CASE"
-    result_exit=1
-    printf 'run-publication.sh: delegated child is missing or duplicating mandatory case\n' >&2
-    exit 1
-  fi
-}
-if [[ "$mode" == "publication" || "$mode" == "full" || "$mode" == "lifecycle-smoke" ]]; then
-  for expected in "${DELEGATED_LIFECYCLE_CASES[@]}"; do
-    verify_delegated_case "$expected"
-  done
+expected_roster=()
+case "$mode" in
+  integration-smoke)
+    expected_roster=("${DELEGATED_I_SMOKE_CASES[@]}")
+    ;;
+  authority-smoke)
+    expected_roster=("${DELEGATED_AUTHORITY_SMOKE_CASES[@]}")
+    ;;
+  authority-rpc-smoke)
+    expected_roster=("${DELEGATED_AUTHORITY_RPC_SMOKE_CASES[@]}")
+    ;;
+  reader-smoke)
+    expected_roster=("${DELEGATED_READER_SMOKE_CASES[@]}")
+    ;;
+  writer-smoke)
+    expected_roster=("${DELEGATED_WRITER_SMOKE_CASES[@]}")
+    ;;
+  writer-f2-smoke)
+    expected_roster=("${DELEGATED_WRITER_F2_SMOKE_CASES[@]}")
+    ;;
+  lifecycle-smoke)
+    expected_roster=("${DELEGATED_LIFECYCLE_CASES[@]}")
+    ;;
+  host-smoke)
+    expected_roster=("${DELEGATED_HOST_SMOKE_CASES[@]}")
+    ;;
+  active-smoke)
+    expected_roster=("${DELEGATED_ACTIVE_CASES[@]}")
+    ;;
+  *)
+    expected_roster=(
+      "${DELEGATED_PUBLICATION_TARGET_CASES[@]}"
+      "${DELEGATED_ACTIVE_CASES[@]}"
+      "${DELEGATED_G2_CASES[@]}"
+      "${DELEGATED_I_CASES[@]}"
+      "${DELEGATED_SERVICE_CASES[@]}"
+      "${DELEGATED_AUTHORITY_RPC_CASES[@]}"
+      "${DELEGATED_READER_CASES[@]}"
+      "${DELEGATED_WRITER_CASES[@]}"
+      "${DELEGATED_WRITER_F2_CASES[@]}"
+      "${DELEGATED_LIFECYCLE_CASES[@]}"
+      "${DELEGATED_HOST_CASES[@]}"
+      "${DELEGATED_HOST_PROCESS_CASES[@]}"
+    )
+    ;;
+esac
+if ! validate_delegated_roster "$mode" "${expected_roster[@]}"; then
+  record_case "rustfs_child_${mode}" FAIL "MISSING_DELEGATED_CASE" "tests/distributed/run-publication.sh" "delegated child case roster mismatch"
+  result_outcome="TEST_FAILURE"
+  result_reason="MISSING_DELEGATED_CASE"
+  result_exit=1
+  printf 'run-publication.sh: delegated child case roster is incomplete or unexpected\n' >&2
+  exit 1
 fi
-if [[ "$mode" == "publication" || "$mode" == "full" ]]; then
-  for expected in "${DELEGATED_HOST_CASES[@]}"; do
-    verify_delegated_case "$expected"
-  done
-elif [[ "$mode" == "host-smoke" ]]; then
-  for expected in "${DELEGATED_HOST_SMOKE_CASES[@]}"; do
-    verify_delegated_case "$expected"
-  done
-fi
+printf '%s\n' "$child_cases_text" >> "$case_log"
 record_case "rustfs_child_${mode}" PASS "" "tests/distributed/run-publication.sh" "delegated real-service runner passed"
 case "$mode" in
   integration-smoke)
@@ -420,6 +763,10 @@ case "$mode" in
   host-smoke)
     echo "D05-G2 host smoke passed"
     pass_exit "HOST_SMOKE_PASSED"
+    ;;
+  active-smoke)
+    echo "D05-H Active smoke passed"
+    pass_exit "ACTIVE_SMOKE_PASSED"
     ;;
   *)
     echo "D04-P2/D04-I/D05-C/D05-E/D05-F combined publication, reader and writer acceptance passed"

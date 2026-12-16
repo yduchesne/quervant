@@ -7296,6 +7296,178 @@ async fn d04_p1_schema_replace_and_delete_are_rejected_after_begin() {
 }
 
 #[tokio::test]
+async fn active_native_catalog_views_rename_and_refusals() {
+    let (mut catalog, kv) = created_alpha().await;
+    use super::codec::ReceiptRecord;
+    use super::types::command_tag;
+    let create_receipt_bytes = kv.raw(&op_key(op(1))).unwrap();
+    let schema_bytes = kv.raw(&schema_key(id1(), SchemaVersion::INITIAL)).unwrap();
+    let meta_before = kv.raw(&meta_key()).unwrap();
+    let progress_key_bytes = b"/quervant/v1/catalog/provisioning/0000000000000001".to_vec();
+    // A complete-looking progress record is fixture-only here; the real suite
+    // seeds full Provisioned state through the production control path.
+    let progress_bytes = qcat(6, &{
+        let mut body = vec![0x21; 16];
+        body.extend_from_slice(&1u64.to_be_bytes());
+        body.extend_from_slice(&[0x55; 16]);
+        body.extend_from_slice(&1u64.to_be_bytes());
+        let descriptor = SchemaDescriptor::from_schema(&simple_schema()).unwrap();
+        body.extend_from_slice(descriptor.sha());
+        body.extend_from_slice(&16u32.to_be_bytes());
+        body.extend_from_slice(&1u16.to_be_bytes());
+        body.extend_from_slice(&1u64.to_be_bytes());
+        body.extend_from_slice(&2u16.to_be_bytes());
+        body.extend_from_slice(&[0b0000_0011, 0]);
+        body
+    });
+    kv.seed(progress_key_bytes.clone(), progress_bytes.clone());
+
+    // Use the raw reseal helper on the actual fixture.
+    let mut value = kv.raw(&index_key(id1())).unwrap();
+    {
+        use sha2::{Digest, Sha256};
+        let name_len = usize::from(value[12 + 16 + 8]);
+        let lifecycle_offset = 12 + 16 + 8 + 1 + name_len;
+        value[lifecycle_offset] = 6;
+        let body_len = value.len() - 32;
+        let mut hasher = Sha256::new();
+        hasher.update(b"quervant-catalog-record-v1\0");
+        hasher.update(&value[..body_len]);
+        value.truncate(body_len);
+        value.extend_from_slice(&hasher.finalize());
+    }
+    kv.overwrite(index_key(id1()), value.clone());
+
+    let view = catalog.view().await.expect("view");
+    let entry = catalog
+        .get_by_id(&view, id1())
+        .await
+        .unwrap()
+        .expect("by id");
+    assert_eq!(entry.metadata().lifecycle(), IndexLifecycle::Active);
+    let by_name = catalog
+        .get_by_name(&view, &name("alpha"))
+        .await
+        .unwrap()
+        .expect("by name");
+    assert_eq!(by_name.metadata().index_id(), id1());
+    let page = catalog.list_page(&view, None, 8).await.unwrap();
+    assert_eq!(page.entries().len(), 1);
+    assert_eq!(
+        page.entries()[0].metadata().lifecycle(),
+        IndexLifecycle::Active
+    );
+    assert_eq!(
+        kv.raw(&meta_key()).unwrap(),
+        meta_before,
+        "lifecycle seed changes no meta"
+    );
+    assert_eq!(
+        kv.raw(&schema_key(id1(), SchemaVersion::INITIAL)).unwrap(),
+        schema_bytes
+    );
+
+    // Rename on Active changes only name/entry version, meta, name records and
+    // records an Active rename receipt; frozen schema/progress stay untouched.
+    let rename = catalog
+        .rename(op(5), id1(), EntryVersion::new(1).unwrap(), name("beta"))
+        .await
+        .expect("Active rename");
+    assert_eq!(rename.resulting_lifecycle(), IndexLifecycle::Active);
+    assert_eq!(rename.resulting_name().as_str(), "beta");
+    assert_eq!(rename.entry_version(), EntryVersion::new(2).unwrap());
+    assert_eq!(
+        ReceiptRecord::decode(&kv.raw(&op_key(op(5))).unwrap())
+            .unwrap()
+            .command_kind,
+        command_tag::RENAME
+    );
+    assert_eq!(
+        kv.raw(&schema_key(id1(), SchemaVersion::INITIAL)).unwrap(),
+        schema_bytes
+    );
+    assert_eq!(kv.raw(&progress_key_bytes).unwrap(), progress_bytes);
+    assert!(kv.raw(&name_key(&name("alpha"))).is_none());
+    assert!(kv.raw(&name_key(&name("beta"))).is_some());
+    // Historical create receipt keeps its original lifecycle/name/schema.
+    let historical = ReceiptRecord::decode(&create_receipt_bytes).unwrap();
+    assert_eq!(historical.resulting_lifecycle, IndexLifecycle::Creating);
+    assert_eq!(historical.resulting_name.as_str(), "alpha");
+    assert_eq!(
+        historical.resulting_schema_sha,
+        simple_schema_sha(&schema_bytes)
+    );
+    assert_eq!(kv.raw(&op_key(op(1))).unwrap(), create_receipt_bytes);
+
+    // A separate live name provides the collision control.
+    catalog
+        .create(op(6), name("gamma"), &simple_schema(), 4)
+        .await
+        .expect("second name");
+    // Every mutating refusal leaves raw state untouched.
+    let before = kv.snapshot();
+    let txns = kv.txn_count();
+    let expected = EntryVersion::new(2).unwrap();
+    assert_eq!(
+        catalog
+            .rename(op(7), id1(), EntryVersion::new(1).unwrap(), name("delta"))
+            .await
+            .unwrap_err(),
+        CatalogError::StaleEntry
+    );
+    assert_eq!(
+        catalog
+            .rename(op(7), id1(), expected, name("gamma"))
+            .await
+            .unwrap_err(),
+        CatalogError::NameConflict
+    );
+    assert_eq!(
+        catalog
+            .replace_schema(op(7), id1(), expected, &schema_b())
+            .await
+            .unwrap_err(),
+        CatalogError::InvalidLifecycle
+    );
+    assert_eq!(
+        catalog
+            .begin_delete_unprovisioned(op(7), id1(), expected)
+            .await
+            .unwrap_err(),
+        CatalogError::InvalidLifecycle
+    );
+    assert_eq!(
+        catalog
+            .finish_delete_unprovisioned(op(7), id1(), expected)
+            .await
+            .unwrap_err(),
+        CatalogError::InvalidLifecycle
+    );
+    assert_eq!(
+        catalog
+            .create(op(7), name("beta"), &simple_schema_u64(), 4)
+            .await
+            .unwrap_err(),
+        CatalogError::NameConflict
+    );
+    assert_eq!(kv.snapshot(), before, "refusals write nothing");
+    assert_eq!(kv.txn_count(), txns);
+    let _ = index_key(id1());
+}
+
+fn simple_schema_sha(schema_record: &[u8]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let body = &schema_record[12..schema_record.len() - 32];
+    let len = u32::from_be_bytes(body[32..36].try_into().unwrap()) as usize;
+    let mut sha = [0u8; 32];
+    sha.copy_from_slice(&body[36 + len..36 + len + 32]);
+    let mut hasher = Sha256::new();
+    hasher.update(&body[36..36 + len]);
+    assert_eq!(hasher.finalize().as_slice(), &sha);
+    sha
+}
+
+#[tokio::test]
 async fn d04_p1_provisioning_keys_and_digests_are_exact() {
     use super::store::{grant_key, provisioning_digest, provisioning_key, recovery_key};
     use super::types::{ProvisioningOperationId, command_tag};

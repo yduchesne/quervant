@@ -87,8 +87,8 @@ fn contract_identities_are_typed_and_validated() {
         IndexLifecycle::from_tag(2).unwrap(),
         IndexLifecycle::DeletingUnprovisioned
     );
-    // D04-P1 appends the two authorized lifecycle states; every other tag is
-    // still refused.
+    // D04-P1 appends Provisioning/Provisioned and D05-H reserves format-1
+    // Active (tag 6); every other tag is still refused.
     assert_eq!(
         IndexLifecycle::from_tag(4).unwrap(),
         IndexLifecycle::Provisioning
@@ -97,8 +97,10 @@ fn contract_identities_are_typed_and_validated() {
         IndexLifecycle::from_tag(5).unwrap(),
         IndexLifecycle::Provisioned
     );
-    assert!(IndexLifecycle::from_tag(6).is_err());
+    assert_eq!(IndexLifecycle::from_tag(6).unwrap(), IndexLifecycle::Active);
+    assert_eq!(IndexLifecycle::Active.tag(), 6);
     assert!(IndexLifecycle::from_tag(0).is_err());
+    assert!(IndexLifecycle::from_tag(7).is_err());
     assert!(IndexLifecycle::from_tag(255).is_err());
 }
 

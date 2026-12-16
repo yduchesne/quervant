@@ -602,7 +602,8 @@ impl<K: Kv + Send> Catalog<K> {
                         IndexLifecycle::Creating
                         | IndexLifecycle::DeletingUnprovisioned
                         | IndexLifecycle::Provisioning
-                        | IndexLifecycle::Provisioned,
+                        | IndexLifecycle::Provisioned
+                        | IndexLifecycle::Active,
                         Some(pair),
                     ) => {
                         let binding = self.decode_name_at(&pair, &record.name, next_index)?;
@@ -615,7 +616,8 @@ impl<K: Kv + Send> Catalog<K> {
                         IndexLifecycle::Creating
                         | IndexLifecycle::DeletingUnprovisioned
                         | IndexLifecycle::Provisioning
-                        | IndexLifecycle::Provisioned,
+                        | IndexLifecycle::Provisioned
+                        | IndexLifecycle::Active,
                         None,
                     ) => {
                         return Err(CatalogError::CorruptMetadata);
@@ -1502,7 +1504,8 @@ impl<K: Kv + Send> Catalog<K> {
             IndexLifecycle::Deleted => (command_tag::FINISH_DELETE_UNPROVISIONED, true),
             IndexLifecycle::Creating
             | IndexLifecycle::Provisioning
-            | IndexLifecycle::Provisioned => return Err(CatalogError::CorruptMetadata),
+            | IndexLifecycle::Provisioned
+            | IndexLifecycle::Active => return Err(CatalogError::CorruptMetadata),
         };
         let old_name = loaded.record.name.clone();
         let old_name_pair = loaded
@@ -1887,6 +1890,28 @@ pub(crate) fn provisioning_digest(
     sha256(&bytes)
 }
 
+/// The canonical activation command digest reserved for the future D05-H3
+/// activation transaction. It binds the catalog operation, target index and
+/// exact provisioning operation under the ordinary command domain and tag 8.
+/// No production path issues an activation transaction or constructs an
+/// `Activate` receipt.
+#[allow(dead_code)] // reserved for the separately owned D05-H3 activation transition
+pub(crate) fn activate_digest(
+    cluster: ClusterId,
+    operation: OperationId,
+    index: IndexId,
+    provisioning_operation: ProvisioningOperationId,
+) -> [u8; 32] {
+    let mut bytes = Vec::with_capacity(112);
+    bytes.extend_from_slice(COMMAND_DOMAIN);
+    bytes.extend_from_slice(cluster.as_bytes());
+    bytes.extend_from_slice(operation.as_bytes());
+    bytes.push(command_tag::ACTIVATE);
+    bytes.extend_from_slice(&index.get().to_be_bytes());
+    bytes.extend_from_slice(provisioning_operation.as_bytes());
+    sha256(&bytes)
+}
+
 impl<K: Kv + Send> Catalog<K> {
     async fn read_meta_at_guard(
         &mut self,
@@ -2006,7 +2031,10 @@ impl<K: Kv + Send> Catalog<K> {
             .load_entry_inner(deadline, guard.view, meta.next_index, shard.index(), None)
             .await?
             .ok_or(CatalogError::NotFound)?;
-        if !matches!(loaded.record.lifecycle, IndexLifecycle::Provisioned) {
+        if !matches!(
+            loaded.record.lifecycle,
+            IndexLifecycle::Provisioned | IndexLifecycle::Active
+        ) {
             return Err(CatalogError::InvalidLifecycle);
         }
         let Some((provisioning_pair, provisioning)) = self
@@ -2123,6 +2151,9 @@ impl<K: Kv + Send> Catalog<K> {
                     }
                     finish_read(deadline, BeginDecision::AlreadyProvisioned)
                 }
+                // An old Begin receipt never authorizes a fresh provisioning
+                // write on an Active record.
+                IndexLifecycle::Active => Err(CatalogError::InvalidLifecycle),
                 _ => Err(CatalogError::CorruptMetadata),
             };
         }

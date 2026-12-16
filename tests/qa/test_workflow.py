@@ -397,7 +397,7 @@ class StandardWorkflowContractTests(unittest.TestCase):
         self.assertIn('"rustc 1.98.1 "*', runner)
         self.assertIn('"cargo 1.98.1 "*', runner)
         self.assertIn(
-            "usage: run-publication.sh [--integration-smoke|--authority-smoke|--authority-rpc-smoke|--reader-smoke|--writer-smoke|--writer-f2-smoke|--lifecycle-smoke|--host-smoke]",
+            "usage: run-publication.sh [--integration-smoke|--authority-smoke|--authority-rpc-smoke|--reader-smoke|--writer-smoke|--writer-f2-smoke|--lifecycle-smoke|--host-smoke|--active-smoke]",
             runner,
         )
         self.assertIn("--integration-smoke)", runner)
@@ -415,6 +415,8 @@ class StandardWorkflowContractTests(unittest.TestCase):
         self.assertIn("bash tests/rustfs/run-d04.sh --lifecycle-smoke", runner)
         self.assertIn("--host-smoke)", runner)
         self.assertIn("bash tests/rustfs/run-d04.sh --host-smoke", runner)
+        self.assertIn("--active-smoke)", runner)
+        self.assertIn("bash tests/rustfs/run-d04.sh --active-smoke", runner)
         self.assertIn("tests/etcd/install-fixture.sh", runner)
         self.assertIn("export QUERVANT_D02_REAL_ETCD=1", runner)
         self.assertIn("export QUERVANT_D03_REAL_ETCD=1", runner)
@@ -462,6 +464,7 @@ class StandardWorkflowContractTests(unittest.TestCase):
             "publication_owner_installation_cas_order_preserves_final_owner_on_real_services",
             "publication_owner_installation_stale_grant_and_leadership_rejects_on_real_services",
             "publication_owner_installation_lost_ack_is_reconciled_once_on_real_services",
+            "active_real_owner_transfer_publication_and_history",
         )
         for name in publication_tests:
             self.assertIn(name, rustfs_runner)
@@ -469,17 +472,15 @@ class StandardWorkflowContractTests(unittest.TestCase):
         self.assertIn("-- --list --ignored", rustfs_runner)
         self.assertIn("is missing executable test", rustfs_runner)
         self.assertIn("--publication)", rustfs_runner)
-        self.assertIn(
-            "cargo test --locked -p quervant-distributed --all-features "
-            '--test "$PUBLICATION_TARGET"',
-            rustfs_runner,
-        )
+        self.assertIn("run_distributed_target_proof", rustfs_runner)
+        self.assertIn('--test "$target"', rustfs_runner)
         # D04-G2 real cases are selected from the crate-internal lib target; the
         # sealed caller cannot be minted from an external test crate.
         self.assertIn('readonly -a PUBLICATION_G2_LIB_TESTS=(', rustfs_runner)
         self.assertIn("--lib -- --list --ignored", rustfs_runner)
-        self.assertIn("--ignored --test-threads=1 publication_g2_real_", rustfs_runner)
-        self.assertIn("--ignored --test-threads=1 publication_i_real_", rustfs_runner)
+        self.assertIn("run_distributed_lib_proof", rustfs_runner)
+        self.assertIn("publication_g2_real_", rustfs_runner)
+        self.assertIn("publication_i_real_", rustfs_runner)
         self.assertIn('readonly -a PUBLICATION_I_REAL_LIB_TESTS=(', rustfs_runner)
         self.assertIn("--publication-smoke)", rustfs_runner)
         g2_source = (
@@ -663,10 +664,26 @@ class StandardWorkflowContractTests(unittest.TestCase):
             curl.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
             curl.chmod(0o755)
             cargo = bin_dir / "cargo"
+            credential_names = (
+                "r01_authority_pointer_and_absence",
+                "r02_authority_immutable_metadata",
+                "r03_writer_immutable_data",
+                "r04_scope_isolation",
+                "r05_absent_versus_denied_reads",
+                "r06_iam_administration_denied",
+                "r07_bypass_routes_denied",
+            )
             cargo.write_text(
                 "#!/usr/bin/env bash\n"
                 'printf "%s\\n" "$*" >> "$QA_CARGO_LOG"\n'
+                'if [[ "$*" == *" --list --ignored" ]]; then\n'
+                + "".join(f"  echo '{name}: test'\n" for name in credential_names)
+                + "  exit 0\n"
+                "fi\n"
                 'if [[ "${QA_FAIL_SECOND:-0}" == 1 && "$*" == *r07_bypass_routes_denied* ]]; then exit 42; fi\n'
+                'case_name="${!#}"\n'
+                'printf "test %s ... ok\\n" "$case_name"\n'
+                "printf '%s\\n' 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s'\n"
                 "exit 0\n",
                 encoding="utf-8",
             )
@@ -682,8 +699,11 @@ class StandardWorkflowContractTests(unittest.TestCase):
                 "QUERVANT_RUSTFS_SECRET_KEY": "qa-secret",
             })
             expected = [
-                f"test --locked -p quervant-objectstore --features s3 --test d04_credentials_rustfs -- --ignored --test-threads=1 --exact {name}"
-                for name in filters
+                "test --locked -p quervant-objectstore --features s3 --test d04_credentials_rustfs -- --list --ignored",
+                *(
+                    f"test --locked -p quervant-objectstore --features s3 --test d04_credentials_rustfs -- --ignored --test-threads=1 --exact {name}"
+                    for name in filters
+                ),
             ]
             for fail_second in ("0", "1"):
                 log = Path(scratch) / f"cargo-{fail_second}.log"
@@ -761,6 +781,9 @@ class StandardWorkflowContractTests(unittest.TestCase):
                 "  exit 0\n"
                 "fi\n"
                 'if [[ "${QA_FAIL_RUN:-0}" == "1" ]]; then exit 42; fi\n'
+                'case_name="${!#}"\n'
+                'printf "test %s ... ok\\n" "$case_name"\n'
+                "printf '%s\\n' 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s'\n"
                 "exit 0\n",
                 encoding="utf-8",
             )
@@ -852,65 +875,7 @@ class StandardWorkflowContractTests(unittest.TestCase):
         curl.chmod(0o755)
         cargo = bin_dir / "cargo"
         cargo.write_text(
-            "#!/usr/bin/env bash\n"
-            'printf "%s\\n" "$*" >> "$QA_CARGO_LOG"\n'
-            'if [[ "$*" == *" --list --ignored" ]]; then\n'
-            '  if [[ "$*" == *"--test host_process"* ]]; then\n'
-            "    echo 'host_process_r01_binaries_env_credentials_and_root_contention: test'\n"
-            "    exit 0\n"
-            "  fi\n"
-            '  if [[ "${QA_LIST_MISSING:-0}" != "1" ]]; then\n'
-            "    printf '%s\\n' \\\n"
-            "      'metadata_real_r01_creates_exact_intent_and_history_on_real_services: test' \\\n"
-            "      'metadata_real_r02_lost_create_acknowledgment_is_confirmed_on_real_services: test' \\\n"
-            "      'metadata_real_r03_preserves_and_reconciles_seeded_states_on_real_services: test' \\\n"
-            "      'metadata_real_r04_required_metadata_fails_closed_on_real_services: test' \\\n"
-            "      'control::tests::publication_g2_real::publication_i_real_r01_initial_domains_precede_grants: test' \\\n"
-            "      'control::tests::publication_g2_real::publication_i_real_r02_owner_takeover_preserves_generation_and_opens_both_views: test' \\\n"
-            "      'control::tests::publication_g2_real::publication_i_real_r03_single_winner_per_base_in_both_legal_orders: test' \\\n"
-            "      'control::tests::publication_g2_real::publication_i_real_r04_ambiguous_submission_reconciles_exact_history: test' \\\n"
-            "      'control::tests::publication_g2_real::publication_i_real_r05_failover_resumes_exact_recovery_operation: test' \\\n"
-            "      'control::tests::publication_g2_real::publication_i_real_r06_barrier_fences_both_orders_and_reopens_exactly: test' \\\n"
-            "      'control::tests::publication_g2_real::publication_service_real::publication_service_real_r1_publishes_and_historically_reconciles: test' \\\n"
-            "      'control::tests::publication_g2_real::publication_service_real::publication_service_real_r2_refuses_before_any_dispatch_or_cas: test' \\\n"
-            "      'control::tests::publication_g2_real::publication_service_real::publication_service_real_r3_uncertainty_conflict_and_corrupt_history: test' \\\n"
-            "      'control::tests::publication_g2_real::publication_service_real::publication_service_real_r4_exclusive_turn_and_due_renewal: test' \\\n"
-            "      'control::tests::publication_g2_real::publication_service_real::publication_service_real_r5_failed_renewal_reconciles_historical_before_reacquisition: test'\n"
-            "    for gcase in lifecycle_rpc_real_g01_reader_empty_commit_and_replacement lifecycle_rpc_real_g02_writer_confirmation_handoff_and_release lifecycle_rpc_real_g03_auth_replay_revocation_and_bounds; do\n"
-            "      if [[ \"${QA_OMIT_LIFECYCLE_CASE:-}\" != \"$gcase\" ]]; then echo \"control::tests::lifecycle_rpc_real::${gcase}: test\"; fi\n"
-            "    done\n"
-            "    if [[ \"${QA_DUPLICATE_LIFECYCLE_CASE:-0}\" == \"1\" ]]; then echo 'control::tests::lifecycle_rpc_real::lifecycle_rpc_real_g01_reader_empty_commit_and_replacement: test'; fi\n"
-            "    for hcase in host_real_r01_node_reader_empty_commit_and_probe host_real_r02_root_contention_proof_loss_and_successor host_real_r03_revocation_closes_admission_and_releases_owned_cleanup host_real_r04_coordinator_restart_requires_fresh_probes host_real_r05_stable_cycles_and_coordinator_disconnection host_real_r05_extra_dial_control_rejected_after_retry host_real_r05_skipped_wait_control_rejected_after_retry host_real_r06_slow_bootstrap_interrupted_residue_and_clean_quarantine host_real_r07_wrong_scoped_credentials_fail_activation_and_matching_control_succeeds host_real_r08_shutdown_quarantine_retains_lock_until_task_settlement host_real_r09_live_in_flight_bound_and_recovery host_real_r10_supervisor_worker_completion_and_panic; do\n"
-            "      if [[ \"${QA_OMIT_HOST_CASE:-}\" != \"$hcase\" ]]; then echo \"host::tests_real::${hcase}: test\"; fi\n"
-            "    done\n"
-            "    if [[ \"${QA_DUPLICATE_HOST_CASE:-0}\" == \"1\" ]]; then echo 'host::tests_real::host_real_r01_node_reader_empty_commit_and_probe: test'; fi\n"
-            "    echo 'control::tests::etcd_channel_real::etcd_channel_real_stalled_transport_invalidates_cached_generation: test'\n"
-            "    if [[ \"${QA_OMIT_AUTHORITY_RPC:-0}\" != \"1\" ]]; then\n"
-            "      echo 'control::tests::publication_g2::authority_rpc_real::authority_rpc_real_t7_cross_process_publish_takeover_and_reconcile: test'\n"
-            "    fi\n"
-            "    if [[ \"${QA_DUPLICATE_AUTHORITY_RPC:-0}\" == \"1\" ]]; then echo 'control::tests::publication_g2::authority_rpc_real::authority_rpc_real_t7_cross_process_publish_takeover_and_reconcile: test'; fi\n"
-            "  fi\n"
-            "  exit 0\n"
-            "fi\n"
-            'if [[ "${QA_FAIL_RUN:-0}" == "1" && "$*" == *"publication_metadata_rustfs"* ]]; then exit 42; fi\n'
-            'if [[ "${QA_FAIL_I:-0}" == "1" && "$*" == *"publication_i_real"* ]]; then exit 42; fi\n'
-            'if [[ "${QA_FAIL_AUTHORITY:-0}" == "1" && "$*" == *"publication_service_real"* ]]; then exit 42; fi\n'
-            'if [[ "${QA_FAIL_AUTHORITY_RPC:-0}" == "1" && "$*" == *"authority_rpc_real"* && "$*" != *"--list"* ]]; then exit 42; fi\n'
-            'if [[ "${QA_FAIL_LIFECYCLE:-0}" == "1" && "$*" == *"lifecycle_rpc_real"* && "$*" != *"--list"* ]]; then exit 42; fi\n'
-            'if [[ "$*" == *" --exact control::tests::lifecycle_rpc_real::"* && "$*" != *"--list"* ]]; then\n'
-            "  printf '%s\n' 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s'\n"
-            "fi\n"
-            'if [[ "${QA_FAIL_HOST:-0}" == "1" && ( "$*" == *"host::tests_real::"* || "$*" == *"host_process_"* ) && "$*" != *"--list"* && "$*" != *"--bins"* ]]; then exit 42; fi\n'
-            'if [[ ( "$*" == *" --exact host::tests_real::"* || "$*" == *" --exact host_process_"* ) && "$*" != *"--list"* ]]; then\n'
-            'if [[ "$*" == *" --exact control::tests::etcd_channel_real::"* && "$*" != *"--list"* ]]; then\n'
-            "  printf '%s\\n' 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s'\n"
-            "fi\n"
-            "  printf '%s\\n' 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s'\n"
-            "fi\n"
-            'if [[ ( "$*" == *"publication_service_real"* || "$*" == *"authority_rpc_real"* ) && "$*" != *"--list"* ]]; then\n'
-            "  printf '%s\\n' 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s'\n"
-            "fi\n"
-            "exit 0\n",
+            '#!/usr/bin/env bash\nprintf \'%s\\n\' "$*" >> "$QA_CARGO_LOG"\nif [[ "${1:-}" == "--version" ]]; then echo "cargo 1.98.1 (stub)"; exit 0; fi\nif [[ "${1:-}" == "fetch" ]]; then exit 0; fi\nif [[ "$*" == *" --list --ignored"* ]]; then\n  case "$*" in\n    *"--test d04_conditional_rustfs"*)\n      echo \'r01_versioned_read_uses_one_get_and_no_head: test\'\n      echo \'r02_tokens_are_namespace_and_key_bound_and_stale_tokens_fail: test\'\n      echo \'r03_strict_create_has_one_winner_sequentially_and_under_contention: test\'\n      echo \'r04_real_contention_has_one_winner_and_rejects_stale_tokens: test\'\n      echo \'r05_unknown_outcomes_and_cancellation_are_not_reconciled: test\'\n      echo \'r06_truncated_and_invalid_etag_reads_fail_closed: test\'\n      ;;\n    *"--test d04_credentials_rustfs"*)\n      echo \'r01_authority_pointer_and_absence: test\'\n      echo \'r02_authority_immutable_metadata: test\'\n      echo \'r03_writer_immutable_data: test\'\n      echo \'r04_scope_isolation: test\'\n      echo \'r05_absent_versus_denied_reads: test\'\n      echo \'r06_iam_administration_denied: test\'\n      echo \'r07_bypass_routes_denied: test\'\n      ;;\n    *"--test d04_external_publication"*)\n      echo \'real::r01_verification_and_exact_reopen_on_real_services: test\'\n      echo \'real::r02_two_candidates_are_distinct_and_authority_untouched_on_real_services: test\'\n      ;;\n    *"--test pr13_remote"*)\n      echo \'real::a3_r01_split_postings_rustfs_cold_reopen: test\'\n      echo \'real::rustfs_write_cold_open_query_and_restart: test\'\n      echo \'real::rustfs_ranged_segment_transfer_matches_whole: test\'\n      echo \'real::rustfs_stale_writer_cannot_overwrite_current: test\'\n      echo \'real::a5_r01_adaptive_postings_rustfs_cold_reopen: test\'\n      ;;\n    *"--test publication_metadata_rustfs"*)\n      if [[ "${QA_LIST_MISSING:-0}" != "1" ]]; then\n        echo \'metadata_real_r01_creates_exact_intent_and_history_on_real_services: test\'\n        echo \'metadata_real_r02_lost_create_acknowledgment_is_confirmed_on_real_services: test\'\n        echo \'metadata_real_r03_preserves_and_reconciles_seeded_states_on_real_services: test\'\n        echo \'metadata_real_r04_required_metadata_fails_closed_on_real_services: test\'\n      fi\n      ;;\n    *"--test publication_etcd_rustfs"*)\n      echo \'publication_initialization_creates_exact_authority_on_real_services: test\'\n      echo \'publication_initialization_never_overwrites_invalid_authority: test\'\n      echo \'publication_initialization_reconciles_a_lost_create_acknowledgment: test\'\n      echo \'publication_initialization_resumes_after_crash_between_create_and_progress: test\'\n      echo \'publication_initialization_rejects_unadmitted_real_services: test\'\n      echo \'publication_initialization_overlaps_on_real_services: test\'\n      echo \'publication_initialization_preserves_partial_domains_on_real_services: test\'\n      echo \'publication_initialization_rejects_bad_domains_on_real_services: test\'\n      echo \'publication_finish_checks_complete_authority_on_real_services: test\'\n      echo \'publication_grant_allocation_is_cross_store_safe_on_real_services: test\'\n      echo \'publication_owner_installation_is_cross_store_safe_on_real_services: test\'\n      echo \'publication_owner_installation_cas_order_preserves_final_owner_on_real_services: test\'\n      echo \'publication_owner_installation_stale_grant_and_leadership_rejects_on_real_services: test\'\n      echo \'publication_owner_installation_lost_ack_is_reconciled_once_on_real_services: test\'\n      echo \'active_real_owner_transfer_publication_and_history: test\'\n      ;;\n    *"--test host_process"*)\n      echo \'host_process_r01_binaries_env_credentials_and_root_contention: test\'\n      ;;\n    *"--lib"*)\n      if [[ "${QA_LIST_MISSING:-0}" != "1" ]]; then\n        echo \'control::tests::publication_g2_real::publication_g2_real_r01_publishes_two_generations_on_real_services: test\'\n        echo \'control::tests::publication_g2_real::publication_g2_real_r02_takeover_and_closed_gate_fence_the_single_cas: test\'\n        echo \'control::tests::publication_g2_real::publication_g2_real_r03_lost_acknowledgments_reconcile_against_root_observations: test\'\n        echo \'control::tests::publication_g2_real::publication_g2_real_r04_corrupt_candidate_is_rejected_before_any_cas: test\'\n        echo \'control::tests::publication_g2_real::publication_g2_real_r05_recovery_generation_barrier_preserves_and_advances: test\'\n        echo \'control::tests::publication_g2_real::publication_g2_real_r06_publication_before_begin_preserves_the_winner: test\'\n        echo \'control::tests::publication_g2_real::publication_g2_real_r07_post_barrier_faults_never_reset_and_resume: test\'\n        echo \'control::tests::publication_g2_real::publication_g2_real_r08_closed_phases_refuse_and_resume: test\'\n        echo \'control::tests::publication_g2_real::publication_g2_real_r09_begin_and_finish_acknowledgment_loss: test\'\n        echo \'control::tests::publication_g2_real::publication_g2_real_r10_reconcile_acknowledgment_loss: test\'\n        echo \'control::tests::publication_g2_real::publication_g2_real_r11_revision_exhaustion_never_submits_pointer_cas: test\'\n        echo \'control::tests::publication_g2_real::publication_g2_real_r12_reconciling_requires_exact_recovering_authority: test\'\n        echo \'control::tests::publication_g2_real::publication_i_real_r01_initial_domains_precede_grants: test\'\n        echo \'control::tests::publication_g2_real::publication_i_real_r02_owner_takeover_preserves_generation_and_opens_both_views: test\'\n        echo \'control::tests::publication_g2_real::publication_i_real_r03_single_winner_per_base_in_both_legal_orders: test\'\n        echo \'control::tests::publication_g2_real::publication_i_real_r04_ambiguous_submission_reconciles_exact_history: test\'\n        echo \'control::tests::publication_g2_real::publication_i_real_r05_failover_resumes_exact_recovery_operation: test\'\n        echo \'control::tests::publication_g2_real::publication_i_real_r06_barrier_fences_both_orders_and_reopens_exactly: test\'\n        echo \'control::tests::publication_g2_real::publication_service_real::publication_service_real_r1_publishes_and_historically_reconciles: test\'\n        echo \'control::tests::publication_g2_real::publication_service_real::publication_service_real_r2_refuses_before_any_dispatch_or_cas: test\'\n        echo \'control::tests::publication_g2_real::publication_service_real::publication_service_real_r3_uncertainty_conflict_and_corrupt_history: test\'\n        echo \'control::tests::publication_g2_real::publication_service_real::publication_service_real_r4_exclusive_turn_and_due_renewal: test\'\n        echo \'control::tests::publication_g2_real::publication_service_real::publication_service_real_r5_failed_renewal_reconciles_historical_before_reacquisition: test\'\n        echo \'active_real_owner_transfer_publication_and_history: test\'\n        echo \'control::tests::publication_g2_real::active_real_publication_recovery_barrier: test\'\n        echo \'local::reader_real::active_real_reader_writer_observation: test\'\n        echo \'control::tests::etcd_channel_real::etcd_channel_real_stalled_transport_invalidates_cached_generation: test\'\n        echo \'local::reader_real::reader_real_r01_empty_first_commit_actual_docs: test\'\n        echo \'local::reader_real::reader_real_r02_exact_cold_wrong_manifest_generation: test\'\n        echo \'local::reader_real::reader_real_r03_owner_only_and_divergent_equal_generation: test\'\n        echo \'local::reader_real::reader_real_r04_interrupted_bootstrap_and_stale_completion: test\'\n        echo \'local::reader_real::reader_real_r05_pins_overlap_and_full_capacity_rollover: test\'\n        echo \'local::reader_real::reader_real_r05b_two_slot_overlap_and_private_parents: test\'\n        echo \'local::reader_real::reader_real_r06_closed_gate_lost_enrollment_and_drain: test\'\n        echo \'local::reader_real::reader_real_r07_provisioning_refuses_then_first_commit_opens: test\'\n        echo \'local::reader_real::reader_real_r08_completed_proof_survives_agent_lock_but_not_lease_loss: test\'\n        echo \'local::reader_real::reader_real_r09_foreign_desire_cannot_fence_local_reader: test\'\n        echo \'local::reader_real::reader_real_r10_reopened_recovery_gate_reuses_reader_and_document: test\'\n        echo \'local::reader_real::reader_real_r11_valid_stale_gate_cannot_approve_generation_two_qpub: test\'\n        echo \'local::reader_real::reader_report_real_t7_empty_first_commit_and_stable_replay: test\'\n        echo \'local::reader_real::reader_report_real_t8_stale_identity_and_divergent_pointer: test\'\n        echo \'local::reader_real::reader_report_real_t9_drain_cleanup_and_lease_loss: test\'\n        echo \'local::reader_real::placement_real_d2_guarded_drain_uses_real_owner_and_authority: test\'\n        echo \'local::reader_real::placement_real_d2_p3_committed_replacement_uses_fresh_authority: test\'\n        echo \'local::reader_real::placement_real_d2_release_requires_settled_owner: test\'\n        echo \'local::reader_real::placement_real_d2_target_two_owners_and_probes: test\'\n        echo \'local::reader_real::placement_real_d2_assignment_revision_reassignment_requires_exact_owner: test\'\n        echo \'local::reader_real::placement_real_d2_lost_incarnation_is_not_selected: test\'\n        echo \'local::reader_real::placement_real_d2_duplicate_domain_rejects_new_placement: test\'\n        echo \'local::reader_real::placement_real_d2_distinct_domain_admits_new_placement: test\'\n        echo \'local::reader_real::placement_real_d2_revocation_between_probe_and_cas_conflicts: test\'\n        echo \'local::reader_real::placement_real_d2_leader_lease_loss_and_failover_recover: test\'\n        echo \'local::reader_real::placement_real_d2_majority_quorum_loss_never_commits: test\'\n        echo \'local::writer_real::writer_real_r01_empty_install_cold_open_and_healthy_reconcile: test\'\n        echo \'local::writer_real::writer_real_r02_committed_open_restores_documents_and_mutation_state: test\'\n        echo \'local::writer_real::writer_real_r03_denied_allocation_install_and_single_evidence_refusals: test\'\n        echo \'local::writer_real::writer_real_r04_parked_get_gate_change_discards_and_cleans: test\'\n        echo \'local::writer_real::writer_real_r05_response_boundary_cancel_retains_charge_until_cleanup: test\'\n        echo \'local::writer_real::writer_real_r06_post_open_stale_grant_recovery_rejects_and_cleans: test\'\n        echo \'local::writer_real::writer_real_r07_valid_recovery_rollover_preserves_empty_and_committed_base: test\'\n        echo \'local::writer_real::writer_real_f2_r08_publication_confirmation_reopen_replay_and_quiet: test\'\n        echo \'local::writer_real::writer_real_f2_r09_lost_ack_reconciliation_and_predispatch_timeout: test\'\n        echo \'local::writer_real::writer_real_f2_r10_false_success_refuses_confirmation_and_positive_control_confirms: test\'\n        echo \'local::writer_real::writer_real_f2_r11_missing_and_corrupt_qpub_refuse_then_restore_confirms: test\'\n        echo \'local::writer_real::writer_real_f2_r12_takeover_owner_change_and_recovery_handoff: test\'\n        echo \'local::writer_real::writer_real_f2_r13_materialization_limit_and_same_shard_serialization: test\'\n        echo \'local::writer_real::writer_real_f2_r14_cancellation_after_submission_and_cleanup_quarantine: test\'\n        echo \'local::writer_real::writer_real_f2_r15_recovery_barrier_invalidates_grant_and_preserves_state: test\'\n        echo \'local::reader_real::active_real_reader_writer_observation: test\'\n        for gcase in lifecycle_rpc_real_g01_reader_empty_commit_and_replacement lifecycle_rpc_real_g02_writer_confirmation_handoff_and_release lifecycle_rpc_real_g03_auth_replay_revocation_and_bounds; do\n          if [[ "${QA_OMIT_LIFECYCLE_CASE:-}" != "$gcase" ]]; then echo "control::tests::lifecycle_rpc_real::${gcase}: test"; fi\n        done\n        if [[ "${QA_DUPLICATE_LIFECYCLE_CASE:-0}" == "1" ]]; then echo "control::tests::lifecycle_rpc_real::lifecycle_rpc_real_g01_reader_empty_commit_and_replacement: test"; fi\n        for hcase in host_real_r01_node_reader_empty_commit_and_probe host_real_r02_root_contention_proof_loss_and_successor host_real_r03_revocation_closes_admission_and_releases_owned_cleanup host_real_r04_coordinator_restart_requires_fresh_probes host_real_r05_stable_cycles_and_coordinator_disconnection host_real_r05_extra_dial_control_rejected_after_retry host_real_r05_skipped_wait_control_rejected_after_retry host_real_r06_slow_bootstrap_interrupted_residue_and_clean_quarantine host_real_r07_wrong_scoped_credentials_fail_activation_and_matching_control_succeeds host_real_r08_shutdown_quarantine_retains_lock_until_task_settlement host_real_r09_live_in_flight_bound_and_recovery host_real_r10_supervisor_worker_completion_and_panic; do\n          if [[ "${QA_OMIT_HOST_CASE:-}" != "$hcase" ]]; then echo "host::tests_real::${hcase}: test"; fi\n        done\n        if [[ "${QA_DUPLICATE_HOST_CASE:-0}" == "1" ]]; then echo "host::tests_real::host_real_r01_node_reader_empty_commit_and_probe: test"; fi\n        if [[ "${QA_OMIT_AUTHORITY_RPC:-0}" != "1" ]]; then\n          echo \'control::tests::publication_g2::authority_rpc_real::authority_rpc_real_t7_cross_process_publish_takeover_and_reconcile: test\'\n        fi\n        if [[ "${QA_DUPLICATE_AUTHORITY_RPC:-0}" == "1" ]]; then\n          echo \'control::tests::publication_g2::authority_rpc_real::authority_rpc_real_t7_cross_process_publish_takeover_and_reconcile: test\'\n        fi\n      fi\n      ;;\n  esac\n  exit 0\nfi\nif [[ "${QA_FAIL_RUN:-0}" == "1" && "$*" == *"publication_metadata_rustfs"* ]]; then exit 42; fi\nif [[ "${QA_FAIL_I:-0}" == "1" && "$*" == *"publication_i_real"* ]]; then exit 42; fi\nif [[ "${QA_FAIL_AUTHORITY:-0}" == "1" && "$*" == *"publication_service_real"* ]]; then exit 42; fi\nif [[ "${QA_FAIL_AUTHORITY_RPC:-0}" == "1" && "$*" == *"authority_rpc_real"* ]]; then exit 42; fi\nif [[ "${QA_FAIL_LIFECYCLE:-0}" == "1" && "$*" == *"lifecycle_rpc_real"* ]]; then exit 42; fi\nif [[ "${QA_FAIL_HOST:-0}" == "1" && ( "$*" == *"host::tests_real::"* || "$*" == *"host_process_"* ) ]]; then exit 42; fi\nemit() {\n  local name\n  for name in "$@"; do printf \'test %s ... ok\\n\' "$name"; done\n  printf \'test result: ok. %d passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\\n\' "$#"\n}\nexact_name=""\nprev=""\nfor arg in "$@"; do\n  if [[ "$prev" == "--exact" ]]; then exact_name="$arg"; fi\n  prev="$arg"\ndone\nif [[ -n "$exact_name" ]]; then emit "$exact_name"; exit 0; fi\nif [[ "$*" == *"-p quervant-objectstore"* ]]; then\n  if [[ "$*" == *"--test d04_conditional_rustfs"* ]]; then\n  emit \'r01_versioned_read_uses_one_get_and_no_head\' \'r02_tokens_are_namespace_and_key_bound_and_stale_tokens_fail\' \'r03_strict_create_has_one_winner_sequentially_and_under_contention\' \'r04_real_contention_has_one_winner_and_rejects_stale_tokens\' \'r05_unknown_outcomes_and_cancellation_are_not_reconciled\' \'r06_truncated_and_invalid_etag_reads_fail_closed\'\n    exit 0\n  fi\n  if [[ "$*" == *"--test d04_credentials_rustfs"* ]]; then\n  emit \'r01_authority_pointer_and_absence\' \'r02_authority_immutable_metadata\' \'r03_writer_immutable_data\' \'r04_scope_isolation\' \'r05_absent_versus_denied_reads\' \'r06_iam_administration_denied\' \'r07_bypass_routes_denied\'\n    exit 0\n  fi\nfi\nif [[ "$*" == *"-p quervant-core"* ]]; then\n  if [[ "$*" == *"--test d04_external_publication"* ]]; then\n  emit \'real::r01_verification_and_exact_reopen_on_real_services\' \'real::r02_two_candidates_are_distinct_and_authority_untouched_on_real_services\'\n    exit 0\n  fi\n  if [[ "$*" == *"--test pr13_remote"* ]]; then\n  emit \'real::a3_r01_split_postings_rustfs_cold_reopen\' \'real::rustfs_write_cold_open_query_and_restart\' \'real::rustfs_ranged_segment_transfer_matches_whole\' \'real::rustfs_stale_writer_cannot_overwrite_current\' \'real::a5_r01_adaptive_postings_rustfs_cold_reopen\'\n    exit 0\n  fi\nfi\nif [[ "$*" == *"-p quervant-distributed"* ]]; then\n  if [[ "$*" == *"--test publication_metadata_rustfs"* ]]; then\n  emit \'metadata_real_r01_creates_exact_intent_and_history_on_real_services\' \'metadata_real_r02_lost_create_acknowledgment_is_confirmed_on_real_services\' \'metadata_real_r03_preserves_and_reconciles_seeded_states_on_real_services\' \'metadata_real_r04_required_metadata_fails_closed_on_real_services\'\n    exit 0\n  fi\n  if [[ "$*" == *"--test publication_etcd_rustfs"* ]]; then\n    if [[ "$*" == *"--skip active_real_owner_transfer_publication_and_history"* ]]; then\n  emit \'publication_initialization_creates_exact_authority_on_real_services\' \'publication_initialization_never_overwrites_invalid_authority\' \'publication_initialization_reconciles_a_lost_create_acknowledgment\' \'publication_initialization_resumes_after_crash_between_create_and_progress\' \'publication_initialization_rejects_unadmitted_real_services\' \'publication_initialization_overlaps_on_real_services\' \'publication_initialization_preserves_partial_domains_on_real_services\' \'publication_initialization_rejects_bad_domains_on_real_services\' \'publication_finish_checks_complete_authority_on_real_services\' \'publication_grant_allocation_is_cross_store_safe_on_real_services\' \'publication_owner_installation_is_cross_store_safe_on_real_services\' \'publication_owner_installation_cas_order_preserves_final_owner_on_real_services\' \'publication_owner_installation_stale_grant_and_leadership_rejects_on_real_services\' \'publication_owner_installation_lost_ack_is_reconciled_once_on_real_services\'\n    else\n  emit \'publication_initialization_creates_exact_authority_on_real_services\' \'publication_initialization_never_overwrites_invalid_authority\' \'publication_initialization_reconciles_a_lost_create_acknowledgment\' \'publication_initialization_resumes_after_crash_between_create_and_progress\' \'publication_initialization_rejects_unadmitted_real_services\' \'publication_initialization_overlaps_on_real_services\' \'publication_initialization_preserves_partial_domains_on_real_services\' \'publication_initialization_rejects_bad_domains_on_real_services\' \'publication_finish_checks_complete_authority_on_real_services\' \'publication_grant_allocation_is_cross_store_safe_on_real_services\' \'publication_owner_installation_is_cross_store_safe_on_real_services\' \'publication_owner_installation_cas_order_preserves_final_owner_on_real_services\' \'publication_owner_installation_stale_grant_and_leadership_rejects_on_real_services\' \'publication_owner_installation_lost_ack_is_reconciled_once_on_real_services\' \'active_real_owner_transfer_publication_and_history\'\n    fi\n    exit 0\n  fi\n  if [[ "$*" == *"--lib"* ]]; then\n    if [[ "$*" == *"publication_g2_real_"* && "$*" != *"publication_i_real_"* ]]; then\n  emit \'control::tests::publication_g2_real::publication_g2_real_r01_publishes_two_generations_on_real_services\' \'control::tests::publication_g2_real::publication_g2_real_r02_takeover_and_closed_gate_fence_the_single_cas\' \'control::tests::publication_g2_real::publication_g2_real_r03_lost_acknowledgments_reconcile_against_root_observations\' \'control::tests::publication_g2_real::publication_g2_real_r04_corrupt_candidate_is_rejected_before_any_cas\' \'control::tests::publication_g2_real::publication_g2_real_r05_recovery_generation_barrier_preserves_and_advances\' \'control::tests::publication_g2_real::publication_g2_real_r06_publication_before_begin_preserves_the_winner\' \'control::tests::publication_g2_real::publication_g2_real_r07_post_barrier_faults_never_reset_and_resume\' \'control::tests::publication_g2_real::publication_g2_real_r08_closed_phases_refuse_and_resume\' \'control::tests::publication_g2_real::publication_g2_real_r09_begin_and_finish_acknowledgment_loss\' \'control::tests::publication_g2_real::publication_g2_real_r10_reconcile_acknowledgment_loss\' \'control::tests::publication_g2_real::publication_g2_real_r11_revision_exhaustion_never_submits_pointer_cas\' \'control::tests::publication_g2_real::publication_g2_real_r12_reconciling_requires_exact_recovering_authority\'\n      exit 0\n    fi\n    if [[ "$*" == *"publication_i_real_"* ]]; then\n  emit \'control::tests::publication_g2_real::publication_i_real_r01_initial_domains_precede_grants\' \'control::tests::publication_g2_real::publication_i_real_r02_owner_takeover_preserves_generation_and_opens_both_views\' \'control::tests::publication_g2_real::publication_i_real_r03_single_winner_per_base_in_both_legal_orders\' \'control::tests::publication_g2_real::publication_i_real_r04_ambiguous_submission_reconciles_exact_history\' \'control::tests::publication_g2_real::publication_i_real_r05_failover_resumes_exact_recovery_operation\' \'control::tests::publication_g2_real::publication_i_real_r06_barrier_fences_both_orders_and_reopens_exactly\'\n      exit 0\n    fi\n  fi\nfi\nexit 0\n',
             encoding="utf-8",
         )
         cargo.chmod(0o755)
@@ -1243,7 +1208,7 @@ class StandardWorkflowContractTests(unittest.TestCase):
         metadata_calls = [call for call in calls if "publication_metadata_rustfs" in call]
         listings = [call for call in metadata_calls if call.endswith("--list --ignored")]
         executions = [call for call in metadata_calls if " --list" not in call]
-        self.assertEqual(len(listings), len(names), metadata_calls)
+        self.assertEqual(len(listings), 1, metadata_calls)
         self.assertEqual(
             executions,
             [
@@ -1280,20 +1245,29 @@ class StandardWorkflowContractTests(unittest.TestCase):
             curl = bin_dir / "curl"
             curl.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
             curl.chmod(0o755)
+            counter_names = (
+                "gb_r01_real_rustfs_cold_bootstrap_selected_access",
+                "perf07a_rf01_real_rustfs_multi_hit_cold_and_warm_projection",
+                "perf07b_rf01_real_rustfs_lexical_cold_and_warm",
+                "perf07c_rf01_real_rustfs_effective_live_pit_mutations",
+                "perf07d_rf01_real_rustfs_demand_cold_and_pit",
+                "perf07e_rf01_real_rustfs_postings_detail_lifecycle",
+                "perf07f_rf01_real_rustfs_bounded_execution_lifecycle",
+                "perf07h_rf01_real_rustfs_sort_bound_lifecycle",
+            )
             cargo = bin_dir / "cargo"
             cargo.write_text(
                 "#!/usr/bin/env bash\n"
                 'printf "%s\\n" "$*" >> "$QA_CARGO_LOG"\n'
                 'if [[ "$*" == *" --list --ignored" ]]; then\n'
                 '  if [[ "${QA_LIST_MISSING:-0}" != "1" ]]; then\n'
-                "    printf '%s\\n' \\\n"
-                "      'perf07e_rf01_real_rustfs_postings_detail_lifecycle: test' \\\n"
-                "      'perf07f_rf01_real_rustfs_bounded_execution_lifecycle: test' \\\n"
-                "      'perf07h_rf01_real_rustfs_sort_bound_lifecycle: test'\n"
-                "  fi\n"
+                + "".join(f"    echo '{name}: test'\n" for name in counter_names)
+                + "  fi\n"
                 "  exit 0\n"
                 "fi\n"
                 'if [[ "${QA_FAIL_RUN:-0}" == "1" ]]; then exit 42; fi\n'
+                + "".join(f"printf 'test %s ... ok\\n' '{name}'\n" for name in counter_names)
+                + "printf '%s\\n' 'test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s'\n"
                 "exit 0\n",
                 encoding="utf-8",
             )
@@ -1317,7 +1291,7 @@ class StandardWorkflowContractTests(unittest.TestCase):
                 "pr15g_b_rustfs -- --ignored --test-threads=1"
             )
 
-            # Discovery checks each named case, then the whole target runs once.
+            # One discovery checks every named case, then the whole target runs once.
             log = Path(scratch) / "cargo-ok.log"
             env = dict(base_env, QA_CARGO_LOG=str(log))
             result = subprocess.run(
@@ -1327,7 +1301,7 @@ class StandardWorkflowContractTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(
                 log.read_text(encoding="utf-8").splitlines(),
-                [expected_list, expected_list, expected_list, expected_run],
+                [expected_list, expected_run],
             )
             self.assertIn(
                 "standalone transfer-counter regression passed", result.stdout
@@ -1414,7 +1388,7 @@ class StandardWorkflowContractTests(unittest.TestCase):
         self.assertIn("readonly -a HOST_SMOKE_TESTS=(", rustfs)
         self.assertIn("readonly -a DELEGATED_HOST_SMOKE_CASES=(", publication)
         self.assertIn('for name in "${HOST_SMOKE_TESTS[@]}"; do', rustfs)
-        self.assertIn('for expected in "${DELEGATED_HOST_SMOKE_CASES[@]}"; do', publication)
+        self.assertIn('expected_roster=("${DELEGATED_HOST_SMOKE_CASES[@]}")', publication)
         for smoke_name in (
             "host::tests_real::host_real_r05_stable_cycles_and_coordinator_disconnection",
             "host::tests_real::host_real_r05_extra_dial_control_rejected_after_retry",
@@ -1863,10 +1837,15 @@ class StandardWorkflowContractTests(unittest.TestCase):
         self.assertIn("expected exactly one ignored D05-D control case", runner)
         self.assertNotIn("control::tests::enrollment_real::$case_name", runner)
         self.assertIn("--enrollment-smoke", runner)
+        self.assertIn("--active-smoke", runner)
+        self.assertIn("active_real_catalog_views_rename_and_refusals", runner)
+        self.assertIn("active_real_grant_allocation_and_missing_domain", runner)
+        self.assertIn("run_artifact.py", runner)
+        self.assertIn("CODEGRINDER_CHECK_ARTIFACT_DIR", runner)
         self.assertIn("not uniquely discovered", runner)
         self.assertIn('while IFS= read -r case_name', runner)
         # The no-argument path remains authoritative and takes no other mode.
-        self.assertIn("usage: run.sh [--enrollment-smoke]", runner)
+        self.assertIn("usage: run.sh [--enrollment-smoke|--active-smoke]", runner)
         self.assertNotIn("--skip", runner)
         self.assertNotIn("continue-on-error", runner)
         source = (
@@ -1898,7 +1877,7 @@ class StandardWorkflowContractTests(unittest.TestCase):
 
             stub("rustc", 'if [[ "${1:-}" == "-vV" ]]; then echo "host: x86_64-unknown-linux-gnu"; '
                  'else echo "rustc 1.98.1 (stub)"; fi\n')
-            stub("cargo", r'''
+            stub("cargo", r"""
 printf '%s\n' "$*" >> "$QA_CARGO_LOG"
 if [[ "${1:-}" == "--version" ]]; then echo "cargo 1.98.1 (stub)"; exit 0; fi
 if [[ "${1:-}" == "fetch" ]]; then exit 0; fi
@@ -1909,7 +1888,25 @@ if [[ "$*" == *" --list"* && "$*" != *" --list --ignored"* ]]; then
   exit 0
 fi
 if [[ "$*" == *" --list --ignored"* ]]; then
-  if [[ "$*" == *" --test enrollment_etcd"* ]]; then
+  if [[ "$*" == *" --test catalog_etcd"* ]]; then
+    if [[ "${QA_LIST_MISSING_CATALOG:-0}" != 1 ]]; then
+      printf '%s\n' "active_real_catalog_views_rename_and_refusals: test"
+      printf '%s\n' "catalog_suite_control: test"
+      if [[ "${QA_DUP_ACTIVE_CATALOG:-0}" == 1 ]]; then
+        printf '%s\n' "active_real_catalog_views_rename_and_refusals: test"
+      fi
+    fi
+  elif [[ "$*" == *" --test grant_etcd"* ]]; then
+    if [[ "${QA_LIST_MISSING_GRANT:-0}" != 1 ]]; then
+      printf '%s\n' "active_real_grant_allocation_and_missing_domain: test"
+      printf '%s\n' "grant_suite_control: test"
+      if [[ "${QA_DUP_ACTIVE_GRANT:-0}" == 1 ]]; then
+        printf '%s\n' "active_real_grant_allocation_and_missing_domain: test"
+      fi
+    fi
+  elif [[ "$*" == *" --test provisioning_etcd"* ]]; then
+    printf '%s\n' "provisioning_suite_control: test"
+  elif [[ "$*" == *" --test enrollment_etcd"* ]]; then
     if [[ "${QA_LIST_MISSING_INT:-0}" != 1 ]]; then
       printf '%s\n' "enrollment_real_etcd_durable_binding_rbac_and_denial: test"
       printf '%s\n' "enrollment_real_negative_control: test"
@@ -1940,13 +1937,39 @@ if [[ "$*" == *" --ignored --exact --test-threads=1"* ]]; then
     printf '%s\n' "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s"
     exit 0
   fi
+  all_args="$*"
+  before_dash="${all_args%% -- *}"
+  case_name="${before_dash##* }"
   printf '%s\n' "running 1 test"
-  printf '%s\n' "test selected_case ... ok"
+  printf 'test %s ... ok\n' "$case_name"
   printf '%s\n' "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s"
+  exit 0
+fi
+if [[ "$*" == *" --ignored --test-threads=1"* ]]; then
+  if [[ "$*" == *" --test catalog_etcd "* ]]; then
+    printf '%s\n' "test active_real_catalog_views_rename_and_refusals ... ok"
+    printf '%s\n' "test catalog_suite_control ... ok"
+    printf '%s\n' "test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s"
+  elif [[ "$*" == *" --test grant_etcd "* ]]; then
+    printf '%s\n' "test active_real_grant_allocation_and_missing_domain ... ok"
+    printf '%s\n' "test grant_suite_control ... ok"
+    printf '%s\n' "test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s"
+  elif [[ "$*" == *" --test provisioning_etcd "* ]]; then
+    printf '%s\n' "test provisioning_suite_control ... ok"
+    printf '%s\n' "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s"
+  elif [[ "$*" == *" --test control_etcd "* ]]; then
+    printf '%s\n' "test report::reader_report_real_etcd_tag4_replay_stale_and_lease_loss ... ok"
+    printf '%s\n' "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s"
+  fi
 fi
 exit 0
+""")
+            stub("python3", f'''if [[ "${{1:-}}" == "tests/etcd/protoc-path.py" ]]; then
+  printf '%s\\n' "$QA_PROTOC_STUB"
+  exit 0
+fi
+exec "{sys.executable}" "$@"
 ''')
-            stub("python3", 'printf "%s\\n" "$QA_PROTOC_STUB"\n')
             stub("protoc", 'echo "libprotoc 31.1"\n')
             stub("curl", r'''
 out=""
@@ -2054,6 +2077,45 @@ chmod +x "$dir/etcd" "$dir/etcdctl"
             ))
             self.assertEqual(smoke_calls[1].count(" --ignored --exact "), 1)
 
+            # Focused Active smoke selects only the discovered Active catalog and
+            # grant cases, once each, after the owned setup.
+            result, calls = invocation({}, ["--active-smoke"])
+            self.assertEqual(result.returncode, 0, result.stderr)
+            active_calls = [
+                call for call in calls
+                if " --list " not in call and " --ignored --exact --test-threads=1" in call
+            ]
+            self.assertEqual(len(active_calls), 2, calls)
+            self.assertTrue(active_calls[0].endswith(
+                "active_real_catalog_views_rename_and_refusals -- --ignored --exact --test-threads=1"
+            ))
+            self.assertTrue(active_calls[1].endswith(
+                "active_real_grant_allocation_and_missing_domain -- --ignored --exact --test-threads=1"
+            ))
+            self.assertFalse(any(
+                " --test control_etcd " in f" {call} " or " --test provisioning_etcd " in f" {call} "
+                for call in calls
+            ), calls)
+
+            # Missing or duplicate Active cases fail closed before any case runs.
+            for flag, leaf in (
+                ("QA_LIST_MISSING_CATALOG", "active_real_catalog_views_rename_and_refusals"),
+                ("QA_DUP_ACTIVE_CATALOG", "active_real_catalog_views_rename_and_refusals"),
+                ("QA_LIST_MISSING_GRANT", "active_real_grant_allocation_and_missing_domain"),
+                ("QA_DUP_ACTIVE_GRANT", "active_real_grant_allocation_and_missing_domain"),
+            ):
+                result, calls = invocation({flag: "1"}, ["--active-smoke"])
+                self.assertNotEqual(result.returncode, 0, flag)
+                self.assertTrue(
+                    "MISSING_ACTIVE_CASE" in result.stderr
+                    or "missing or duplicated" in result.stderr
+                    or "D05-H catalog target" in result.stderr
+                    or "D05-H grant target" in result.stderr,
+                    (flag, result.stderr),
+                )
+                self.assertNotIn("--ignored --exact", "\n".join(calls), flag)
+                self.assertNotIn("D05-H Active smoke passed", result.stdout)
+
             # A missing/zero integration or in-crate discovery result fails
             # closed before any case executes.
             for missing in ({"QA_LIST_MISSING_INT": "1"}, {"QA_LIST_MISSING_LIB": "1"}):
@@ -2151,6 +2213,7 @@ chmod +x "$dir/etcd" "$dir/etcdctl"
             "publication_owner_installation_cas_order_preserves_final_owner_on_real_services",
             "publication_owner_installation_stale_grant_and_leadership_rejects_on_real_services",
             "publication_owner_installation_lost_ack_is_reconciled_once_on_real_services",
+            "active_real_owner_transfer_publication_and_history",
         )
         g2_tests = (
             "publication_g2_real_r01_publishes_two_generations_on_real_services",
@@ -2208,6 +2271,7 @@ chmod +x "$dir/etcd" "$dir/etcdctl"
             "placement_real_d2_revocation_between_probe_and_cas_conflicts",
             "placement_real_d2_leader_lease_loss_and_failover_recover",
             "placement_real_d2_majority_quorum_loss_never_commits",
+            "active_real_reader_writer_observation",
         )
         writer_tests = (
             "writer_real_r01_empty_install_cold_open_and_healthy_reconcile",
@@ -2262,88 +2326,7 @@ chmod +x "$dir/etcd" "$dir/etcdctl"
             curl.chmod(0o755)
             cargo = bin_dir / "cargo"
             cargo.write_text(
-                "#!/usr/bin/env bash\n"
-                'printf "%s\\n" "$*" >> "$QA_CARGO_LOG"\n'
-                'if [[ "$*" == *" --list --ignored" ]]; then\n'
-                '  if [[ "$*" == *"--test host_process"* ]]; then\n'
-                "    echo 'host_process_r01_binaries_env_credentials_and_root_contention: test'\n"
-                "    exit 0\n"
-                "  fi\n"
-                '  if [[ "$*" == *"publication_etcd_rustfs"* ]]; then\n'
-                + "".join(f"    echo '{name}: test'\n" for name in publication_tests)
-                + "  else\n"
-                + "".join(f"    echo 'control::tests::publication_g2_real::{name}: test'\n" for name in g2_tests)
-                + "".join(f"    echo 'control::tests::publication_g2_real::{name}: test'\n" for name in i_tests)
-                + "".join(
-                    f"    echo 'control::tests::publication_g2_real::publication_service_real::{name}: test'\n"
-                    for name in service_tests
-                )
-                + "    echo 'control::tests::publication_g2::authority_rpc_real::authority_rpc_real_t7_cross_process_publish_takeover_and_reconcile: test'\n"
-                + "    for gcase in lifecycle_rpc_real_g01_reader_empty_commit_and_replacement lifecycle_rpc_real_g02_writer_confirmation_handoff_and_release lifecycle_rpc_real_g03_auth_replay_revocation_and_bounds; do\n"
-                + "      if [[ \"${QA_OMIT_LIFECYCLE_CASE:-}\" != \"$gcase\" ]]; then echo \"control::tests::lifecycle_rpc_real::${gcase}: test\"; fi\n"
-                + "    done\n"
-                + "    if [[ \"${QA_DUPLICATE_LIFECYCLE_CASE:-0}\" == \"1\" ]]; then echo 'control::tests::lifecycle_rpc_real::lifecycle_rpc_real_g01_reader_empty_commit_and_replacement: test'; fi\n"
-                + "    for hcase in host_real_r01_node_reader_empty_commit_and_probe host_real_r02_root_contention_proof_loss_and_successor host_real_r03_revocation_closes_admission_and_releases_owned_cleanup host_real_r04_coordinator_restart_requires_fresh_probes host_real_r05_stable_cycles_and_coordinator_disconnection host_real_r05_extra_dial_control_rejected_after_retry host_real_r05_skipped_wait_control_rejected_after_retry host_real_r06_slow_bootstrap_interrupted_residue_and_clean_quarantine host_real_r07_wrong_scoped_credentials_fail_activation_and_matching_control_succeeds host_real_r08_shutdown_quarantine_retains_lock_until_task_settlement host_real_r09_live_in_flight_bound_and_recovery host_real_r10_supervisor_worker_completion_and_panic; do\n"
-                + "      if [[ \"${QA_OMIT_HOST_CASE:-}\" != \"$hcase\" ]]; then echo \"host::tests_real::${hcase}: test\"; fi\n"
-                + "    done\n"
-                + "    if [[ \"${QA_DUPLICATE_HOST_CASE:-0}\" == \"1\" ]]; then echo 'host::tests_real::host_real_r01_node_reader_empty_commit_and_probe: test'; fi\n"
-                + "    echo 'control::tests::etcd_channel_real::etcd_channel_real_stalled_transport_invalidates_cached_generation: test'\n"
-                + "    if [[ \"${QA_ZERO_READERS:-0}\" != \"1\" && \"${QA_ORDINARY_ONLY_READERS:-0}\" != \"1\" ]]; then\n"
-                + "".join(
-                    f'      if [[ "${{QA_OMIT_READER_CASE:-}}" != "{name}" ]]; then '
-                    f"echo 'local::reader_real::{name}: test'; fi\n"
-                    for name in reader_tests
-                )
-                + "    fi\n"
-                + "    if [[ \"${QA_DUPLICATE_READER_CASE:-0}\" == \"1\" ]]; then "
-                "echo 'local::reader_real::reader_real_r08_completed_proof_survives_agent_lock_but_not_lease_loss: test'; fi\n"
-                + "".join(
-                    f'    if [[ "${{QA_OMIT_WRITER_CASE:-}}" != "{name}" ]]; then '
-                    f"echo 'local::writer_real::{name}: test'; fi\n"
-                    for name in writer_tests
-                )
-                + "".join(
-                    f'    if [[ "${{QA_OMIT_WRITER_F2_CASE:-}}" != "{name}" ]]; then '
-                    f"echo 'local::writer_real::{name}: test'; fi\n"
-                    for name in f2_writer_tests
-                )
-                + "    if [[ \"${QA_DUPLICATE_WRITER_F2_CASE:-0}\" == \"1\" ]]; then "
-                "echo 'local::writer_real::writer_real_f2_r08_publication_confirmation_reopen_replay_and_quiet: test'; fi\n"
-                + "  fi\n"
-                "  exit 0\n"
-                "fi\n"
-                'if [[ "${QA_FAIL_READER:-0}" == "1" && "$*" == *"reader_real_"* ]]; then exit 42; fi\n'
-                'if [[ "${QA_FAIL_WRITER:-0}" == "1" && "$*" == *"writer_real_"* ]]; then exit 42; fi\n'
-                'if [[ "$*" == *" --exact control::tests::publication_g2_real::publication_service_real::"* && "$*" != *" --list "* ]]; then\n'
-                "  printf '%s\\n' 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s'\n"
-                "  exit 0\n"
-                "fi\n"
-                'if [[ "$*" == *" --exact control::tests::publication_g2::authority_rpc_real::"* && "$*" != *" --list "* ]]; then\n'
-                "  printf '%s\\n' 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s'\n"
-                "  exit 0\n"
-                "fi\n"
-                'if [[ "$*" == *" --exact local::reader_real::"* ]]; then\n'
-                '  if [[ "${QA_ZERO_READER_RUN:-0}" == "1" ]]; then\n'
-                "    printf '%s\\n' 'test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s'\n"
-                "    exit 0\n"
-                "  fi\n"
-                "  printf '%s\\n' 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s'\n"
-                "fi\n"
-                'if [[ "${QA_FAIL_LIFECYCLE:-0}" == "1" && "$*" == *"lifecycle_rpc_real_"* && "$*" != *"--list"* ]]; then exit 42; fi\n'
-                'if [[ "$*" == *" --exact control::tests::lifecycle_rpc_real::"* ]]; then\n'
-                "  printf '%s\\n' 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s'\n"
-                "fi\n"
-                'if [[ "${QA_FAIL_HOST:-0}" == "1" && ( "$*" == *"host::tests_real::"* || "$*" == *"host_process_"* ) && "$*" != *"--list"* && "$*" != *"--bins"* ]]; then exit 42; fi\n'
-                'if [[ ( "$*" == *" --exact host::tests_real::"* || "$*" == *" --exact host_process_"* ) && "$*" != *"--list"* ]]; then\n'
-                "  printf '%s\\n' 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s'\n"
-                "fi\n"
-                'if [[ "$*" == *" --exact control::tests::etcd_channel_real::"* && "$*" != *"--list"* ]]; then\n'
-                "  printf '%s\\n' 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s'\n"
-                "fi\n"
-                'if [[ "$*" == *" --exact local::writer_real::"* ]]; then\n'
-                "  printf '%s\\n' 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s'\n"
-                "fi\n"
-                "exit 0\n",
+                '#!/usr/bin/env bash\nprintf \'%s\\n\' "$*" >> "$QA_CARGO_LOG"\nif [[ "$*" == *" --list --ignored"* ]]; then\n  case "$*" in\n    *"--test host_process"*)\n      echo \'host_process_r01_binaries_env_credentials_and_root_contention: test\'\n      ;;\n    *"--test publication_etcd_rustfs"*)\n      echo \'publication_initialization_creates_exact_authority_on_real_services: test\'\n      echo \'publication_initialization_never_overwrites_invalid_authority: test\'\n      echo \'publication_initialization_reconciles_a_lost_create_acknowledgment: test\'\n      echo \'publication_initialization_resumes_after_crash_between_create_and_progress: test\'\n      echo \'publication_initialization_rejects_unadmitted_real_services: test\'\n      echo \'publication_initialization_overlaps_on_real_services: test\'\n      echo \'publication_initialization_preserves_partial_domains_on_real_services: test\'\n      echo \'publication_initialization_rejects_bad_domains_on_real_services: test\'\n      echo \'publication_finish_checks_complete_authority_on_real_services: test\'\n      echo \'publication_grant_allocation_is_cross_store_safe_on_real_services: test\'\n      echo \'publication_owner_installation_is_cross_store_safe_on_real_services: test\'\n      echo \'publication_owner_installation_cas_order_preserves_final_owner_on_real_services: test\'\n      echo \'publication_owner_installation_stale_grant_and_leadership_rejects_on_real_services: test\'\n      echo \'publication_owner_installation_lost_ack_is_reconciled_once_on_real_services: test\'\n      echo \'active_real_owner_transfer_publication_and_history: test\'\n      ;;\n    *"--lib"*)\n      echo \'control::tests::publication_g2_real::publication_g2_real_r01_publishes_two_generations_on_real_services: test\'\n      echo \'control::tests::publication_g2_real::publication_g2_real_r02_takeover_and_closed_gate_fence_the_single_cas: test\'\n      echo \'control::tests::publication_g2_real::publication_g2_real_r03_lost_acknowledgments_reconcile_against_root_observations: test\'\n      echo \'control::tests::publication_g2_real::publication_g2_real_r04_corrupt_candidate_is_rejected_before_any_cas: test\'\n      echo \'control::tests::publication_g2_real::publication_g2_real_r05_recovery_generation_barrier_preserves_and_advances: test\'\n      echo \'control::tests::publication_g2_real::publication_g2_real_r06_publication_before_begin_preserves_the_winner: test\'\n      echo \'control::tests::publication_g2_real::publication_g2_real_r07_post_barrier_faults_never_reset_and_resume: test\'\n      echo \'control::tests::publication_g2_real::publication_g2_real_r08_closed_phases_refuse_and_resume: test\'\n      echo \'control::tests::publication_g2_real::publication_g2_real_r09_begin_and_finish_acknowledgment_loss: test\'\n      echo \'control::tests::publication_g2_real::publication_g2_real_r10_reconcile_acknowledgment_loss: test\'\n      echo \'control::tests::publication_g2_real::publication_g2_real_r11_revision_exhaustion_never_submits_pointer_cas: test\'\n      echo \'control::tests::publication_g2_real::publication_g2_real_r12_reconciling_requires_exact_recovering_authority: test\'\n      echo \'control::tests::publication_g2_real::publication_i_real_r01_initial_domains_precede_grants: test\'\n      echo \'control::tests::publication_g2_real::publication_i_real_r02_owner_takeover_preserves_generation_and_opens_both_views: test\'\n      echo \'control::tests::publication_g2_real::publication_i_real_r03_single_winner_per_base_in_both_legal_orders: test\'\n      echo \'control::tests::publication_g2_real::publication_i_real_r04_ambiguous_submission_reconciles_exact_history: test\'\n      echo \'control::tests::publication_g2_real::publication_i_real_r05_failover_resumes_exact_recovery_operation: test\'\n      echo \'control::tests::publication_g2_real::publication_i_real_r06_barrier_fences_both_orders_and_reopens_exactly: test\'\n      echo \'control::tests::publication_g2_real::publication_service_real::publication_service_real_r1_publishes_and_historically_reconciles: test\'\n      echo \'control::tests::publication_g2_real::publication_service_real::publication_service_real_r2_refuses_before_any_dispatch_or_cas: test\'\n      echo \'control::tests::publication_g2_real::publication_service_real::publication_service_real_r3_uncertainty_conflict_and_corrupt_history: test\'\n      echo \'control::tests::publication_g2_real::publication_service_real::publication_service_real_r4_exclusive_turn_and_due_renewal: test\'\n      echo \'control::tests::publication_g2_real::publication_service_real::publication_service_real_r5_failed_renewal_reconciles_historical_before_reacquisition: test\'\n      echo \'control::tests::publication_g2::authority_rpc_real::authority_rpc_real_t7_cross_process_publish_takeover_and_reconcile: test\'\n      echo \'control::tests::publication_g2_real::active_real_publication_recovery_barrier: test\'\n      for gcase in lifecycle_rpc_real_g01_reader_empty_commit_and_replacement lifecycle_rpc_real_g02_writer_confirmation_handoff_and_release lifecycle_rpc_real_g03_auth_replay_revocation_and_bounds; do\n        if [[ "${QA_OMIT_LIFECYCLE_CASE:-}" != "$gcase" ]]; then echo "control::tests::lifecycle_rpc_real::${gcase}: test"; fi\n      done\n      if [[ "${QA_DUPLICATE_LIFECYCLE_CASE:-0}" == "1" ]]; then echo "control::tests::lifecycle_rpc_real::lifecycle_rpc_real_g01_reader_empty_commit_and_replacement: test"; fi\n      for hcase in host_real_r01_node_reader_empty_commit_and_probe host_real_r02_root_contention_proof_loss_and_successor host_real_r03_revocation_closes_admission_and_releases_owned_cleanup host_real_r04_coordinator_restart_requires_fresh_probes host_real_r05_stable_cycles_and_coordinator_disconnection host_real_r05_extra_dial_control_rejected_after_retry host_real_r05_skipped_wait_control_rejected_after_retry host_real_r06_slow_bootstrap_interrupted_residue_and_clean_quarantine host_real_r07_wrong_scoped_credentials_fail_activation_and_matching_control_succeeds host_real_r08_shutdown_quarantine_retains_lock_until_task_settlement host_real_r09_live_in_flight_bound_and_recovery host_real_r10_supervisor_worker_completion_and_panic; do\n        if [[ "${QA_OMIT_HOST_CASE:-}" != "$hcase" ]]; then echo "host::tests_real::${hcase}: test"; fi\n      done\n      if [[ "${QA_DUPLICATE_HOST_CASE:-0}" == "1" ]]; then echo "host::tests_real::host_real_r01_node_reader_empty_commit_and_probe: test"; fi\n      echo \'control::tests::etcd_channel_real::etcd_channel_real_stalled_transport_invalidates_cached_generation: test\'\n      if [[ "${QA_ZERO_READERS:-0}" != "1" && "${QA_ORDINARY_ONLY_READERS:-0}" != "1" ]]; then\n        if [[ "${QA_OMIT_READER_CASE:-}" != "reader_real_r01_empty_first_commit_actual_docs" ]]; then echo \'local::reader_real::reader_real_r01_empty_first_commit_actual_docs: test\'; fi\n        if [[ "${QA_OMIT_READER_CASE:-}" != "reader_real_r02_exact_cold_wrong_manifest_generation" ]]; then echo \'local::reader_real::reader_real_r02_exact_cold_wrong_manifest_generation: test\'; fi\n        if [[ "${QA_OMIT_READER_CASE:-}" != "reader_real_r03_owner_only_and_divergent_equal_generation" ]]; then echo \'local::reader_real::reader_real_r03_owner_only_and_divergent_equal_generation: test\'; fi\n        if [[ "${QA_OMIT_READER_CASE:-}" != "reader_real_r04_interrupted_bootstrap_and_stale_completion" ]]; then echo \'local::reader_real::reader_real_r04_interrupted_bootstrap_and_stale_completion: test\'; fi\n        if [[ "${QA_OMIT_READER_CASE:-}" != "reader_real_r05_pins_overlap_and_full_capacity_rollover" ]]; then echo \'local::reader_real::reader_real_r05_pins_overlap_and_full_capacity_rollover: test\'; fi\n        if [[ "${QA_OMIT_READER_CASE:-}" != "reader_real_r05b_two_slot_overlap_and_private_parents" ]]; then echo \'local::reader_real::reader_real_r05b_two_slot_overlap_and_private_parents: test\'; fi\n        if [[ "${QA_OMIT_READER_CASE:-}" != "reader_real_r06_closed_gate_lost_enrollment_and_drain" ]]; then echo \'local::reader_real::reader_real_r06_closed_gate_lost_enrollment_and_drain: test\'; fi\n        if [[ "${QA_OMIT_READER_CASE:-}" != "reader_real_r07_provisioning_refuses_then_first_commit_opens" ]]; then echo \'local::reader_real::reader_real_r07_provisioning_refuses_then_first_commit_opens: test\'; fi\n        if [[ "${QA_OMIT_READER_CASE:-}" != "reader_real_r08_completed_proof_survives_agent_lock_but_not_lease_loss" ]]; then echo \'local::reader_real::reader_real_r08_completed_proof_survives_agent_lock_but_not_lease_loss: test\'; fi\n        if [[ "${QA_OMIT_READER_CASE:-}" != "reader_real_r09_foreign_desire_cannot_fence_local_reader" ]]; then echo \'local::reader_real::reader_real_r09_foreign_desire_cannot_fence_local_reader: test\'; fi\n        if [[ "${QA_OMIT_READER_CASE:-}" != "reader_real_r10_reopened_recovery_gate_reuses_reader_and_document" ]]; then echo \'local::reader_real::reader_real_r10_reopened_recovery_gate_reuses_reader_and_document: test\'; fi\n        if [[ "${QA_OMIT_READER_CASE:-}" != "reader_real_r11_valid_stale_gate_cannot_approve_generation_two_qpub" ]]; then echo \'local::reader_real::reader_real_r11_valid_stale_gate_cannot_approve_generation_two_qpub: test\'; fi\n        if [[ "${QA_OMIT_READER_CASE:-}" != "reader_report_real_t7_empty_first_commit_and_stable_replay" ]]; then echo \'local::reader_real::reader_report_real_t7_empty_first_commit_and_stable_replay: test\'; fi\n        if [[ "${QA_OMIT_READER_CASE:-}" != "reader_report_real_t8_stale_identity_and_divergent_pointer" ]]; then echo \'local::reader_real::reader_report_real_t8_stale_identity_and_divergent_pointer: test\'; fi\n        if [[ "${QA_OMIT_READER_CASE:-}" != "reader_report_real_t9_drain_cleanup_and_lease_loss" ]]; then echo \'local::reader_real::reader_report_real_t9_drain_cleanup_and_lease_loss: test\'; fi\n        if [[ "${QA_OMIT_READER_CASE:-}" != "placement_real_d2_guarded_drain_uses_real_owner_and_authority" ]]; then echo \'local::reader_real::placement_real_d2_guarded_drain_uses_real_owner_and_authority: test\'; fi\n        if [[ "${QA_OMIT_READER_CASE:-}" != "placement_real_d2_p3_committed_replacement_uses_fresh_authority" ]]; then echo \'local::reader_real::placement_real_d2_p3_committed_replacement_uses_fresh_authority: test\'; fi\n        if [[ "${QA_OMIT_READER_CASE:-}" != "placement_real_d2_release_requires_settled_owner" ]]; then echo \'local::reader_real::placement_real_d2_release_requires_settled_owner: test\'; fi\n        if [[ "${QA_OMIT_READER_CASE:-}" != "placement_real_d2_target_two_owners_and_probes" ]]; then echo \'local::reader_real::placement_real_d2_target_two_owners_and_probes: test\'; fi\n        if [[ "${QA_OMIT_READER_CASE:-}" != "placement_real_d2_assignment_revision_reassignment_requires_exact_owner" ]]; then echo \'local::reader_real::placement_real_d2_assignment_revision_reassignment_requires_exact_owner: test\'; fi\n        if [[ "${QA_OMIT_READER_CASE:-}" != "placement_real_d2_lost_incarnation_is_not_selected" ]]; then echo \'local::reader_real::placement_real_d2_lost_incarnation_is_not_selected: test\'; fi\n        if [[ "${QA_OMIT_READER_CASE:-}" != "placement_real_d2_duplicate_domain_rejects_new_placement" ]]; then echo \'local::reader_real::placement_real_d2_duplicate_domain_rejects_new_placement: test\'; fi\n        if [[ "${QA_OMIT_READER_CASE:-}" != "placement_real_d2_distinct_domain_admits_new_placement" ]]; then echo \'local::reader_real::placement_real_d2_distinct_domain_admits_new_placement: test\'; fi\n        if [[ "${QA_OMIT_READER_CASE:-}" != "placement_real_d2_revocation_between_probe_and_cas_conflicts" ]]; then echo \'local::reader_real::placement_real_d2_revocation_between_probe_and_cas_conflicts: test\'; fi\n        if [[ "${QA_OMIT_READER_CASE:-}" != "placement_real_d2_leader_lease_loss_and_failover_recover" ]]; then echo \'local::reader_real::placement_real_d2_leader_lease_loss_and_failover_recover: test\'; fi\n        if [[ "${QA_OMIT_READER_CASE:-}" != "placement_real_d2_majority_quorum_loss_never_commits" ]]; then echo \'local::reader_real::placement_real_d2_majority_quorum_loss_never_commits: test\'; fi\n        if [[ "${QA_OMIT_READER_CASE:-}" != "active_real_reader_writer_observation" ]]; then echo \'local::reader_real::active_real_reader_writer_observation: test\'; fi\n      fi\n      if [[ "${QA_DUPLICATE_READER_CASE:-0}" == "1" ]]; then echo \'local::reader_real::reader_real_r08_completed_proof_survives_agent_lock_but_not_lease_loss: test\'; fi\n      if [[ "${QA_OMIT_WRITER_CASE:-}" != "writer_real_r01_empty_install_cold_open_and_healthy_reconcile" ]]; then echo \'local::writer_real::writer_real_r01_empty_install_cold_open_and_healthy_reconcile: test\'; fi\n      if [[ "${QA_OMIT_WRITER_CASE:-}" != "writer_real_r02_committed_open_restores_documents_and_mutation_state" ]]; then echo \'local::writer_real::writer_real_r02_committed_open_restores_documents_and_mutation_state: test\'; fi\n      if [[ "${QA_OMIT_WRITER_CASE:-}" != "writer_real_r03_denied_allocation_install_and_single_evidence_refusals" ]]; then echo \'local::writer_real::writer_real_r03_denied_allocation_install_and_single_evidence_refusals: test\'; fi\n      if [[ "${QA_OMIT_WRITER_CASE:-}" != "writer_real_r04_parked_get_gate_change_discards_and_cleans" ]]; then echo \'local::writer_real::writer_real_r04_parked_get_gate_change_discards_and_cleans: test\'; fi\n      if [[ "${QA_OMIT_WRITER_CASE:-}" != "writer_real_r05_response_boundary_cancel_retains_charge_until_cleanup" ]]; then echo \'local::writer_real::writer_real_r05_response_boundary_cancel_retains_charge_until_cleanup: test\'; fi\n      if [[ "${QA_OMIT_WRITER_CASE:-}" != "writer_real_r06_post_open_stale_grant_recovery_rejects_and_cleans" ]]; then echo \'local::writer_real::writer_real_r06_post_open_stale_grant_recovery_rejects_and_cleans: test\'; fi\n      if [[ "${QA_OMIT_WRITER_CASE:-}" != "writer_real_r07_valid_recovery_rollover_preserves_empty_and_committed_base" ]]; then echo \'local::writer_real::writer_real_r07_valid_recovery_rollover_preserves_empty_and_committed_base: test\'; fi\n      if [[ "${QA_OMIT_WRITER_F2_CASE:-}" != "writer_real_f2_r08_publication_confirmation_reopen_replay_and_quiet" ]]; then echo \'local::writer_real::writer_real_f2_r08_publication_confirmation_reopen_replay_and_quiet: test\'; fi\n      if [[ "${QA_OMIT_WRITER_F2_CASE:-}" != "writer_real_f2_r09_lost_ack_reconciliation_and_predispatch_timeout" ]]; then echo \'local::writer_real::writer_real_f2_r09_lost_ack_reconciliation_and_predispatch_timeout: test\'; fi\n      if [[ "${QA_OMIT_WRITER_F2_CASE:-}" != "writer_real_f2_r10_false_success_refuses_confirmation_and_positive_control_confirms" ]]; then echo \'local::writer_real::writer_real_f2_r10_false_success_refuses_confirmation_and_positive_control_confirms: test\'; fi\n      if [[ "${QA_OMIT_WRITER_F2_CASE:-}" != "writer_real_f2_r11_missing_and_corrupt_qpub_refuse_then_restore_confirms" ]]; then echo \'local::writer_real::writer_real_f2_r11_missing_and_corrupt_qpub_refuse_then_restore_confirms: test\'; fi\n      if [[ "${QA_OMIT_WRITER_F2_CASE:-}" != "writer_real_f2_r12_takeover_owner_change_and_recovery_handoff" ]]; then echo \'local::writer_real::writer_real_f2_r12_takeover_owner_change_and_recovery_handoff: test\'; fi\n      if [[ "${QA_OMIT_WRITER_F2_CASE:-}" != "writer_real_f2_r13_materialization_limit_and_same_shard_serialization" ]]; then echo \'local::writer_real::writer_real_f2_r13_materialization_limit_and_same_shard_serialization: test\'; fi\n      if [[ "${QA_OMIT_WRITER_F2_CASE:-}" != "writer_real_f2_r14_cancellation_after_submission_and_cleanup_quarantine" ]]; then echo \'local::writer_real::writer_real_f2_r14_cancellation_after_submission_and_cleanup_quarantine: test\'; fi\n      if [[ "${QA_OMIT_WRITER_F2_CASE:-}" != "writer_real_f2_r15_recovery_barrier_invalidates_grant_and_preserves_state" ]]; then echo \'local::writer_real::writer_real_f2_r15_recovery_barrier_invalidates_grant_and_preserves_state: test\'; fi\n      if [[ "${QA_DUPLICATE_WRITER_F2_CASE:-0}" == "1" ]]; then echo \'local::writer_real::writer_real_f2_r08_publication_confirmation_reopen_replay_and_quiet: test\'; fi\n      ;;\n  esac\n  exit 0\nfi\nif [[ "${QA_FAIL_READER:-0}" == "1" && "$*" == *"reader_real_"* ]]; then exit 42; fi\nif [[ "${QA_FAIL_WRITER:-0}" == "1" && "$*" == *"writer_real_"* ]]; then exit 42; fi\nif [[ "${QA_FAIL_LIFECYCLE:-0}" == "1" && "$*" == *"lifecycle_rpc_real_"* ]]; then exit 42; fi\nif [[ "${QA_FAIL_HOST:-0}" == "1" && ( "$*" == *"host::tests_real::"* || "$*" == *"host_process_"* ) && "$*" != *"--bins"* ]]; then exit 42; fi\nemit() {\n  local name\n  for name in "$@"; do printf \'test %s ... ok\\n\' "$name"; done\n  printf \'test result: ok. %d passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\\n\' "$#"\n}\nexact_name=""\nprev=""\nfor arg in "$@"; do if [[ "$prev" == "--exact" ]]; then exact_name="$arg"; fi; prev="$arg"; done\nif [[ -n "$exact_name" ]]; then\n  if [[ "${QA_ZERO_READER_RUN:-0}" == "1" && "$exact_name" == local::reader_real::* ]]; then\n    printf \'%s\\n\' \'test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\'\n    exit 0\n  fi\n  emit "$exact_name"\n  exit 0\nfi\nif [[ "$*" == *"--test publication_etcd_rustfs"* ]]; then\n  if [[ "$*" == *"--skip active_real_owner_transfer_publication_and_history"* ]]; then\n  emit \'publication_initialization_creates_exact_authority_on_real_services\' \'publication_initialization_never_overwrites_invalid_authority\' \'publication_initialization_reconciles_a_lost_create_acknowledgment\' \'publication_initialization_resumes_after_crash_between_create_and_progress\' \'publication_initialization_rejects_unadmitted_real_services\' \'publication_initialization_overlaps_on_real_services\' \'publication_initialization_preserves_partial_domains_on_real_services\' \'publication_initialization_rejects_bad_domains_on_real_services\' \'publication_finish_checks_complete_authority_on_real_services\' \'publication_grant_allocation_is_cross_store_safe_on_real_services\' \'publication_owner_installation_is_cross_store_safe_on_real_services\' \'publication_owner_installation_cas_order_preserves_final_owner_on_real_services\' \'publication_owner_installation_stale_grant_and_leadership_rejects_on_real_services\' \'publication_owner_installation_lost_ack_is_reconciled_once_on_real_services\'\n  else\n  emit \'publication_initialization_creates_exact_authority_on_real_services\' \'publication_initialization_never_overwrites_invalid_authority\' \'publication_initialization_reconciles_a_lost_create_acknowledgment\' \'publication_initialization_resumes_after_crash_between_create_and_progress\' \'publication_initialization_rejects_unadmitted_real_services\' \'publication_initialization_overlaps_on_real_services\' \'publication_initialization_preserves_partial_domains_on_real_services\' \'publication_initialization_rejects_bad_domains_on_real_services\' \'publication_finish_checks_complete_authority_on_real_services\' \'publication_grant_allocation_is_cross_store_safe_on_real_services\' \'publication_owner_installation_is_cross_store_safe_on_real_services\' \'publication_owner_installation_cas_order_preserves_final_owner_on_real_services\' \'publication_owner_installation_stale_grant_and_leadership_rejects_on_real_services\' \'publication_owner_installation_lost_ack_is_reconciled_once_on_real_services\' \'active_real_owner_transfer_publication_and_history\'\n  fi\n  exit 0\nfi\nif [[ "$*" == *"--lib"* ]]; then\n  if [[ "$*" == *"publication_g2_real_"* && "$*" != *"publication_i_real_"* ]]; then\n  emit \'control::tests::publication_g2_real::publication_g2_real_r01_publishes_two_generations_on_real_services\' \'control::tests::publication_g2_real::publication_g2_real_r02_takeover_and_closed_gate_fence_the_single_cas\' \'control::tests::publication_g2_real::publication_g2_real_r03_lost_acknowledgments_reconcile_against_root_observations\' \'control::tests::publication_g2_real::publication_g2_real_r04_corrupt_candidate_is_rejected_before_any_cas\' \'control::tests::publication_g2_real::publication_g2_real_r05_recovery_generation_barrier_preserves_and_advances\' \'control::tests::publication_g2_real::publication_g2_real_r06_publication_before_begin_preserves_the_winner\' \'control::tests::publication_g2_real::publication_g2_real_r07_post_barrier_faults_never_reset_and_resume\' \'control::tests::publication_g2_real::publication_g2_real_r08_closed_phases_refuse_and_resume\' \'control::tests::publication_g2_real::publication_g2_real_r09_begin_and_finish_acknowledgment_loss\' \'control::tests::publication_g2_real::publication_g2_real_r10_reconcile_acknowledgment_loss\' \'control::tests::publication_g2_real::publication_g2_real_r11_revision_exhaustion_never_submits_pointer_cas\' \'control::tests::publication_g2_real::publication_g2_real_r12_reconciling_requires_exact_recovering_authority\'\n    exit 0\n  fi\n  if [[ "$*" == *"publication_i_real_"* ]]; then\n  emit \'control::tests::publication_g2_real::publication_i_real_r01_initial_domains_precede_grants\' \'control::tests::publication_g2_real::publication_i_real_r02_owner_takeover_preserves_generation_and_opens_both_views\' \'control::tests::publication_g2_real::publication_i_real_r03_single_winner_per_base_in_both_legal_orders\' \'control::tests::publication_g2_real::publication_i_real_r04_ambiguous_submission_reconciles_exact_history\' \'control::tests::publication_g2_real::publication_i_real_r05_failover_resumes_exact_recovery_operation\' \'control::tests::publication_g2_real::publication_i_real_r06_barrier_fences_both_orders_and_reopens_exactly\'\n    exit 0\n  fi\nfi\nexit 0\n',
                 encoding="utf-8",
             )
             cargo.chmod(0o755)
@@ -2452,7 +2435,7 @@ chmod +x "$dir/etcd" "$dir/etcdctl"
             # D04 cases were found, and never runs a partial reader selection.
             log = root / "cargo-missing.log"
             env["QA_CARGO_LOG"] = str(log)
-            env["QA_OMIT_READER_CASE"] = reader_tests[-1]
+            env["QA_OMIT_READER_CASE"] = reader_tests[-2]
             result = subprocess.run(
                 ["bash", str(runner), "--publication"],
                 cwd=ROOT,
@@ -2810,7 +2793,17 @@ chmod +x "$dir/etcd" "$dir/etcdctl"
                 if " --test publication_etcd_rustfs " in f" {call} "
                 and "--list" not in call
             ]
-            self.assertEqual(len(publication_target_runs), 1, calls)
+            self.assertEqual(len(publication_target_runs), 2, calls)
+            broad_publication = [
+                call for call in publication_target_runs if "--exact" not in call
+            ]
+            active_publication = [
+                call
+                for call in publication_target_runs
+                if "--exact active_real_owner_transfer_publication_and_history" in call
+            ]
+            self.assertEqual(len(broad_publication), 1, calls)
+            self.assertEqual(len(active_publication), 1, calls)
             self.assertEqual(list(tmp.iterdir()), [])
 
             fail_artifact = root / "publication-full-fail"

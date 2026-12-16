@@ -808,11 +808,14 @@ fn publication_admission(
     )
     .map_err(map_admission)?;
     // `catalog_current` admits every placement lifecycle; publication only
-    // proceeds from the completed `Provisioned` lifecycle.
+    // proceeds from the completed `Provisioned` or format-1 `Active` lifecycle.
     let Some(entry) = snapshot.catalog_entry(shard.index()) else {
         return Err(PublishError::NotAdmitted(AdmissionFailure::NotProvisioned));
     };
-    if entry.lifecycle() != IndexLifecycle::Provisioned {
+    if !matches!(
+        entry.lifecycle(),
+        IndexLifecycle::Provisioned | IndexLifecycle::Active
+    ) {
         return Err(PublishError::NotAdmitted(AdmissionFailure::NotProvisioned));
     }
     let Some((node, incarnation)) = caller.node_identity() else {
@@ -5535,7 +5538,10 @@ impl<C: Connector> NodeDriver<C> {
         let metadata = snapshot
             .matched_catalog_entry(managed)
             .ok_or(ControlError::StaleAssignment)?;
-        if metadata.lifecycle() != IndexLifecycle::Provisioned {
+        if !matches!(
+            metadata.lifecycle(),
+            IndexLifecycle::Provisioned | IndexLifecycle::Active
+        ) {
             return Err(ControlError::InvalidLifecycle);
         }
         let schema_version = managed.schema_version;
@@ -5624,7 +5630,10 @@ impl<C: Connector> NodeDriver<C> {
         let metadata = snapshot
             .matched_catalog_entry(managed)
             .ok_or(ControlError::StaleAssignment)?;
-        if metadata.lifecycle() != IndexLifecycle::Provisioned {
+        if !matches!(
+            metadata.lifecycle(),
+            IndexLifecycle::Provisioned | IndexLifecycle::Active
+        ) {
             return Err(ControlError::InvalidLifecycle);
         }
         let shard_record = managed

@@ -526,7 +526,8 @@ fn receipt_pair_valid(command_kind: u8, lifecycle: IndexLifecycle) -> bool {
     use super::types::command_tag;
     match command_kind {
         // Rename is allowed in every placement-valid lifecycle (Creating,
-        // Provisioning, Provisioned) and changes only the name/entry version.
+        // Provisioning, Provisioned, Active) and changes only the name/entry
+        // version.
         command_tag::RENAME => lifecycle.admits_placement(),
         command_tag::CREATE | command_tag::REPLACE_SCHEMA => lifecycle == IndexLifecycle::Creating,
         command_tag::BEGIN_DELETE_UNPROVISIONED => {
@@ -535,6 +536,7 @@ fn receipt_pair_valid(command_kind: u8, lifecycle: IndexLifecycle) -> bool {
         command_tag::FINISH_DELETE_UNPROVISIONED => lifecycle == IndexLifecycle::Deleted,
         command_tag::BEGIN_PROVISIONING => lifecycle == IndexLifecycle::Provisioning,
         command_tag::FINISH_PROVISIONING => lifecycle == IndexLifecycle::Provisioned,
+        command_tag::ACTIVATE => lifecycle == IndexLifecycle::Active,
         _ => false,
     }
 }
