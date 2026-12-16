@@ -1,8 +1,12 @@
 //! Production etcd adapter for the D03 control plane (plan §4.1–4.3).
 //!
-//! One owned client per operation, exactly bounded by the caller's absolute
-//! deadline. No ambient endpoint discovery, no token refresh, no same-operation
-//! retry. Lease grant/renewal require verified native/member/revision headers.
+//! One persistent factory retains at most one authenticated client generation
+//! per configured endpoint; each operation borrows that generation under its
+//! absolute caller deadline. A backend transport future that was polled and
+//! then abandoned before completion invalidates only its exact generation, so
+//! the next operation reconnects instead of reusing a stalled channel. No
+//! ambient endpoint discovery, no token refresh, no same-operation retry.
+//! Lease grant/renewal require verified native/member/revision headers.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -317,6 +321,55 @@ impl<C> ChannelHandle<C> {
     }
 }
 
+/// Armed only while one backend transport future is being polled.
+///
+/// Dropping this guard while its transport await is still pending invalidates
+/// exactly the cached generation that backend borrowed. A future that was
+/// never polled or that already completed leaves the healthy generation
+/// installed.
+struct PendingRpcGuard<'a, C> {
+    channel: Option<&'a ChannelHandle<C>>,
+    armed: bool,
+}
+
+impl<'a, C> PendingRpcGuard<'a, C> {
+    fn new(channel: Option<&'a ChannelHandle<C>>) -> Self {
+        Self {
+            channel,
+            armed: false,
+        }
+    }
+}
+
+impl<C> Drop for PendingRpcGuard<'_, C> {
+    fn drop(&mut self) {
+        if self.armed
+            && let Some(channel) = self.channel
+        {
+            channel.invalidate();
+        }
+    }
+}
+
+/// Await one cached-channel transport stage, invalidating the exact generation
+/// only if the polled future is abandoned before completion.
+async fn await_cached_transport<C, F>(channel: Option<&ChannelHandle<C>>, future: F) -> F::Output
+where
+    F: Future,
+{
+    let mut future = std::pin::pin!(future);
+    let mut guard = PendingRpcGuard::new(channel);
+    std::future::poll_fn(|cx| {
+        guard.armed = true;
+        let poll = future.as_mut().poll(cx);
+        if poll.is_ready() {
+            guard.armed = false;
+        }
+        poll
+    })
+    .await
+}
+
 /// Bounded per-endpoint authenticated clients owned by one factory.
 ///
 /// At most one client is installed per configured endpoint. Only a cold miss
@@ -514,7 +567,7 @@ impl EtcdControlBackend {
     }
 
     async fn send_txn(&mut self, txn: Txn) -> Result<TxnReply, KvFailure> {
-        let response = match self.kv.txn(txn).await {
+        let response = match await_cached_transport(self.channel.as_ref(), self.kv.txn(txn)).await {
             Ok(response) => response,
             Err(error) => {
                 return Err(self.map_kv_rpc_error(&error));
@@ -616,7 +669,12 @@ impl Kv for EtcdControlBackend {
                 return Err(failure);
             }
             let options = build_get_options(&spec);
-            let response = match self.kv.get(spec.start.clone(), Some(options)).await {
+            let response = match await_cached_transport(
+                self.channel.as_ref(),
+                self.kv.get(spec.start.clone(), Some(options)),
+            )
+            .await
+            {
                 Ok(response) => response,
                 Err(error) => return Err(self.map_kv_rpc_error(&error)),
             };
@@ -714,10 +772,13 @@ impl ControlBackend for EtcdControlBackend {
         ttl: i64,
     ) -> Pin<Box<dyn Future<Output = ControlResult<LeaseReply>> + Send + 'a>> {
         Box::pin(async move {
-            let response = match self.lease.grant(ttl, None).await {
-                Ok(response) => response,
-                Err(error) => return Err(self.map_lease_rpc_error(&error)),
-            };
+            let response =
+                match await_cached_transport(self.channel.as_ref(), self.lease.grant(ttl, None))
+                    .await
+                {
+                    Ok(response) => response,
+                    Err(error) => return Err(self.map_lease_rpc_error(&error)),
+                };
             if !response.error().is_empty() {
                 return Err(ControlError::LeaseUncertain);
             }
@@ -748,7 +809,8 @@ impl ControlBackend for EtcdControlBackend {
                 return Err(ControlError::LeaseLost);
             }
             let (mut keeper, mut stream): (LeaseKeeper, LeaseKeepAliveStream) =
-                match self.lease.keep_alive(id).await {
+                match await_cached_transport(self.channel.as_ref(), self.lease.keep_alive(id)).await
+                {
                     Ok(stream) => stream,
                     Err(error) => return Err(self.map_lease_rpc_error(&error)),
                 };
@@ -757,14 +819,17 @@ impl ControlBackend for EtcdControlBackend {
             if keeper.id() != id {
                 return Err(ControlError::LeaseUncertain);
             }
-            if let Err(error) = keeper.keep_alive().await {
+            if let Err(error) =
+                await_cached_transport(self.channel.as_ref(), keeper.keep_alive()).await
+            {
                 return Err(self.map_lease_rpc_error(&error));
             }
-            let response = match stream.message().await {
-                Ok(Some(response)) => response,
-                Ok(None) => return Err(ControlError::LeaseUncertain),
-                Err(error) => return Err(self.map_lease_rpc_error(&error)),
-            };
+            let response =
+                match await_cached_transport(self.channel.as_ref(), stream.message()).await {
+                    Ok(Some(response)) => response,
+                    Ok(None) => return Err(ControlError::LeaseUncertain),
+                    Err(error) => return Err(self.map_lease_rpc_error(&error)),
+                };
             drop(keeper);
             drop(stream);
             if response.id() != id {
@@ -1194,6 +1259,141 @@ mod cache_tests {
             .expect("dial after cancellation");
         assert_eq!(client, TestClient(11));
         assert_eq!(dials.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn pending_cached_transport_timeout_invalidates_only_its_generation() {
+        let cache = ChannelCache::<TestClient>::new(2);
+        let dials = Arc::new(AtomicU64::new(0));
+        let mut dial = dial_counter(Arc::clone(&dials));
+        let (_, handle0) = cache
+            .acquire(0, deadline(), &mut dial)
+            .await
+            .expect("endpoint zero cold miss");
+        let (_, _handle1) = cache
+            .acquire(1, deadline(), &mut dial)
+            .await
+            .expect("endpoint one cold miss");
+        assert_eq!(dials.load(Ordering::SeqCst), 2);
+
+        let timed_out = tokio::time::timeout(
+            Duration::from_millis(20),
+            await_cached_transport(Some(&handle0), std::future::pending::<()>()),
+        )
+        .await;
+        assert!(timed_out.is_err());
+        assert!(
+            cache.cached(0).is_none(),
+            "timed-out pending transport evicts its exact generation"
+        );
+        assert_eq!(
+            cache.cached(1).map(|(client, _)| client),
+            Some(TestClient(2)),
+            "unrelated endpoint remains cached"
+        );
+
+        let (replacement, replacement_handle) = cache
+            .acquire(0, deadline(), &mut dial)
+            .await
+            .expect("redial after timeout");
+        assert_eq!(dials.load(Ordering::SeqCst), 3);
+        assert_eq!(replacement, TestClient(3));
+
+        // A delayed guard from the stale generation must not evict the
+        // replacement installed while that old future was pending.
+        let mut delayed = Box::pin(await_cached_transport(
+            Some(&handle0),
+            std::future::pending::<()>(),
+        ));
+        let _ = tokio::time::timeout(Duration::from_millis(10), delayed.as_mut()).await;
+        drop(delayed);
+        assert_eq!(
+            cache.cached(0).map(|(client, _)| client),
+            Some(replacement.clone()),
+            "stale generation guard cannot evict a newer healthy client"
+        );
+        assert_eq!(
+            cache.cached(1).map(|(client, _)| client),
+            Some(TestClient(2))
+        );
+        replacement_handle.invalidate();
+        assert!(cache.cached(0).is_none());
+        assert!(
+            cache.cached(1).is_some(),
+            "matching invalidation still isolates the other endpoint"
+        );
+    }
+
+    #[tokio::test]
+    async fn explicit_task_cancellation_of_pending_transport_invalidates_generation() {
+        let cache = ChannelCache::<TestClient>::new(1);
+        let dials = Arc::new(AtomicU64::new(0));
+        let mut dial = dial_counter(Arc::clone(&dials));
+        let (_, handle) = cache
+            .acquire(0, deadline(), &mut dial)
+            .await
+            .expect("cold miss");
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(async move {
+            await_cached_transport(Some(&handle), async move {
+                let _ = started_tx.send(());
+                std::future::pending::<()>().await
+            })
+            .await
+        });
+        started_rx.await.expect("transport future polled");
+        task.abort();
+        let _ = task.await;
+        assert!(
+            cache.cached(0).is_none(),
+            "aborted pending transport evicts its exact generation"
+        );
+        let (fresh, _) = cache
+            .acquire(0, deadline(), || async { Ok(TestClient(7)) })
+            .await
+            .expect("fresh dial after task cancellation");
+        assert_eq!(fresh, TestClient(7));
+        assert_eq!(dials.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn completed_or_unpolled_transport_keeps_healthy_generation() {
+        let cache = ChannelCache::<TestClient>::new(1);
+        let dials = Arc::new(AtomicU64::new(100));
+        let mut dial = dial_counter(Arc::clone(&dials));
+        let (client, handle) = cache
+            .acquire(0, deadline(), &mut dial)
+            .await
+            .expect("cold miss");
+        assert_eq!(client, TestClient(101));
+
+        // Constructing a transport await and dropping it before its first poll
+        // is a pre-dispatch rejection, never a channel eviction.
+        let unpolled = await_cached_transport(Some(&handle), std::future::pending::<()>());
+        drop(unpolled);
+        assert!(
+            cache.cached(0).is_some(),
+            "pre-dispatch drop must not invalidate the healthy generation"
+        );
+
+        // The transport completes and disarms its guard; a later outer caller
+        // deadline still reports Deadline without evicting the healthy channel.
+        let at = tokio::time::Instant::now() + Duration::from_millis(50);
+        let result = crate::control::backend::await_before(at, async {
+            let value = await_cached_transport(Some(&handle), async {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                Ok::<_, ControlError>(9u8)
+            })
+            .await?;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            Ok::<_, ControlError>(value)
+        })
+        .await;
+        assert_eq!(result, Err(ControlError::Deadline));
+        assert!(
+            cache.cached(0).is_some(),
+            "completed transport must not be evicted by a later deadline check"
+        );
     }
 
     #[test]

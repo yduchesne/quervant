@@ -1496,7 +1496,28 @@ resource-limit rejection before listener/registration side effects, root
 contention, and verifies both processes can share the authenticated etcd control
 plane; runtime resource bounds are exercised by the live host cases.
 `--host-smoke` verifies all G2 discovery and executes exactly R05, both R05
-negative controls, R06, R08, R09 and R10.
+negative controls, R06, R08, R09, R10 and the stalled cached-control-channel
+recovery case.
+
+The crate-internal real case
+`control::tests::etcd_channel_real::etcd_channel_real_stalled_transport_invalidates_cached_generation`
+uses the production `EtcdFactory` and `Store` over the owned authenticated
+three-member etcd fixture and the opaque loopback TLS relay with a bounded
+one-shot downstream hold. It proves a warm read reuses one installed generation
+with zero physical dials and matches the independent raw etcd record. A pending
+read whose response is held past the caller deadline preserves the original
+`Deadline`, and the next read performs exactly one new authenticated physical
+dial and returns unchanged authoritative bytes; pre-dispatch invalid input adds
+no dial. A submitted transaction timed out with its acknowledgment held keeps
+`AmbiguousWrite`, applies exactly one raw-observed mutation (record version one,
+one revision advance), and reconciles read-only with no replay. A stalled lease
+renewal keeps the original granted lease id and positive raw TTL/live record,
+rewrites no live report, registers no fresh node authority, and forces exactly
+one redial for the next read-only proof. The case's oracle is limited to this
+pinned etcd topology and proxy boundary; deterministic native tests separately
+cover pending timeout/task-cancel generation matching, stale guard races,
+pre-dispatch/unpolled drops, completed-response deadline checks, cold-miss
+serialization and mapped transport/authentication failures.
 
 The combined runner fails closed on empty, missing, duplicate, skipped or failed
 G2 selections, preserves every inherited D04/D05 case and retains the private

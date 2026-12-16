@@ -267,6 +267,7 @@ readonly -a DELEGATED_HOST_CASES=(
   host::tests_real::host_real_r08_shutdown_quarantine_retains_lock_until_task_settlement
   host::tests_real::host_real_r09_live_in_flight_bound_and_recovery
   host::tests_real::host_real_r10_supervisor_worker_completion_and_panic
+  control::tests::etcd_channel_real::etcd_channel_real_stalled_transport_invalidates_cached_generation
   host_process_r01_binaries_env_credentials_and_root_contention
 )
 readonly -a DELEGATED_HOST_SMOKE_CASES=(
@@ -277,6 +278,7 @@ readonly -a DELEGATED_HOST_SMOKE_CASES=(
   host::tests_real::host_real_r08_shutdown_quarantine_retains_lock_until_task_settlement
   host::tests_real::host_real_r09_live_in_flight_bound_and_recovery
   host::tests_real::host_real_r10_supervisor_worker_completion_and_panic
+  control::tests::etcd_channel_real::etcd_channel_real_stalled_transport_invalidates_cached_generation
 )
 child_aux="$work/rustfs-child-artifact"
 mkdir -m 700 "$child_aux"

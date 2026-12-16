@@ -31,7 +31,7 @@
 #   tests/rustfs/run-d04.sh --writer-smoke      D05-F R01 writer acceptance only
 #   tests/rustfs/run-d04.sh --writer-f2-smoke   D05-F2 publication/writer acceptance only
 #   tests/rustfs/run-d04.sh --lifecycle-smoke   D05-G real lifecycle RPC smoke
-#   tests/rustfs/run-d04.sh --host-smoke        D05-G2 focused host supervisor/lease/resource smoke
+#   tests/rustfs/run-d04.sh --host-smoke        D05-G2 focused host supervisor/lease/resource and stalled control-channel recovery smoke
 set -euo pipefail
 
 readonly SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -95,6 +95,7 @@ readonly -a HOST_REAL_LIB_TESTS=(
   host::tests_real::host_real_r08_shutdown_quarantine_retains_lock_until_task_settlement
   host::tests_real::host_real_r09_live_in_flight_bound_and_recovery
   host::tests_real::host_real_r10_supervisor_worker_completion_and_panic
+  control::tests::etcd_channel_real::etcd_channel_real_stalled_transport_invalidates_cached_generation
 )
 readonly -a HOST_SMOKE_TESTS=(
   host::tests_real::host_real_r05_stable_cycles_and_coordinator_disconnection
@@ -104,6 +105,7 @@ readonly -a HOST_SMOKE_TESTS=(
   host::tests_real::host_real_r08_shutdown_quarantine_retains_lock_until_task_settlement
   host::tests_real::host_real_r09_live_in_flight_bound_and_recovery
   host::tests_real::host_real_r10_supervisor_worker_completion_and_panic
+  control::tests::etcd_channel_real::etcd_channel_real_stalled_transport_invalidates_cached_generation
 )
 readonly HOST_PROCESS_TARGET="host_process"
 readonly -a HOST_PROCESS_TESTS=(

@@ -297,7 +297,21 @@ integration target). The parent retains the delegated child's sanitized
 per-case outcomes and exact result via a validated private auxiliary artifact
 directory rather than inferring PASS entries. `--host-smoke` verifies discovery
 of every G2 case and executes exactly R05, both R05 negative controls, R06, R08,
-R09 and R10. The runner builds the production binaries, keeps every inherited
+R09, R10 and the stalled cached-control-channel recovery case
+(`control::tests::etcd_channel_real::etcd_channel_real_stalled_transport_invalidates_cached_generation`).
+That real case drives the production control backend over the owned
+authenticated etcd fixture through the opaque TLS proxy's one-shot downstream
+hold: a warm read adds zero physical dials, a stalled read/transaction/renewal
+dropped at its caller deadline preserves the original typed outcome, evicts only
+its matching generation and forces exactly one authenticated redial on the next
+read; raw etcd independently proves unchanged read bytes, exactly one applied
+write version/revision with read-only reconciliation and no replay, and the
+original lease id/TTL/live proof with no stale live rewrite or fresh
+registration. The oracle is limited to this pinned topology and proxy boundary;
+the native guard tests cover pending timeout/task cancellation, stale
+generation isolation, unpolled/pre-dispatch drops, completed-response deadline
+checks, cold-miss serialization and mapped transport/authentication failures.
+The runner builds the production binaries, keeps every inherited
 D04/D05 target and case, executes G2 cases serially and fails closed on empty,
 missing, duplicate, skipped or failed cases. It preserves the Codegrinder
 artifact protocol and records each delegated G2 case exactly once. R05

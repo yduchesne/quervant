@@ -512,6 +512,7 @@ class SyntheticRunnerProtocolTests(unittest.TestCase):
       "    [[ \"${QA_OMIT_HOST_CASE:-}\" != host_real_r08_shutdown_quarantine_retains_lock_until_task_settlement ]] && echo 'host::tests_real::host_real_r08_shutdown_quarantine_retains_lock_until_task_settlement: test'\n"
       "    [[ \"${QA_OMIT_HOST_CASE:-}\" != host_real_r09_live_in_flight_bound_and_recovery ]] && echo 'host::tests_real::host_real_r09_live_in_flight_bound_and_recovery: test'\n"
       "    [[ \"${QA_OMIT_HOST_CASE:-}\" != host_real_r10_supervisor_worker_completion_and_panic ]] && echo 'host::tests_real::host_real_r10_supervisor_worker_completion_and_panic: test'\n"
+            "    echo 'control::tests::etcd_channel_real::etcd_channel_real_stalled_transport_invalidates_cached_generation: test'\n"
             '    [[ "${QA_DUPLICATE_HOST_CASE:-0}" == "1" ]] && echo "host::tests_real::host_real_r01_node_reader_empty_commit_and_probe: test"\n'
             '    [[ "${QA_DUPLICATE_LIFECYCLE_CASE:-0}" == "1" ]] && echo "control::tests::lifecycle_rpc_real::lifecycle_rpc_real_g01_reader_empty_commit_and_replacement: test"\n'
             "  fi\n"
@@ -856,6 +857,7 @@ class SyntheticRunnerProtocolTests(unittest.TestCase):
                 "host::tests_real::host_real_r08_shutdown_quarantine_retains_lock_until_task_settlement",
                 "host::tests_real::host_real_r09_live_in_flight_bound_and_recovery",
                 "host::tests_real::host_real_r10_supervisor_worker_completion_and_panic",
+                "control::tests::etcd_channel_real::etcd_channel_real_stalled_transport_invalidates_cached_generation",
             )
             for name in smoke_cases:
                 self.assertEqual(ids.count(name), 1, ids)
@@ -868,7 +870,11 @@ class SyntheticRunnerProtocolTests(unittest.TestCase):
             run_calls = [
                 call
                 for call in calls
-                if "--exact host::tests_real::" in call and "--list" not in call
+                if (
+                    "--exact host::tests_real::" in call
+                    or "--exact control::tests::etcd_channel_real::" in call
+                )
+                and "--list" not in call
             ]
             self.assertEqual(len(run_calls), len(smoke_cases), run_calls)
             for name, call in zip(smoke_cases, run_calls):

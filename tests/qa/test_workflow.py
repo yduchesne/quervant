@@ -884,6 +884,7 @@ class StandardWorkflowContractTests(unittest.TestCase):
             "      if [[ \"${QA_OMIT_HOST_CASE:-}\" != \"$hcase\" ]]; then echo \"host::tests_real::${hcase}: test\"; fi\n"
             "    done\n"
             "    if [[ \"${QA_DUPLICATE_HOST_CASE:-0}\" == \"1\" ]]; then echo 'host::tests_real::host_real_r01_node_reader_empty_commit_and_probe: test'; fi\n"
+            "    echo 'control::tests::etcd_channel_real::etcd_channel_real_stalled_transport_invalidates_cached_generation: test'\n"
             "    if [[ \"${QA_OMIT_AUTHORITY_RPC:-0}\" != \"1\" ]]; then\n"
             "      echo 'control::tests::publication_g2::authority_rpc_real::authority_rpc_real_t7_cross_process_publish_takeover_and_reconcile: test'\n"
             "    fi\n"
@@ -901,6 +902,9 @@ class StandardWorkflowContractTests(unittest.TestCase):
             "fi\n"
             'if [[ "${QA_FAIL_HOST:-0}" == "1" && ( "$*" == *"host::tests_real::"* || "$*" == *"host_process_"* ) && "$*" != *"--list"* && "$*" != *"--bins"* ]]; then exit 42; fi\n'
             'if [[ ( "$*" == *" --exact host::tests_real::"* || "$*" == *" --exact host_process_"* ) && "$*" != *"--list"* ]]; then\n'
+            'if [[ "$*" == *" --exact control::tests::etcd_channel_real::"* && "$*" != *"--list"* ]]; then\n'
+            "  printf '%s\\n' 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s'\n"
+            "fi\n"
             "  printf '%s\\n' 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s'\n"
             "fi\n"
             'if [[ ( "$*" == *"publication_service_real"* || "$*" == *"authority_rpc_real"* ) && "$*" != *"--list"* ]]; then\n'
@@ -1386,10 +1390,21 @@ class StandardWorkflowContractTests(unittest.TestCase):
             "host::tests_real::host_real_r08_shutdown_quarantine_retains_lock_until_task_settlement",
             "host::tests_real::host_real_r09_live_in_flight_bound_and_recovery",
             "host::tests_real::host_real_r10_supervisor_worker_completion_and_panic",
+            "control::tests::etcd_channel_real::etcd_channel_real_stalled_transport_invalidates_cached_generation",
             "host_process_r01_binaries_env_credentials_and_root_contention",
         ):
             self.assertIn(host_name, rustfs)
             self.assertIn(host_name, publication)
+        self.assertEqual(
+            rustfs.count("control::tests::etcd_channel_real::etcd_channel_real_stalled_transport_invalidates_cached_generation"),
+            2,
+            "the stalled cached-RPC control must be selected once in full and once in host-smoke",
+        )
+        self.assertEqual(
+            publication.count("control::tests::etcd_channel_real::etcd_channel_real_stalled_transport_invalidates_cached_generation"),
+            2,
+            "delegated full and focused selections each name the stalled cached-RPC control once",
+        )
         self.assertIn("--host-smoke)", rustfs)
         self.assertIn("--host-smoke)", publication)
         self.assertIn("D05-G2 host selection is empty", rustfs)
@@ -1408,6 +1423,7 @@ class StandardWorkflowContractTests(unittest.TestCase):
             "host::tests_real::host_real_r08_shutdown_quarantine_retains_lock_until_task_settlement",
             "host::tests_real::host_real_r09_live_in_flight_bound_and_recovery",
             "host::tests_real::host_real_r10_supervisor_worker_completion_and_panic",
+            "control::tests::etcd_channel_real::etcd_channel_real_stalled_transport_invalidates_cached_generation",
         ):
             self.assertIn(smoke_name, rustfs)
             self.assertIn(smoke_name, publication)
@@ -2271,6 +2287,7 @@ chmod +x "$dir/etcd" "$dir/etcdctl"
                 + "      if [[ \"${QA_OMIT_HOST_CASE:-}\" != \"$hcase\" ]]; then echo \"host::tests_real::${hcase}: test\"; fi\n"
                 + "    done\n"
                 + "    if [[ \"${QA_DUPLICATE_HOST_CASE:-0}\" == \"1\" ]]; then echo 'host::tests_real::host_real_r01_node_reader_empty_commit_and_probe: test'; fi\n"
+                + "    echo 'control::tests::etcd_channel_real::etcd_channel_real_stalled_transport_invalidates_cached_generation: test'\n"
                 + "    if [[ \"${QA_ZERO_READERS:-0}\" != \"1\" && \"${QA_ORDINARY_ONLY_READERS:-0}\" != \"1\" ]]; then\n"
                 + "".join(
                     f'      if [[ "${{QA_OMIT_READER_CASE:-}}" != "{name}" ]]; then '
@@ -2318,6 +2335,9 @@ chmod +x "$dir/etcd" "$dir/etcdctl"
                 "fi\n"
                 'if [[ "${QA_FAIL_HOST:-0}" == "1" && ( "$*" == *"host::tests_real::"* || "$*" == *"host_process_"* ) && "$*" != *"--list"* && "$*" != *"--bins"* ]]; then exit 42; fi\n'
                 'if [[ ( "$*" == *" --exact host::tests_real::"* || "$*" == *" --exact host_process_"* ) && "$*" != *"--list"* ]]; then\n'
+                "  printf '%s\\n' 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s'\n"
+                "fi\n"
+                'if [[ "$*" == *" --exact control::tests::etcd_channel_real::"* && "$*" != *"--list"* ]]; then\n'
                 "  printf '%s\\n' 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s'\n"
                 "fi\n"
                 'if [[ "$*" == *" --exact local::writer_real::"* ]]; then\n'
@@ -2415,6 +2435,16 @@ chmod +x "$dir/etcd" "$dir/etcdctl"
             self.assertIn(
                 "--exact host_process_r01_binaries_env_credentials_and_root_contention",
                 host_process_runs[0],
+            )
+            etcd_channel_runs = [
+                call
+                for call in calls
+                if "control::tests::etcd_channel_real::" in call and "--list" not in call
+            ]
+            self.assertEqual(len(etcd_channel_runs), 1, calls)
+            self.assertIn(
+                "--exact control::tests::etcd_channel_real::etcd_channel_real_stalled_transport_invalidates_cached_generation",
+                etcd_channel_runs[0],
             )
             self.assertIn("D05-G2 host acceptance passed", result.stdout)
 
