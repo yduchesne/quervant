@@ -289,16 +289,26 @@ their existing owners and gates, and D04 is not marked complete.
 ## D05-G2 host runner evidence
 
 `bash tests/distributed/run-publication.sh` includes the D05-G2 production host
-cases (`host_real_r01`–`host_real_r09` from the crate-internal lib target and
+cases (`host_real_r01`–`host_real_r10` from the crate-internal lib target and
 `host_process_r01` from the `host_process` integration target). The parent
 retains the delegated child's sanitized per-case outcomes and exact result via a
 validated private auxiliary artifact directory rather than inferring PASS
 entries. `--host-smoke`
-verifies discovery of every G2 case and executes only R1. The runner builds the
+verifies discovery of every G2 case and executes exactly R05, R06, R08, R09 and
+R10. The runner builds the
 production binaries, keeps every inherited D04/D05 target and case, executes G2
 cases serially and fails closed on empty, missing, duplicate, skipped or failed
 cases. It preserves the Codegrinder artifact protocol and records each delegated
-G2 case exactly once. The affected-package coverage command remains
+G2 case exactly once. R05 validates its real host retry/connect phase through
+`validate_phase`, and R10 requires a fresh authenticated physical probe of the
+exact current assignment before each fault trigger and closes a bounded
+live-key transition watch through a fresh raw etcd revision barrier before
+accepting the post-fault outcome, with an isolated owned test-only key watch
+control proving the collector rejects a copied positive live-record PUT and
+accepts a legal release PUT with clean DELETE. When a selected case fails, the
+runner retains only its exact safe case ID and allowlisted repository-relative
+panic source path with line/column; a bare `FAILED` line or ambiguous Cargo exit
+remains `UNKNOWN`. The affected-package coverage command remains
 `cargo llvm-cov --locked -p quervant-distributed --all-targets --all-features
 --no-cfg-coverage --fail-under-lines 85`; the real G2 service runner is separate
 evidence for the pinned single-instance RustFS and owned three-member etcd

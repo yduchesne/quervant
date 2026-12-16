@@ -45,6 +45,11 @@ STREAM_RESULT_RE = re.compile(
     r"([0-9]{1,9}) ignored; ([0-9]{1,9}) measured; ([0-9]{1,9}) filtered out"
     r"(?:; finished in [0-9]{1,9}\.[0-9]{1,9}s)?$"
 )
+PANIC_LOCATION_RE = re.compile(
+    r"^thread '(?:[^']{1,256})' (?:\([0-9]{1,10}\) )?panicked at "
+    r"((?:crates|tests|benchmarks)/[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*\.rs):"
+    r"([0-9]{1,7}):([0-9]{1,7}):$"
+)
 
 
 class ArtifactError(Exception):
@@ -472,6 +477,20 @@ def filter_output_stream() -> int:
                 f"{result_match.group(3)} failed; {result_match.group(4)} ignored; "
                 f"{result_match.group(5)} measured; {result_match.group(6)} filtered out"
             )
+            continue
+        panic_match = PANIC_LOCATION_RE.fullmatch(line)
+        if panic_match is not None:
+            path = panic_match.group(1)
+            if (
+                len(path) <= MAX_SOURCE
+                and all(
+                    part not in ("", ".", "..") for part in path.split("/")
+                )
+            ):
+                emit(
+                    "panic-location "
+                    f"{path}:{panic_match.group(2)}:{panic_match.group(3)}"
+                )
     if suppressed:
         stdout.write("output sanitized: additional lines suppressed\n")
     stdout.flush()

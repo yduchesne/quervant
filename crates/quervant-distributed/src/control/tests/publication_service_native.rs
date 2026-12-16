@@ -1685,6 +1685,32 @@ async fn publication_service_f1_not_leader_old_key_preserves_historical_and_reco
         "expected fresh Acquired proof, got {recovered:?}"
     );
     assert_eq!(rig.service.stats().renewals(), 1);
+    // Reacquisition restores admission only for the current owner; the
+    // superseded original owner remains refused before any D04 dispatch.
+    rig.objects.reset();
+    let etcd_after_reacquisition = rig.etcd_image();
+    let old_owner_dispatches = rig.service.stats().publish_dispatched();
+    let old_owner_refused = rig
+        .publish(
+            &rig.leaves[0].clone(),
+            &header(CAP_PUBLISH_GENERATION_V1, 0x4d),
+            attempt_current.clone(),
+        )
+        .await
+        .expect_err("superseded original owner cannot publish after reacquisition");
+    assert_eq!(
+        old_owner_refused.code(),
+        crate::service::ErrorCode::Forbidden
+    );
+    assert_eq!(
+        rig.service.stats().publish_dispatched(),
+        old_owner_dispatches,
+        "superseded owner refusal reaches no D04 dispatch"
+    );
+    assert_eq!(rig.objects.counts(), (0, 0, 0));
+    assert_eq!(rig.objects.mutations(), (0, 0, 0));
+    assert_eq!(rig.pointer_bytes(), pointer_before);
+    assert_eq!(rig.etcd_image(), etcd_after_reacquisition);
     let outcome = rig
         .publish(
             &rig.leaves[1].clone(),

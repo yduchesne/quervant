@@ -1450,7 +1450,9 @@ mutation. R5 uses a private self-spawned observer child running the same
 actually completed host reconciliations, checking exact owner/task/peak, reader
 and writer open/QPUB/evidence counters, forwarded proxy provider calls,
 workspace byte identity and healthy-channel counts before the Coordinator
-disconnection/restart corroboration. R6 starts from an empty same-root child,
+disconnection/restart corroboration; its real node-only etcd transport outage
+phase also checks completed retries, exact per-attempt connects, bounded spacing
+and unchanged identity. R6 starts from an empty same-root child,
 proves slow-bootstrap lease continuity without activation, publishes a real
 generation and waits for the child's own nonempty committed workspace artifact,
 kills that child, retains and byte-verifies the residue across a fresh enrolled
@@ -1467,20 +1469,36 @@ observes `HOST_ROOT_LOCK_BUSY` with no registration/leave, then verifies clean
 quarantine settlement or retained lock until process death and a fresh
 incarnation on the same root. R9 configures one in-flight provider call, parks
 the first forwarded CURRENT GET, proves a second provider call does not arrive
-until release, and verifies both role paths recover without quarantine. The
+until release, and verifies both role paths recover without quarantine. R10 runs
+the seven selected worker completion/panic outcomes only after an exact
+authenticated pre-fault `SlotProbeResult::Empty` check with a nonzero operation
+generation, re-probes immediately before each trigger, rejects a mismatched
+operation generation while the real `ReportedEmpty` remains visible, rejects a
+post-fault positive probe, and closes a bounded exact-live-key transition watch
+at a fresh raw etcd revision barrier to reject new positive reports while
+accepting only contract-valid nonpositive transitions and the expected clean
+leave DELETE. An isolated owned test-only key watch control verifies that a
+copied positive live-record PUT is rejected as `PositiveReport` while a legal
+release PUT and clean DELETE pass. The
 integration target `host_process` additionally launches both binaries with
 clean environments, proves privileged inherited environment rejection,
 wrong-role leaf rejection and the separate configuration-level one-over
 resource-limit rejection before listener/registration side effects, root
 contention, and verifies both processes can share the authenticated etcd control
 plane; runtime resource bounds are exercised by the live host cases.
-`--host-smoke` verifies all G2 discovery and executes R1 only.
+`--host-smoke` verifies all G2 discovery and executes exactly R05, R06, R08, R09
+and R10.
 
 The combined runner fails closed on empty, missing, duplicate, skipped or failed
 G2 selections, preserves every inherited D04/D05 case and retains the private
-artifact protocol. When sanitized Cargo output names exactly one failed test, the
-runner records that exact safe case ID with `ASSERTION_FAILED` as a
-`TEST_FAILURE`; otherwise ordinary failed Cargo exits remain `UNKNOWN`. The
+artifact protocol. When sanitized Cargo output names exactly the selected failed
+test and one allowlisted repository-relative Rust panic source location, the
+runner records that exact safe case ID with `ASSERTION_FAILED`, stores the path
+and line/column as sanitized per-case evidence, prints a concise fixed-code
+summary and classifies the demonstrated test/source panic as `TEST_FAILURE`; a
+bare libtest `FAILED` line, ambiguous ordinary Cargo exit, timeout, signal or
+command-launch failure remains `UNKNOWN`, and evidenced prerequisite or
+infrastructure failures remain `ENVIRONMENT_FAILURE`. The
 parent gives its delegated RustFS child a separate
 validated private auxiliary artifact directory, ingests the child's sanitized
 per-case outcomes and exact result instead of inferring PASS entries, and keeps

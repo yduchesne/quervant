@@ -115,6 +115,69 @@ class RunArtifactHelperTests(unittest.TestCase):
             output_lines[-1], "output sanitized: additional lines suppressed"
         )
 
+    def test_filter_output_stream_extracts_only_safe_panic_location(self) -> None:
+        lines = [
+            "thread 'control::tests::case' (1234) panicked at "
+            "crates/quervant-distributed/src/control/tests/publication_service_real.rs:1428:9:",
+            "SECRET-PANIC-MESSAGE=do-not-forward",
+            "thread 'SECRET-THREAD-NAME' (1234) panicked at "
+            "crates/quervant-distributed/src/control/tests/other.rs:42:7:",
+            "thread 'case' panicked at /home/secret/absolute.rs:10:2:",
+            "thread 'case' panicked at crates/../escape.rs:10:2:",
+            "thread 'case' panicked at crates/./escape.rs:10:2:",
+            "thread 'case' panicked at crates/quervant-distributed/src/x.rs:12345678:1:",
+            "thread 'case' panicked at crates/quervant-distributed/src/x.rs:12:3: SECRET=inline",
+            "panic-location crates/quervant-distributed/src/forged.rs:1:1",
+            "test control::tests::case ... FAILED",
+            "test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out",
+        ]
+        result = subprocess.run(
+            ["python3", str(HELPER), "filter-output"],
+            input="\n".join(lines) + "\n",
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stderr, "")
+        output = result.stdout.splitlines()
+        self.assertIn(
+            "panic-location crates/quervant-distributed/src/control/tests/"
+            "publication_service_real.rs:1428:9",
+            output,
+        )
+        self.assertIn(
+            "panic-location crates/quervant-distributed/src/control/tests/other.rs:42:7",
+            output,
+        )
+        self.assertEqual(
+            sum(line.startswith("panic-location ") for line in output), 2
+        )
+        for forbidden in (
+            "SECRET-PANIC-MESSAGE",
+            "SECRET-THREAD-NAME",
+            "SECRET=inline",
+            "/home/secret",
+            "../escape",
+            "./escape",
+            "forged.rs",
+            "12345678",
+        ):
+            self.assertNotIn(forbidden, result.stdout)
+
+        oversized = (
+            "thread 'case' panicked at crates/" + "a" * 600 + ".rs:1:1:\n"
+        )
+        dropped = subprocess.run(
+            ["python3", str(HELPER), "filter-output"],
+            input=oversized,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(dropped.returncode, 0, dropped.stderr)
+        self.assertEqual(dropped.stdout, "")
+
     def test_private_result_and_sanitized_cases_schema(self) -> None:
         with tempfile.TemporaryDirectory() as raw:
             base = Path(raw)
@@ -459,6 +522,10 @@ class SyntheticRunnerProtocolTests(unittest.TestCase):
             'if [[ "${QA_EMIT_FAILED_LINE:-0}" == "1" && "$*" == *" --exact "* && "$*" != *"--list"* && "$*" != *"--bins"* ]]; then\n'
             '  case_name="${!#}"\n'
             "  printf 'test %s ... FAILED\\n' \"$case_name\"\n"
+            '  if [[ -n "${QA_PANIC_LOCATION:-}" ]]; then\n'
+            '    printf "thread \'%s\' (1234) panicked at %s:\\n" "$case_name" "$QA_PANIC_LOCATION"\n'
+            '    printf "SECRET-PANIC-MESSAGE=%s\\n" "${QA_SECRET_MARKER:-hidden}"\n'
+            '  fi\n'
             "  printf '%s\\n' 'test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s'\n"
             '  exit "${QA_FAIL_LIFECYCLE_STATUS:-42}"\n'
             'fi\n'
@@ -650,27 +717,83 @@ class SyntheticRunnerProtocolTests(unittest.TestCase):
             tmp.mkdir(mode=0o700)
             env = self.lifecycle_runner_env(base, os.environ.copy())
             env["TMPDIR"] = str(tmp)
-            artifact = private_dir(base, "exact-failed")
-            env["CODEGRINDER_CHECK_ARTIFACT_DIR"] = str(artifact)
-            env["QA_EMIT_FAILED_LINE"] = "1"
-            env["QA_FAIL_LIFECYCLE_STATUS"] = "42"
-            result = subprocess.run(
+            source_path = (
+                "crates/quervant-distributed/src/control/tests/"
+                "publication_service_real.rs"
+            )
+
+            # A bare libtest FAILED line without an allowlisted panic source
+            # location leaves the ordinary Cargo exit UNKNOWN.
+            bare_artifact = private_dir(base, "bare-failed")
+            bare_env = dict(
+                env,
+                CODEGRINDER_CHECK_ARTIFACT_DIR=str(bare_artifact),
+                QA_EMIT_FAILED_LINE="1",
+                QA_FAIL_LIFECYCLE_STATUS="42",
+            )
+            bare = subprocess.run(
                 ["bash", str(RUN_D04), "--lifecycle-smoke"],
                 cwd=ROOT,
-                env=env,
+                env=bare_env,
                 capture_output=True,
                 text=True,
                 timeout=60,
             )
-            self.assertEqual(result.returncode, 1, result.stderr)
-            payload = assert_result_schema(self, artifact, "TEST_FAILURE", 1)
+            self.assertEqual(bare.returncode, 42, bare.stderr)
+            payload = assert_result_schema(self, bare_artifact, "UNKNOWN", 42)
+            self.assertEqual(payload["reason_code"], "CASE_COMMAND_UNKNOWN")
+            bare_cases = json.loads(
+                (bare_artifact / "cases.json").read_text(encoding="utf-8")
+            )["cases"]
+            bare_failed = [case for case in bare_cases if case["status"] == "FAIL"]
+            self.assertEqual(len(bare_failed), 1)
+            self.assertTrue(bare_failed[0]["id"].endswith(G_CASES[0]))
+            self.assertEqual(bare_failed[0]["error_code"], "EXIT_42")
+            self.assertEqual(bare_failed[0]["source"], "tests/rustfs/run-d04.sh")
+            self.assertIn("failed with status 42", bare.stderr)
+
+            # An exact selected panic with one allowlisted repository-relative
+            # location is a demonstrated source/test defect and keeps the safe
+            # path and line/column while suppressing the panic message.
+            location_artifact = private_dir(base, "exact-location")
+            location_env = dict(
+                env,
+                CODEGRINDER_CHECK_ARTIFACT_DIR=str(location_artifact),
+                QA_EMIT_FAILED_LINE="1",
+                QA_FAIL_LIFECYCLE_STATUS="42",
+                QA_PANIC_LOCATION=f"{source_path}:1428:9",
+                QA_SECRET_MARKER="synthetic-panic-secret",
+            )
+            located = subprocess.run(
+                ["bash", str(RUN_D04), "--lifecycle-smoke"],
+                cwd=ROOT,
+                env=location_env,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            self.assertEqual(located.returncode, 1, located.stderr)
+            payload = assert_result_schema(
+                self, location_artifact, "TEST_FAILURE", 1
+            )
             self.assertEqual(payload["reason_code"], "TEST_CASE_FAILED")
-            cases = json.loads((artifact / "cases.json").read_text(encoding="utf-8"))["cases"]
-            failed = [case for case in cases if case["status"] == "FAIL"]
-            self.assertEqual(len(failed), 1)
-            self.assertTrue(failed[0]["id"].endswith(G_CASES[0]))
-            self.assertEqual(failed[0]["error_code"], "ASSERTION_FAILED")
-            self.assertIn("failed with status 42", result.stderr)
+            located_cases = json.loads(
+                (location_artifact / "cases.json").read_text(encoding="utf-8")
+            )["cases"]
+            located_failed = [
+                case for case in located_cases if case["status"] == "FAIL"
+            ]
+            self.assertEqual(len(located_failed), 1)
+            self.assertTrue(located_failed[0]["id"].endswith(G_CASES[0]))
+            self.assertEqual(located_failed[0]["error_code"], "ASSERTION_FAILED")
+            self.assertEqual(located_failed[0]["source"], source_path)
+            self.assertIn("line 1428 column 9", located_failed[0]["context"])
+            self.assertIn(f"{source_path}:1428:9", located.stderr)
+            persisted = located.stdout + located.stderr
+            for path in location_artifact.iterdir():
+                persisted += path.read_text(encoding="utf-8")
+            self.assertNotIn("SECRET-PANIC-MESSAGE", persisted)
+            self.assertNotIn("synthetic-panic-secret", persisted)
             self.assertEqual(list(tmp.iterdir()), [])
 
     def test_ignored_selected_case_is_not_reported_pass(self) -> None:
@@ -949,6 +1072,50 @@ class SyntheticRunnerProtocolTests(unittest.TestCase):
                     persisted += path.read_text(encoding="utf-8")
                 self.assertNotIn("SECRET-MARKER", persisted)
                 self.assertIn(f"failed with status {status}", result.stderr)
+
+            # A child classified source/test panic propagates its sanitized
+            # per-case location and TEST_FAILURE outcome through the parent.
+            located_artifact = private_dir(base, "child-located")
+            source_path = (
+                "crates/quervant-distributed/src/control/tests/"
+                "publication_service_real.rs"
+            )
+            located_env = dict(
+                env,
+                CODEGRINDER_CHECK_ARTIFACT_DIR=str(located_artifact),
+                QA_EMIT_FAILED_LINE="1",
+                QA_PANIC_LOCATION=f"{source_path}:1428:9",
+                QA_SECRET_MARKER="child-panic-secret",
+            )
+            located = subprocess.run(
+                ["bash", str(RUN_PUBLICATION), "--lifecycle-smoke"],
+                cwd=ROOT,
+                env=located_env,
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            self.assertEqual(located.returncode, 1, located.stderr)
+            payload = assert_result_schema(
+                self, located_artifact, "TEST_FAILURE", 1
+            )
+            self.assertEqual(payload["reason_code"], "CHILD_TEST_FAILURE")
+            cases = json.loads(
+                (located_artifact / "cases.json").read_text(encoding="utf-8")
+            )["cases"]
+            propagated = [
+                case
+                for case in cases
+                if case["id"].endswith(G_CASES[0]) and case["status"] == "FAIL"
+            ]
+            self.assertEqual(len(propagated), 1)
+            self.assertEqual(propagated[0]["source"], source_path)
+            self.assertEqual(propagated[0]["error_code"], "ASSERTION_FAILED")
+            persisted = located.stdout + located.stderr
+            for path in located_artifact.iterdir():
+                persisted += path.read_text(encoding="utf-8")
+            self.assertNotIn("SECRET-PANIC-MESSAGE", persisted)
+            self.assertNotIn("child-panic-secret", persisted)
             self.assertEqual(list(tmp.iterdir()), [], "nested/standalone temp cleaned")
 
     def test_owned_fixture_failure_persists_no_secret(self) -> None:

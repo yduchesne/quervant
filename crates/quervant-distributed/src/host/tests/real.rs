@@ -1,4 +1,4 @@
-//! D05-G2 real-process host acceptance cases (R1–R5).
+//! D05-G2 real-process host acceptance cases (R01–R10).
 //!
 //! Each case starts an owned three-member etcd cluster and the pinned RustFS
 //! fixture, launches the actual production Search Node and Coordinator binaries
@@ -49,7 +49,7 @@ use quervant_objectstore::{ObjectStore, S3ObjectStore};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout};
 
-use cluster_fixture::{ClusterFixture, RawRecord};
+use cluster_fixture::{ClusterFixture, ExactKeyEvent, ExactKeyEventKind, RawRecord};
 use support_publication::PublicationFixture;
 
 use crate::catalog::{
@@ -57,14 +57,15 @@ use crate::catalog::{
     ProvisioningOperationId, RoutingTopology,
 };
 use crate::control::lifecycle::EnrollmentFreshness;
-use crate::control::placement::SlotProbeRequest;
+use crate::control::placement::{SlotBinding, SlotProbeRequest, SlotProbeResult, SlotTarget};
 use crate::control::{
     Assignment, AssignmentRevision, AssignmentRole, BeginOutcome, ChangeOutcome, ConfirmOutcome,
     ControlError, ControlReader, Coordinator, CoordinatorId, CoordinatorTick, FailureDomain,
     FinishOutcome, Incarnation, NodeCapacity, NodeId, NodeProfile, ObservedReader, PlacementPolicy,
-    RoleMask, bootstrap_control,
+    ReaderMode, ReaderReport, RoleMask, bootstrap_control,
 };
 use crate::enrollment::{EnrollmentEntry, EnrollmentRoster};
+use crate::local::LocalOperationId;
 use crate::publication::{
     NodeEnrollment, PublicationCaller, PublicationPointer, PublicationVerifier, PublishAttempt,
     ReconcileOutcome, RecoveryGeneration, WriterGrant, canonical_data_prefix,
@@ -666,6 +667,27 @@ async fn wait_assignments(
     }
 }
 
+async fn allocate_writer_grant_ready(
+    rig: &ParentRig,
+    coord: &mut Coordinator,
+    shard: LogicalShardId,
+    label: &str,
+) -> WriterGrant {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        match coord
+            .allocate_writer_grant(shard, &rig.fixture.authority_store(0))
+            .await
+        {
+            Ok(grant) => return grant,
+            Err(ControlError::Conflict) if tokio::time::Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            Err(error) => panic!("{label}: grant allocation failed: {error:?}"),
+        }
+    }
+}
+
 async fn enrol_live_node(rig: &ParentRig, coord: &mut Coordinator, incarnation: Incarnation) {
     coord.resign().await.expect("resign for enrollment");
     let mut enrollment = Coordinator::with_enrollment(
@@ -691,6 +713,71 @@ async fn enrol_live_node(rig: &ParentRig, coord: &mut Coordinator, incarnation: 
     acquire(coord).await;
 }
 
+fn reader_observation_in_view(
+    view: &crate::control::ControlView,
+    incarnation: Incarnation,
+) -> ObservedReader {
+    view.managed()
+        .iter()
+        .find(|managed| managed.index_id() == index_id())
+        .and_then(|managed| {
+            managed
+                .shards()
+                .iter()
+                .find(|shard| shard.shard() == shard_id(0))
+                .and_then(|shard| {
+                    shard.readers().iter().find_map(|reader| {
+                        let assignment = *reader.assignment();
+                        if assignment.node_id() == node() && assignment.incarnation() == incarnation
+                        {
+                            Some(reader.observed())
+                        } else {
+                            None
+                        }
+                    })
+                })
+        })
+        .unwrap_or(ObservedReader::NotObserved)
+}
+
+fn reader_mode_in_view(
+    view: &crate::control::ControlView,
+    incarnation: Incarnation,
+) -> Option<ReaderMode> {
+    view.managed()
+        .iter()
+        .find(|managed| managed.index_id() == index_id())
+        .and_then(|managed| {
+            managed
+                .shards()
+                .iter()
+                .find(|shard| shard.shard() == shard_id(0))
+                .and_then(|shard| {
+                    shard.readers().iter().find_map(|reader| {
+                        let assignment = *reader.assignment();
+                        (assignment.node_id() == node() && assignment.incarnation() == incarnation)
+                            .then_some(reader.desired_mode())
+                    })
+                })
+        })
+}
+
+async fn current_reader_observation(rig: &ParentRig, incarnation: Incarnation) -> ObservedReader {
+    let view = ControlReader::new(rig.cluster().endpoints(&rig.cluster().pki.observer))
+        .view()
+        .await
+        .expect("control view");
+    reader_observation_in_view(&view, incarnation)
+}
+
+async fn current_reader_mode(rig: &ParentRig, incarnation: Incarnation) -> ReaderMode {
+    let view = ControlReader::new(rig.cluster().endpoints(&rig.cluster().pki.observer))
+        .view()
+        .await
+        .expect("control view");
+    reader_mode_in_view(&view, incarnation).expect("current reader desired mode")
+}
+
 async fn wait_reader_report(
     rig: &ParentRig,
     incarnation: Incarnation,
@@ -699,33 +786,7 @@ async fn wait_reader_report(
 ) -> ObservedReader {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(25);
     loop {
-        let view = ControlReader::new(rig.cluster().endpoints(&rig.cluster().pki.observer))
-            .view()
-            .await
-            .expect("control view");
-        let observed = view
-            .managed()
-            .iter()
-            .find(|managed| managed.index_id() == index_id())
-            .and_then(|managed| {
-                managed
-                    .shards()
-                    .iter()
-                    .find(|shard| shard.shard() == shard_id(0))
-                    .and_then(|shard| {
-                        shard.readers().iter().find_map(|reader| {
-                            let assignment = *reader.assignment();
-                            if assignment.node_id() == node()
-                                && assignment.incarnation() == incarnation
-                            {
-                                Some(reader.observed())
-                            } else {
-                                None
-                            }
-                        })
-                    })
-            })
-            .unwrap_or(ObservedReader::NotObserved);
+        let observed = current_reader_observation(rig, incarnation).await;
         if predicate(observed) {
             return observed;
         }
@@ -1918,6 +1979,15 @@ async fn r10_command_loop() {
     let mut lines = stdin.lines();
     while let Ok(Some(line)) = lines.next_line().await {
         let parts: Vec<&str> = line.trim().split('\t').collect();
+        if parts.as_slice() == ["SELECTION"] {
+            let (branch, selections) = super::test_support::supervisor_selection()
+                .map_or(("NONE", 0), |(kind, count)| (kind.frame_tag(), count));
+            let mut stdout = std::io::stdout().lock();
+            writeln!(stdout, "QVCMD\tSELECTION\t{branch}\t{selections}")
+                .expect("write selection frame");
+            stdout.flush().expect("flush selection frame");
+            continue;
+        }
         let outcome = match parts.as_slice() {
             ["TRIGGER", "OK"] => Some(super::test_support::ServerTaskOutcome::Ok),
             ["TRIGGER", "ERROR"] => Some(super::test_support::ServerTaskOutcome::Error),
@@ -2822,10 +2892,7 @@ async fn host_real_r06_slow_bootstrap_interrupted_residue_and_clean_quarantine()
     // nonempty committed workspace through the qualified host path.
     enrol_live_node(&rig, &mut coord, Incarnation::new(1).unwrap()).await;
     let _ = wait_assignments(&rig, &mut coord, Incarnation::new(1).unwrap()).await;
-    let grant = coord
-        .allocate_writer_grant(shard_id(0), &rig.fixture.authority_store(0))
-        .await
-        .expect("grant inc1");
+    let grant = allocate_writer_grant_ready(&rig, &mut coord, shard_id(0), "grant inc1").await;
     coord
         .install_owner(
             shard_id(0),
@@ -3156,10 +3223,7 @@ async fn host_real_r07_wrong_scoped_credentials_fail_activation_and_matching_con
     wait_node_live(&rig, Incarnation::new(1).unwrap()).await;
     enrol_live_node(&rig, &mut coord, Incarnation::new(1).unwrap()).await;
     let _ = wait_assignments(&rig, &mut coord, Incarnation::new(1).unwrap()).await;
-    let grant_one = coord
-        .allocate_writer_grant(shard_id(0), &rig.fixture.authority_store(0))
-        .await
-        .expect("grant inc1");
+    let grant_one = allocate_writer_grant_ready(&rig, &mut coord, shard_id(0), "grant inc1").await;
     coord
         .install_owner(
             shard_id(0),
@@ -3234,10 +3298,7 @@ async fn host_real_r07_wrong_scoped_credentials_fail_activation_and_matching_con
             &recovery_key(shard_id(0)),
         )
         .await;
-    let grant_two = coord
-        .allocate_writer_grant(shard_id(0), &rig.fixture.authority_store(0))
-        .await
-        .expect("grant inc2");
+    let grant_two = allocate_writer_grant_ready(&rig, &mut coord, shard_id(0), "grant inc2").await;
     coord
         .install_owner(
             shard_id(0),
@@ -3623,6 +3684,325 @@ struct R10Fault {
     lost_runtime: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum R10PreFaultGateError {
+    ReportNotPositive(ObservedReader),
+    ProbeUnavailable,
+    WrongAssignment,
+    WrongTarget,
+    ZeroOperation,
+}
+
+impl std::fmt::Display for R10PreFaultGateError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ReportNotPositive(observed) => {
+                write!(formatter, "report not positive: {observed:?}")
+            }
+            Self::ProbeUnavailable => formatter.write_str("probe unavailable"),
+            Self::WrongAssignment => formatter.write_str("probe assignment mismatch"),
+            Self::WrongTarget => formatter.write_str("probe target is not Empty"),
+            Self::ZeroOperation => formatter.write_str("probe operation generation is zero"),
+        }
+    }
+}
+
+fn r10_pre_fault_gate(
+    observed: ObservedReader,
+    probe: SlotProbeResult,
+    expected: Assignment,
+) -> Result<LocalOperationId, R10PreFaultGateError> {
+    if observed != ObservedReader::ReportedEmpty {
+        return Err(R10PreFaultGateError::ReportNotPositive(observed));
+    }
+    match probe {
+        SlotProbeResult::Empty(binding) => {
+            if binding.assignment != expected {
+                return Err(R10PreFaultGateError::WrongAssignment);
+            }
+            if binding.target != SlotTarget::Empty {
+                return Err(R10PreFaultGateError::WrongTarget);
+            }
+            if binding.operation.generation() == 0 {
+                return Err(R10PreFaultGateError::ZeroOperation);
+            }
+            Ok(binding.operation)
+        }
+        SlotProbeResult::Unavailable => Err(R10PreFaultGateError::ProbeUnavailable),
+        SlotProbeResult::Ready(_) | SlotProbeResult::Released { .. } => {
+            Err(R10PreFaultGateError::WrongTarget)
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum R10TransitionError {
+    MissingBaselineReport,
+    WrongBaselineReport,
+    EventKeyMismatch,
+    DecodeFailed,
+    IdentityMismatch,
+    ReportSequenceRegressed,
+    OutOfOrderEvent,
+    PositiveReport,
+    InvalidTransition,
+    MissingReport,
+    PutAfterDelete,
+    MissingLeaveDelete,
+    UnexpectedDelete,
+}
+
+impl std::fmt::Display for R10TransitionError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::MissingBaselineReport => "baseline live record lacks current reader report",
+            Self::WrongBaselineReport => "baseline live record is not ReportedEmpty",
+            Self::EventKeyMismatch => "live watch event key mismatch",
+            Self::DecodeFailed => "live PUT does not decode with the D03 codec",
+            Self::IdentityMismatch => "live PUT identity changed",
+            Self::ReportSequenceRegressed => "live PUT report sequence regressed",
+            Self::OutOfOrderEvent => "live watch event revision ordering invalid",
+            Self::PositiveReport => "new positive reader report for current assignment",
+            Self::InvalidTransition => "nonpositive reader transition is not contract-valid",
+            Self::MissingReport => "live PUT removed the current reader report",
+            Self::PutAfterDelete => "live PUT appeared after the leave DELETE",
+            Self::MissingLeaveDelete => "clean settlement lacked the exact leave DELETE",
+            Self::UnexpectedDelete => "unexpected live DELETE without clean leave",
+        })
+    }
+}
+
+fn live_report_for_assignment(
+    record: &crate::control::types::LiveRecord,
+    assignment: Assignment,
+) -> Option<ReaderReport> {
+    record
+        .reports
+        .iter()
+        .find(|report| {
+            report.index_id == assignment.shard().index()
+                && report.shard == assignment.shard().shard()
+                && report.assignment_rev == assignment.assignment_revision()
+        })
+        .map(|report| report.report)
+}
+
+fn r10_nonpositive_transition_allowed(
+    current: Option<ReaderReport>,
+    mode: ReaderMode,
+    next: ReaderReport,
+) -> bool {
+    if matches!(
+        next,
+        ReaderReport::ReportedEmpty | ReaderReport::ReportedReady { .. }
+    ) {
+        return false;
+    }
+    matches!(
+        (current, mode, next),
+        (None, ReaderMode::Assign, ReaderReport::Bootstrapping)
+            | (
+                Some(ReaderReport::Bootstrapping),
+                ReaderMode::Assign,
+                ReaderReport::Bootstrapping
+            )
+            | (None, ReaderMode::Drain, ReaderReport::Released)
+            | (
+                Some(
+                    ReaderReport::Bootstrapping
+                        | ReaderReport::ReportedEmpty
+                        | ReaderReport::ReportedReady { .. },
+                ),
+                ReaderMode::Drain,
+                ReaderReport::Released,
+            )
+            | (
+                Some(ReaderReport::Released),
+                ReaderMode::Drain,
+                ReaderReport::Released
+            )
+    )
+}
+
+fn validate_r10_live_events(
+    key: &[u8],
+    cluster: &[u8; 16],
+    native: u64,
+    node_id: NodeId,
+    incarnation: Incarnation,
+    assignment: Assignment,
+    mode: ReaderMode,
+    baseline: &crate::control::types::LiveRecord,
+    expected_clean_leave: bool,
+    events: &[ExactKeyEvent],
+) -> Result<(), R10TransitionError> {
+    let Some(baseline_report) = live_report_for_assignment(baseline, assignment) else {
+        return Err(R10TransitionError::MissingBaselineReport);
+    };
+    if baseline_report != ReaderReport::ReportedEmpty {
+        return Err(R10TransitionError::WrongBaselineReport);
+    }
+    let mut current_report = baseline_report;
+    let mut last_seq = baseline.report_seq;
+    let mut last_event_revision: Option<i64> = None;
+    let mut deletes = 0u32;
+    for event in events {
+        if event.key != key {
+            return Err(R10TransitionError::EventKeyMismatch);
+        }
+        if let Some(previous) = last_event_revision
+            && event.mod_revision <= previous
+        {
+            return Err(R10TransitionError::OutOfOrderEvent);
+        }
+        last_event_revision = Some(event.mod_revision);
+        match event.kind {
+            ExactKeyEventKind::Put => {
+                if deletes != 0 {
+                    return Err(R10TransitionError::PutAfterDelete);
+                }
+                let record = crate::control::decode_live(&event.value, cluster, native)
+                    .map_err(|_| R10TransitionError::DecodeFailed)?;
+                if record.node_id != node_id || record.incarnation != incarnation {
+                    return Err(R10TransitionError::IdentityMismatch);
+                }
+                if record.report_seq < last_seq {
+                    return Err(R10TransitionError::ReportSequenceRegressed);
+                }
+                last_seq = record.report_seq;
+                let Some(report) = live_report_for_assignment(&record, assignment) else {
+                    return Err(R10TransitionError::MissingReport);
+                };
+                if matches!(
+                    report,
+                    ReaderReport::ReportedEmpty | ReaderReport::ReportedReady { .. }
+                ) {
+                    return Err(R10TransitionError::PositiveReport);
+                }
+                if !r10_nonpositive_transition_allowed(Some(current_report), mode, report) {
+                    return Err(R10TransitionError::InvalidTransition);
+                }
+                current_report = report;
+            }
+            ExactKeyEventKind::Delete => {
+                deletes = deletes.saturating_add(1);
+                if deletes > 1 {
+                    return Err(R10TransitionError::UnexpectedDelete);
+                }
+            }
+        }
+    }
+    if expected_clean_leave {
+        if deletes != 1 {
+            return Err(R10TransitionError::MissingLeaveDelete);
+        }
+    } else if deletes != 0 {
+        return Err(R10TransitionError::UnexpectedDelete);
+    }
+    Ok(())
+}
+
+async fn require_r10_pre_fault_activation(
+    rig: &ParentRig,
+    node_host: &mut SelfChild,
+    transport: &Arc<LifecycleTransport>,
+    incarnation: Incarnation,
+    reader_assignment: Assignment,
+    label: &str,
+) -> LocalOperationId {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(25);
+    loop {
+        assert!(
+            node_host
+                .child
+                .try_wait()
+                .expect("r10 child status")
+                .is_none(),
+            "r10 {label} child exited before activation probe"
+        );
+        let observed = current_reader_observation(rig, incarnation).await;
+        let request = SlotProbeRequest::new(rig.cluster().native(), reader_assignment, None)
+            .expect("r10 exact probe request");
+        let probe = transport.reader_slot_probe().probe(&request).await;
+        match r10_pre_fault_gate(observed, probe, reader_assignment) {
+            Ok(operation) => return operation,
+            Err(R10PreFaultGateError::ProbeUnavailable)
+                if tokio::time::Instant::now() < deadline =>
+            {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            Err(R10PreFaultGateError::ProbeUnavailable) => {
+                panic!("r10 {label} activation probe deadline expired before fault");
+            }
+            Err(error) => {
+                panic!("r10 {label} activation gate rejected before fault: {error}");
+            }
+        }
+    }
+}
+
+async fn assert_r10_stale_operation_refused(
+    rig: &ParentRig,
+    node_host: &mut SelfChild,
+    transport: &Arc<LifecycleTransport>,
+    incarnation: Incarnation,
+    reader_assignment: Assignment,
+    positive_operation: LocalOperationId,
+    fault_file: Option<&Path>,
+    label: &str,
+) {
+    let observed = current_reader_observation(rig, incarnation).await;
+    assert_eq!(
+        observed,
+        ObservedReader::ReportedEmpty,
+        "r10 {label} negative control requires visible ReportedEmpty"
+    );
+    let wrong_generation = positive_operation
+        .generation()
+        .checked_add(1)
+        .expect("r10 stale operation generation");
+    let wrong_operation = LocalOperationId::for_assignment(reader_assignment, wrong_generation)
+        .expect("r10 stale operation identity");
+    assert_ne!(wrong_operation, positive_operation);
+    let request = SlotProbeRequest::new(
+        rig.cluster().native(),
+        reader_assignment,
+        Some(wrong_operation),
+    )
+    .expect("r10 stale probe request");
+    let probe = transport.reader_slot_probe().probe(&request).await;
+    let refused_probe = matches!(&probe, SlotProbeResult::Unavailable);
+    assert!(
+        refused_probe,
+        "r10 {label} mismatched operation must be unavailable"
+    );
+    let gate = r10_pre_fault_gate(observed, probe, reader_assignment);
+    assert_eq!(
+        gate,
+        Err(R10PreFaultGateError::ProbeUnavailable),
+        "r10 {label} common gate must reject an unavailable probe with a positive report"
+    );
+    if let Some(path) = fault_file {
+        assert!(
+            !path.exists(),
+            "r10 {label} negative control must not write the trigger file"
+        );
+    }
+    let selection = send_child_command(node_host, "SELECTION").await;
+    assert_eq!(
+        selection, "QVCMD\tSELECTION\tNONE\t0",
+        "r10 {label} negative control must not trigger supervisor selection"
+    );
+    assert!(
+        node_host
+            .child
+            .try_wait()
+            .expect("r10 child status")
+            .is_none(),
+        "r10 {label} negative control must leave child live"
+    );
+}
+
 async fn assert_released_lock(workspace: &Path) {
     let lock = super::lock::NodeRootLock::acquire(workspace.to_path_buf())
         .expect("verified settlement must release the root lock");
@@ -3634,6 +4014,150 @@ async fn assert_quarantined_lock(workspace: &Path) {
         super::lock::NodeRootLock::acquire(workspace.to_path_buf()).err(),
         Some(crate::host::HostError::LockBusy),
         "uncertain settlement must retain the root lock"
+    );
+}
+
+async fn r10_real_watch_negative_control(
+    rig: &mut ParentRig,
+    baseline: &crate::control::types::LiveRecord,
+    assignment: Assignment,
+    incarnation: Incarnation,
+    mode: ReaderMode,
+) {
+    let native = rig.cluster().native();
+    let cluster = *cid().as_bytes();
+    let test_key = format!(
+        "/d05g2-r10-watch-control/{}/{}",
+        incarnation.get(),
+        assignment.assignment_revision().get()
+    )
+    .into_bytes();
+
+    let (_, _, base_revision, present) = rig
+        .cluster_mut()
+        .root()
+        .exact_with_header(&test_key)
+        .await
+        .expect("r10 watch control baseline");
+    assert!(
+        present.is_none(),
+        "owned watch control key must be absent before control"
+    );
+    let start_revision = base_revision.checked_add(1).expect("watch control start");
+    let mut watch = rig
+        .cluster_mut()
+        .watch_exact_key(&test_key, start_revision)
+        .await
+        .expect("r10 watch control created");
+    let mut positive = baseline.clone();
+    positive.report_seq = baseline.report_seq.saturating_add(1);
+    let positive_bytes = crate::control::encode_live(&cluster, native, &positive);
+    rig.cluster_mut()
+        .root()
+        .try_put(&test_key, &positive_bytes)
+        .await
+        .expect("r10 watch control positive put");
+    let (_, _, barrier_revision, _) = rig
+        .cluster_mut()
+        .root()
+        .exact_with_header(&test_key)
+        .await
+        .expect("r10 watch control barrier");
+    watch
+        .wait_progress_at_or_beyond(barrier_revision, Duration::from_secs(5))
+        .await
+        .expect("r10 watch control progress");
+    let events = watch
+        .close_and_join(Duration::from_secs(5))
+        .await
+        .expect("r10 watch control close");
+    assert_eq!(
+        validate_r10_live_events(
+            &test_key,
+            &cluster,
+            native,
+            node(),
+            incarnation,
+            assignment,
+            mode,
+            baseline,
+            false,
+            &events,
+        ),
+        Err(R10TransitionError::PositiveReport),
+        "real exact-key watch must reject a positive live-record PUT"
+    );
+    rig.cluster_mut()
+        .root()
+        .try_delete(&test_key)
+        .await
+        .expect("r10 watch control delete");
+
+    let (_, _, base_revision, present) = rig
+        .cluster_mut()
+        .root()
+        .exact_with_header(&test_key)
+        .await
+        .expect("r10 watch control second baseline");
+    assert!(present.is_none(), "watch control key must be deleted");
+    let start_revision = base_revision
+        .checked_add(1)
+        .expect("watch control second start");
+    let mut watch = rig
+        .cluster_mut()
+        .watch_exact_key(&test_key, start_revision)
+        .await
+        .expect("r10 watch control second created");
+    let mut released = baseline.clone();
+    released.report_seq = baseline.report_seq.saturating_add(2);
+    for report in &mut released.reports {
+        if report.index_id == assignment.shard().index()
+            && report.shard == assignment.shard().shard()
+            && report.assignment_rev == assignment.assignment_revision()
+        {
+            report.report = ReaderReport::Released;
+        }
+    }
+    let released_bytes = crate::control::encode_live(&cluster, native, &released);
+    rig.cluster_mut()
+        .root()
+        .try_put(&test_key, &released_bytes)
+        .await
+        .expect("r10 watch control release put");
+    rig.cluster_mut()
+        .root()
+        .try_delete(&test_key)
+        .await
+        .expect("r10 watch control release delete");
+    let (_, _, barrier_revision, _) = rig
+        .cluster_mut()
+        .root()
+        .exact_with_header(&test_key)
+        .await
+        .expect("r10 watch control second barrier");
+    watch
+        .wait_progress_at_or_beyond(barrier_revision, Duration::from_secs(5))
+        .await
+        .expect("r10 watch control second progress");
+    let events = watch
+        .close_and_join(Duration::from_secs(5))
+        .await
+        .expect("r10 watch control second close");
+    assert_eq!(
+        validate_r10_live_events(
+            &test_key,
+            &cluster,
+            native,
+            node(),
+            incarnation,
+            assignment,
+            ReaderMode::Drain,
+            baseline,
+            true,
+            &events,
+        ),
+        Ok(()),
+        "real exact-key watch must accept a legal release PUT and clean DELETE"
     );
 }
 
@@ -3691,10 +4215,7 @@ async fn run_r10_case(
             )
             .await;
     }
-    let grant = coord
-        .allocate_writer_grant(shard_id(0), &rig.fixture.authority_store(0))
-        .await
-        .expect("r10 grant");
+    let grant = allocate_writer_grant_ready(rig, coord, shard_id(0), "r10 grant").await;
     coord
         .install_owner(
             shard_id(0),
@@ -3714,12 +4235,117 @@ async fn run_r10_case(
         &format!("r10 {} positive reader activation", fault.kind),
     )
     .await;
+    let reader_mode = current_reader_mode(rig, incarnation).await;
+    let pki = rig.cluster().pki.clone();
+    let leaf_index = usize::try_from(incarnation.get() - 1).unwrap();
+    let transport = lifecycle_transport(
+        rig,
+        &pki.coord_a,
+        incarnation,
+        pki.nodes[leaf_index].fingerprint,
+        node_port,
+    );
+    let initial_operation = require_r10_pre_fault_activation(
+        rig,
+        &mut node_host,
+        &transport,
+        incarnation,
+        reader_assignment,
+        fault.kind,
+    )
+    .await;
+    assert_r10_stale_operation_refused(
+        rig,
+        &mut node_host,
+        &transport,
+        incarnation,
+        reader_assignment,
+        initial_operation,
+        fault.trigger.is_none().then_some(fault_file.as_path()),
+        fault.kind,
+    )
+    .await;
     let live_key = format!("/quervant/v1/control/nodes/{:016x}/live", node().get()).into_bytes();
     let epoch_key = format!("/quervant/v1/control/nodes/{:016x}/epoch", node().get()).into_bytes();
     let before_fault = rig.raw(b"/quervant/v1/").await;
     let live_before = before_fault.get(&live_key).cloned().expect("r10 live");
     let epoch_before = before_fault.get(&epoch_key).cloned().expect("r10 epoch");
     let enrollment_before = enrollment_records(&before_fault);
+    let (_, _, snapshot_revision, live_at_start) = rig
+        .cluster_mut()
+        .root()
+        .exact_with_header(&live_key)
+        .await
+        .expect("r10 fresh raw live snapshot");
+    let live_at_start = live_at_start.expect("r10 live key present before fault");
+    assert_eq!(
+        live_at_start.value, live_before.value,
+        "r10 {} raw live record changed before fault",
+        fault.kind
+    );
+    let baseline_live = crate::control::decode_live(
+        &live_at_start.value,
+        cid().as_bytes(),
+        rig.cluster().native(),
+    )
+    .expect("r10 baseline live codec");
+    if fault.kind == "server-ok" {
+        r10_real_watch_negative_control(
+            rig,
+            &baseline_live,
+            reader_assignment,
+            incarnation,
+            reader_mode,
+        )
+        .await;
+    }
+    let watch_start_revision = snapshot_revision
+        .checked_add(1)
+        .expect("r10 watch start revision");
+    let mut live_watch = rig
+        .cluster_mut()
+        .watch_exact_key(&live_key, watch_start_revision)
+        .await
+        .expect("r10 exact live watch created");
+    // Advance only a test-only key outside the product namespace so the
+    // future-start exact watch is synchronised even when no live-key event
+    // occurs before settlement, allowing its progress barrier to be observed.
+    let witness_key = format!(
+        "/d05g2-r10-watch-witness/{}/{}",
+        fault.kind,
+        incarnation.get()
+    )
+    .into_bytes();
+    rig.cluster_mut()
+        .root()
+        .try_put(&witness_key, b"watch-sync")
+        .await
+        .expect("r10 watch witness put");
+    let (_, _, witness_revision, _) = rig
+        .cluster_mut()
+        .root()
+        .exact_with_header(&witness_key)
+        .await
+        .expect("r10 watch witness snapshot");
+    assert!(
+        witness_revision >= watch_start_revision,
+        "r10 {} watch witness did not advance past start revision",
+        fault.kind
+    );
+    let final_operation = require_r10_pre_fault_activation(
+        rig,
+        &mut node_host,
+        &transport,
+        incarnation,
+        reader_assignment,
+        fault.kind,
+    )
+    .await;
+    assert_eq!(
+        final_operation, initial_operation,
+        "r10 {} activation operation changed before fault",
+        fault.kind
+    );
     if let Some(token) = fault.trigger {
         let ack = send_child_command(&mut node_host, &format!("TRIGGER\t{token}")).await;
         assert_eq!(
@@ -3761,15 +4387,6 @@ async fn run_r10_case(
         .await;
     let settlement = super::test_support::HostSettlementSnapshot::parse_frame(&settlement_line)
         .expect("valid r10 settlement frame");
-    let pki = rig.cluster().pki.clone();
-    let leaf_index = usize::try_from(incarnation.get() - 1).unwrap();
-    let transport = lifecycle_transport(
-        rig,
-        &pki.coord_a,
-        incarnation,
-        pki.nodes[leaf_index].fingerprint,
-        node_port,
-    );
     let probe = transport
         .reader_slot_probe()
         .probe(
@@ -3819,8 +4436,6 @@ async fn run_r10_case(
         assert_eq!(qpub_after, qpub_before);
         assert_eq!(etag_after, etag_before);
         assert_quarantined_lock(&workspace).await;
-        let _ = node_host.kill_abrupt().await;
-        assert_released_lock(&workspace).await;
     } else {
         assert!(settlement.clean, "r10 {} must settle cleanly", fault.kind);
         assert!(settlement.settled);
@@ -3881,6 +4496,44 @@ async fn run_r10_case(
         let (qpub_after, etag_after, _) = read_qpub(rig);
         assert_eq!(qpub_after, qpub_before);
         assert_eq!(etag_after, etag_before);
+    }
+    let (_, _, barrier_revision, _) = rig
+        .cluster_mut()
+        .root()
+        .exact_with_header(&live_key)
+        .await
+        .expect("r10 fresh raw live barrier");
+    assert!(
+        barrier_revision >= snapshot_revision,
+        "r10 {} raw barrier regressed",
+        fault.kind
+    );
+    let progress = live_watch
+        .wait_progress_at_or_beyond(barrier_revision, Duration::from_secs(5))
+        .await;
+    let events = live_watch.close_and_join(Duration::from_secs(5)).await;
+    progress.unwrap_or_else(|error| {
+        panic!("r10 {} watch progress barrier failed: {error}", fault.kind)
+    });
+    let events = events
+        .unwrap_or_else(|error| panic!("r10 {} watch collector close failed: {error}", fault.kind));
+    validate_r10_live_events(
+        &live_key,
+        cid().as_bytes(),
+        rig.cluster().native(),
+        node(),
+        incarnation,
+        reader_assignment,
+        reader_mode,
+        &baseline_live,
+        !fault.lost_runtime,
+        &events,
+    )
+    .unwrap_or_else(|error| panic!("r10 {} live transition oracle failed: {error}", fault.kind));
+    if fault.lost_runtime {
+        let _ = node_host.kill_abrupt().await;
+        assert_released_lock(&workspace).await;
+    } else {
         let _ = node_host.kill_abrupt().await;
     }
 }
@@ -3976,4 +4629,212 @@ async fn host_real_r10_supervisor_worker_completion_and_panic() {
         }],
     )
     .await;
+}
+
+fn r10_test_live_record(
+    assignment: Assignment,
+    incarnation: Incarnation,
+    report_seq: u64,
+    report: ReaderReport,
+) -> crate::control::types::LiveRecord {
+    crate::control::types::LiveRecord {
+        node_id: node(),
+        incarnation,
+        lease_id: 11,
+        report_seq,
+        advert: crate::control::Advertisement::new(RoleMask::BOTH, 1, 0).unwrap(),
+        reports: vec![crate::control::types::StoredReport {
+            index_id: index_id(),
+            shard: assignment.shard().shard(),
+            assignment_rev: assignment.assignment_revision(),
+            report,
+        }],
+    }
+}
+
+fn r10_test_event(
+    key: &[u8],
+    kind: ExactKeyEventKind,
+    value: Vec<u8>,
+    mod_revision: i64,
+) -> ExactKeyEvent {
+    ExactKeyEvent {
+        kind,
+        key: key.to_vec(),
+        value,
+        mod_revision,
+    }
+}
+
+#[test]
+fn r10_pre_fault_gate_rejects_unavailable_with_positive_report() {
+    let assignment = Assignment::new(
+        shard_id(0),
+        AssignmentRole::Reader,
+        node(),
+        Incarnation::new(1).unwrap(),
+        AssignmentRevision::new(1).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        r10_pre_fault_gate(
+            ObservedReader::ReportedEmpty,
+            SlotProbeResult::Unavailable,
+            assignment
+        ),
+        Err(R10PreFaultGateError::ProbeUnavailable),
+        "a positive report paired with an unavailable current probe must be rejected"
+    );
+    let operation = LocalOperationId::for_assignment(assignment, 1).unwrap();
+    let binding = SlotBinding {
+        assignment,
+        operation,
+        schema_version: crate::catalog::SchemaVersion::INITIAL,
+        schema_sha: [0x11; 32],
+        routing: RoutingTopology::new(2).unwrap(),
+        target: SlotTarget::Empty,
+    };
+    assert_eq!(
+        r10_pre_fault_gate(
+            ObservedReader::ReportedEmpty,
+            SlotProbeResult::Empty(binding.clone()),
+            assignment
+        ),
+        Ok(operation),
+        "exact positive empty binding must pass the gate"
+    );
+    let wrong_target = SlotBinding {
+        assignment,
+        target: SlotTarget::Committed(
+            crate::publication::CommittedGeneration::new(
+                crate::publication::CommittedGenerationId::new(1).unwrap(),
+                quervant_objectstore::ContentDescriptor::of(b"manifest"),
+                crate::publication::PublicationId::from_bytes([0x33; 16]).unwrap(),
+                quervant_objectstore::ContentDescriptor::of(b"intent"),
+            )
+            .unwrap(),
+        ),
+        ..binding
+    };
+    assert_eq!(
+        r10_pre_fault_gate(
+            ObservedReader::ReportedEmpty,
+            SlotProbeResult::Empty(wrong_target),
+            assignment
+        ),
+        Err(R10PreFaultGateError::WrongTarget)
+    );
+}
+
+#[test]
+fn r10_transition_oracle_rejects_positive_and_accepts_release_delete() {
+    let assignment = Assignment::new(
+        shard_id(0),
+        AssignmentRole::Reader,
+        node(),
+        Incarnation::new(1).unwrap(),
+        AssignmentRevision::new(1).unwrap(),
+    )
+    .unwrap();
+    let incarnation = Incarnation::new(1).unwrap();
+    let key = format!("/quervant/v1/control/nodes/{:016x}/live", node().get()).into_bytes();
+    let cluster = *cid().as_bytes();
+    let native = 0x0102_0304_0506_0708u64;
+    let baseline = r10_test_live_record(assignment, incarnation, 5, ReaderReport::ReportedEmpty);
+    let validate = |mode: ReaderMode, clean: bool, events: &[ExactKeyEvent]| {
+        validate_r10_live_events(
+            &key,
+            &cluster,
+            native,
+            node(),
+            incarnation,
+            assignment,
+            mode,
+            &baseline,
+            clean,
+            events,
+        )
+    };
+
+    let positive_empty =
+        r10_test_live_record(assignment, incarnation, 6, ReaderReport::ReportedEmpty);
+    let empty_event = r10_test_event(
+        &key,
+        ExactKeyEventKind::Put,
+        crate::control::encode_live(&cluster, native, &positive_empty),
+        10,
+    );
+    assert_eq!(
+        validate(ReaderMode::Assign, true, &[empty_event]),
+        Err(R10TransitionError::PositiveReport),
+        "a new ReportedEmpty PUT for the current assignment must fail"
+    );
+
+    let positive_ready = r10_test_live_record(
+        assignment,
+        incarnation,
+        6,
+        ReaderReport::ReportedReady {
+            generation: 1,
+            manifest_digest: [0x55; 32],
+        },
+    );
+    let ready_event = r10_test_event(
+        &key,
+        ExactKeyEventKind::Put,
+        crate::control::encode_live(&cluster, native, &positive_ready),
+        10,
+    );
+    assert_eq!(
+        validate(ReaderMode::Assign, true, &[ready_event]),
+        Err(R10TransitionError::PositiveReport),
+        "a new ReportedReady PUT for the current assignment must fail"
+    );
+
+    let released = r10_test_live_record(assignment, incarnation, 6, ReaderReport::Released);
+    let release_event = r10_test_event(
+        &key,
+        ExactKeyEventKind::Put,
+        crate::control::encode_live(&cluster, native, &released),
+        11,
+    );
+    let delete_event = r10_test_event(&key, ExactKeyEventKind::Delete, Vec::new(), 12);
+    assert_eq!(
+        validate(
+            ReaderMode::Drain,
+            true,
+            &[release_event.clone(), delete_event.clone()]
+        ),
+        Ok(()),
+        "a contract-valid release then leave DELETE must pass"
+    );
+    assert_eq!(
+        validate(
+            ReaderMode::Assign,
+            true,
+            std::slice::from_ref(&release_event)
+        ),
+        Err(R10TransitionError::InvalidTransition),
+        "Released under Assign is not a contract-valid transition"
+    );
+    assert_eq!(
+        validate(ReaderMode::Drain, true, &[release_event]),
+        Err(R10TransitionError::MissingLeaveDelete),
+        "clean settlement requires the exact leave DELETE"
+    );
+    assert_eq!(
+        validate(ReaderMode::Drain, false, &[delete_event]),
+        Err(R10TransitionError::UnexpectedDelete),
+        "lost runtime must not issue a leave DELETE"
+    );
+    let baseline_event = r10_test_event(
+        &key,
+        ExactKeyEventKind::Put,
+        crate::control::encode_live(&cluster, native, &baseline),
+        9,
+    );
+    assert_eq!(
+        validate(ReaderMode::Assign, false, &[baseline_event]),
+        Err(R10TransitionError::PositiveReport)
+    );
 }

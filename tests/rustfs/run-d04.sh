@@ -660,21 +660,57 @@ extract_failed_cases() {
     | sort -u
 }
 
+# Extract bounded repository-relative Rust panic locations emitted by the shared
+# output filter. Returns one per line, sorted and unique.
+extract_panic_locations() {
+  local output="$1"
+  printf '%s\n' "$output" \
+    | sed -n 's/^panic-location \(\(crates\|tests\|benchmarks\)\/[A-Za-z0-9_./-]*\.rs\):\([0-9][0-9]*\):\([0-9][0-9]*\)$/\1:\3:\4/p' \
+    | grep -v -E '/(\.|\.\.)(/|$)' \
+    | sort -u || true
+}
+
 # Classify a failed exact Cargo invocation only when sanitized output names
-# exactly one failed test; otherwise the caller retains UNKNOWN.
+# exactly the selected failed test and one allowlisted repository panic source
+# location. A bare libtest FAILED line or an ambiguous Cargo exit remains UNKNOWN.
 classify_exact_failed_case() {
   local label="$1"
   local selected="$2"
   local status="$3"
   local output="$4"
-  local failed_names count failed_name
+  local failed_names count failed_name locations location_count location path line column
   failed_names="$(extract_failed_cases "$output")"
   count="$(printf '%s\n' "$failed_names" | grep -c . || true)"
-  if [[ "$count" == "1" ]]; then
-    failed_name="$(printf '%s\n' "$failed_names" | head -n 1)"
-    record_case "$failed_name" FAIL "ASSERTION_FAILED" "tests/rustfs/run-d04.sh" "$label"
-    test_fail TEST_CASE_FAILED "${label} ${failed_name} failed with status ${status}"
+  if [[ "$count" != "1" ]]; then
+    return 0
   fi
+  failed_name="$(printf '%s\n' "$failed_names" | head -n 1)"
+  if [[ "$failed_name" != "$selected" ]]; then
+    record_case "$failed_name" FAIL "EXIT_${status}" "tests/rustfs/run-d04.sh" "$label"
+    unknown_fail CASE_UNEXPECTED_FAILURE "$status" "${label} reported unexpected failed case ${failed_name} with status ${status}"
+  fi
+  locations="$(extract_panic_locations "$output")"
+  location_count="$(printf '%s\n' "$locations" | grep -c . || true)"
+  if [[ "$location_count" != "1" ]]; then
+    return 0
+  fi
+  location="$(printf '%s\n' "$locations" | head -n 1)"
+  path="${location%%:*}"
+  local remainder="${location#*:}"
+  line="${remainder%%:*}"
+  column="${remainder#*:}"
+  if [[ ! "$path" =~ ^(crates|tests|benchmarks)/[A-Za-z0-9_./-]+\.rs$ ]] \
+    || [[ "$path" == *"/../"* || "$path" == *"/./"* || "$path" == "../"* || "$path" == "./"* ]] \
+    || [[ ! "$line" =~ ^[0-9]{1,7}$ || ! "$column" =~ ^[0-9]{1,7}$ ]]; then
+    return 0
+  fi
+  if [[ "$status" -lt 1 || "$status" -gt 123 ]]; then
+    return 0
+  fi
+  record_case "$failed_name" FAIL "ASSERTION_FAILED" "$path" "$label line ${line} column ${column}"
+  printf '[rustfs-d04] ERROR: %s %s failed at %s:%s:%s (status %s)\n' \
+    "$label" "$failed_name" "$path" "$line" "$column" "$status" >&2
+  test_fail TEST_CASE_FAILED "${label} ${failed_name} failed with status ${status}"
 }
 
 # Execute one discovered ignored crate-internal case exactly once and require

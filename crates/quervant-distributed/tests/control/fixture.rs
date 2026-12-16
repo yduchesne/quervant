@@ -12,10 +12,14 @@ use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use etcd_client::{Client, Compare, ConnectOptions, GetOptions, Txn, TxnOp};
+use etcd_client::{
+    Client, Compare, ConnectOptions, EventType, GetOptions, Txn, TxnOp, WatchOptions,
+    WatchRequestSender, WatchResponse, WatchResponseStream,
+};
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 use tokio::process::{Child, Command};
+use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 use tonic::transport::{Certificate, ClientTlsConfig, Endpoint, Identity};
 
@@ -109,6 +113,398 @@ pub struct RawSnapshot {
     pub revision: i64,
     pub native_id: u64,
     pub records: BTreeMap<Vec<u8>, RawRecord>,
+}
+
+/// Maximum exact-key watch events retained by the bounded read-only fixture.
+#[allow(dead_code)]
+pub const MAX_EXACT_KEY_WATCH_EVENTS: usize = 16;
+
+/// Maximum bytes retained from one watched value before rejecting it.
+#[allow(dead_code)]
+pub const MAX_EXACT_KEY_EVENT_BYTES: usize = 32 * 1024;
+
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExactKeyWatchError {
+    NotCreated,
+    Canceled,
+    Compacted,
+    HeaderMismatch,
+    MalformedEvent,
+    EventKeyMismatch,
+    OutOfOrder,
+    Overflow,
+    StreamError,
+    StreamClosed,
+    Timeout,
+    RequestsClosed,
+    JoinFailed,
+    CloseTimeout,
+}
+
+#[allow(dead_code)]
+impl ExactKeyWatchError {
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::NotCreated => "WATCH_NOT_CREATED",
+            Self::Canceled => "WATCH_CANCELED",
+            Self::Compacted => "WATCH_COMPACTED",
+            Self::HeaderMismatch => "WATCH_HEADER_MISMATCH",
+            Self::MalformedEvent => "WATCH_MALFORMED_EVENT",
+            Self::EventKeyMismatch => "WATCH_EVENT_KEY_MISMATCH",
+            Self::OutOfOrder => "WATCH_OUT_OF_ORDER",
+            Self::Overflow => "WATCH_OVERFLOW",
+            Self::StreamError => "WATCH_STREAM_ERROR",
+            Self::StreamClosed => "WATCH_STREAM_CLOSED",
+            Self::Timeout => "WATCH_TIMEOUT",
+            Self::RequestsClosed => "WATCH_REQUESTS_CLOSED",
+            Self::JoinFailed => "WATCH_JOIN_FAILED",
+            Self::CloseTimeout => "WATCH_CLOSE_TIMEOUT",
+        }
+    }
+}
+
+impl std::fmt::Display for ExactKeyWatchError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.code())
+    }
+}
+
+impl std::error::Error for ExactKeyWatchError {}
+
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExactKeyEventKind {
+    Put,
+    Delete,
+}
+
+/// One sanitized exact-key event. Debug never prints the retained value bytes.
+#[allow(dead_code)]
+#[derive(Clone, PartialEq, Eq)]
+pub struct ExactKeyEvent {
+    pub kind: ExactKeyEventKind,
+    pub key: Vec<u8>,
+    pub value: Vec<u8>,
+    pub mod_revision: i64,
+}
+
+impl std::fmt::Debug for ExactKeyEvent {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ExactKeyEvent")
+            .field("kind", &self.kind)
+            .field("key_len", &self.key.len())
+            .field("value_len", &self.value.len())
+            .field("mod_revision", &self.mod_revision)
+            .finish()
+    }
+}
+
+#[allow(dead_code)]
+struct ExactKeyWatchState {
+    events: Vec<ExactKeyEvent>,
+    responses: u64,
+    latest_revision: i64,
+    last_event_revision: i64,
+    failure: Option<ExactKeyWatchError>,
+    closed: bool,
+    closing: bool,
+}
+
+#[allow(dead_code)]
+struct ExactKeyWatchShared {
+    state: Mutex<ExactKeyWatchState>,
+    notify: Notify,
+}
+
+#[allow(dead_code)]
+impl ExactKeyWatchShared {
+    fn new(min_revision: i64) -> Self {
+        Self {
+            state: Mutex::new(ExactKeyWatchState {
+                events: Vec::with_capacity(MAX_EXACT_KEY_WATCH_EVENTS),
+                responses: 0,
+                latest_revision: 0,
+                last_event_revision: min_revision.saturating_sub(1),
+                failure: None,
+                closed: false,
+                closing: false,
+            }),
+            notify: Notify::new(),
+        }
+    }
+
+    fn fail(&self, error: ExactKeyWatchError) {
+        let mut state = self.state.lock().expect("exact watch state lock");
+        if state.failure.is_none() {
+            state.failure = Some(error);
+        }
+        state.closed = true;
+        drop(state);
+        self.notify.notify_waiters();
+    }
+
+    fn close(&self) {
+        let mut state = self.state.lock().expect("exact watch state lock");
+        state.closed = true;
+        drop(state);
+        self.notify.notify_waiters();
+    }
+}
+
+#[allow(dead_code)]
+fn parse_watch_response(
+    response: &WatchResponse,
+    key: &[u8],
+    expected_native: Option<u64>,
+    expected_member: Option<u64>,
+    closing: bool,
+    current_events: usize,
+    min_revision: i64,
+) -> Result<(Vec<ExactKeyEvent>, i64, bool), ExactKeyWatchError> {
+    let (_, _, header_revision) =
+        checked_header(response.header(), expected_native, expected_member)
+            .map_err(|_| ExactKeyWatchError::HeaderMismatch)?;
+    if response.compact_revision() != 0 {
+        return Err(ExactKeyWatchError::Compacted);
+    }
+    if response.canceled() {
+        if closing {
+            return Ok((Vec::new(), header_revision, true));
+        }
+        return Err(ExactKeyWatchError::Canceled);
+    }
+    let raw_events = response.events();
+    if raw_events.len() > MAX_EXACT_KEY_WATCH_EVENTS
+        || current_events.saturating_add(raw_events.len()) > MAX_EXACT_KEY_WATCH_EVENTS
+    {
+        return Err(ExactKeyWatchError::Overflow);
+    }
+    let mut events = Vec::with_capacity(raw_events.len());
+    for event in raw_events {
+        let Some(kv) = event.kv() else {
+            return Err(ExactKeyWatchError::MalformedEvent);
+        };
+        if kv.key() != key {
+            return Err(ExactKeyWatchError::EventKeyMismatch);
+        }
+        match event.event_type() {
+            EventType::Put => {
+                if kv.value().is_empty() || kv.value().len() > MAX_EXACT_KEY_EVENT_BYTES {
+                    return Err(ExactKeyWatchError::MalformedEvent);
+                }
+                let record =
+                    to_raw(kv, header_revision).map_err(|_| ExactKeyWatchError::MalformedEvent)?;
+                if record.mod_revision < min_revision {
+                    return Err(ExactKeyWatchError::OutOfOrder);
+                }
+                events.push(ExactKeyEvent {
+                    kind: ExactKeyEventKind::Put,
+                    key: record.key,
+                    value: record.value,
+                    mod_revision: record.mod_revision,
+                });
+            }
+            EventType::Delete => {
+                if !kv.value().is_empty() {
+                    return Err(ExactKeyWatchError::MalformedEvent);
+                }
+                let mod_revision = kv.mod_revision();
+                if mod_revision <= 0
+                    || mod_revision > header_revision
+                    || mod_revision < min_revision
+                {
+                    return Err(ExactKeyWatchError::MalformedEvent);
+                }
+                events.push(ExactKeyEvent {
+                    kind: ExactKeyEventKind::Delete,
+                    key: kv.key().to_vec(),
+                    value: Vec::new(),
+                    mod_revision,
+                });
+            }
+        }
+    }
+    Ok((events, header_revision, false))
+}
+
+#[allow(dead_code)]
+async fn collect_exact_key_watch(
+    mut receiver: WatchResponseStream,
+    key: Vec<u8>,
+    expected_native: Option<u64>,
+    expected_member: Option<u64>,
+    min_revision: i64,
+    shared: Arc<ExactKeyWatchShared>,
+) {
+    loop {
+        let response = match receiver.message().await {
+            Ok(Some(response)) => response,
+            Ok(None) => {
+                shared.close();
+                return;
+            }
+            Err(_) => {
+                shared.fail(ExactKeyWatchError::StreamError);
+                return;
+            }
+        };
+        let closing = shared.state.lock().expect("exact watch state lock").closing;
+        let current_events = shared
+            .state
+            .lock()
+            .expect("exact watch state lock")
+            .events
+            .len();
+        let parsed = parse_watch_response(
+            &response,
+            &key,
+            expected_native,
+            expected_member,
+            closing,
+            current_events,
+            min_revision,
+        );
+        let (batch, header_revision, terminal) = match parsed {
+            Ok(parsed) => parsed,
+            Err(error) => {
+                shared.fail(error);
+                return;
+            }
+        };
+        {
+            let mut state = shared.state.lock().expect("exact watch state lock");
+            for event in &batch {
+                if event.mod_revision <= state.last_event_revision {
+                    state.failure = Some(ExactKeyWatchError::OutOfOrder);
+                    state.closed = true;
+                    drop(state);
+                    shared.notify.notify_waiters();
+                    return;
+                }
+                state.last_event_revision = event.mod_revision;
+            }
+            state.responses = state.responses.saturating_add(1);
+            state.latest_revision = state.latest_revision.max(header_revision);
+            state.events.extend(batch);
+            if terminal {
+                state.closed = true;
+            }
+        }
+        shared.notify.notify_waiters();
+        if terminal {
+            return;
+        }
+    }
+}
+
+/// One bounded owned exact-key read-only watch.
+#[allow(dead_code)]
+pub struct ExactKeyWatch {
+    sender: Option<WatchRequestSender>,
+    watch_id: i64,
+    shared: Arc<ExactKeyWatchShared>,
+    task: Option<JoinHandle<()>>,
+}
+
+#[allow(dead_code)]
+impl ExactKeyWatch {
+    pub async fn wait_progress_at_or_beyond(
+        &mut self,
+        barrier_revision: i64,
+        budget: Duration,
+    ) -> Result<(), ExactKeyWatchError> {
+        if barrier_revision <= 0 {
+            return Err(ExactKeyWatchError::HeaderMismatch);
+        }
+        let baseline = {
+            let state = self.shared.state.lock().expect("exact watch state lock");
+            if let Some(error) = state.failure {
+                return Err(error);
+            }
+            if state.closed {
+                return Err(ExactKeyWatchError::StreamClosed);
+            }
+            state.responses
+        };
+        let sender = self
+            .sender
+            .as_mut()
+            .ok_or(ExactKeyWatchError::StreamClosed)?;
+        tokio::time::timeout(budget, sender.request_progress())
+            .await
+            .map_err(|_| ExactKeyWatchError::Timeout)?
+            .map_err(|_| ExactKeyWatchError::RequestsClosed)?;
+        let deadline = tokio::time::Instant::now() + budget;
+        loop {
+            let notified = self.shared.notify.notified();
+            {
+                let state = self.shared.state.lock().expect("exact watch state lock");
+                if let Some(error) = state.failure {
+                    return Err(error);
+                }
+                if state.closed {
+                    return Err(ExactKeyWatchError::StreamClosed);
+                }
+                if state.responses > baseline && state.latest_revision >= barrier_revision {
+                    return Ok(());
+                }
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(ExactKeyWatchError::Timeout);
+            }
+            tokio::select! {
+                () = notified => {}
+                () = tokio::time::sleep_until(deadline) => return Err(ExactKeyWatchError::Timeout),
+            }
+        }
+    }
+
+    pub async fn close_and_join(
+        mut self,
+        budget: Duration,
+    ) -> Result<Vec<ExactKeyEvent>, ExactKeyWatchError> {
+        {
+            let mut state = self.shared.state.lock().expect("exact watch state lock");
+            state.closing = true;
+        }
+        if let Some(sender) = self.sender.as_mut() {
+            let _ = tokio::time::timeout(budget, sender.cancel(self.watch_id)).await;
+        }
+        self.sender.take();
+        let mut task = self.task.take().ok_or(ExactKeyWatchError::JoinFailed)?;
+        let joined = tokio::time::timeout(budget, &mut task).await;
+        let task_failed = match joined {
+            Ok(Ok(())) => false,
+            Ok(Err(_)) => true,
+            Err(_) => {
+                task.abort();
+                let _ = tokio::time::timeout(budget, &mut task).await;
+                return Err(ExactKeyWatchError::CloseTimeout);
+            }
+        };
+        let mut state = self.shared.state.lock().expect("exact watch state lock");
+        if let Some(error) = state.failure {
+            return Err(error);
+        }
+        if task_failed {
+            return Err(ExactKeyWatchError::JoinFailed);
+        }
+        if !state.closed {
+            return Err(ExactKeyWatchError::StreamClosed);
+        }
+        Ok(std::mem::take(&mut state.events))
+    }
+}
+
+impl Drop for ExactKeyWatch {
+    fn drop(&mut self) {
+        self.sender.take();
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+    }
 }
 
 fn build_endpoint(
@@ -614,6 +1010,67 @@ impl RawClient {
         tokio::time::timeout(RAW_BUDGET, work)
             .await
             .map_err(|_| tonic::Code::DeadlineExceeded)?
+    }
+
+    /// Start one bounded read-only exact-key watch from `start_revision`.
+    #[allow(dead_code)]
+    pub async fn start_exact_watch(
+        &mut self,
+        key: &[u8],
+        start_revision: i64,
+    ) -> Result<ExactKeyWatch, ExactKeyWatchError> {
+        if key.is_empty() || start_revision <= 0 {
+            return Err(ExactKeyWatchError::HeaderMismatch);
+        }
+        let options = WatchOptions::new()
+            .with_start_revision(start_revision)
+            .with_progress_notify();
+        let mut watch_client = self
+            .client
+            .watch_client()
+            .max_decoding_message_size(4 * 1024 * 1024);
+        let mut stream =
+            tokio::time::timeout(RAW_BUDGET, watch_client.watch(key.to_vec(), Some(options)))
+                .await
+                .map_err(|_| ExactKeyWatchError::Timeout)?
+                .map_err(|_| ExactKeyWatchError::StreamError)?;
+        let created = tokio::time::timeout(RAW_BUDGET, stream.message())
+            .await
+            .map_err(|_| ExactKeyWatchError::Timeout)?
+            .map_err(|_| ExactKeyWatchError::StreamError)?
+            .ok_or(ExactKeyWatchError::StreamClosed)?;
+        let (_, _, header_revision) =
+            checked_header(created.header(), self.expected_native, self.expected_member)
+                .map_err(|_| ExactKeyWatchError::HeaderMismatch)?;
+        if created.compact_revision() != 0 {
+            return Err(ExactKeyWatchError::Compacted);
+        }
+        if created.canceled() {
+            return Err(ExactKeyWatchError::Canceled);
+        }
+        if !created.created() {
+            return Err(ExactKeyWatchError::NotCreated);
+        }
+        if !created.events().is_empty() || header_revision <= 0 {
+            return Err(ExactKeyWatchError::HeaderMismatch);
+        }
+        let watch_id = created.watch_id();
+        let (sender, receiver) = stream.split();
+        let shared = Arc::new(ExactKeyWatchShared::new(start_revision));
+        let task = tokio::spawn(collect_exact_key_watch(
+            receiver,
+            key.to_vec(),
+            self.expected_native,
+            self.expected_member,
+            start_revision,
+            Arc::clone(&shared),
+        ));
+        Ok(ExactKeyWatch {
+            sender: Some(sender),
+            watch_id,
+            shared,
+            task: Some(task),
+        })
     }
 
     pub async fn tls_first_read(
@@ -1842,6 +2299,17 @@ impl ClusterFixture {
             client.bind_member(member);
         }
         client
+    }
+
+    /// Start one bounded read-only exact-key watch from the root fixture client.
+    #[allow(dead_code)]
+    pub async fn watch_exact_key(
+        &mut self,
+        key: &[u8],
+        start_revision: i64,
+    ) -> Result<ExactKeyWatch, ExactKeyWatchError> {
+        let root = self.root.as_mut().expect("root client");
+        root.start_exact_watch(key, start_revision).await
     }
 
     pub async fn raw_client_at(&self, leaf: &Leaf, index: usize) -> RawClient {
