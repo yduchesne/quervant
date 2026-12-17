@@ -614,7 +614,7 @@ main() {
   printf '%s\n' "$enrollment_cases"
 
   echo "== Discover D05 in-crate real fault cases =="
-  local lib_listing lib_cases lib_status=0
+  local lib_listing lib_cases activation_lib_cases lib_status=0
   run_sanitized_capture cargo test --locked -p quervant-distributed \
     --lib -- --list --ignored || lib_status=$?
   lib_listing="$capture_output"
@@ -627,6 +627,14 @@ main() {
   [ -z "$duplicates" ] \
     || test_fail DISCOVERY_FAILED "duplicate discovered in-crate D05 cases: $duplicates"
   printf '%s\n' "$lib_cases"
+  activation_lib_cases="$(printf '%s\n' "$lib_listing" \
+    | sed -n 's/^\(.*activation_transition_real_etcd_[A-Za-z0-9_]*\): test$/\1/p')"
+  [ -n "$activation_lib_cases" ] \
+    || test_fail DISCOVERY_FAILED "no ignored in-crate activation_transition_real_etcd_* case discovered"
+  duplicates="$(printf '%s\n' "$activation_lib_cases" | sort | uniq -d)"
+  [ -z "$duplicates" ] \
+    || test_fail DISCOVERY_FAILED "duplicate discovered in-crate activation cases: $duplicates"
+  printf '%s\n' "$activation_lib_cases"
 
   if [ "$mode" = enrollment-smoke ]; then
     case_name="$(select_d05_case "$enrollment_cases" \
@@ -661,6 +669,15 @@ main() {
     run_d05_exact "in-crate $case_name" "$work/d05-lib-$exact_index.log" \
       --lib "$case_name" || exit $?
   done <<< "$lib_cases"
+
+  echo "== Real etcd D05-H3 activation transition tests =="
+  exact_index=0
+  while IFS= read -r case_name; do
+    [ -n "$case_name" ] || continue
+    exact_index=$((exact_index + 1))
+    run_d05_exact "activation $case_name" "$work/d05-activation-$exact_index.log" \
+      --lib "$case_name" || exit $?
+  done <<< "$activation_lib_cases"
   pass_exit PASSED
   fi
 

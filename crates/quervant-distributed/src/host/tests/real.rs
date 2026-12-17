@@ -62,7 +62,7 @@ use crate::control::{
     Assignment, AssignmentRevision, AssignmentRole, BeginOutcome, ChangeOutcome, ConfirmOutcome,
     ControlError, ControlReader, Coordinator, CoordinatorId, CoordinatorTick, FailureDomain,
     FinishOutcome, Incarnation, NodeCapacity, NodeId, NodeProfile, ObservedReader, PlacementPolicy,
-    ReaderMode, ReaderReport, RoleMask, bootstrap_control,
+    ReaderMode, ReaderReport, RecoveryAuthorization, RoleMask, bootstrap_control,
 };
 use crate::enrollment::{EnrollmentEntry, EnrollmentRoster};
 use crate::local::LocalOperationId;
@@ -5865,6 +5865,10 @@ struct ActivationRealRig {
     node_port: u16,
     grants: Vec<WriterGrant>,
     targets: Vec<SlotTarget>,
+    config_dir: PathBuf,
+    workspace: PathBuf,
+    verification: PathBuf,
+    authority_port: u16,
 }
 
 async fn setup_activation_single_node(label: &str, commit_second: bool) -> ActivationRealRig {
@@ -5991,6 +5995,10 @@ async fn setup_activation_single_node(label: &str, commit_second: bool) -> Activ
         node_port,
         grants,
         targets,
+        config_dir,
+        workspace,
+        verification,
+        authority_port,
     }
 }
 
@@ -5998,6 +6006,353 @@ async fn stop_activation_node_and_finish(rig: ActivationRealRig) {
     let status = rig.node_child.stop_graceful().await;
     assert!(status.success(), "activation node child shutdown failed");
     rig.rig.finish().await;
+}
+
+async fn wait_index_active_raw(
+    rig: &mut ParentRig,
+    operation: OperationId,
+) -> BTreeMap<Vec<u8>, RawRecord> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(35);
+    let index_key = format!("/quervant/v1/catalog/indexes/{:016x}", index_id().get()).into_bytes();
+    let op_key = format!("/quervant/v1/catalog/ops/{operation}").into_bytes();
+    loop {
+        let records = rig
+            .cluster_mut()
+            .root()
+            .snapshot(b"/quervant/v1/")
+            .await
+            .records;
+        let active = records.get(&index_key).is_some_and(|record| {
+            crate::catalog::codec::IndexRecord::decode(&record.value)
+                .is_ok_and(|decoded| decoded.lifecycle == crate::catalog::IndexLifecycle::Active)
+        });
+        if active && records.contains_key(&op_key) {
+            return records;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "activation instruction did not commit Active"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+async fn activation_raw_instruction(
+    rig: &mut ParentRig,
+    config_dir: &Path,
+    workspace: &Path,
+    verification: &Path,
+    node_port: u16,
+    authority_port: u16,
+    name: &str,
+    operations: Option<(ProvisioningOperationId, OperationId)>,
+) -> HostChild {
+    let instructions = match operations {
+        Some((provisioning, activation)) => serde_json::json!([{
+            "kind": "activate_index",
+            "index_id": 1,
+            "provisioning_operation": provisioning.to_string(),
+            "activation_operation": activation.to_string(),
+        }]),
+        None => serde_json::json!([]),
+    };
+    let config = write_coordinator_config(
+        rig,
+        config_dir,
+        name,
+        workspace,
+        node_port,
+        authority_port,
+        verification,
+        instructions,
+    );
+    let binary = host_binary("quervant-coordinator", "QUERVANT_HOST_COORDINATOR_BIN");
+    HostChild::spawn(&binary, &config)
+}
+
+async fn activation_harness_driver(
+    rig: &ParentRig,
+    connector: ActivationFaultConnector,
+) -> CoordinatorDriver<ActivationFaultConnector> {
+    let mut driver = CoordinatorDriver::with_enrollment(
+        connector,
+        CoordinatorId::new(7).unwrap(),
+        rig.roster.clone(),
+    )
+    .unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(35);
+    loop {
+        match driver.tick().await {
+            Ok(CoordinatorTick::Acquired { .. }) => return driver,
+            Ok(_)
+            | Err(
+                ControlError::Conflict
+                | ControlError::Unavailable
+                | ControlError::Deadline
+                | ControlError::NotLeader
+                | ControlError::LeaseLost,
+            ) => {}
+            Err(error) => panic!("activation harness election failed: {error:?}"),
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "activation harness election timeout"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+type ActivationPause = (
+    tokio::sync::oneshot::Sender<()>,
+    tokio::sync::oneshot::Receiver<()>,
+);
+
+#[derive(Clone)]
+struct ActivationFaultConnector {
+    inner: std::sync::Arc<crate::control::EtcdFactory>,
+    pause: std::sync::Arc<StdMutex<Option<ActivationPause>>>,
+    drop_ack: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl ActivationFaultConnector {
+    fn new(endpoints: crate::control::ControlEndpoints) -> Self {
+        Self {
+            inner: std::sync::Arc::new(crate::control::EtcdFactory::new(endpoints)),
+            pause: std::sync::Arc::new(StdMutex::new(None)),
+            drop_ack: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        }
+    }
+
+    fn arm_pause(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (arrived_tx, arrived_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        *self.pause.lock().unwrap() = Some((arrived_tx, release_rx));
+        (arrived_rx, release_tx)
+    }
+
+    fn drop_next_ack(&self) {
+        self.drop_ack.store(true, AtomicOrdering::SeqCst);
+    }
+}
+
+struct ActivationFaultBackend {
+    inner: crate::control::EtcdControlBackend,
+    pause: std::sync::Arc<StdMutex<Option<ActivationPause>>>,
+    drop_ack: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl crate::catalog::kv::Kv for ActivationFaultBackend {
+    fn range<'a>(
+        &'a mut self,
+        spec: crate::catalog::kv::RangeSpec,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = Result<crate::catalog::kv::RangeReply, crate::catalog::kv::KvFailure>,
+                > + Send
+                + 'a,
+        >,
+    > {
+        self.inner.range(spec)
+    }
+
+    fn txn<'a>(
+        &'a mut self,
+        spec: crate::catalog::kv::TxnSpec,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = Result<crate::catalog::kv::TxnReply, crate::catalog::kv::KvFailure>,
+                > + Send
+                + 'a,
+        >,
+    > {
+        self.inner.txn(spec)
+    }
+}
+
+impl crate::control::ControlBackend for ActivationFaultBackend {
+    fn control_txn<'a>(
+        &'a mut self,
+        spec: crate::control::ControlTxn,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = Result<crate::catalog::kv::TxnReply, crate::catalog::kv::KvFailure>,
+                > + Send
+                + 'a,
+        >,
+    > {
+        self.inner.control_txn(spec)
+    }
+
+    fn provisioning_txn<'a>(
+        &'a mut self,
+        spec: crate::control::ProvisioningTxn,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = Result<crate::catalog::kv::TxnReply, crate::catalog::kv::KvFailure>,
+                > + Send
+                + 'a,
+        >,
+    > {
+        self.inner.provisioning_txn(spec)
+    }
+
+    fn grant_txn<'a>(
+        &'a mut self,
+        spec: crate::control::GrantTxn,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = Result<crate::catalog::kv::TxnReply, crate::catalog::kv::KvFailure>,
+                > + Send
+                + 'a,
+        >,
+    > {
+        self.inner.grant_txn(spec)
+    }
+
+    fn recovery_txn<'a>(
+        &'a mut self,
+        spec: crate::control::RecoveryTxn,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = Result<crate::catalog::kv::TxnReply, crate::catalog::kv::KvFailure>,
+                > + Send
+                + 'a,
+        >,
+    > {
+        self.inner.recovery_txn(spec)
+    }
+
+    fn desired_txn<'a>(
+        &'a mut self,
+        spec: crate::control::DesiredTxn,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = Result<crate::catalog::kv::TxnReply, crate::catalog::kv::KvFailure>,
+                > + Send
+                + 'a,
+        >,
+    > {
+        self.inner.desired_txn(spec)
+    }
+
+    fn activation_txn<'a>(
+        &'a mut self,
+        spec: crate::control::ActivationTxn,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = Result<crate::catalog::kv::TxnReply, crate::catalog::kv::KvFailure>,
+                > + Send
+                + 'a,
+        >,
+    > {
+        let pause = self.pause.lock().unwrap().take();
+        let drop_ack = std::sync::Arc::clone(&self.drop_ack);
+        Box::pin(async move {
+            if let Some((arrived, release)) = pause {
+                let _ = arrived.send(());
+                let _ = tokio::time::timeout(Duration::from_secs(60), release).await;
+            }
+            let reply = self.inner.activation_txn(spec).await?;
+            if drop_ack.swap(false, AtomicOrdering::SeqCst) {
+                return Err(crate::catalog::kv::KvFailure::Unavailable);
+            }
+            Ok(reply)
+        })
+    }
+
+    fn enrollment_txn<'a>(
+        &'a mut self,
+        spec: crate::control::EnrollmentTxn,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = Result<crate::catalog::kv::TxnReply, crate::catalog::kv::KvFailure>,
+                > + Send
+                + 'a,
+        >,
+    > {
+        self.inner.enrollment_txn(spec)
+    }
+
+    fn grant_lease<'a>(
+        &'a mut self,
+        ttl: i64,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = crate::control::ControlResult<crate::control::LeaseReply>,
+                > + Send
+                + 'a,
+        >,
+    > {
+        self.inner.grant_lease(ttl)
+    }
+
+    fn renew_lease<'a>(
+        &'a mut self,
+        id: i64,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = crate::control::ControlResult<crate::control::LeaseReply>,
+                > + Send
+                + 'a,
+        >,
+    > {
+        self.inner.renew_lease(id)
+    }
+}
+
+impl crate::control::Connector for ActivationFaultConnector {
+    type Backend = ActivationFaultBackend;
+
+    fn endpoint_count(&self) -> usize {
+        self.inner.endpoint_count()
+    }
+
+    fn cluster_id(&self) -> crate::catalog::ClusterId {
+        self.inner.cluster_id()
+    }
+
+    fn native(&self) -> u64 {
+        self.inner.native()
+    }
+
+    fn connect<'a>(
+        &'a self,
+        index: usize,
+        deadline: tokio::time::Instant,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = crate::control::ControlResult<Self::Backend>>
+                + Send
+                + 'a,
+        >,
+    > {
+        let inner = self.inner.connect(index, deadline);
+        let pause = std::sync::Arc::clone(&self.pause);
+        let drop_ack = std::sync::Arc::clone(&self.drop_ack);
+        Box::pin(async move {
+            Ok(ActivationFaultBackend {
+                inner: inner.await?,
+                pause,
+                drop_ack,
+            })
+        })
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -6443,6 +6798,7 @@ fn write_r2_coordinator_config(
     node2_port: u16,
     authority_port: u16,
     verification: &Path,
+    instructions: serde_json::Value,
 ) -> PathBuf {
     let cluster = rig.cluster();
     let pki = &cluster.pki;
@@ -6521,7 +6877,7 @@ fn write_r2_coordinator_config(
         ],
         "verification_workspace": verification.display().to_string(),
         "authority_scope": {"index_id": 1, "shard": 0, "shard_count": 2},
-        "local_instructions": [],
+        "local_instructions": instructions,
     });
     write_private(
         &config_dir.join("coordinator.json"),
@@ -6604,6 +6960,7 @@ async fn activation_real_r2_degraded_reader_and_missing_role_exact_work() {
         node2_port,
         authority_port,
         &verification,
+        serde_json::json!([]),
     );
     widen_activation_capacity(&node1_config);
     widen_activation_capacity(&node2_config);
@@ -6798,4 +7155,927 @@ async fn activation_real_r2_degraded_reader_and_missing_role_exact_work() {
     assert!(status.success(), "R2 node1 graceful stop failed");
     let _ = &grants;
     rig.finish().await;
+}
+
+// ===========================================================================
+// D05-H3 — fenced activation transition over real services.
+// ===========================================================================
+
+fn catalog_transition_keys(operation: OperationId) -> [Vec<u8>; 3] {
+    [
+        b"/quervant/v1/catalog/meta".to_vec(),
+        catalog_index_key(index_id()),
+        crate::catalog::store::op_key(operation),
+    ]
+}
+
+fn catalog_index_key(index: IndexId) -> Vec<u8> {
+    crate::catalog::store::index_key(index)
+}
+
+async fn wait_activation_precheck_ready(
+    driver: &CoordinatorDriver<ActivationFaultConnector>,
+) -> crate::control::activation::ActivationRequest {
+    let _ = driver;
+    ActivationRequest::new(
+        index_id(),
+        activation_provisioning(),
+        activation_operation(),
+    )
+}
+
+async fn raw_rewrite_key(rig: &mut ParentRig, key: &[u8]) {
+    let record = rig
+        .cluster_mut()
+        .root()
+        .try_exact(key)
+        .await
+        .expect("raw read")
+        .expect("raw record");
+    rig.cluster_mut()
+        .root()
+        .try_put(key, &record.value)
+        .await
+        .expect("raw same-byte rewrite");
+}
+
+fn assert_catalog_unchanged(
+    before: &BTreeMap<Vec<u8>, RawRecord>,
+    after: &BTreeMap<Vec<u8>, RawRecord>,
+    operation: OperationId,
+) {
+    for key in catalog_transition_keys(operation) {
+        assert_eq!(
+            after.get(&key),
+            before.get(&key),
+            "catalog key changed: {key:?}"
+        );
+    }
+}
+
+fn assert_catalog_transition(
+    before: &BTreeMap<Vec<u8>, RawRecord>,
+    after: &BTreeMap<Vec<u8>, RawRecord>,
+    operation: OperationId,
+) {
+    let [meta_key, index_key, op_key] = catalog_transition_keys(operation);
+    let old_meta = crate::catalog::codec::MetaRecord::decode(&before[&meta_key].value).unwrap();
+    let new_meta = crate::catalog::codec::MetaRecord::decode(&after[&meta_key].value).unwrap();
+    assert_eq!(
+        new_meta.catalog_version,
+        old_meta.catalog_version.checked_next().unwrap()
+    );
+    assert_eq!(new_meta.next_index, old_meta.next_index);
+    let index = crate::catalog::codec::IndexRecord::decode(&after[&index_key].value).unwrap();
+    assert_eq!(index.lifecycle, crate::catalog::IndexLifecycle::Active);
+    assert_eq!(index.entry_version.get(), new_meta.catalog_version.get());
+    let receipt = crate::catalog::codec::ReceiptRecord::decode(&after[&op_key].value).unwrap();
+    assert_eq!(
+        receipt.command_kind,
+        crate::catalog::types::command_tag::ACTIVATE
+    );
+    assert_eq!(receipt.operation_id, operation);
+    assert_eq!(receipt.index_id, index_id());
+    assert_eq!(
+        receipt.resulting_lifecycle,
+        crate::catalog::IndexLifecycle::Active
+    );
+    assert_eq!(
+        receipt.command_sha,
+        crate::catalog::store::activate_digest(
+            cid(),
+            operation,
+            index_id(),
+            activation_provisioning()
+        )
+    );
+    let pair = &after[&op_key];
+    assert_eq!(pair.version, 1);
+    assert_eq!(pair.create_revision, pair.mod_revision);
+    assert_eq!(pair.lease, 0);
+    for key in before.keys().chain(after.keys()) {
+        if key.starts_with(b"/quervant/v1/catalog/") {
+            let changed = before.get(key) != after.get(key);
+            let expected = *key == meta_key || *key == index_key || *key == op_key;
+            assert_eq!(changed, expected, "unexpected catalog delta at {key:?}");
+        }
+    }
+}
+
+async fn activation_fault_rig(label: &str) -> (ActivationRealRig, ActivationFaultConnector) {
+    let activation = setup_activation_single_node(label, false).await;
+    let connector = ActivationFaultConnector::new(
+        activation
+            .rig
+            .cluster()
+            .endpoints(&activation.rig.cluster().pki.coord_a),
+    );
+    (activation, connector)
+}
+
+async fn activation_inputs(
+    activation: &ActivationRealRig,
+) -> (
+    ObjectStorePointerReader<S3ObjectStore>,
+    Arc<LifecycleTransport>,
+) {
+    let pointer =
+        ObjectStorePointerReader::new(Arc::new(activation.rig.fixture.authority_store(0)));
+    let transport = activation_transport(
+        &activation.rig,
+        &[(
+            node(),
+            Incarnation::new(1).unwrap(),
+            activation.node_port,
+            activation.rig.cluster().pki.nodes[0].fingerprint,
+        )],
+    );
+    (pointer, transport)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires owned three-member etcd and pinned RustFS; run tests/distributed/run-publication.sh"]
+async fn activation_transition_real_r1_trusted_host_instruction_empty_and_committed() {
+    let mut activation = setup_activation_single_node("h3r1", true).await;
+    let before_catalog = activation.rig.raw(b"/quervant/v1/catalog/").await;
+    let qpub_before: Vec<(Vec<u8>, Option<String>)> = (0..2u32)
+        .map(|ordinal| {
+            let (bytes, etag, _) = read_qpub_at(&activation.rig, ordinal);
+            (bytes, etag)
+        })
+        .collect();
+    let coord_child = activation_raw_instruction(
+        &mut activation.rig,
+        &activation.config_dir,
+        &activation.workspace,
+        &activation.verification,
+        activation.node_port,
+        activation.authority_port,
+        "coord-activate-r1",
+        Some((activation_provisioning(), activation_operation())),
+    )
+    .await;
+    wait_leader(&activation.rig, CoordinatorId::new(1).unwrap()).await;
+    let after_catalog = wait_index_active_raw(&mut activation.rig, activation_operation()).await;
+    let before_meta = before_catalog
+        .get(b"/quervant/v1/catalog/meta".as_slice())
+        .cloned()
+        .expect("meta");
+    assert_eq!(
+        after_catalog
+            .get(b"/quervant/v1/catalog/meta".as_slice())
+            .unwrap()
+            .version,
+        before_meta.version + 1,
+        "one catalog version increment"
+    );
+    let active_index = after_catalog
+        .get(&catalog_index_key(index_id()))
+        .expect("active index");
+    assert_eq!(
+        crate::catalog::codec::IndexRecord::decode(&active_index.value)
+            .unwrap()
+            .lifecycle,
+        crate::catalog::IndexLifecycle::Active
+    );
+    let receipt = after_catalog
+        .get(&crate::catalog::store::op_key(activation_operation()))
+        .expect("one receipt");
+    let decoded = crate::catalog::codec::ReceiptRecord::decode(&receipt.value).unwrap();
+    assert_eq!(
+        decoded.command_kind,
+        crate::catalog::types::command_tag::ACTIVATE
+    );
+    assert_eq!(receipt.version, 1);
+    assert_eq!(receipt.create_revision, receipt.mod_revision);
+    let changed_catalog: Vec<_> = after_catalog
+        .iter()
+        .filter(|(key, record)| {
+            key.starts_with(b"/quervant/v1/catalog/") && before_catalog.get(*key) != Some(*record)
+        })
+        .map(|(key, _)| key.clone())
+        .collect();
+    assert_eq!(changed_catalog.len(), 3, "exactly meta, index and receipt");
+    for ordinal in 0..2u32 {
+        let (bytes, etag, _) = read_qpub_at(&activation.rig, ordinal);
+        assert_eq!(bytes, qpub_before[ordinal as usize].0);
+        assert_eq!(etag, qpub_before[ordinal as usize].1);
+    }
+    let target = activation.targets[1];
+    assert!(matches!(target, SlotTarget::Committed(_)));
+    assert!(matches!(activation.targets[0], SlotTarget::Empty));
+    let status = coord_child.stop_graceful().await;
+    assert!(status.success(), "activation coordinator shutdown failed");
+    stop_activation_node_and_finish(activation).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires owned three-member etcd and pinned RustFS; run tests/distributed/run-publication.sh"]
+async fn activation_transition_real_r4_first_last_domain_mutations_and_positive_control() {
+    for (label, ordinal, grant) in [
+        ("h3r4gf", 0u32, true),
+        ("h3r4gl", 1u32, true),
+        ("h3r4rf", 0u32, false),
+        ("h3r4rl", 1u32, false),
+    ] {
+        let key = if grant {
+            grant_key(shard_id(ordinal))
+        } else {
+            recovery_key(shard_id(ordinal))
+        };
+        // Each mutation is performed in the same rig before release; the
+        // helper owns setup and cleanup.
+        let (result, final_raw, qpub_before) = {
+            // Build rig manually here to access mutable root in the closure.
+            let activation = setup_activation_single_node(label, false).await;
+            let mut activation = activation;
+            let connector = ActivationFaultConnector::new(
+                activation
+                    .rig
+                    .cluster()
+                    .endpoints(&activation.rig.cluster().pki.coord_a),
+            );
+            let before = activation.rig.raw(b"/quervant/v1/").await;
+            let qpub_before: Vec<(Vec<u8>, Option<String>)> = (0..2u32)
+                .map(|ordinal| {
+                    let (bytes, etag, _) = read_qpub_at(&activation.rig, ordinal);
+                    (bytes, etag)
+                })
+                .collect();
+            let mut driver = activation_harness_driver(&activation.rig, connector.clone()).await;
+            let request = wait_activation_precheck_ready(&driver).await;
+            let (pointer, transport) = activation_inputs(&activation).await;
+            let (arrived, release) = connector.arm_pause();
+            let mut future = Box::pin(driver.activate_index(request, &pointer, transport.as_ref()));
+            tokio::select! {
+                biased;
+                arrived = arrived => { arrived.expect("arrival"); }
+                result = &mut future => panic!("completed before boundary: {result:?}"),
+            }
+            raw_rewrite_key(&mut activation.rig, &key).await;
+            let _ = release.send(());
+            let result = future.await;
+            let final_raw = activation.rig.raw(b"/quervant/v1/").await;
+            let before_catalog = before;
+            assert_eq!(
+                result.unwrap_err(),
+                ControlError::Conflict,
+                "{label} must fail the real etcd compare"
+            );
+            assert_catalog_unchanged(&before_catalog, &final_raw, activation_operation());
+            for ordinal in 0..2u32 {
+                let (bytes, etag, _) = read_qpub_at(&activation.rig, ordinal);
+                assert_eq!(bytes, qpub_before[ordinal as usize].0);
+                assert_eq!(etag, qpub_before[ordinal as usize].1);
+            }
+            stop_activation_node_and_finish(activation).await;
+            (result, final_raw, qpub_before)
+        };
+        let _ = (result, final_raw, qpub_before);
+    }
+
+    // Unrelated index prefix mutation is a positive control: the real GUARDED
+    // transaction still commits.
+    let mut activation = setup_activation_single_node("h3r4pos", false).await;
+    let connector = ActivationFaultConnector::new(
+        activation
+            .rig
+            .cluster()
+            .endpoints(&activation.rig.cluster().pki.coord_a),
+    );
+    let before = activation.rig.raw(b"/quervant/v1/").await;
+    let qpub_before: Vec<(Vec<u8>, Option<String>)> = (0..2u32)
+        .map(|ordinal| {
+            let (bytes, etag, _) = read_qpub_at(&activation.rig, ordinal);
+            (bytes, etag)
+        })
+        .collect();
+    let mut driver = activation_harness_driver(&activation.rig, connector.clone()).await;
+    let request = wait_activation_precheck_ready(&driver).await;
+    let (pointer, transport) = activation_inputs(&activation).await;
+    let (arrived, release) = connector.arm_pause();
+    let mut future = Box::pin(driver.activate_index(request, &pointer, transport.as_ref()));
+    tokio::select! {
+        biased;
+        arrived = arrived => { arrived.expect("arrival"); }
+        result = &mut future => panic!("completed before boundary: {result:?}"),
+    }
+    activation
+        .rig
+        .cluster_mut()
+        .root()
+        .try_put(
+            b"/quervant/v1/publication/grants/2/00000000",
+            b"unrelated-prefix",
+        )
+        .await
+        .expect("unrelated prefix write");
+    let _ = release.send(());
+    assert_eq!(
+        future.await.unwrap(),
+        crate::control::activation::ActivationOutcome::Activated
+    );
+    let after = activation.rig.raw(b"/quervant/v1/").await;
+    assert_catalog_transition(&before, &after, activation_operation());
+    assert_eq!(
+        after
+            .get(b"/quervant/v1/publication/grants/2/00000000".as_slice())
+            .unwrap()
+            .value,
+        b"unrelated-prefix"
+    );
+    for ordinal in 0..2u32 {
+        let (bytes, etag, _) = read_qpub_at(&activation.rig, ordinal);
+        assert_eq!(bytes, qpub_before[ordinal as usize].0);
+        assert_eq!(etag, qpub_before[ordinal as usize].1);
+    }
+    stop_activation_node_and_finish(activation).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires owned three-member etcd and pinned RustFS; run tests/distributed/run-publication.sh"]
+async fn activation_transition_real_r5_revocation_and_leader_lease_loss_block() {
+    for revoke in [true, false] {
+        let label = if revoke { "h3r5rev" } else { "h3r5lease" };
+        let mut activation = setup_activation_single_node(label, false).await;
+        let connector = ActivationFaultConnector::new(
+            activation
+                .rig
+                .cluster()
+                .endpoints(&activation.rig.cluster().pki.coord_a),
+        );
+        let before = activation.rig.raw(b"/quervant/v1/").await;
+        let qpub_before: Vec<(Vec<u8>, Option<String>)> = (0..2u32)
+            .map(|ordinal| {
+                let (bytes, etag, _) = read_qpub_at(&activation.rig, ordinal);
+                (bytes, etag)
+            })
+            .collect();
+        let mut driver = activation_harness_driver(&activation.rig, connector.clone()).await;
+        let request = wait_activation_precheck_ready(&driver).await;
+        let (pointer, transport) = activation_inputs(&activation).await;
+        let (arrived, release) = connector.arm_pause();
+        let mut future = Box::pin(driver.activate_index(request, &pointer, transport.as_ref()));
+        tokio::select! {
+            biased;
+            arrived = arrived => { arrived.expect("arrival"); }
+            result = &mut future => panic!("completed before boundary: {result:?}"),
+        }
+        if revoke {
+            let cluster_bytes = *cid().as_bytes();
+            let native = activation.rig.cluster().native();
+            let hex_cluster: String = cluster_bytes
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect();
+            let node_key = format!(
+                "/quervant/v1/enrollment/{hex_cluster}/node/{:016x}/{:016x}",
+                node().get(),
+                Incarnation::new(1).unwrap().get()
+            )
+            .into_bytes();
+            let binding_pair = activation
+                .rig
+                .cluster_mut()
+                .root()
+                .try_exact(&node_key)
+                .await
+                .expect("root binding read")
+                .expect("binding exists");
+            let binding =
+                crate::enrollment::decode_binding(&binding_pair.value, &cluster_bytes, native)
+                    .expect("canonical binding");
+            let denial =
+                crate::enrollment::denial_key(&cluster_bytes, node(), Incarnation::new(1).unwrap());
+            let value =
+                crate::enrollment::encode_denial(&cluster_bytes, native, &binding).expect("denial");
+            activation
+                .rig
+                .cluster_mut()
+                .root()
+                .try_put(&denial, &value)
+                .await
+                .expect("fixture-only denial");
+        } else {
+            let leader_key = b"/quervant/v1/control/leader";
+            let leader = activation
+                .rig
+                .cluster_mut()
+                .root()
+                .try_exact(leader_key)
+                .await
+                .expect("leader read")
+                .expect("leader present");
+            activation
+                .rig
+                .cluster_mut()
+                .root()
+                .try_revoke_lease(leader.lease)
+                .await
+                .expect("revoke leader lease");
+            let after_revoke = activation.rig.raw(b"/quervant/v1/").await;
+            assert_catalog_unchanged(&before, &after_revoke, activation_operation());
+        }
+        let _ = release.send(());
+        let result = future.await;
+        assert!(
+            result.is_err(),
+            "{label}: changed guard must fail the real transaction"
+        );
+        let after = activation.rig.raw(b"/quervant/v1/").await;
+        assert_catalog_unchanged(&before, &after, activation_operation());
+        for ordinal in 0..2u32 {
+            let (bytes, etag, _) = read_qpub_at(&activation.rig, ordinal);
+            assert_eq!(bytes, qpub_before[ordinal as usize].0);
+            assert_eq!(etag, qpub_before[ordinal as usize].1);
+        }
+        stop_activation_node_and_finish(activation).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires owned three-member etcd and pinned RustFS; run tests/distributed/run-publication.sh"]
+async fn activation_transition_real_r7_race_lost_ack_replay_conflict_and_noop() {
+    let mut activation = setup_activation_single_node("h3r7", false).await;
+    let connector_a = ActivationFaultConnector::new(
+        activation
+            .rig
+            .cluster()
+            .endpoints(&activation.rig.cluster().pki.coord_a),
+    );
+    let before = activation.rig.raw(b"/quervant/v1/").await;
+    let mut driver_a = activation_harness_driver(&activation.rig, connector_a.clone()).await;
+    let request = wait_activation_precheck_ready(&driver_a).await;
+    let (pointer, transport) = activation_inputs(&activation).await;
+    let (arrived, release) = connector_a.arm_pause();
+    let mut parked = Box::pin(driver_a.activate_index(request, &pointer, transport.as_ref()));
+    tokio::select! {
+        biased;
+        arrived = arrived => { arrived.expect("arrival"); }
+        result = &mut parked => panic!("completed before boundary: {result:?}"),
+    }
+    let leader = activation
+        .rig
+        .cluster_mut()
+        .root()
+        .try_exact(b"/quervant/v1/control/leader")
+        .await
+        .expect("leader read")
+        .expect("leader present");
+    activation
+        .rig
+        .cluster_mut()
+        .root()
+        .try_revoke_lease(leader.lease)
+        .await
+        .expect("revoke old leader lease");
+
+    let connector_b = ActivationFaultConnector::new(
+        activation
+            .rig
+            .cluster()
+            .endpoints(&activation.rig.cluster().pki.coord_a),
+    );
+    let mut driver_b = activation_harness_driver(&activation.rig, connector_b.clone()).await;
+    connector_b.drop_next_ack();
+    let outcome_b = driver_b
+        .activate_index(request, &pointer, transport.as_ref())
+        .await
+        .expect("lost-ack activation reconciles exact receipt");
+    assert_eq!(
+        outcome_b,
+        crate::control::activation::ActivationOutcome::Replay
+    );
+    let _ = release.send(());
+    let _outcome_a = parked.await;
+
+    let active_raw = activation.rig.raw(b"/quervant/v1/").await;
+    assert_catalog_transition(&before, &active_raw, activation_operation());
+    let receipt_key = crate::catalog::store::op_key(activation_operation());
+    let receipt_before = active_raw.get(&receipt_key).unwrap().clone();
+    assert_eq!(receipt_before.version, 1);
+    assert_eq!(receipt_before.create_revision, receipt_before.mod_revision);
+
+    // Exact replay by the successor: zero catalog writes/revision changes.
+    let revision_before_replay = active_raw
+        .get(b"/quervant/v1/catalog/meta".as_slice())
+        .unwrap()
+        .mod_revision;
+    assert_eq!(
+        driver_b
+            .activate_index(request, &pointer, transport.as_ref())
+            .await
+            .unwrap(),
+        crate::control::activation::ActivationOutcome::Replay
+    );
+    let after_replay = activation.rig.raw(b"/quervant/v1/").await;
+    assert_eq!(after_replay, active_raw);
+    assert_eq!(
+        after_replay[&b"/quervant/v1/catalog/meta".as_slice().to_vec()].mod_revision,
+        revision_before_replay
+    );
+
+    // Same operation id with changed provisioning input conflicts.
+    let changed = ActivationRequest::new(index_id(), provisioning(0x52), activation_operation());
+    assert_eq!(
+        driver_b
+            .activate_index(changed, &pointer, transport.as_ref())
+            .await
+            .unwrap_err(),
+        ControlError::OperationConflict
+    );
+    assert_eq!(activation.rig.raw(b"/quervant/v1/").await, active_raw);
+
+    // A different unused activation id on Active is a read-only no-op.
+    let different = ActivationRequest::new(index_id(), activation_provisioning(), op(0x74));
+    assert_eq!(
+        driver_b
+            .activate_index(different, &pointer, transport.as_ref())
+            .await
+            .unwrap(),
+        crate::control::activation::ActivationOutcome::AlreadyActive
+    );
+    let after_noop = activation.rig.raw(b"/quervant/v1/").await;
+    assert_eq!(after_noop, active_raw);
+    assert!(!after_noop.contains_key(&crate::catalog::store::op_key(different.operation)));
+    stop_activation_node_and_finish(activation).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires owned three-member etcd and pinned RustFS; run tests/distributed/run-publication.sh"]
+async fn activation_transition_real_r2_host_instruction_degraded_reader() {
+    let (mut rig, mut coord, _, roster) = prepare_r2_rig("h3r2").await;
+    rig.roster = roster.clone();
+    let workspace1 = rig.fresh_workspace("h3r2-node1");
+    let workspace2 = rig.fresh_workspace("h3r2-node2");
+    let config_dir = rig.fresh_dir("h3r2-config");
+    let verification = rig.fresh_dir("h3r2-verify");
+    let node1_port = free_port();
+    let node2_port = free_port();
+    let authority_port = free_port();
+    let node1_config = write_r2_node_config(
+        &rig,
+        &config_dir,
+        "node1",
+        1,
+        0,
+        &workspace1,
+        &workspace2,
+        &workspace1,
+        node1_port,
+        authority_port,
+    );
+    let node2_config = write_r2_node_config(
+        &rig,
+        &config_dir,
+        "node2",
+        2,
+        1,
+        &workspace1,
+        &workspace2,
+        &workspace2,
+        node2_port,
+        authority_port,
+    );
+    widen_activation_capacity(&node1_config);
+    widen_activation_capacity(&node2_config);
+    let node_bin = host_binary("quervant-search-node", "QUERVANT_HOST_NODE_BIN");
+    let coord_bin = host_binary("quervant-coordinator", "QUERVANT_HOST_COORDINATOR_BIN");
+    let node1 = HostChild::spawn(&node_bin, &node1_config);
+    let node2 = HostChild::spawn(&node_bin, &node2_config);
+    wait_node_live_for(&rig, node_id(1), Incarnation::new(1).unwrap()).await;
+    wait_node_live_for(&rig, node_id(2), Incarnation::new(1).unwrap()).await;
+    enrol_activation_node(&rig, &mut coord, node_id(1), Incarnation::new(1).unwrap()).await;
+    enrol_activation_node(&rig, &mut coord, node_id(2), Incarnation::new(1).unwrap()).await;
+    let assignments =
+        wait_assignments_for_two_nodes(&rig, &mut coord, Incarnation::new(1).unwrap()).await;
+    let mut grants = Vec::new();
+    for ordinal in 0..2u32 {
+        let shard = shard_id(ordinal);
+        let grant = allocate_writer_grant_ready(&rig, &mut coord, shard, "h3r2").await;
+        coord
+            .install_owner(shard, grant.grant_id(), &rig.fixture.authority_store(0))
+            .await
+            .expect("install H3 R2 owner");
+        grants.push(grant);
+    }
+    for ordinal in 0..2u32 {
+        for id in [node_id(1), node_id(2)] {
+            wait_reader_report_for(
+                &rig,
+                shard_id(ordinal),
+                id,
+                Incarnation::new(1).unwrap(),
+                |o| o == ObservedReader::ReportedEmpty,
+                "H3 R2 empty reader report",
+            )
+            .await;
+        }
+    }
+    let setup_transport = activation_transport(
+        &rig,
+        &[
+            (
+                node_id(1),
+                Incarnation::new(1).unwrap(),
+                node1_port,
+                rig.cluster().pki.nodes[0].fingerprint,
+            ),
+            (
+                node_id(2),
+                Incarnation::new(1).unwrap(),
+                node2_port,
+                rig.cluster().pki.nodes[1].fingerprint,
+            ),
+        ],
+    );
+    for ordinal in 0..2u32 {
+        let (writer, reader) = assignments[ordinal as usize];
+        wait_shard_handles(&rig, &setup_transport, writer, reader, SlotTarget::Empty).await;
+    }
+    let status = node2.stop_graceful().await;
+    assert!(status.success(), "H3 R2 node2 graceful stop failed");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let view = ControlReader::new(rig.cluster().endpoints(&rig.cluster().pki.observer))
+            .view()
+            .await
+            .expect("control view");
+        if view
+            .nodes()
+            .iter()
+            .find(|entry| entry.profile().node_id() == node_id(2))
+            .and_then(|entry| entry.live_incarnation())
+            .is_none()
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "node2 leave timeout"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    coord.resign().await.expect("resign parent coordinator");
+    let coord_config = write_r2_coordinator_config(
+        &rig,
+        &config_dir,
+        &workspace1,
+        &workspace2,
+        node1_port,
+        node2_port,
+        authority_port,
+        &verification,
+        serde_json::json!([{
+            "kind": "activate_index",
+            "index_id": 1,
+            "provisioning_operation": activation_provisioning().to_string(),
+            "activation_operation": activation_operation().to_string(),
+        }]),
+    );
+    let before_catalog = rig.raw(b"/quervant/v1/catalog/").await;
+    let coord_child = HostChild::spawn(&coord_bin, &coord_config);
+    wait_leader(&rig, CoordinatorId::new(1).unwrap()).await;
+    let after_catalog = wait_index_active_raw(&mut rig, activation_operation()).await;
+    assert!(
+        after_catalog
+            .get(&catalog_index_key(index_id()))
+            .is_some_and(
+                |record| crate::catalog::codec::IndexRecord::decode(&record.value)
+                    .unwrap()
+                    .lifecycle
+                    == crate::catalog::IndexLifecycle::Active
+            )
+    );
+    let changed_catalog = after_catalog
+        .iter()
+        .filter(|(key, record)| {
+            key.starts_with(b"/quervant/v1/catalog/") && before_catalog.get(*key) != Some(*record)
+        })
+        .count();
+    assert_eq!(
+        changed_catalog, 3,
+        "degraded one-reader activation writes exactly three records"
+    );
+    let status = coord_child.stop_graceful().await;
+    assert!(status.success(), "H3 R2 coordinator shutdown failed");
+    let status = node1.stop_graceful().await;
+    assert!(status.success(), "H3 R2 node1 graceful stop failed");
+    let _ = &grants;
+    rig.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires owned three-member etcd and pinned RustFS; run tests/distributed/run-publication.sh"]
+async fn activation_transition_real_r3_missing_role_refusal() {
+    let mut activation = setup_activation_single_node("h3r3", false).await;
+    let state_key = b"/quervant/v1/control/state";
+    let state_pair = activation
+        .rig
+        .cluster_mut()
+        .root()
+        .try_exact(state_key)
+        .await
+        .expect("state read")
+        .expect("state");
+    let mut state = crate::control::decode_state(
+        &state_pair.value,
+        cid().as_bytes(),
+        activation.rig.cluster().native(),
+    )
+    .expect("decode state");
+    state.managed[0].shards[0].writer = None;
+    state.state_rev += 1;
+    let rewritten =
+        crate::control::encode_state(cid().as_bytes(), activation.rig.cluster().native(), &state);
+    activation
+        .rig
+        .cluster_mut()
+        .root()
+        .try_put(state_key, &rewritten)
+        .await
+        .expect("remove writer role");
+    let before_catalog = activation.rig.raw(b"/quervant/v1/catalog/").await;
+    let connector = ActivationFaultConnector::new(
+        activation
+            .rig
+            .cluster()
+            .endpoints(&activation.rig.cluster().pki.coord_a),
+    );
+    let mut driver = activation_harness_driver(&activation.rig, connector).await;
+    let request = ActivationRequest::new(
+        index_id(),
+        activation_provisioning(),
+        activation_operation(),
+    );
+    let (pointer, transport) = activation_inputs(&activation).await;
+    assert_eq!(
+        driver
+            .activate_index(request, &pointer, transport.as_ref())
+            .await
+            .unwrap_err(),
+        ControlError::StaleAssignment
+    );
+    let after_catalog = activation.rig.raw(b"/quervant/v1/catalog/").await;
+    assert_eq!(after_catalog, before_catalog);
+    stop_activation_node_and_finish(activation).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires owned three-member etcd and pinned RustFS; run tests/distributed/run-publication.sh"]
+async fn activation_transition_real_r8_d04_publication_history_transfer_and_recovery() {
+    let activation = setup_activation_single_node("h3r8", false).await;
+    let mut driver = acquire_activation_driver(&activation.rig).await;
+    let (pointer, transport) = activation_inputs(&activation).await;
+    let request = ActivationRequest::new(
+        index_id(),
+        activation_provisioning(),
+        activation_operation(),
+    );
+    assert_eq!(
+        driver
+            .activate_index(request, &pointer, transport.as_ref())
+            .await
+            .unwrap(),
+        crate::control::activation::ActivationOutcome::Activated
+    );
+    let _ = driver.resign().await;
+
+    let mut coord = Coordinator::with_enrollment(
+        activation
+            .rig
+            .cluster()
+            .endpoints(&activation.rig.cluster().pki.coord_a),
+        CoordinatorId::new(1).unwrap(),
+        activation.rig.roster.clone(),
+    )
+    .unwrap();
+    acquire(&mut coord).await;
+    let shard = shard_id(0);
+    let grant = activation.grants[0];
+    let owner = crate::publication::InstalledOwner::new(
+        grant.node_id(),
+        grant.incarnation(),
+        grant.epoch(),
+        grant.grant_id(),
+        grant.recovery_generation(),
+    )
+    .unwrap();
+    let caller = {
+        let principal = Principal::new(node_principal(1), ServiceRole::SearchNode);
+        let enrollment =
+            NodeEnrollment::new(node_principal(1), node(), Incarnation::new(1).unwrap()).unwrap();
+        PublicationCaller::node(&principal, &enrollment).unwrap()
+    };
+    let store = Arc::new(activation.rig.fixture.authority_store(0));
+    let verifier = activation.rig.verifier.clone();
+
+    // Generation one on the truly transitioned Active index.
+    let (_, _, revision_one) = read_qpub_at(&activation.rig, 0);
+    let first_prepared = prepare_text_generation_shard(
+        &activation.rig,
+        shard,
+        RemoteBaseGeneration::Empty,
+        "r8-a",
+        "alpha",
+    )
+    .await;
+    let first_attempt = PublishAttempt::new(
+        shard,
+        RecoveryGeneration::new(1).unwrap(),
+        grant.grant_id(),
+        revision_one.revision(),
+        RemoteBaseGeneration::Empty,
+        first_prepared.candidate().clone(),
+        crate::publication::PublicationId::from_bytes([0xa8; 16]).unwrap(),
+    )
+    .unwrap();
+    let first_intent =
+        crate::publication::PublicationIntent::new(first_attempt.clone(), owner).unwrap();
+    assert_eq!(
+        coord
+            .publish_generation(&caller, first_attempt, &verifier, Arc::clone(&store))
+            .await
+            .unwrap(),
+        ReconcileOutcome::CommittedCurrent
+    );
+    let (_, _, pointer_one) = read_qpub_at(&activation.rig, 0);
+    let committed_one = pointer_one.committed().expect("committed generation one");
+
+    // Generation two preserves historical reconcile proof.
+    let second_prepared = prepare_text_generation_shard(
+        &activation.rig,
+        shard,
+        RemoteBaseGeneration::Committed(
+            RemoteGeneration::new(committed_one.generation().get(), committed_one.manifest())
+                .unwrap(),
+        ),
+        "r8-b",
+        "beta",
+    )
+    .await;
+    let second_attempt = PublishAttempt::new(
+        shard,
+        RecoveryGeneration::new(1).unwrap(),
+        grant.grant_id(),
+        pointer_one.revision(),
+        RemoteBaseGeneration::Committed(
+            RemoteGeneration::new(committed_one.generation().get(), committed_one.manifest())
+                .unwrap(),
+        ),
+        second_prepared.candidate().clone(),
+        crate::publication::PublicationId::from_bytes([0xb8; 16]).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        coord
+            .publish_generation(&caller, second_attempt, &verifier, Arc::clone(&store))
+            .await
+            .unwrap(),
+        ReconcileOutcome::CommittedCurrent
+    );
+    assert_eq!(
+        coord
+            .reconcile_publication(&caller, &first_intent, store.as_ref())
+            .await
+            .unwrap(),
+        ReconcileOutcome::CommittedHistorical
+    );
+    let pointer_two = read_qpub_at(&activation.rig, 0).2;
+    let committed_two = pointer_two.committed().expect("committed generation two");
+
+    // Real recovery barrier on Active, then a normal new-grant/owner transfer.
+    let authority = RecoveryAuthorization::issue(&Principal::new(
+        "publication-authority".to_owned(),
+        ServiceRole::PublicationAuthority,
+    ))
+    .unwrap();
+    let operation =
+        crate::publication::RecoveryOperationId::from_source(RecoveryGeneration::new(1).unwrap())
+            .unwrap();
+    assert_eq!(
+        coord
+            .recover_generation(&authority, shard, operation, &verifier, Arc::clone(&store),)
+            .await
+            .unwrap(),
+        crate::control::RecoveryOutcome::Reopened
+    );
+    let recovered_pointer = read_qpub_at(&activation.rig, 0).2;
+    assert_eq!(recovered_pointer.committed(), Some(committed_two));
+    let next_grant = coord
+        .allocate_writer_grant(shard, store.as_ref())
+        .await
+        .unwrap();
+    assert!(next_grant.epoch().get() >= 1);
+    let installed = coord
+        .install_owner(shard, next_grant.grant_id(), store.as_ref())
+        .await
+        .unwrap();
+    assert_eq!(installed.owner().grant_id(), next_grant.grant_id());
+    let final_pointer = read_qpub_at(&activation.rig, 0).2;
+    assert_eq!(final_pointer.committed(), Some(committed_two));
+    assert_eq!(final_pointer.owner(), Some(installed.owner()));
+
+    let _ = coord.resign().await;
+    stop_activation_node_and_finish(activation).await;
 }

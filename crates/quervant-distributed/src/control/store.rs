@@ -15,9 +15,10 @@ use crate::catalog::{
 };
 
 use super::backend::{
-    CATALOG_META_KEY, CONTROL_PREFIX, ControlBackend, ControlCompare, ControlTxn, ControlWrite,
-    DesiredTxn, EnrollmentKind, EnrollmentTxn, GrantTxn, ProvisioningKind, ProvisioningTxn,
-    RecoveryTxn, epoch_key, leader_key, live_key, map_range_failure, state_key, term_key,
+    ActivationTxn, CATALOG_META_KEY, CONTROL_PREFIX, ControlBackend, ControlCompare, ControlTxn,
+    ControlWrite, DesiredTxn, EnrollmentKind, EnrollmentTxn, GrantTxn, ProvisioningKind,
+    ProvisioningTxn, RecoveryTxn, epoch_key, leader_key, live_key, map_range_failure, state_key,
+    term_key,
 };
 use super::codec;
 use super::types::{
@@ -1030,6 +1031,35 @@ impl<B: ControlBackend> Store<B> {
 }
 
 impl<B: ControlBackend> Store<B> {
+    /// Classify an activation request at the snapshot's pinned anchor without
+    /// any domain scan, probe or mutation.
+    pub(crate) async fn activation_precheck(
+        &mut self,
+        deadline: tokio::time::Instant,
+        snapshot: &Snapshot,
+        index: IndexId,
+        provisioning_operation: ProvisioningOperationId,
+        activation_operation: crate::catalog::OperationId,
+    ) -> ControlResult<crate::catalog::store::ActivationPrecheck> {
+        let cluster = self.cluster_id;
+        let native = self.native;
+        let mut catalog = Catalog::new(&mut self.backend, cluster, native);
+        catalog
+            .control_activation_precheck(
+                deadline,
+                &snapshot.guard,
+                index,
+                provisioning_operation,
+                activation_operation,
+            )
+            .await
+            .map_err(|error| match error {
+                crate::catalog::CatalogError::NotFound => ControlError::MissingAuthority,
+                crate::catalog::CatalogError::InvalidLifecycle => ControlError::InvalidLifecycle,
+                other => super::types::map_catalog(other),
+            })
+    }
+
     /// Read and validate the exact catalog/provisioning/admission-operation
     /// records for activation evidence at the snapshot's pinned anchor.
     #[allow(dead_code)]
@@ -1162,6 +1192,44 @@ impl<B: ControlBackend> Store<B> {
             Ok(Ok(None)) => Err(ControlError::MissingAuthority),
             Ok(Err(error)) => Err(map_provisioning_catalog(error)),
         }
+    }
+
+    /// Submit one admitted activation transaction under the absolute budget.
+    pub(crate) async fn submit_activation(
+        &mut self,
+        deadline: tokio::time::Instant,
+        spec: ActivationTxn,
+        read_r: i64,
+    ) -> ControlResult<CommitOutcome> {
+        if spec.cluster != *self.cluster_id.as_bytes() || spec.native != self.native {
+            return Err(ControlError::InvalidInput);
+        }
+        spec.validate()?;
+        crate::control::backend::check_deadline(deadline)?;
+        let future = self.backend.activation_txn(spec);
+        let outcome = tokio::time::timeout_at(deadline, future).await;
+        let reply: TxnReply = match outcome {
+            Err(_elapsed) => return Err(ControlError::AmbiguousWrite),
+            Ok(Err(_failure)) => return Err(ControlError::AmbiguousWrite),
+            Ok(Ok(reply)) => reply,
+        };
+        if crate::control::backend::check_deadline(deadline).is_err()
+            || reply.native_cluster_id == 0
+            || reply.native_cluster_id != self.native
+            || reply.revision <= 0
+            || reply.revision < read_r
+        {
+            return Err(ControlError::AmbiguousWrite);
+        }
+        if !reply.succeeded {
+            return Ok(CommitOutcome::Conflict);
+        }
+        if reply.revision == read_r {
+            return Err(ControlError::AmbiguousWrite);
+        }
+        Ok(CommitOutcome::Committed {
+            revision: reply.revision,
+        })
     }
 
     /// Submit one admitted grant transaction under the absolute budget.

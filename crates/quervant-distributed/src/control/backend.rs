@@ -10,21 +10,25 @@ use std::pin::Pin;
 use std::time::Duration;
 
 use crate::catalog::codec::{
-    GrantAllocation, INITIAL_RECOVERY_GENERATION, PHASE_FENCING, PHASE_FINISHING, PHASE_NORMAL,
-    PHASE_RECONCILING, RecoveryControl,
+    GrantAllocation, INITIAL_RECOVERY_GENERATION, IndexRecord, MetaRecord, PHASE_FENCING,
+    PHASE_FINISHING, PHASE_NORMAL, PHASE_RECONCILING, ReceiptRecord, RecoveryControl,
 };
 use crate::catalog::kv::{
     CompareSpec, Kv, KvFailure, MAX_KEY_BYTES, MAX_TXN_BYTES, MAX_VALUE_BYTES, RangeReply,
     RangeSpec, TxnReply, TxnSpec, WriteSpec,
 };
-use crate::catalog::{IndexId, IndexName, LogicalShardId, OperationId, ProvisioningOperationId};
+use crate::catalog::types::command_tag;
+use crate::catalog::{
+    ClusterId, IndexId, IndexLifecycle, IndexName, LogicalShardId, OperationId,
+    ProvisioningOperationId,
+};
 use crate::enrollment::{
     ENROLLMENT_PREFIX, EnrollmentKey, MAX_ENROLMENTS, classify_enrollment_key, count_key,
     denial_key, leaf_key, node_key, principal_key,
 };
 use crate::publication::RecoveryOperationId;
 
-use super::types::{ControlError, ControlResult, Incarnation, NodeId};
+use super::types::{ControlError, ControlResult, Incarnation, MAX_NODES, NodeId};
 
 /// The absolute per-operation budget.
 pub(crate) const OPERATION_BUDGET: Duration = Duration::from_secs(10);
@@ -139,6 +143,13 @@ pub(crate) enum ControlCompare {
     ValueEq(Vec<u8>, Vec<u8>),
     LeaseEq(Vec<u8>, i64),
     PrefixVersionZero(Vec<u8>),
+    /// Every existing key in `[prefix, end)` must have `mod_revision < bound`.
+    /// Only the dedicated activation route admits this range guard.
+    PrefixModRevisionBefore {
+        prefix: Vec<u8>,
+        end: Vec<u8>,
+        bound: i64,
+    },
 }
 
 impl ControlCompare {
@@ -149,6 +160,7 @@ impl ControlCompare {
             | Self::ValueEq(key, _)
             | Self::LeaseEq(key, _)
             | Self::PrefixVersionZero(key) => key,
+            Self::PrefixModRevisionBefore { prefix, .. } => prefix,
         }
     }
 
@@ -159,6 +171,7 @@ impl ControlCompare {
             Self::ValueEq(..) => 3,
             Self::LeaseEq(..) => 4,
             Self::PrefixVersionZero(..) => 5,
+            Self::PrefixModRevisionBefore { .. } => 6,
         }
     }
 }
@@ -297,6 +310,8 @@ fn validate_control_parts(
             .ok_or(ControlError::CorruptMetadata)?;
         let kind = if matches!(compare, ControlCompare::PrefixVersionZero(_)) {
             None
+        } else if matches!(compare, ControlCompare::PrefixModRevisionBefore { .. }) {
+            return Err(ControlError::CorruptMetadata);
         } else if let Some(cluster) = d05_cluster
             && key.starts_with(ENROLLMENT_PREFIX)
         {
@@ -342,6 +357,9 @@ fn validate_control_parts(
                 if prefix.as_slice() != CONTROL_PREFIX {
                     return Err(ControlError::CorruptMetadata);
                 }
+            }
+            ControlCompare::PrefixModRevisionBefore { .. } => {
+                return Err(ControlError::CorruptMetadata);
             }
         }
         let identity = (compare.kind_tag(), key.to_vec());
@@ -640,6 +658,9 @@ impl ProvisioningTxn {
                 ControlCompare::PrefixVersionZero(_) => {
                     return Err(ControlError::CorruptMetadata);
                 }
+                ControlCompare::PrefixModRevisionBefore { .. } => {
+                    return Err(ControlError::CorruptMetadata);
+                }
             }
             let identity = (compare.kind_tag(), key.to_vec());
             if seen_compares.contains(&identity) {
@@ -893,6 +914,9 @@ impl GrantTxn {
                 ControlCompare::PrefixVersionZero(_) => {
                     return Err(ControlError::CorruptMetadata);
                 }
+                ControlCompare::PrefixModRevisionBefore { .. } => {
+                    return Err(ControlError::CorruptMetadata);
+                }
             }
             let identity = (compare.kind_tag(), key.to_vec());
             if seen_compares.contains(&identity) {
@@ -1061,6 +1085,9 @@ impl RecoveryTxn {
                     }
                 }
                 ControlCompare::PrefixVersionZero(_) => {
+                    return Err(ControlError::CorruptMetadata);
+                }
+                ControlCompare::PrefixModRevisionBefore { .. } => {
                     return Err(ControlError::CorruptMetadata);
                 }
             }
@@ -1273,7 +1300,8 @@ fn validate_leader_guard(
                 }
                 lease_seen = true;
             }
-            ControlCompare::PrefixVersionZero(_) => {
+            ControlCompare::PrefixVersionZero(_)
+            | ControlCompare::PrefixModRevisionBefore { .. } => {
                 return Err(ControlError::CorruptMetadata);
             }
         }
@@ -1652,6 +1680,9 @@ impl EnrollmentTxn {
                         return Err(ControlError::CorruptMetadata);
                     }
                 }
+                ControlCompare::PrefixModRevisionBefore { .. } => {
+                    return Err(ControlError::CorruptMetadata);
+                }
             }
             if !matches!(compare, ControlCompare::PrefixVersionZero(_)) {
                 if key.starts_with(ENROLLMENT_PREFIX) {
@@ -1951,6 +1982,501 @@ impl EnrollmentTxn {
     }
 }
 
+// ---------------------------------------------------------------------------
+// D05-H3 activation transaction route.
+// ---------------------------------------------------------------------------
+
+/// Exact allowed key classes for one activation transaction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ActivationKey {
+    Meta,
+    Term,
+    State,
+    Leader,
+    Epoch(NodeId),
+    Live(NodeId),
+    Index,
+    Name,
+    Schema,
+    Provisioning,
+    Op,
+    Denial(NodeId, Incarnation),
+    GrantRange,
+    RecoveryRange,
+}
+
+fn classify_activation_key(
+    key: &[u8],
+    cluster: &[u8; 16],
+    index: IndexId,
+) -> ControlResult<ActivationKey> {
+    if key == CATALOG_META_KEY {
+        return Ok(ActivationKey::Meta);
+    }
+    if key == b"/quervant/v1/control/term" {
+        return Ok(ActivationKey::Term);
+    }
+    if key == b"/quervant/v1/control/state" {
+        return Ok(ActivationKey::State);
+    }
+    if key == b"/quervant/v1/control/leader" {
+        return Ok(ActivationKey::Leader);
+    }
+    if key == crate::catalog::store::activation_grant_prefix(index).as_slice() {
+        return Ok(ActivationKey::GrantRange);
+    }
+    if key == crate::catalog::store::activation_recovery_prefix(index).as_slice() {
+        return Ok(ActivationKey::RecoveryRange);
+    }
+    if let Some(rest) = key.strip_prefix(b"/quervant/v1/control/nodes/") {
+        let text = std::str::from_utf8(rest).map_err(|_| ControlError::CorruptMetadata)?;
+        if text.len() < 16 {
+            return Err(ControlError::CorruptMetadata);
+        }
+        let (id, suffix) = text.split_at(16);
+        let node = NodeId::parse(id).map_err(|_| ControlError::CorruptMetadata)?;
+        return match suffix {
+            "/epoch" => Ok(ActivationKey::Epoch(node)),
+            "/live" => Ok(ActivationKey::Live(node)),
+            _ => Err(ControlError::CorruptMetadata),
+        };
+    }
+    if key == crate::catalog::store::index_key(index).as_slice() {
+        return Ok(ActivationKey::Index);
+    }
+    if key == crate::catalog::store::provisioning_key(index).as_slice() {
+        return Ok(ActivationKey::Provisioning);
+    }
+    if key.starts_with(b"/quervant/v1/catalog/ops/") {
+        let _ = op_key_index(key)?;
+        return Ok(ActivationKey::Op);
+    }
+    if key.starts_with(b"/quervant/v1/catalog/names/") {
+        let text = std::str::from_utf8(&key[b"/quervant/v1/catalog/names/".len()..])
+            .map_err(|_| ControlError::CorruptMetadata)?;
+        IndexName::new(text).map_err(|_| ControlError::CorruptMetadata)?;
+        return Ok(ActivationKey::Name);
+    }
+    if key.starts_with(b"/quervant/v1/catalog/schemas/") {
+        let rest = &key[b"/quervant/v1/catalog/schemas/".len()..];
+        let text = std::str::from_utf8(rest).map_err(|_| ControlError::CorruptMetadata)?;
+        let (id_text, version) = text.split_once('/').ok_or(ControlError::CorruptMetadata)?;
+        let parsed = id_text
+            .parse::<u64>()
+            .map_err(|_| ControlError::CorruptMetadata)?;
+        let expected_index = format!("{index}");
+        if id_text != expected_index
+            || exact_hex_u64(version).is_none_or(|value| value == 0)
+            || parsed == 0
+        {
+            return Err(ControlError::CorruptMetadata);
+        }
+        return Ok(ActivationKey::Schema);
+    }
+    if key.starts_with(ENROLLMENT_PREFIX) {
+        return match classify_enrollment_key(key, cluster)? {
+            EnrollmentKey::Denial(node, incarnation) => {
+                Ok(ActivationKey::Denial(node, incarnation))
+            }
+            _ => Err(ControlError::CorruptMetadata),
+        };
+    }
+    Err(ControlError::CorruptMetadata)
+}
+
+fn op_key_index(key: &[u8]) -> ControlResult<OperationId> {
+    let rest = key
+        .strip_prefix(b"/quervant/v1/catalog/ops/")
+        .ok_or(ControlError::CorruptMetadata)?;
+    let text = std::str::from_utf8(rest).map_err(|_| ControlError::CorruptMetadata)?;
+    OperationId::parse(text).map_err(|_| ControlError::CorruptMetadata)
+}
+
+/// One validated D05-H3 activation transaction. This route is deliberately
+/// distinct from the ordinary control, provisioning, grant and recovery routes:
+/// it admits only the exact activation compare/denial/range guards and the
+/// three durable catalog writes (meta, Active index and Activate receipt).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ActivationTxn {
+    pub(crate) cluster: [u8; 16],
+    pub(crate) native: u64,
+    pub(crate) index: IndexId,
+    pub(crate) operation: OperationId,
+    pub(crate) provisioning_operation: ProvisioningOperationId,
+    pub(crate) participants: Vec<(NodeId, Incarnation)>,
+    pub(crate) compares: Vec<ControlCompare>,
+    pub(crate) writes: Vec<ControlWrite>,
+}
+
+impl ActivationTxn {
+    /// Validate the complete activation route independently of the builder.
+    pub(crate) fn validate(&self) -> ControlResult<()> {
+        let cluster_id =
+            ClusterId::from_bytes(self.cluster).map_err(|_| ControlError::CorruptMetadata)?;
+        if self.native == 0
+            || self.compares.is_empty()
+            || self.compares.len() > MAX_CONTROL_COMPARES
+            || self.writes.len() != MAX_CONTROL_WRITES
+            || self.participants.len() > MAX_NODES
+        {
+            return Err(ControlError::CorruptMetadata);
+        }
+        let mut participants = self.participants.clone();
+        participants.sort_unstable();
+        participants.dedup();
+        if participants.len() != self.participants.len() {
+            return Err(ControlError::CorruptMetadata);
+        }
+
+        // Decode and cross-check the three exact writes first so comparison key
+        // relationships can be validated against the actual written records.
+        let mut meta_write: Option<&[u8]> = None;
+        let mut index_write: Option<&[u8]> = None;
+        let mut receipt_write: Option<&[u8]> = None;
+        let mut write_keys: Vec<&[u8]> = Vec::with_capacity(3);
+        let mut total = 0usize;
+        for write in &self.writes {
+            let key = write.key();
+            if key.is_empty() || key.len() > MAX_KEY_BYTES || write_keys.contains(&key) {
+                return Err(ControlError::CorruptMetadata);
+            }
+            write_keys.push(key);
+            total = total
+                .checked_add(key.len())
+                .ok_or(ControlError::LimitExceeded)?;
+            let ControlWrite::Put {
+                key,
+                value,
+                lease: None,
+            } = write
+            else {
+                return Err(ControlError::CorruptMetadata);
+            };
+            if value.is_empty() || value.len() > MAX_VALUE_BYTES {
+                return Err(ControlError::CorruptMetadata);
+            }
+            total = total
+                .checked_add(value.len())
+                .ok_or(ControlError::LimitExceeded)?;
+            if *key == CATALOG_META_KEY {
+                meta_write = Some(value);
+            } else if *key == crate::catalog::store::index_key(self.index) {
+                index_write = Some(value);
+            } else if *key == crate::catalog::store::op_key(self.operation) {
+                receipt_write = Some(value);
+            } else {
+                return Err(ControlError::CorruptMetadata);
+            }
+        }
+        let meta = MetaRecord::decode(meta_write.ok_or(ControlError::CorruptMetadata)?)
+            .map_err(|_| ControlError::CorruptMetadata)?;
+        let index = IndexRecord::decode(index_write.ok_or(ControlError::CorruptMetadata)?)
+            .map_err(|_| ControlError::CorruptMetadata)?;
+        let receipt = ReceiptRecord::decode(receipt_write.ok_or(ControlError::CorruptMetadata)?)
+            .map_err(|_| ControlError::CorruptMetadata)?;
+        if meta.cluster_id.as_bytes() != &self.cluster
+            || meta.native_etcd_id != self.native
+            || index.cluster_id.as_bytes() != &self.cluster
+            || index.index_id != self.index
+            || index.lifecycle != IndexLifecycle::Active
+            || index.entry_version.get() != meta.catalog_version.get()
+            || receipt.cluster_id.as_bytes() != &self.cluster
+            || receipt.operation_id != self.operation
+            || receipt.command_kind != command_tag::ACTIVATE
+            || receipt.index_id != self.index
+            || receipt.resulting_lifecycle != IndexLifecycle::Active
+            || receipt.resulting_name != index.name
+            || receipt.resulting_schema_version != index.schema_version
+            || receipt.resulting_schema_sha != index.schema_sha
+            || receipt.catalog_version != meta.catalog_version
+        {
+            return Err(ControlError::CorruptMetadata);
+        }
+        let digest = crate::catalog::store::activate_digest(
+            cluster_id,
+            self.operation,
+            self.index,
+            self.provisioning_operation,
+        );
+        if receipt.command_sha != digest {
+            return Err(ControlError::CorruptMetadata);
+        }
+
+        #[derive(Default)]
+        struct NodeGuard {
+            epoch_absent: bool,
+            epoch_mod: bool,
+            live_absent: bool,
+            live_mod: bool,
+            live_lease: bool,
+        }
+
+        let mut meta_mod = false;
+        let mut meta_value: Option<&[u8]> = None;
+        let mut term_mod = false;
+        let mut term_value: Option<&[u8]> = None;
+        let mut state_mod = false;
+        let mut state_value: Option<&[u8]> = None;
+        let mut leader_absent = false;
+        let mut leader_mod = false;
+        let mut leader_value = false;
+        let mut leader_lease = false;
+        let mut index_mod = false;
+        let mut name_mod = false;
+        let mut schema_mod = false;
+        let mut provisioning_mod = false;
+        let mut operation_zero = false;
+        let mut grant_range = false;
+        let mut recovery_range = false;
+        let mut denial_seen = vec![false; participants.len()];
+        let mut node_classes: std::collections::BTreeMap<NodeId, NodeGuard> =
+            std::collections::BTreeMap::new();
+        let mut seen: Vec<(u8, Vec<u8>)> = Vec::with_capacity(self.compares.len());
+        let expected_index_key = crate::catalog::store::index_key(self.index);
+        let expected_name_key = crate::catalog::store::name_key(&index.name);
+        let expected_schema_key =
+            crate::catalog::store::schema_key(self.index, index.schema_version);
+        let expected_provisioning_key = crate::catalog::store::provisioning_key(self.index);
+        let expected_op_key = crate::catalog::store::op_key(self.operation);
+
+        for compare in &self.compares {
+            let key = compare.key();
+            if key.is_empty() || key.len() > MAX_KEY_BYTES {
+                return Err(ControlError::CorruptMetadata);
+            }
+            total = total
+                .checked_add(key.len())
+                .ok_or(ControlError::LimitExceeded)?;
+            let class = classify_activation_key(key, &self.cluster, self.index)?;
+            let identity = (compare.kind_tag(), key.to_vec());
+            if seen.contains(&identity) {
+                return Err(ControlError::CorruptMetadata);
+            }
+            seen.push(identity);
+            match compare {
+                ControlCompare::PrefixModRevisionBefore { prefix, end, bound } => {
+                    if *bound <= 0
+                        || prefix.as_slice() != key
+                        || end.len() > MAX_KEY_BYTES
+                        || end <= prefix
+                        || *end != crate::catalog::kv::prefix_end(prefix)
+                    {
+                        return Err(ControlError::CorruptMetadata);
+                    }
+                    total = total
+                        .checked_add(end.len())
+                        .ok_or(ControlError::LimitExceeded)?;
+                    match class {
+                        ActivationKey::GrantRange if !grant_range => grant_range = true,
+                        ActivationKey::RecoveryRange if !recovery_range => recovery_range = true,
+                        _ => return Err(ControlError::CorruptMetadata),
+                    }
+                }
+                ControlCompare::VersionEq(_, expected) => {
+                    if *expected < 0 {
+                        return Err(ControlError::CorruptMetadata);
+                    }
+                    match class {
+                        ActivationKey::Op
+                            if key == expected_op_key.as_slice() && *expected == 0 =>
+                        {
+                            if operation_zero {
+                                return Err(ControlError::CorruptMetadata);
+                            }
+                            operation_zero = true;
+                        }
+                        ActivationKey::Leader
+                            if *expected == 0
+                                && !leader_mod
+                                && !leader_value
+                                && !leader_lease
+                                && !leader_absent =>
+                        {
+                            leader_absent = true;
+                        }
+                        ActivationKey::Epoch(node) if *expected == 0 => {
+                            let entry = node_classes.entry(node).or_default();
+                            if entry.epoch_absent || entry.epoch_mod {
+                                return Err(ControlError::CorruptMetadata);
+                            }
+                            entry.epoch_absent = true;
+                        }
+                        ActivationKey::Live(node) if *expected == 0 => {
+                            let entry = node_classes.entry(node).or_default();
+                            if entry.live_absent || entry.live_mod || entry.live_lease {
+                                return Err(ControlError::CorruptMetadata);
+                            }
+                            entry.live_absent = true;
+                        }
+                        ActivationKey::Denial(node, incarnation) if *expected == 0 => {
+                            let position = participants
+                                .binary_search_by_key(&node, |(candidate, _)| *candidate)
+                                .ok()
+                                .filter(|position| participants[*position].1 == incarnation)
+                                .ok_or(ControlError::CorruptMetadata)?;
+                            if denial_seen[position]
+                                || key != denial_key(&self.cluster, node, incarnation).as_slice()
+                            {
+                                return Err(ControlError::CorruptMetadata);
+                            }
+                            denial_seen[position] = true;
+                        }
+                        _ => return Err(ControlError::CorruptMetadata),
+                    }
+                }
+                ControlCompare::ModRevisionEq(_, expected) => {
+                    if *expected <= 0 {
+                        return Err(ControlError::CorruptMetadata);
+                    }
+                    match class {
+                        ActivationKey::Meta if !meta_mod => meta_mod = true,
+                        ActivationKey::Term if !term_mod => term_mod = true,
+                        ActivationKey::State if !state_mod => state_mod = true,
+                        ActivationKey::Leader if !leader_absent && !leader_mod => leader_mod = true,
+                        ActivationKey::Epoch(node) => {
+                            let entry = node_classes.entry(node).or_default();
+                            if entry.epoch_absent || entry.epoch_mod {
+                                return Err(ControlError::CorruptMetadata);
+                            }
+                            entry.epoch_mod = true;
+                        }
+                        ActivationKey::Live(node) => {
+                            let entry = node_classes.entry(node).or_default();
+                            if entry.live_absent || entry.live_mod || entry.live_lease {
+                                return Err(ControlError::CorruptMetadata);
+                            }
+                            entry.live_mod = true;
+                        }
+                        ActivationKey::Index
+                            if !index_mod && key == expected_index_key.as_slice() =>
+                        {
+                            index_mod = true;
+                        }
+                        ActivationKey::Name if !name_mod && key == expected_name_key.as_slice() => {
+                            name_mod = true;
+                        }
+                        ActivationKey::Schema
+                            if !schema_mod && key == expected_schema_key.as_slice() =>
+                        {
+                            schema_mod = true;
+                        }
+                        ActivationKey::Provisioning
+                            if !provisioning_mod && key == expected_provisioning_key.as_slice() =>
+                        {
+                            provisioning_mod = true;
+                        }
+                        _ => return Err(ControlError::CorruptMetadata),
+                    }
+                }
+                ControlCompare::ValueEq(_, value) => {
+                    if value.is_empty() || value.len() > MAX_VALUE_BYTES {
+                        return Err(ControlError::CorruptMetadata);
+                    }
+                    total = total
+                        .checked_add(value.len())
+                        .ok_or(ControlError::LimitExceeded)?;
+                    match class {
+                        ActivationKey::Meta => {
+                            if meta_value.replace(value.as_slice()).is_some() {
+                                return Err(ControlError::CorruptMetadata);
+                            }
+                        }
+                        ActivationKey::Term => {
+                            if term_value.replace(value.as_slice()).is_some() {
+                                return Err(ControlError::CorruptMetadata);
+                            }
+                        }
+                        ActivationKey::State => {
+                            if state_value.replace(value.as_slice()).is_some() {
+                                return Err(ControlError::CorruptMetadata);
+                            }
+                        }
+                        ActivationKey::Leader if !leader_absent && !leader_value => {
+                            leader_value = true;
+                        }
+                        _ => return Err(ControlError::CorruptMetadata),
+                    }
+                }
+                ControlCompare::LeaseEq(_, expected) => {
+                    if *expected <= 0 {
+                        return Err(ControlError::CorruptMetadata);
+                    }
+                    match class {
+                        ActivationKey::Leader if !leader_absent && !leader_lease => {
+                            leader_lease = true;
+                        }
+                        ActivationKey::Live(node) => {
+                            let entry = node_classes.entry(node).or_default();
+                            if entry.live_absent || entry.live_lease {
+                                return Err(ControlError::CorruptMetadata);
+                            }
+                            entry.live_lease = true;
+                        }
+                        _ => return Err(ControlError::CorruptMetadata),
+                    }
+                }
+                ControlCompare::PrefixVersionZero(_) => {
+                    return Err(ControlError::CorruptMetadata);
+                }
+            }
+        }
+
+        let nodes_valid = node_classes.values().all(|entry| {
+            let epoch_ok = entry.epoch_absent ^ entry.epoch_mod;
+            let live_ok = entry.live_absent ^ (entry.live_mod && entry.live_lease);
+            (entry.epoch_absent || entry.epoch_mod)
+                && (entry.live_absent || entry.live_mod || entry.live_lease)
+                && epoch_ok
+                && live_ok
+        });
+        if !meta_mod
+            || meta_value.is_none()
+            || !term_mod
+            || term_value.is_none()
+            || !state_mod
+            || state_value.is_none()
+            || !index_mod
+            || !name_mod
+            || !schema_mod
+            || !provisioning_mod
+            || !operation_zero
+            || !grant_range
+            || !recovery_range
+            || denial_seen.iter().any(|seen| !seen)
+            || (leader_absent && (leader_mod || leader_value || leader_lease))
+            || (!leader_absent && !(leader_mod && leader_value && leader_lease))
+            || node_classes.len() > MAX_NODES
+            || !nodes_valid
+        {
+            return Err(ControlError::CorruptMetadata);
+        }
+        let old_meta_bytes = meta_value.ok_or(ControlError::CorruptMetadata)?;
+        let old_meta =
+            MetaRecord::decode(old_meta_bytes).map_err(|_| ControlError::CorruptMetadata)?;
+        if old_meta.cluster_id.as_bytes() != &self.cluster
+            || old_meta.native_etcd_id != self.native
+            || old_meta.next_index != meta.next_index
+        {
+            return Err(ControlError::CorruptMetadata);
+        }
+        let next_version = old_meta
+            .catalog_version
+            .checked_next()
+            .map_err(|_| ControlError::LimitExceeded)?;
+        if meta.catalog_version != next_version {
+            return Err(ControlError::CorruptMetadata);
+        }
+        if total > MAX_TXN_BYTES {
+            return Err(ControlError::LimitExceeded);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn parts(&self) -> (&[ControlCompare], &[ControlWrite]) {
+        (&self.compares, &self.writes)
+    }
+}
+
 impl From<CompareSpec> for ControlCompare {
     fn from(spec: CompareSpec) -> Self {
         match spec {
@@ -2063,6 +2589,14 @@ pub(crate) trait ControlBackend: Kv + Send {
     fn desired_txn<'a>(
         &'a mut self,
         spec: DesiredTxn,
+    ) -> Pin<Box<dyn Future<Output = Result<TxnReply, KvFailure>> + Send + 'a>>;
+
+    /// Submit one admitted D05-H3 activation transaction. Exactly the fenced
+    /// activation compare/range/denial shape and three durable catalog writes
+    /// (meta, Active index and Activate receipt) are permitted.
+    fn activation_txn<'a>(
+        &'a mut self,
+        spec: ActivationTxn,
     ) -> Pin<Box<dyn Future<Output = Result<TxnReply, KvFailure>> + Send + 'a>>;
 
     /// Submit one admitted D05 enrolment transaction. Exactly the bootstrap,

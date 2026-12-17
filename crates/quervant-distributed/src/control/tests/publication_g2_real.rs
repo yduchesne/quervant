@@ -2542,6 +2542,23 @@ impl crate::control::backend::ControlBackend for ReconcileFaultBackend {
         self.inner.desired_txn(spec)
     }
 
+    fn activation_txn<'a>(
+        &'a mut self,
+        spec: crate::control::backend::ActivationTxn,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = Result<
+                        quervant_distributed::catalog::kv::TxnReply,
+                        quervant_distributed::catalog::kv::KvFailure,
+                    >,
+                > + Send
+                + 'a,
+        >,
+    > {
+        self.inner.activation_txn(spec)
+    }
+
     fn provisioning_txn<'a>(
         &'a mut self,
         spec: crate::control::backend::ProvisioningTxn,

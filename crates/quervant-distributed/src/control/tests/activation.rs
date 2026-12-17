@@ -12,23 +12,27 @@ use std::time::Duration;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
+use crate::catalog::codec::ReceiptRecord;
 use crate::catalog::codec::{
     GrantAllocation, GrantRecord, IndexRecord, MetaRecord, PHASE_FENCING, ProvisioningRecord,
     RecoveryControl,
 };
 use crate::catalog::kv::{KvFailure, MAX_TXN_BYTES, RangeReply, RangeSpec, prefix_end};
 use crate::catalog::store::{
-    activation_grant_prefix, activation_recovery_prefix, grant_key, recovery_key,
+    activation_grant_prefix, activation_recovery_prefix, grant_key, index_key as catalog_index_key,
+    meta_key, op_key, recovery_key,
 };
+use crate::catalog::types::command_tag;
 use crate::catalog::{
     CatalogVersion, EntryVersion, IndexLifecycle, LogicalShardId, OperationId,
     ProvisioningOperationId, RoutingTopology, SchemaVersion,
 };
 use crate::control::activation::{
-    ACTIVATION_DOMAIN_PAGE, ACTIVATION_PREFIX_GUARDS, ActivationEvidence, ActivationPairEvidence,
-    ActivationPlannedCompare, ActivationPlannedWrite, ActivationProbe, ActivationRequest,
-    MAX_ACTIVATION_COMPARES, MAX_ACTIVATION_DOMAIN_BYTES, MAX_PLANNED_ACTIVATION_COMPARES,
-    domain_accounting, plan_activation_guards, validate_activation_guard_projection,
+    ACTIVATION_DOMAIN_PAGE, ACTIVATION_PREFIX_GUARDS, ActivationEvidence, ActivationOutcome,
+    ActivationPairEvidence, ActivationPlannedCompare, ActivationPlannedWrite, ActivationProbe,
+    ActivationRequest, MAX_ACTIVATION_COMPARES, MAX_ACTIVATION_DOMAIN_BYTES,
+    MAX_PLANNED_ACTIVATION_COMPARES, build_activation_txn, domain_accounting,
+    plan_activation_guards, validate_activation_guard_projection,
 };
 use crate::control::driver::stored_writer_grant;
 use crate::control::lifecycle::{LifecycleRequest, LifecycleResult, WriterSlotBinding};
@@ -587,6 +591,47 @@ impl ActivationFixture {
     fn model_image(&self) -> Image {
         model_image(&self.model.lock().unwrap())
     }
+
+    async fn activate(&mut self) -> ControlResult<ActivationOutcome> {
+        self.activate_request(self.request()).await
+    }
+
+    async fn activate_request(
+        &mut self,
+        request: ActivationRequest,
+    ) -> ControlResult<ActivationOutcome> {
+        self.coord
+            .activate_index(request, self.pointers.as_ref(), self.probe.as_ref())
+            .await
+    }
+
+    async fn collect_request(
+        &mut self,
+        request: ActivationRequest,
+    ) -> ControlResult<ActivationEvidence> {
+        self.coord
+            .collect_activation_evidence(request, self.pointers.as_ref(), self.probe.as_ref())
+            .await
+    }
+
+    fn activation_txn_calls(&self) -> usize {
+        self.connector
+            .invocations()
+            .iter()
+            .filter(|invocation| matches!(invocation, ScriptInvocation::ActivationTxn(_)))
+            .count()
+    }
+
+    fn last_activation_txn(&self) -> Option<crate::control::backend::ActivationTxn> {
+        self.connector
+            .calls()
+            .into_iter()
+            .rev()
+            .find_map(|call| match call {
+                Call::ActivationTxn(spec) => Some(spec),
+                _ => None,
+            })
+    }
 }
 
 async fn fixture_with_readers(readers: &[(u64, ReaderMode)]) -> ActivationFixture {
@@ -655,7 +700,7 @@ fn seed_provisioned_catalog(
     let meta_pair = model.current(&meta_key()).unwrap().clone();
     let mut meta = MetaRecord::decode(&meta_pair.value).unwrap();
     meta.catalog_version = CatalogVersion::new(2);
-    let index_pair = model.current(&index_key(1)).unwrap().clone();
+    let index_pair = model.current(&catalog_index_key(id1())).unwrap().clone();
     let mut index = IndexRecord::decode(&index_pair.value).unwrap();
     index.lifecycle = IndexLifecycle::Provisioned;
     index.entry_version = EntryVersion::new(2).unwrap();
@@ -673,7 +718,7 @@ fn seed_provisioned_catalog(
     }
     let at = model.revision + 1;
     model.put_at(at, meta_key(), meta.encode().unwrap(), 0);
-    model.put_at(at, index_key(1), index.encode().unwrap(), 0);
+    model.put_at(at, catalog_index_key(id1()), index.encode().unwrap(), 0);
     model.put_at(
         at,
         crate::catalog::store::provisioning_key(id1()),
@@ -878,7 +923,7 @@ fn rewrite_provisioning(model: &Arc<Mutex<Model>>, edit: impl FnOnce(&mut Provis
 
 fn rewrite_index_record(model: &Arc<Mutex<Model>>, edit: impl FnOnce(&mut IndexRecord)) {
     let mut model_guard = model.lock().unwrap();
-    let key = index_key(1);
+    let key = catalog_index_key(id1());
     let pair = model_guard.current(&key).unwrap().clone();
     let mut record = IndexRecord::decode(&pair.value).unwrap();
     edit(&mut record);
@@ -2647,4 +2692,873 @@ async fn activation_f1_parked_selected_reader_denial_and_fresh_retry() {
     assert_eq!(retry.shards()[0].reader_assignment(), other);
     assert_eq!(selected_denied.probe.calls_for(selected), 1);
     assert_eq!(selected_denied.probe.calls_for(other), 1);
+}
+
+// ===========================================================================
+// D05-H3 activation transaction native acceptance (T1–T11).
+// ===========================================================================
+
+fn activation_wire(txn: &crate::control::backend::ActivationTxn) -> ControlTxn {
+    ControlTxn {
+        compares: txn.compares.clone(),
+        writes: txn.writes.clone(),
+    }
+}
+
+fn meta_catalog_version(model: &Model) -> u64 {
+    let pair = model.current(&meta_key()).expect("meta");
+    MetaRecord::decode(&pair.value)
+        .unwrap()
+        .catalog_version
+        .get()
+}
+
+fn assert_three_write_activation(
+    before: &Image,
+    after: &Image,
+    index: crate::catalog::IndexId,
+    provisioning: ProvisioningOperationId,
+    operation: OperationId,
+) {
+    let mut expected = before.1.clone();
+    let meta_pair = expected.get_mut(&meta_key()).unwrap();
+    let old_meta = MetaRecord::decode(&meta_pair.value).unwrap();
+    let next_version = old_meta.catalog_version.checked_next().unwrap();
+    let new_meta = MetaRecord {
+        cluster_id: old_meta.cluster_id,
+        native_etcd_id: old_meta.native_etcd_id,
+        next_index: old_meta.next_index,
+        catalog_version: next_version,
+    };
+    let commit = after.0;
+    meta_pair.value = new_meta.encode().unwrap();
+    meta_pair.version += 1;
+    meta_pair.mod_revision = commit;
+    let index_pair = expected.get_mut(&catalog_index_key(index)).unwrap();
+    let mut record = IndexRecord::decode(&index_pair.value).unwrap();
+    assert_eq!(record.lifecycle, IndexLifecycle::Provisioned);
+    record.lifecycle = IndexLifecycle::Active;
+    record.entry_version = EntryVersion::new(next_version.get()).unwrap();
+    let index_bytes = record.encode().unwrap();
+    index_pair.value = index_bytes.clone();
+    index_pair.version += 1;
+    index_pair.mod_revision = commit;
+    let receipt = ReceiptRecord {
+        cluster_id: old_meta.cluster_id,
+        operation_id: operation,
+        command_kind: command_tag::ACTIVATE,
+        command_sha: crate::catalog::store::activate_digest(
+            old_meta.cluster_id,
+            operation,
+            index,
+            provisioning,
+        ),
+        catalog_version: next_version,
+        index_id: index,
+        resulting_name: record.name.clone(),
+        resulting_lifecycle: IndexLifecycle::Active,
+        resulting_schema_version: record.schema_version,
+        resulting_schema_sha: record.schema_sha,
+    };
+    let receipt_bytes = receipt.encode().unwrap();
+    assert_eq!(
+        ReceiptRecord::decode(&receipt_bytes).unwrap(),
+        receipt,
+        "Activate receipt canonical round trip"
+    );
+    assert_eq!(
+        IndexRecord::decode(&index_bytes).unwrap(),
+        record,
+        "Active index canonical round trip"
+    );
+    expected.insert(
+        op_key(operation),
+        KvPair {
+            key: op_key(operation),
+            value: receipt_bytes,
+            create_revision: commit,
+            mod_revision: commit,
+            version: 1,
+            lease: 0,
+        },
+    );
+    assert_eq!(after.0, before.0 + 1);
+    assert_eq!(after.1, expected);
+}
+
+#[tokio::test]
+async fn activation_h3_t1_single_and_two_shard_exact_three_writes_and_qpub_unchanged() {
+    for (count, targets) in [
+        (1u32, vec![SlotTarget::Empty]),
+        (2u32, vec![SlotTarget::Empty, committed_for(0x71)]),
+    ] {
+        let mut fixture = ActivationFixture::new(count, 1, 1, targets.clone()).await;
+        let before = fixture.model_image();
+        let pointers_before: Vec<_> = (0..count)
+            .map(|n| fixture.pointers.get(fixture.shard(n)))
+            .collect();
+        let probes_before = fixture.probe.calls().len();
+        assert_eq!(
+            fixture.activate().await.unwrap(),
+            ActivationOutcome::Activated
+        );
+        let after = fixture.model_image();
+        assert_three_write_activation(
+            &before,
+            &after,
+            id1(),
+            fixture.provisioning,
+            fixture.activation,
+        );
+        for n in 0..count {
+            assert_eq!(
+                fixture.pointers.get(fixture.shard(n)),
+                pointers_before[n as usize]
+            );
+        }
+        assert_eq!(fixture.activation_txn_calls(), 1);
+        assert!(fixture.probe.calls().len() > probes_before);
+        assert_eq!(fixture.last_activation_txn().unwrap().writes.len(), 3);
+    }
+}
+
+#[tokio::test]
+async fn activation_h3_t2_invalid_inputs_leave_raw_map_unchanged_before_submission() {
+    #[derive(Clone, Copy, Debug)]
+    enum Case {
+        Incomplete,
+        AbsentGrant,
+        CorruptRecovery,
+        MissingWriter,
+        MissingReader,
+        StaleReport,
+        WrongIdentity,
+    }
+    for case in [
+        Case::Incomplete,
+        Case::AbsentGrant,
+        Case::CorruptRecovery,
+        Case::MissingWriter,
+        Case::MissingReader,
+        Case::StaleReport,
+        Case::WrongIdentity,
+    ] {
+        let mut fixture = ActivationFixture::new(1, 2, 1, vec![SlotTarget::Empty]).await;
+        match case {
+            Case::Incomplete => rewrite_provisioning(&fixture.model, |record| {
+                record.bitmap[0] = 0;
+            }),
+            Case::AbsentGrant => {
+                let shard = fixture.shard(0);
+                let mut model = fixture.model.lock().unwrap();
+                let at = model.revision + 1;
+                model.delete_at(at, &grant_key(shard));
+            }
+            Case::CorruptRecovery => {
+                let shard = fixture.shard(0);
+                let mut model = fixture.model.lock().unwrap();
+                let key = recovery_key(shard);
+                let versions = model.data.get_mut(&key).unwrap();
+                versions.last_mut().unwrap().value[16] ^= 0xff;
+            }
+            Case::MissingWriter => rewrite_state(&fixture.model, |state| {
+                state.managed[0].shards[0].writer = None;
+            }),
+            Case::MissingReader => rewrite_state(&fixture.model, |state| {
+                state.managed[0].shards[0].readers.clear();
+            }),
+            Case::StaleReport => {
+                let managed = fixture.managed();
+                let shard_record = &managed.shards[0];
+                let reader = &shard_record.readers[0];
+                set_reader_report(
+                    &fixture.model,
+                    reader.node_id,
+                    fixture.shard(0),
+                    reader.assignment_rev,
+                    None,
+                );
+            }
+            Case::WrongIdentity => {
+                conflict_enrollment_identity(&fixture.model, 1, 2);
+            }
+        }
+        let before = fixture.model_image();
+        assert!(fixture.activate().await.is_err(), "{case:?} must fail");
+        assert_eq!(fixture.model_image(), before, "{case:?} raw map unchanged");
+        assert_eq!(fixture.activation_txn_calls(), 0, "{case:?} no submission");
+    }
+}
+
+#[tokio::test]
+async fn activation_h3_t3_degraded_reader_eligibility_and_missing_reader() {
+    // Target two with one eligible reader succeeds.
+    let mut degraded = ActivationFixture::new(1, 2, 2, vec![SlotTarget::Empty]).await;
+    rewrite_state(&degraded.model, |state| {
+        state.managed[0].shards[0].readers.truncate(1);
+    });
+    let managed = degraded.managed();
+    let targets = degraded.targets.clone();
+    refresh_live_reports(&degraded.model, &managed, &targets);
+    degraded.install_positive_probes();
+    assert_eq!(
+        degraded.activate().await.unwrap(),
+        ActivationOutcome::Activated
+    );
+    assert_eq!(degraded.activation_txn_calls(), 1);
+
+    // Zero eligible readers fails without submission.
+    let mut missing = ActivationFixture::new(1, 1, 1, vec![SlotTarget::Empty]).await;
+    rewrite_state(&missing.model, |state| {
+        state.managed[0].shards[0].readers.clear();
+    });
+    let managed = missing.managed();
+    let targets = missing.targets.clone();
+    refresh_live_reports(&missing.model, &managed, &targets);
+    let before = missing.model_image();
+    assert_eq!(
+        missing.activate().await.unwrap_err(),
+        ControlError::StaleAssignment
+    );
+    assert_eq!(missing.model_image(), before);
+    assert_eq!(missing.activation_txn_calls(), 0);
+}
+
+#[tokio::test]
+async fn activation_h3_t4_expired_compacted_and_cancelled_never_submit() {
+    // Expired local leader proof before any mutation.
+    tokio::time::pause();
+    let mut expired = ActivationFixture::new(1, 1, 1, vec![SlotTarget::Empty]).await;
+    tokio::time::advance(Duration::from_secs(13)).await;
+    let before = expired.model_image();
+    assert!(matches!(
+        expired.activate().await,
+        Err(ControlError::Deadline | ControlError::LeaseLost | ControlError::NotLeader)
+    ));
+    assert_eq!(expired.model_image(), before);
+    assert_eq!(expired.activation_txn_calls(), 0);
+
+    // Compacted domain page.
+    let mut compacted = ActivationFixture::new(1, 1, 1, vec![SlotTarget::Empty]).await;
+    let anchor = compacted.model.lock().unwrap().revision;
+    let prefix = activation_grant_prefix(id1());
+    let spec = page_request(
+        &compacted.model.lock().unwrap(),
+        &prefix,
+        anchor,
+        prefix.clone(),
+    );
+    compacted.connector.script().push(
+        ScriptInvocation::Range(spec),
+        ScriptAction::KvFailure(KvFailure::Compacted),
+    );
+    let before = compacted.model_image();
+    assert_eq!(
+        compacted.activate().await.unwrap_err(),
+        ControlError::SnapshotExpired
+    );
+    assert_eq!(compacted.model_image(), before);
+    assert_eq!(compacted.activation_txn_calls(), 0);
+
+    // Cancellation while a probe is parked submits nothing and releases work.
+    tokio::time::resume();
+    let mut cancelled = ActivationFixture::new(1, 1, 1, vec![SlotTarget::Empty]).await;
+    let (arrived, _release) = cancelled.probe.arm_barrier();
+    let mut future = Box::pin(cancelled.activate());
+    let mut arrived = arrived;
+    tokio::select! {
+        biased;
+        result = &mut arrived => result.unwrap(),
+        result = &mut future => panic!("activation completed before probe barrier: {result:?}"),
+    }
+    drop(future);
+    assert_eq!(cancelled.probe.active(), 0);
+    assert_eq!(cancelled.activation_txn_calls(), 0);
+    let before = cancelled.model_image();
+    assert_eq!(
+        before.1[&catalog_index_key(id1())].value[..],
+        before.1[&catalog_index_key(id1())].value[..]
+    );
+    assert_eq!(
+        IndexRecord::decode(&before.1[&catalog_index_key(id1())].value)
+            .unwrap()
+            .lifecycle,
+        IndexLifecycle::Provisioned
+    );
+}
+
+#[tokio::test]
+async fn activation_h3_t5_actual_transaction_shape_bounds_and_ranges() {
+    let mut fixture = ActivationFixture::new(128, 16, 2, vec![SlotTarget::Empty; 128]).await;
+    let evidence = fixture.collect().await.expect("max evidence");
+    let anchor = evidence.anchor_revision();
+    let txn = build_activation_txn(evidence).expect("activation txn");
+    assert_eq!(txn.compares.len(), 80);
+    assert_eq!(txn.writes.len(), 3);
+    assert!(txn.validate().is_ok());
+    let ranges: Vec<_> = txn
+        .compares
+        .iter()
+        .filter_map(|compare| match compare {
+            ControlCompare::PrefixModRevisionBefore { prefix, end, bound } => {
+                Some((prefix.clone(), end.clone(), *bound))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ranges.len(), 2);
+    assert_eq!(ranges[0].0, activation_grant_prefix(id1()));
+    assert_eq!(ranges[0].1, prefix_end(&ranges[0].0));
+    assert_eq!(ranges[0].2, anchor + 1);
+    assert_eq!(ranges[1].0, activation_recovery_prefix(id1()));
+    assert_eq!(ranges[1].1, prefix_end(&ranges[1].0));
+    assert_eq!(ranges[1].2, anchor + 1);
+    assert!(ranges.iter().all(|(prefix, end, _)| end > prefix));
+
+    // One over the compare ceiling is refused before submission.
+    let mut over = txn.clone();
+    over.compares.push(ControlCompare::VersionEq(
+        b"/quervant/v1/catalog/ops/00000000000000000000000000000000".to_vec(),
+        0,
+    ));
+    assert!(over.validate().is_err());
+    let encoded_bytes: usize = txn
+        .compares
+        .iter()
+        .map(|compare| match compare {
+            ControlCompare::VersionEq(key, _)
+            | ControlCompare::ModRevisionEq(key, _)
+            | ControlCompare::LeaseEq(key, _)
+            | ControlCompare::PrefixVersionZero(key) => key.len(),
+            ControlCompare::ValueEq(key, value) => key.len() + value.len(),
+            ControlCompare::PrefixModRevisionBefore { prefix, end, .. } => prefix.len() + end.len(),
+        })
+        .sum::<usize>()
+        + txn
+            .writes
+            .iter()
+            .map(|write| match write {
+                ControlWrite::Put { key, value, .. } => key.len() + value.len(),
+                ControlWrite::DeleteExact(key) => key.len(),
+            })
+            .sum::<usize>();
+    assert!(encoded_bytes <= MAX_TXN_BYTES);
+    // Revision-plus-one overflow is rejected before any submission (the
+    // projection guard also covers this in N11).
+    let mut small = ActivationFixture::new(1, 1, 1, vec![SlotTarget::Empty]).await;
+    let evidence = small.collect().await.unwrap();
+    assert_eq!(
+        plan_activation_guards(
+            evidence.desired_guards(),
+            evidence.catalog(),
+            evidence.shards(),
+            evidence.denial_keys(),
+            small.activation,
+            id1(),
+            i64::MAX,
+            1,
+        )
+        .unwrap_err(),
+        ControlError::LimitExceeded
+    );
+}
+
+#[tokio::test]
+async fn activation_h3_t6_post_h2_domain_mutations_block_and_range_guard_is_load_bearing() {
+    let keys_for = |count: u32| {
+        [
+            grant_key(shard_of(count, 0)),
+            grant_key(shard_of(count, count - 1)),
+            recovery_key(shard_of(count, 0)),
+            recovery_key(shard_of(count, count - 1)),
+        ]
+    };
+    for key in keys_for(2) {
+        let mut fixture = ActivationFixture::new(2, 1, 1, vec![SlotTarget::Empty; 2]).await;
+        let before = fixture.model_image();
+        let target_key = key.clone();
+        fixture.connector.script().push(
+            ScriptInvocation::AnyActivationTxn,
+            ScriptAction::BeforeTxn(Box::new(move |model| {
+                let pair = model.current(&target_key).unwrap().clone();
+                let at = model.revision + 1;
+                model.put_at(at, target_key.clone(), pair.value, 0);
+            })),
+        );
+        assert_eq!(
+            fixture.activate().await.unwrap_err(),
+            ControlError::Conflict
+        );
+        assert_eq!(fixture.activation_txn_calls(), 1);
+        let after = fixture.model_image();
+        assert_eq!(after.1[&meta_key()].value, before.1[&meta_key()].value);
+        assert_eq!(
+            after.1[&catalog_index_key(id1())].value,
+            before.1[&catalog_index_key(id1())].value
+        );
+        assert!(!after.1.contains_key(&op_key(fixture.activation)));
+        assert_eq!(
+            IndexRecord::decode(&after.1[&catalog_index_key(id1())].value)
+                .unwrap()
+                .lifecycle,
+            IndexLifecycle::Provisioned
+        );
+    }
+
+    // Negative control: with only the matching range guard removed from a
+    // disposable test transaction, the same post-H2 domain mutation commits.
+    for (key, remove_grant) in [
+        (grant_key(shard_of(2, 0)), true),
+        (recovery_key(shard_of(2, 1)), false),
+    ] {
+        let mut fixture = ActivationFixture::new(2, 1, 1, vec![SlotTarget::Empty; 2]).await;
+        let evidence = fixture.collect().await.unwrap();
+        let txn = build_activation_txn(evidence).unwrap();
+        let mut model = fixture.model.lock().unwrap().clone();
+        let pair = model.current(&key).unwrap().clone();
+        let at = model.revision + 1;
+        model.put_at(at, key.clone(), pair.value, 0);
+        let full = activation_wire(&txn);
+        let mut full_model = model.clone();
+        assert!(!full_model.txn(&full).unwrap().succeeded);
+        let mut without = full;
+        let prefix = if remove_grant {
+            activation_grant_prefix(id1())
+        } else {
+            activation_recovery_prefix(id1())
+        };
+        without.compares.retain(|compare| {
+            !matches!(compare, ControlCompare::PrefixModRevisionBefore { prefix: p, .. } if *p == prefix)
+        });
+        let mut reduced_model = model.clone();
+        assert!(
+            reduced_model.txn(&without).unwrap().succeeded,
+            "removing the matching domain range guard is load-bearing"
+        );
+    }
+
+    // Unrelated index prefix mutation after H2 does not block activation.
+    let mut unrelated = ActivationFixture::new(1, 1, 1, vec![SlotTarget::Empty]).await;
+    let model = unrelated.model.clone();
+    let (arrived, release) = unrelated.probe.arm_barrier();
+    let activation = unrelated.activate();
+    let mutate = async move {
+        arrived.await.unwrap();
+        let mut guard = model.lock().unwrap();
+        let at = guard.revision + 1;
+        guard.put_at(
+            at,
+            b"/quervant/v1/publication/grants/2/00000000".to_vec(),
+            vec![7],
+            0,
+        );
+        let _ = release.send(());
+    };
+    let (result, ()) = tokio::join!(activation, mutate);
+    assert_eq!(result.unwrap(), ActivationOutcome::Activated);
+}
+
+#[tokio::test]
+async fn activation_h3_t7_catalog_state_denial_and_leader_guard_changes_block() {
+    #[derive(Clone, Copy, Debug)]
+    enum GuardMutation {
+        Denial,
+        DesiredState,
+        CatalogRevision,
+        LeaderLease,
+    }
+    for mutation in [
+        GuardMutation::Denial,
+        GuardMutation::DesiredState,
+        GuardMutation::CatalogRevision,
+        GuardMutation::LeaderLease,
+    ] {
+        let mut fixture = ActivationFixture::new(1, 1, 1, vec![SlotTarget::Empty]).await;
+        let before = fixture.model_image();
+        let lease = fixture
+            .model
+            .lock()
+            .unwrap()
+            .current(&leader_key())
+            .unwrap()
+            .lease;
+        fixture.connector.script().push(
+            ScriptInvocation::AnyActivationTxn,
+            ScriptAction::BeforeTxn(Box::new(move |model| match mutation {
+                GuardMutation::Denial => {
+                    let cluster = *cid().as_bytes();
+                    let entry = entry_for(1);
+                    let key = node_key(&cluster, entry.node(), entry.incarnation());
+                    let pair = model.current(&key).unwrap().clone();
+                    let binding = decode_binding(&pair.value, &cluster, NATIVE).unwrap();
+                    let denial = denial_key(&cluster, entry.node(), entry.incarnation());
+                    let value = encode_denial(&cluster, NATIVE, &binding).unwrap();
+                    let at = model.revision + 1;
+                    model.put_at(at, denial, value, 0);
+                }
+                GuardMutation::DesiredState => {
+                    let key = state_key();
+                    let pair = model.current(&key).unwrap().clone();
+                    let mut state = codec::decode_state(&pair.value, &CID_BYTES, NATIVE).unwrap();
+                    state.state_rev += 1;
+                    let bytes = codec::encode_state(&CID_BYTES, NATIVE, &state);
+                    let at = model.revision + 1;
+                    model.put_at(at, key, bytes, 0);
+                }
+                GuardMutation::CatalogRevision => {
+                    let key = catalog_index_key(id1());
+                    let pair = model.current(&key).unwrap().clone();
+                    let at = model.revision + 1;
+                    model.put_at(at, key, pair.value, 0);
+                }
+                GuardMutation::LeaderLease => {
+                    model.expire(lease);
+                }
+            })),
+        );
+        assert_eq!(
+            fixture.activate().await.unwrap_err(),
+            ControlError::Conflict,
+            "{mutation:?}"
+        );
+        assert_eq!(fixture.activation_txn_calls(), 1);
+        let after = fixture.model_image();
+        assert_eq!(
+            after.1[&catalog_index_key(id1())].value,
+            before.1[&catalog_index_key(id1())].value
+        );
+        assert_eq!(after.1[&meta_key()].value, before.1[&meta_key()].value);
+        assert!(!after.1.contains_key(&op_key(fixture.activation)));
+    }
+}
+
+#[tokio::test]
+async fn activation_h3_t8_concurrent_submissions_yield_one_transition_and_receipt() {
+    let mut fixture = ActivationFixture::new(1, 1, 1, vec![SlotTarget::Empty]).await;
+    let request_b = ActivationRequest::new(id1(), fixture.provisioning, op(0x62));
+    let anchor_a = fixture.collect().await.unwrap();
+    let read_a = anchor_a.anchor_revision();
+    let txn_a = build_activation_txn(anchor_a).unwrap();
+    let anchor_b = fixture.collect_request(request_b).await.unwrap();
+    let read_b = anchor_b.anchor_revision();
+    let txn_b = build_activation_txn(anchor_b).unwrap();
+    let before_version = meta_catalog_version(&fixture.model.lock().unwrap());
+    let before_revision = fixture.model.lock().unwrap().revision;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let backend_a = fixture.connector.connect(0, deadline).await.unwrap();
+    let backend_b = fixture.connector.connect(0, deadline).await.unwrap();
+    let mut store_a = Store::new(backend_a, cid(), NATIVE);
+    let mut store_b = Store::new(backend_b, cid(), NATIVE);
+    let (result_a, result_b) = tokio::join!(
+        store_a.submit_activation(deadline, txn_a, read_a),
+        store_b.submit_activation(deadline, txn_b, read_b),
+    );
+    let committed_count = [&result_a, &result_b]
+        .iter()
+        .filter(|result| {
+            matches!(
+                result,
+                Ok(crate::control::store::CommitOutcome::Committed { .. })
+            )
+        })
+        .count();
+    let conflict_count = [&result_a, &result_b]
+        .iter()
+        .filter(|result| matches!(result, Ok(crate::control::store::CommitOutcome::Conflict)))
+        .count();
+    assert_eq!(committed_count, 1);
+    assert_eq!(conflict_count, 1);
+    {
+        let model = fixture.model.lock().unwrap();
+        assert_eq!(model.revision, before_revision + 1);
+        assert_eq!(meta_catalog_version(&model), before_version + 1);
+        assert_eq!(
+            IndexRecord::decode(&model.current(&catalog_index_key(id1())).unwrap().value)
+                .unwrap()
+                .lifecycle,
+            IndexLifecycle::Active
+        );
+        let receipts = [op_key(fixture.activation), op_key(request_b.operation)]
+            .iter()
+            .filter(|key| model.current(key).is_some())
+            .count();
+        assert_eq!(receipts, 1);
+    }
+    let outcome_a = fixture.activate().await.unwrap();
+    let outcome_b = fixture.activate_request(request_b).await.unwrap();
+    assert!(
+        matches!(
+            (outcome_a, outcome_b),
+            (ActivationOutcome::Replay, ActivationOutcome::AlreadyActive)
+                | (ActivationOutcome::AlreadyActive, ActivationOutcome::Replay)
+        ),
+        "{outcome_a:?} {outcome_b:?}"
+    );
+}
+
+#[tokio::test]
+async fn activation_h3_t9_exact_replay_and_active_noop_do_zero_work_and_no_write() {
+    let mut fixture = ActivationFixture::new(2, 1, 1, vec![SlotTarget::Empty; 2]).await;
+    assert_eq!(
+        fixture.activate().await.unwrap(),
+        ActivationOutcome::Activated
+    );
+    let after_first = fixture.model_image();
+    let domains_before = domain_range_invocations(&fixture.connector);
+    let probes_before = fixture.probe.calls().len();
+    let pointer_before = fixture.pointers.reads();
+    let txns_before = fixture.activation_txn_calls();
+
+    assert_eq!(fixture.activate().await.unwrap(), ActivationOutcome::Replay);
+    assert_eq!(fixture.model_image(), after_first);
+    assert_eq!(domain_range_invocations(&fixture.connector), domains_before);
+    assert_eq!(fixture.probe.calls().len(), probes_before);
+    assert_eq!(fixture.pointers.reads(), pointer_before);
+    assert_eq!(fixture.activation_txn_calls(), txns_before);
+
+    let unused = ActivationRequest::new(id1(), fixture.provisioning, op(0x63));
+    assert_eq!(
+        fixture.activate_request(unused).await.unwrap(),
+        ActivationOutcome::AlreadyActive
+    );
+    assert_eq!(fixture.model_image(), after_first);
+    assert_eq!(domain_range_invocations(&fixture.connector), domains_before);
+    assert_eq!(fixture.probe.calls().len(), probes_before);
+    assert_eq!(fixture.pointers.reads(), pointer_before);
+    assert_eq!(fixture.activation_txn_calls(), txns_before);
+    assert!(
+        fixture
+            .model
+            .lock()
+            .unwrap()
+            .current(&op_key(unused.operation))
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn activation_h3_t10_changed_input_with_same_id_conflicts_even_when_active() {
+    let mut fixture = ActivationFixture::new(1, 1, 1, vec![SlotTarget::Empty]).await;
+    assert_eq!(
+        fixture.activate().await.unwrap(),
+        ActivationOutcome::Activated
+    );
+    let active = fixture.model_image();
+    let txns_before = fixture.activation_txn_calls();
+
+    let changed_provisioning = ActivationRequest::new(
+        id1(),
+        ProvisioningOperationId::new(op(0x52)),
+        fixture.activation,
+    );
+    assert_eq!(
+        fixture
+            .activate_request(changed_provisioning)
+            .await
+            .unwrap_err(),
+        ControlError::OperationConflict
+    );
+    let changed_index = ActivationRequest::new(
+        IndexId::new(2).unwrap(),
+        fixture.provisioning,
+        fixture.activation,
+    );
+    assert_eq!(
+        fixture.activate_request(changed_index).await.unwrap_err(),
+        ControlError::OperationConflict
+    );
+    assert_eq!(fixture.model_image(), active);
+    assert_eq!(fixture.activation_txn_calls(), txns_before);
+}
+
+#[tokio::test]
+async fn activation_h3_t11_dropped_ack_reconciles_receipt_and_absence_stays_ambiguous() {
+    // Applied but unacknowledged: one fresh receipt observation confirms replay.
+    let mut applied = ActivationFixture::new(1, 1, 1, vec![SlotTarget::Empty]).await;
+    applied.connector.script().push(
+        ScriptInvocation::AnyActivationTxn,
+        ScriptAction::TxnApplyThenError,
+    );
+    assert_eq!(applied.activate().await.unwrap(), ActivationOutcome::Replay);
+    assert_eq!(applied.activation_txn_calls(), 1);
+    assert!(
+        applied
+            .model
+            .lock()
+            .unwrap()
+            .current(&op_key(applied.activation))
+            .is_some()
+    );
+    assert_eq!(meta_catalog_version(&applied.model.lock().unwrap()), 3);
+
+    // No apply and lost acknowledgment: absence never proves abort.
+    let mut absent = ActivationFixture::new(1, 1, 1, vec![SlotTarget::Empty]).await;
+    let before = absent.model_image();
+    absent.connector.script().push(
+        ScriptInvocation::AnyActivationTxn,
+        ScriptAction::TxnFailThenMutateThenError(Box::new(|_| {})),
+    );
+    assert_eq!(
+        absent.activate().await.unwrap_err(),
+        ControlError::AmbiguousWrite
+    );
+    assert_eq!(absent.activation_txn_calls(), 1);
+    assert_eq!(absent.model_image(), before);
+    assert!(
+        absent
+            .model
+            .lock()
+            .unwrap()
+            .current(&op_key(absent.activation))
+            .is_none()
+    );
+
+    // Applied but the receipt becomes unreadable: still ambiguous, no retry.
+    let mut unreadable = ActivationFixture::new(1, 1, 1, vec![SlotTarget::Empty]).await;
+    let op_key_bytes = op_key(unreadable.activation);
+    unreadable.connector.script().push(
+        ScriptInvocation::AnyActivationTxn,
+        ScriptAction::TxnApplyThenMutateThenError(Box::new(move |model| {
+            let versions = model.data.get_mut(&op_key_bytes).unwrap();
+            versions.last_mut().unwrap().value[0] ^= 0xff;
+        })),
+    );
+    assert_eq!(
+        unreadable.activate().await.unwrap_err(),
+        ControlError::AmbiguousWrite
+    );
+    assert_eq!(unreadable.activation_txn_calls(), 1);
+}
+
+#[tokio::test]
+async fn activation_h3_txn_route_rejects_foreign_duplicate_and_malformed_shapes() {
+    let mut fixture = ActivationFixture::new(1, 1, 1, vec![SlotTarget::Empty]).await;
+    let evidence = fixture.collect().await.unwrap();
+    let valid = build_activation_txn(evidence).unwrap();
+    valid.validate().expect("positive control");
+    assert_eq!(valid.participants.len(), 1);
+    assert!(!valid.writes.is_empty());
+
+    // Duplicate compare.
+    let mut candidate = valid.clone();
+    let duplicate = candidate.compares[0].clone();
+    candidate.compares.push(duplicate);
+    assert!(candidate.validate().is_err());
+
+    // Foreign key compare.
+    let mut candidate = valid.clone();
+    candidate.compares.push(ControlCompare::VersionEq(
+        b"/quervant/v1/foreign/key".to_vec(),
+        0,
+    ));
+    assert!(candidate.validate().is_err());
+
+    // Range end mismatch, non-canonical end and zero bound.
+    let mut candidate = valid.clone();
+    for compare in &mut candidate.compares {
+        if let ControlCompare::PrefixModRevisionBefore { end, .. } = compare {
+            end.push(0);
+            break;
+        }
+    }
+    assert!(candidate.validate().is_err());
+    let mut candidate = valid.clone();
+    for compare in &mut candidate.compares {
+        if let ControlCompare::PrefixModRevisionBefore { bound, .. } = compare {
+            *bound = 0;
+            break;
+        }
+    }
+    assert!(candidate.validate().is_err());
+    let mut candidate = valid.clone();
+    candidate
+        .compares
+        .retain(|compare| !matches!(compare, ControlCompare::PrefixModRevisionBefore { .. }));
+    assert!(candidate.validate().is_err());
+
+    // Participant set mismatch (denial compare present for an unlisted node)
+    // and duplicate participant entries.
+    let mut candidate = valid.clone();
+    candidate.participants.clear();
+    assert!(candidate.validate().is_err());
+    let mut candidate = valid.clone();
+    candidate.participants.push(candidate.participants[0]);
+    assert!(candidate.validate().is_err());
+
+    // Wrong write destination, leased write, delete write and wrong write count.
+    let mut candidate = valid.clone();
+    candidate.writes[0] = ControlWrite::Put {
+        key: b"/quervant/v1/other".to_vec(),
+        value: vec![1],
+        lease: None,
+    };
+    assert!(candidate.validate().is_err());
+    let mut candidate = valid.clone();
+    if let ControlWrite::Put { lease, .. } = &mut candidate.writes[0] {
+        *lease = Some(7);
+    }
+    assert!(candidate.validate().is_err());
+    let mut candidate = valid.clone();
+    candidate.writes[2] = ControlWrite::DeleteExact(match &candidate.writes[2] {
+        ControlWrite::Put { key, .. } => key.clone(),
+        _ => unreachable!(),
+    });
+    assert!(candidate.validate().is_err());
+    let mut candidate = valid.clone();
+    candidate.writes.pop();
+    assert!(candidate.validate().is_err());
+
+    // Corrupt canonical record bytes and mismatched receipt digest/version.
+    let mut candidate = valid.clone();
+    if let ControlWrite::Put { value, .. } = &mut candidate.writes[0] {
+        value[0] ^= 0xff;
+    }
+    assert!(candidate.validate().is_err());
+    let mut candidate = valid.clone();
+    if let ControlWrite::Put { value, .. } = &mut candidate.writes[2] {
+        let mut receipt = ReceiptRecord::decode(value).unwrap();
+        receipt.command_sha[0] ^= 0xff;
+        *value = receipt.encode().unwrap();
+    }
+    assert!(candidate.validate().is_err());
+
+    // New meta must advance exactly one version and preserve next_index.
+    let mut candidate = valid.clone();
+    if let ControlWrite::Put { value, .. } = &mut candidate.writes[0] {
+        let mut meta = MetaRecord::decode(value).unwrap();
+        meta.next_index += 1;
+        *value = meta.encode().unwrap();
+    }
+    assert!(candidate.validate().is_err());
+
+    // Revision-plus-one overflow fails before submission in the builder.
+    let mut overflow = valid.clone();
+    for compare in &mut overflow.compares {
+        if let ControlCompare::PrefixModRevisionBefore { bound, .. } = compare {
+            *bound = i64::MAX;
+        }
+    }
+    // Route validation accepts a representable positive bound; overflow is
+    // rejected by checked addition in the builder/projection, not by silently
+    // wrapping.
+    assert!(overflow.validate().is_ok());
+    let overflow_projection = plan_activation_guards(
+        &valid.compares[..1],
+        ActivationFixture::new(1, 1, 1, vec![SlotTarget::Empty])
+            .await
+            .collect()
+            .await
+            .unwrap()
+            .catalog(),
+        &[],
+        &[],
+        fixture.activation,
+        id1(),
+        i64::MAX,
+        1,
+    );
+    assert_eq!(
+        overflow_projection.unwrap_err(),
+        ControlError::LimitExceeded
+    );
 }

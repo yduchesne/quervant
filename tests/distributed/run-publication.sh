@@ -458,6 +458,15 @@ readonly -a DELEGATED_ACTIVATION_EVIDENCE_CASES=(
 readonly -a DELEGATED_ACTIVATION_EVIDENCE_SMOKE_CASES=(
   host::tests_real::activation_real_r1_two_shards_empty_and_committed_real_probes
 )
+readonly -a DELEGATED_ACTIVATION_TRANSITION_CASES=(
+  host::tests_real::activation_transition_real_r1_trusted_host_instruction_empty_and_committed
+  host::tests_real::activation_transition_real_r2_host_instruction_degraded_reader
+  host::tests_real::activation_transition_real_r3_missing_role_refusal
+  host::tests_real::activation_transition_real_r4_first_last_domain_mutations_and_positive_control
+  host::tests_real::activation_transition_real_r5_revocation_and_leader_lease_loss_block
+  host::tests_real::activation_transition_real_r7_race_lost_ack_replay_conflict_and_noop
+  host::tests_real::activation_transition_real_r8_d04_publication_history_transfer_and_recovery
+)
 
 validate_delegated_roster() {
   local roster_label="$1"
@@ -725,6 +734,7 @@ case "$mode" in
       "${DELEGATED_PUBLICATION_TARGET_CASES[@]}"
       "${DELEGATED_ACTIVE_CASES[@]}"
       "${DELEGATED_ACTIVATION_EVIDENCE_CASES[@]}"
+      "${DELEGATED_ACTIVATION_TRANSITION_CASES[@]}"
       "${DELEGATED_G2_CASES[@]}"
       "${DELEGATED_I_CASES[@]}"
       "${DELEGATED_SERVICE_CASES[@]}"

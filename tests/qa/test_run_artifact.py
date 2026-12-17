@@ -637,6 +637,13 @@ class SyntheticRunnerProtocolTests(unittest.TestCase):
             "    if [[ \"${QA_OMIT_ACTIVATION_SMOKE:-0}\" != \"1\" ]]; then echo \'host::tests_real::activation_real_r1_two_shards_empty_and_committed_real_probes: test\'; fi\n"
             "    echo \'host::tests_real::activation_real_r2_degraded_reader_and_missing_role_exact_work: test\'\n"
             "    echo \'host::tests_real::activation_real_r3_parked_probe_and_real_denial_refuses: test\'\n"
+            "    echo \'host::tests_real::activation_transition_real_r1_trusted_host_instruction_empty_and_committed: test\'\n"
+            "    echo \'host::tests_real::activation_transition_real_r2_host_instruction_degraded_reader: test\'\n"
+            "    echo \'host::tests_real::activation_transition_real_r3_missing_role_refusal: test\'\n"
+            "    echo \'host::tests_real::activation_transition_real_r4_first_last_domain_mutations_and_positive_control: test\'\n"
+            "    echo \'host::tests_real::activation_transition_real_r5_revocation_and_leader_lease_loss_block: test\'\n"
+            "    echo \'host::tests_real::activation_transition_real_r7_race_lost_ack_replay_conflict_and_noop: test\'\n"
+            "    echo \'host::tests_real::activation_transition_real_r8_d04_publication_history_transfer_and_recovery: test\'\n"
             "    if [[ \"${QA_DUPLICATE_ACTIVATION_SMOKE:-0}\" == \"1\" ]]; then echo \'host::tests_real::activation_real_r1_two_shards_empty_and_committed_real_probes: test\'; fi\n"
             "    [[ \"${QA_OMIT_LIFECYCLE_CASE:-}\" != lifecycle_rpc_real_g01_reader_empty_commit_and_replacement ]] && echo 'control::tests::lifecycle_rpc_real::lifecycle_rpc_real_g01_reader_empty_commit_and_replacement: test'\n"
             "    [[ \"${QA_OMIT_LIFECYCLE_CASE:-}\" != lifecycle_rpc_real_g02_writer_confirmation_handoff_and_release ]] && echo 'control::tests::lifecycle_rpc_real::lifecycle_rpc_real_g02_writer_confirmation_handoff_and_release: test'\n"
@@ -2961,6 +2968,7 @@ class SyntheticRunnerProtocolTests(unittest.TestCase):
         lifecycle = array("LIFECYCLE_REAL_LIB_TESTS")
         host = array("HOST_REAL_LIB_TESTS")
         activation = array("ACTIVATION_EVIDENCE_REAL_LIB_TESTS")
+        activation_transition = array("ACTIVATION_TRANSITION_REAL_LIB_TESTS")
         active = [
             "active_real_owner_transfer_publication_and_history",
             "control::tests::publication_g2_real::active_real_publication_recovery_barrier",
@@ -2970,6 +2978,7 @@ class SyntheticRunnerProtocolTests(unittest.TestCase):
             publication[:-1]
             + active
             + activation
+            + activation_transition
             + g2
             + i_cases
             + service
@@ -2981,8 +2990,8 @@ class SyntheticRunnerProtocolTests(unittest.TestCase):
             + host
             + ["host_process_r01_binaries_env_credentials_and_root_contention"]
         )
-        self.assertEqual(len(full), 102)
-        self.assertEqual(len(set(full)), 102)
+        self.assertEqual(len(full), 109)
+        self.assertEqual(len(set(full)), 109)
         modes = (
             (
                 "integration-smoke",
@@ -3018,7 +3027,7 @@ class SyntheticRunnerProtocolTests(unittest.TestCase):
             "host-smoke": 8,
             "active-smoke": 3,
             "activation-evidence-smoke": 1,
-            "full": 102,
+            "full": 109,
         }
         for mode_name, _args, roster in modes:
             self.assertEqual(len(roster), expected_counts[mode_name], mode_name)
@@ -3331,6 +3340,10 @@ class EtcdRunnerProtocolTests(unittest.TestCase):
             "      echo 'control::tests::enrollment_real::enrollment_real_lost_acknowledgment_fenced_conflicts_and_no_resubmit: test'\n"
             '      if [[ "${QA_RUN_DUP_LIB:-0}" == "1" ]]; then echo \'control::tests::enrollment_real::enrollment_real_lost_acknowledgment_fenced_conflicts_and_no_resubmit: test\'; fi\n'
             "    fi\n"
+            '    if [[ "${QA_RUN_MISSING_ACTIVATION:-0}" != "1" ]]; then\n'
+            "      echo 'control::tests::activation_etcd_real::activation_transition_real_etcd_positive_and_domain_guards: test'\n"
+            '      if [[ "${QA_RUN_DUP_ACTIVATION:-0}" == "1" ]]; then echo \'control::tests::activation_etcd_real::activation_transition_real_etcd_positive_and_domain_guards: test\'; fi\n'
+            "    fi\n"
             "  fi\n"
             "  exit 0\n"
             "fi\n"
@@ -3572,6 +3585,7 @@ class EtcdRunnerProtocolTests(unittest.TestCase):
                 "enrollment_real_etcd_durable_binding_rbac_and_denial",
                 "enrollment_real_negative_control",
                 "control::tests::enrollment_real::enrollment_real_lost_acknowledgment_fenced_conflicts_and_no_resubmit",
+                "control::tests::activation_etcd_real::activation_transition_real_etcd_positive_and_domain_guards",
             ]
             for name in expected_ids:
                 self.assertEqual(full_ids.count(name), 1, full_ids)
@@ -4011,6 +4025,8 @@ class EtcdRunnerProtocolTests(unittest.TestCase):
                 ("enrollment-duplicate", {"QA_RUN_DUP_ENROLLMENT": "1"}, "duplicate discovered D05 cases"),
                 ("lib-missing", {"QA_RUN_MISSING_LIB": "1"}, "no ignored in-crate enrollment_real_* case discovered"),
                 ("lib-duplicate", {"QA_RUN_DUP_LIB": "1"}, "duplicate discovered in-crate D05 cases"),
+                ("activation-missing", {"QA_RUN_MISSING_ACTIVATION": "1"}, "no ignored in-crate activation_transition_real_etcd_* case discovered"),
+                ("activation-duplicate", {"QA_RUN_DUP_ACTIVATION": "1"}, "duplicate discovered in-crate activation cases"),
             ):
                 result, artifact, calls = run_case(name, extra)
                 self.assertEqual(result.returncode, 1, (name, result.stderr))

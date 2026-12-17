@@ -17,7 +17,10 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 use crate::capacity::{CapacityEntry, CapacityRoster, NodeShare};
-use crate::catalog::{ClusterId, EtcdCatalogConfig, IndexId, LogicalShardId, RoutingTopology};
+use crate::catalog::{
+    ClusterId, EtcdCatalogConfig, IndexId, LogicalShardId, OperationId, ProvisioningOperationId,
+    RoutingTopology,
+};
 use crate::control::{
     ControlEndpoints, FailureDomain, Incarnation, NodeCapacity, NodeId, NodeProfile, RoleMask,
 };
@@ -709,10 +712,27 @@ struct AuthorityScopeJson {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum InstructionJson {
     BootstrapEnrollment,
-    EnrolNode { node_id: u64, incarnation: u64 },
-    RevokeNode { node_id: u64, incarnation: u64 },
-    AllocateGrant { index_id: u64, shard: u32 },
-    InstallOwner { index_id: u64, shard: u32 },
+    EnrolNode {
+        node_id: u64,
+        incarnation: u64,
+    },
+    RevokeNode {
+        node_id: u64,
+        incarnation: u64,
+    },
+    AllocateGrant {
+        index_id: u64,
+        shard: u32,
+    },
+    InstallOwner {
+        index_id: u64,
+        shard: u32,
+    },
+    ActivateIndex {
+        index_id: u64,
+        provisioning_operation: String,
+        activation_operation: String,
+    },
 }
 
 /// One validated trusted local Coordinator instruction.
@@ -723,6 +743,11 @@ pub(crate) enum LocalInstruction {
     RevokeNode(NodeId, Incarnation),
     AllocateGrant(LogicalShardId),
     InstallOwner(LogicalShardId),
+    ActivateIndex {
+        index: IndexId,
+        provisioning_operation: ProvisioningOperationId,
+        activation_operation: OperationId,
+    },
 }
 
 #[derive(Deserialize)]
@@ -924,6 +949,25 @@ impl CoordinatorConfig {
                         return Err(HostError::InvalidConfig);
                     }
                     LocalInstruction::InstallOwner(scope_shard)
+                }
+                InstructionJson::ActivateIndex {
+                    index_id,
+                    provisioning_operation,
+                    activation_operation,
+                } => {
+                    if *index_id != scope_shard.index().get() || lifecycle_endpoints.is_empty() {
+                        return Err(HostError::InvalidConfig);
+                    }
+                    let provisioning_operation =
+                        ProvisioningOperationId::parse(provisioning_operation)
+                            .map_err(|_| HostError::InvalidConfig)?;
+                    let activation_operation = OperationId::parse(activation_operation)
+                        .map_err(|_| HostError::InvalidConfig)?;
+                    LocalInstruction::ActivateIndex {
+                        index: scope_shard.index(),
+                        provisioning_operation,
+                        activation_operation,
+                    }
                 }
             };
             instructions.push(parsed);

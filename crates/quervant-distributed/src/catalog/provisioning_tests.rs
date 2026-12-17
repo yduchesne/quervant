@@ -1183,7 +1183,7 @@ fn activate_digest_is_canonical_and_bounded() {
 }
 
 #[test]
-fn production_sources_never_produce_active_or_activate_receipts() {
+fn production_sources_produce_active_only_through_activation_plan() {
     use std::path::Path;
 
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
@@ -1209,30 +1209,58 @@ fn production_sources_never_produce_active_or_activate_receipts() {
     for path in files {
         let text = std::fs::read_to_string(&path).unwrap();
         let production = text.split("#[cfg(test)]").next().unwrap_or(&text);
-        assert!(
-            !production.contains("lifecycle: IndexLifecycle::Active"),
-            "production source must not construct Active: {}",
-            path.display()
-        );
-        assert!(
-            !production.contains("resulting_lifecycle: IndexLifecycle::Active"),
-            "production source must not construct an Active receipt: {}",
-            path.display()
-        );
-        assert!(
-            !production.contains("command_kind: command_tag::ACTIVATE"),
-            "production source must not construct an Activate receipt: {}",
-            path.display()
-        );
+        if path.ends_with("catalog/store.rs") {
+            assert!(!production.contains("Command::Activate"));
+            assert_eq!(
+                production
+                    .lines()
+                    .filter(|line| line.trim() == "lifecycle: IndexLifecycle::Active,")
+                    .count(),
+                1,
+                "the narrow activation plan is the sole Active producer"
+            );
+            assert_eq!(
+                production
+                    .lines()
+                    .filter(|line| line.trim() == "resulting_lifecycle: IndexLifecycle::Active,")
+                    .count(),
+                1
+            );
+            assert_eq!(
+                production
+                    .lines()
+                    .filter(|line| line.trim() == "command_kind: command_tag::ACTIVATE,")
+                    .count(),
+                1
+            );
+        } else {
+            assert!(
+                !production.contains("lifecycle: IndexLifecycle::Active"),
+                "production source must not construct Active outside activation plan: {}",
+                path.display()
+            );
+            assert!(
+                !production.contains("resulting_lifecycle: IndexLifecycle::Active"),
+                "production source must not construct an Active receipt outside activation plan: {}",
+                path.display()
+            );
+            assert!(
+                !production.contains("command_kind: command_tag::ACTIVATE"),
+                "production source must not construct an Activate receipt outside activation plan: {}",
+                path.display()
+            );
+        }
         if production.contains("IndexLifecycle::Active") {
             assert!(
                 path.ends_with("catalog/types.rs")
                     || path.ends_with("catalog/codec.rs")
                     || path.ends_with("catalog/store.rs")
-                    || path.ends_with("control/driver.rs")
-                    || path.ends_with("control/store.rs")
                     || path.ends_with("catalog/selection.rs")
                     || path.ends_with("catalog/mod.rs")
+                    || path.ends_with("control/activation.rs")
+                    || path.ends_with("control/backend.rs")
+                    || path.ends_with("control/driver.rs")
+                    || path.ends_with("control/store.rs")
                     || path.ends_with("local/writer.rs"),
                 "unexpected production Active consumer: {}",
                 path.display()
