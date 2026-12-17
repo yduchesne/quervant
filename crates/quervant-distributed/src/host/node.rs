@@ -941,14 +941,6 @@ pub async fn run_search_node(
         Arc::clone(&reader_store),
         reader_config,
     ));
-    #[cfg(test)]
-    if super::test_support::active().is_some() {
-        super::test_support::install_runtime(super::test_support::HostRuntimeAccess {
-            owner: Arc::clone(&owner),
-            reader: Arc::clone(&reader),
-            reader_store: Arc::clone(&reader_store),
-        });
-    }
     let publisher = Arc::new(LazyAuthorityPublisher::new(&config));
     let mut writer_config = WriterConfig::new(lock.root().join(WRITER_DIR));
     writer_config.transfer = RemoteTransferConfig::default()
@@ -962,6 +954,15 @@ pub async fn run_search_node(
         writer_store,
         writer_config,
     ));
+    #[cfg(test)]
+    if super::test_support::active().is_some() {
+        super::test_support::install_runtime(super::test_support::HostRuntimeAccess {
+            owner: Arc::clone(&owner),
+            reader: Arc::clone(&reader),
+            reader_store: Arc::clone(&reader_store),
+            writer: Arc::clone(&writer),
+        });
+    }
 
     let host = LifecycleHost::new(
         config.cluster,

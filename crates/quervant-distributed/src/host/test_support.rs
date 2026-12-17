@@ -1508,6 +1508,7 @@ pub(crate) struct HostRuntimeAccess {
     pub(crate) owner: Arc<crate::local::LocalOwner>,
     pub(crate) reader: Arc<crate::local::ReaderLifecycle<quervant_objectstore::S3ObjectStore>>,
     pub(crate) reader_store: Arc<quervant_objectstore::S3ObjectStore>,
+    pub(crate) writer: Arc<crate::local::WriterLifecycle<quervant_objectstore::S3ObjectStore>>,
 }
 
 static RUNTIME_ACCESS: Mutex<Option<HostRuntimeAccess>> = Mutex::new(None);
@@ -1528,6 +1529,25 @@ pub(crate) fn take_runtime_snapshot() -> Option<HostRuntimeSnapshot> {
         (
             Arc::clone(&access.owner),
             Arc::clone(&access.reader),
+            Arc::clone(&access.reader_store),
+        )
+    })
+}
+
+pub(crate) type HostIntegrationRuntimeSnapshot = (
+    Arc<crate::local::LocalOwner>,
+    Arc<crate::local::ReaderLifecycle<quervant_objectstore::S3ObjectStore>>,
+    Arc<crate::local::WriterLifecycle<quervant_objectstore::S3ObjectStore>>,
+    Arc<quervant_objectstore::S3ObjectStore>,
+);
+
+pub(crate) fn take_integration_runtime_snapshot() -> Option<HostIntegrationRuntimeSnapshot> {
+    let guard = RUNTIME_ACCESS.lock().expect("runtime access lock");
+    guard.as_ref().map(|access| {
+        (
+            Arc::clone(&access.owner),
+            Arc::clone(&access.reader),
+            Arc::clone(&access.writer),
             Arc::clone(&access.reader_store),
         )
     })

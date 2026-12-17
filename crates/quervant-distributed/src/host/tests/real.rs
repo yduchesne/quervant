@@ -17,6 +17,8 @@ mod cluster_fixture;
 mod control_proxy;
 #[path = "../../../../quervant-objectstore/tests/support/credentials.rs"]
 mod credentials;
+#[path = "integration_i.rs"]
+mod integration_i;
 #[path = "../../../../quervant-objectstore/tests/support/mod.rs"]
 mod objectstore_proxy;
 #[path = "../../../tests/control/pki.rs"]

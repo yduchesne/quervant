@@ -1,0 +1,4148 @@
+//! D05-I cross-process Search Node lifecycle integration qualification.
+//!
+//! These cases compose the merged D05 contracts through real production host
+//! entry points, an owned authenticated etcd cluster, scoped RustFS identities
+//! and independent raw/QPUB/Core observations. The test-only child commands
+//! below exist only in the crate `cfg(test)` build; they are never part of a
+//! production binary, RPC or host configuration surface.
+
+#![allow(clippy::too_many_arguments)]
+#![allow(clippy::too_many_lines)]
+
+use std::collections::HashMap;
+use std::sync::Mutex as StdMutex;
+
+use quervant_core::contract::mutation::{
+    MutationAction, MutationBatch, MutationCommand, MutationTarget,
+};
+use tokio_util::sync::CancellationToken;
+
+use crate::local::{
+    LocalReaderTarget, LocalWriterTarget, ReaderObservation, ReaderPin, WriterObservation,
+    WriterOperationOutcome,
+};
+
+use super::*;
+use crate::host::test_support;
+use crate::local::ScopedObjectStore;
+
+const INTEGRATION_SELF_MODE: &str = "integration-i";
+
+const R01_FULL_CASE: &str =
+    "host::tests_real::integration_i::integration_i_real_r01_enrollment_empty_committed_active";
+const R02_FULL_CASE: &str = "host::tests_real::integration_i::integration_i_real_r02_pinned_reader_replacement_and_capacity";
+const R03_FULL_CASE: &str =
+    "host::tests_real::integration_i::integration_i_real_r03_fenced_writer_handoff_and_ambiguity";
+const R04_FULL_CASE: &str =
+    "host::tests_real::integration_i::integration_i_real_r04_failover_node_loss_restart";
+const R05_FULL_CASE: &str =
+    "host::tests_real::integration_i::integration_i_real_r05_stale_reports_assignment_and_recovery";
+const R06_FULL_CASE: &str =
+    "host::tests_real::integration_i::integration_i_real_r06_outages_cancellation_cleanup";
+
+fn integration_child_requested() -> bool {
+    std::env::var("QUERVANT_HOST_SELF_CHILD").ok().as_deref() == Some(INTEGRATION_SELF_MODE)
+}
+
+fn integration_insert_batch(key: &str, body: &str) -> MutationBatch {
+    MutationBatch::new(vec![MutationCommand::new(
+        MutationTarget::Key(DocumentKey::new(key).unwrap()),
+        MutationAction::Insert(document(key, body)),
+    )])
+}
+
+fn integration_assignment(
+    role: AssignmentRole,
+    shard_number: u32,
+    node_value: u64,
+    incarnation_value: u64,
+    revision_value: u64,
+) -> Option<Assignment> {
+    let shard = RoutingTopology::new(2)
+        .ok()?
+        .shard(cid(), index_id(), shard_number)
+        .ok()?;
+    Assignment::new(
+        shard,
+        role,
+        NodeId::new(node_value).ok()?,
+        Incarnation::new(incarnation_value).ok()?,
+        AssignmentRevision::new(revision_value).ok()?,
+    )
+    .ok()
+}
+
+fn integration_assignment_args(parts: &[&str], offset: usize) -> Option<(u32, u64, u64, u64)> {
+    Some((
+        parts.get(offset)?.parse::<u32>().ok()?,
+        parts.get(offset + 1)?.parse::<u64>().ok()?,
+        parts.get(offset + 2)?.parse::<u64>().ok()?,
+        parts.get(offset + 3)?.parse::<u64>().ok()?,
+    ))
+}
+
+fn integration_error_token(debug: String) -> String {
+    let token: String = debug
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric() || *ch == '_')
+        .take(64)
+        .collect();
+    if token.is_empty() {
+        "REFUSED".to_owned()
+    } else {
+        token
+    }
+}
+
+fn write_integration_frame(line: &str) {
+    use std::io::Write;
+    let mut stdout = std::io::stdout().lock();
+    writeln!(stdout, "{line}").expect("write integration frame");
+    stdout.flush().expect("flush integration frame");
+}
+
+fn integration_observation_token(observation: ReaderObservation) -> &'static str {
+    match observation {
+        ReaderObservation::Unavailable => "UNAVAILABLE",
+        ReaderObservation::Opening => "OPENING",
+        ReaderObservation::Empty => "EMPTY",
+        ReaderObservation::Ready => "READY",
+        ReaderObservation::Draining => "DRAINING",
+        ReaderObservation::Released => "RELEASED",
+    }
+}
+
+fn integration_writer_observation_token(observation: WriterObservation) -> &'static str {
+    match observation {
+        WriterObservation::Unavailable => "UNAVAILABLE",
+        WriterObservation::Opening => "OPENING",
+        WriterObservation::Empty => "EMPTY",
+        WriterObservation::Ready => "READY",
+        WriterObservation::Draining => "DRAINING",
+        WriterObservation::Released => "RELEASED",
+    }
+}
+
+fn integration_target_token_reader(target: Option<LocalReaderTarget>) -> String {
+    match target {
+        None => "NONE".to_owned(),
+        Some(LocalReaderTarget::Empty) => "EMPTY".to_owned(),
+        Some(LocalReaderTarget::Committed(descriptor)) => {
+            format!("COMMITTED:{}", descriptor.generation().get())
+        }
+    }
+}
+
+fn integration_target_token_writer(target: Option<LocalWriterTarget>) -> String {
+    match target {
+        None => "NONE".to_owned(),
+        Some(LocalWriterTarget::Empty) => "EMPTY".to_owned(),
+        Some(LocalWriterTarget::Committed(descriptor)) => {
+            format!("COMMITTED:{}", descriptor.generation().get())
+        }
+    }
+}
+
+fn integration_stat_frame(id: &str) -> Option<String> {
+    let (owner, reader, writer, _store) = test_support::take_integration_runtime_snapshot()?;
+    let snapshot = owner.snapshot();
+    let held = snapshot.held;
+    let peak = snapshot.peak;
+    Some(format!(
+        "QVI\t{id}\tSTAT\tOK\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+        snapshot.records,
+        snapshot.queued,
+        snapshot.unsettled_tasks,
+        snapshot.pins,
+        snapshot.predispatch_calls,
+        snapshot.active_calls,
+        snapshot.tasks_started,
+        snapshot.released,
+        peak.reader_slots(),
+        peak.writer_slots(),
+        peak.materialization_slots(),
+        peak.memory_mib(),
+        peak.workspace_mib(),
+        held.reader_slots(),
+        held.writer_slots(),
+        held.materialization_slots(),
+        held.memory_mib(),
+        held.workspace_mib(),
+        reader.core_opens(),
+        reader.qpub_reads(),
+        reader.evidence_observations(),
+        writer.core_opens(),
+        writer.qpub_reads(),
+        writer.evidence_observations(),
+        writer.core_confirmation_calls(),
+        u8::from(reader.verified_workspace_clean()),
+        u8::from(writer.verified_workspace_clean()),
+        u8::from(snapshot.admission_closed),
+        u8::from(snapshot.cleanup_pending),
+        reader.known_records(),
+        writer.known_records(),
+    ))
+}
+
+async fn integration_command_loop(
+    pins: Arc<StdMutex<HashMap<String, ReaderPin<ScopedObjectStore<S3ObjectStore>>>>>,
+) {
+    use tokio::io::AsyncBufReadExt;
+
+    let stdin = tokio::io::BufReader::new(tokio::io::stdin());
+    let mut lines = stdin.lines();
+    while let Ok(Some(line)) = lines.next_line().await {
+        let parts: Vec<&str> = line.trim().split('\t').collect();
+        let Some(id) = parts.first().copied().filter(|id| !id.is_empty()) else {
+            continue;
+        };
+        let id = id.to_owned();
+        match parts.get(1).copied() {
+            Some("STAT") => {
+                let frame = integration_stat_frame(&id)
+                    .unwrap_or_else(|| format!("QVI\t{id}\tSTAT\tERR\tNO_RUNTIME"));
+                write_integration_frame(&frame);
+            }
+            Some("STATUS") => {
+                let role = parts.get(2).copied().unwrap_or("");
+                let parsed = integration_assignment_args(&parts, 3);
+                let frame = (|| -> Option<String> {
+                    let (shard, node_value, incarnation, revision) = parsed?;
+                    let assignment = integration_assignment(
+                        if role == "writer" {
+                            AssignmentRole::WriterIntent
+                        } else {
+                            AssignmentRole::Reader
+                        },
+                        shard,
+                        node_value,
+                        incarnation,
+                        revision,
+                    )?;
+                    let (owner, reader, writer, _store) =
+                        test_support::take_integration_runtime_snapshot()?;
+                    let _ = owner;
+                    if role == "writer" {
+                        let status = writer.status(assignment);
+                        Some(format!(
+                            "QVI\t{id}\tSTATUS\tOK\t{}\t{}\t{}",
+                            integration_writer_observation_token(status.observation),
+                            status.operation.map_or(0, |op| op.generation()),
+                            integration_target_token_writer(status.target),
+                        ))
+                    } else {
+                        let status = reader.status(assignment);
+                        Some(format!(
+                            "QVI\t{id}\tSTATUS\tOK\t{}\t{}\t{}",
+                            integration_observation_token(status.observation),
+                            status.operation.map_or(0, |op| op.generation()),
+                            integration_target_token_reader(status.target),
+                        ))
+                    }
+                })()
+                .unwrap_or_else(|| format!("QVI\t{id}\tSTATUS\tERR\tINVALID"));
+                write_integration_frame(&frame);
+            }
+            Some("PIN") => {
+                let token = parts.get(2).copied().unwrap_or("").to_owned();
+                let parsed = integration_assignment_args(&parts, 3);
+                let pins = Arc::clone(&pins);
+                tokio::spawn(async move {
+                    let Some((shard, node_value, incarnation, revision)) = parsed else {
+                        write_integration_frame(&format!("QVI\t{id}\tPIN\tERR\tINVALID"));
+                        return;
+                    };
+                    let Some(assignment) = integration_assignment(
+                        AssignmentRole::Reader,
+                        shard,
+                        node_value,
+                        incarnation,
+                        revision,
+                    ) else {
+                        write_integration_frame(&format!("QVI\t{id}\tPIN\tERR\tINVALID"));
+                        return;
+                    };
+                    let start = tokio::time::Instant::now() + Duration::from_secs(15);
+                    let snapshot = loop {
+                        if let Some((_owner, reader, _writer, _store)) =
+                            test_support::take_integration_runtime_snapshot()
+                        {
+                            break Some(reader);
+                        }
+                        if tokio::time::Instant::now() >= start {
+                            break None;
+                        }
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    };
+                    let Some(reader) = snapshot else {
+                        write_integration_frame(&format!("QVI\t{id}\tPIN\tERR\tNO_RUNTIME"));
+                        return;
+                    };
+                    match reader.pin(assignment).await {
+                        Ok(pin) => {
+                            let target = integration_target_token_reader(Some(pin.target()));
+                            pins.lock().expect("pin map").insert(token, pin);
+                            write_integration_frame(&format!("QVI\t{id}\tPIN\tOK\t{target}"));
+                        }
+                        Err(error) => {
+                            let token = integration_error_token(format!("{error:?}"));
+                            write_integration_frame(&format!("QVI\t{id}\tPIN\tERR\t{token}"));
+                        }
+                    }
+                });
+            }
+            Some("SEARCH") => {
+                let token = parts.get(2).copied().unwrap_or("");
+                let term = parts.get(3).copied().unwrap_or("");
+                let guard = pins.lock().expect("pin map");
+                let frame = match guard.get(token) {
+                    Some(pin) => match pin.snapshot() {
+                        Some(snapshot) => {
+                            let keys = search_keys(snapshot, term);
+                            format!("QVI\t{id}\tSEARCH\tOK\t{}\t{}", keys.len(), keys.join(","))
+                        }
+                        None => format!("QVI\t{id}\tSEARCH\tOK\t0\t"),
+                    },
+                    None => format!("QVI\t{id}\tSEARCH\tERR\tNO_PIN"),
+                };
+                drop(guard);
+                write_integration_frame(&frame);
+            }
+            Some("UNPIN") => {
+                let token = parts.get(2).copied().unwrap_or("");
+                let removed = pins.lock().expect("pin map").remove(token);
+                write_integration_frame(&format!(
+                    "QVI\t{id}\tUNPIN\t{}",
+                    if removed.is_some() { "OK" } else { "ERR" }
+                ));
+            }
+            Some("MUTATE") => {
+                let parsed = integration_assignment_args(&parts, 2);
+                let key = parts.get(6).copied().unwrap_or("").to_owned();
+                let body = parts.get(7).copied().unwrap_or("").to_owned();
+                tokio::spawn(async move {
+                    let Some((shard, node_value, incarnation, revision)) = parsed else {
+                        write_integration_frame(&format!("QVI\t{id}\tMUTATE\tERR\tINVALID"));
+                        return;
+                    };
+                    let Some(assignment) = integration_assignment(
+                        AssignmentRole::WriterIntent,
+                        shard,
+                        node_value,
+                        incarnation,
+                        revision,
+                    ) else {
+                        write_integration_frame(&format!("QVI\t{id}\tMUTATE\tERR\tINVALID"));
+                        return;
+                    };
+                    let start = tokio::time::Instant::now() + Duration::from_secs(15);
+                    let snapshot = loop {
+                        if let Some((_owner, _reader, writer, _store)) =
+                            test_support::take_integration_runtime_snapshot()
+                        {
+                            break Some(writer);
+                        }
+                        if tokio::time::Instant::now() >= start {
+                            break None;
+                        }
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    };
+                    let Some(writer) = snapshot else {
+                        write_integration_frame(&format!("QVI\t{id}\tMUTATE\tERR\tNO_RUNTIME"));
+                        return;
+                    };
+                    let batch = if key.is_empty() {
+                        None
+                    } else {
+                        Some(integration_insert_batch(&key, &body))
+                    };
+                    match writer.operate_write(assignment, batch).await {
+                        Ok(WriterOperationOutcome::Confirmed {
+                            generation,
+                            publication_id: _,
+                        }) => write_integration_frame(&format!(
+                            "QVI\t{id}\tMUTATE\tOK\tCONFIRMED\t{generation}"
+                        )),
+                        Ok(WriterOperationOutcome::NoChange) => {
+                            write_integration_frame(&format!("QVI\t{id}\tMUTATE\tOK\tNOCHANGE"))
+                        }
+                        Ok(WriterOperationOutcome::ReconciledCurrent { generation, .. }) => {
+                            write_integration_frame(&format!(
+                                "QVI\t{id}\tMUTATE\tOK\tRECONCILED_CURRENT\t{generation}"
+                            ))
+                        }
+                        Ok(WriterOperationOutcome::ReconciledHistorical { generation, .. }) => {
+                            write_integration_frame(&format!(
+                                "QVI\t{id}\tMUTATE\tOK\tRECONCILED_HISTORICAL\t{generation}"
+                            ))
+                        }
+                        Ok(WriterOperationOutcome::Conflict { winner_generation }) => {
+                            write_integration_frame(&format!(
+                                "QVI\t{id}\tMUTATE\tOK\tCONFLICT\t{winner_generation}"
+                            ))
+                        }
+                        Ok(WriterOperationOutcome::Rejected) => {
+                            write_integration_frame(&format!("QVI\t{id}\tMUTATE\tOK\tREJECTED"))
+                        }
+                        Ok(WriterOperationOutcome::OutcomeUnknown) => {
+                            write_integration_frame(&format!("QVI\t{id}\tMUTATE\tOK\tUNKNOWN"))
+                        }
+                        Err(error) => {
+                            let token = integration_error_token(format!("{error:?}"));
+                            write_integration_frame(&format!("QVI\t{id}\tMUTATE\tERR\t{token}"));
+                        }
+                    }
+                });
+            }
+            Some("CANCEL_READER") => {
+                let parsed = integration_assignment_args(&parts, 2);
+                let frame = (|| -> Option<String> {
+                    let (shard, node_value, incarnation, revision) = parsed?;
+                    let assignment = integration_assignment(
+                        AssignmentRole::Reader,
+                        shard,
+                        node_value,
+                        incarnation,
+                        revision,
+                    )?;
+                    let (_owner, reader, _writer, _store) =
+                        test_support::take_integration_runtime_snapshot()?;
+                    Some(match reader.cancel(assignment) {
+                        Ok(()) => format!("QVI\t{id}\tCANCEL_READER\tOK"),
+                        Err(error) => format!(
+                            "QVI\t{id}\tCANCEL_READER\tERR\t{}",
+                            integration_error_token(format!("{error:?}"))
+                        ),
+                    })
+                })()
+                .unwrap_or_else(|| format!("QVI\t{id}\tCANCEL_READER\tERR\tINVALID"));
+                write_integration_frame(&frame);
+            }
+            Some("FAIL_CLEANUP") => {
+                let kind = parts.get(2).copied().unwrap_or("");
+                let ok = test_support::take_integration_runtime_snapshot().is_some_and(
+                    |(_owner, reader, writer, _store)| {
+                        if kind == "writer" {
+                            writer.fail_next_cleanup();
+                            true
+                        } else if kind == "reader" {
+                            reader.fail_next_cleanup();
+                            true
+                        } else {
+                            false
+                        }
+                    },
+                );
+                write_integration_frame(&format!(
+                    "QVI\t{id}\tFAIL_CLEANUP\t{}",
+                    if ok { "OK" } else { "ERR" }
+                ));
+            }
+            Some("RETRY_CLEANUP") => {
+                let kind = parts.get(2).copied().unwrap_or("").to_owned();
+                let parsed = integration_assignment_args(&parts, 3);
+                let frame = (|| -> Option<String> {
+                    let (shard, node_value, incarnation, revision) = parsed?;
+                    let assignment = integration_assignment(
+                        if kind == "writer" {
+                            AssignmentRole::WriterIntent
+                        } else {
+                            AssignmentRole::Reader
+                        },
+                        shard,
+                        node_value,
+                        incarnation,
+                        revision,
+                    )?;
+                    let (_owner, reader, writer, _store) =
+                        test_support::take_integration_runtime_snapshot()?;
+                    let ok = if kind == "writer" {
+                        writer.retry_cleanup(assignment).is_ok()
+                    } else {
+                        reader.retry_cleanup(assignment).is_ok()
+                    };
+                    Some(format!(
+                        "QVI\t{id}\tRETRY_CLEANUP\t{}",
+                        if ok { "OK" } else { "ERR" }
+                    ))
+                })()
+                .unwrap_or_else(|| format!("QVI\t{id}\tRETRY_CLEANUP\tERR\tINVALID"));
+                write_integration_frame(&frame);
+            }
+            _ => write_integration_frame(&format!("QVI\t{id}\tUNKNOWN")),
+        }
+    }
+}
+
+async fn run_integration_i_child_host() {
+    let raw_config = std::env::var("QUERVANT_HOST_SELF_CONFIG").expect("child config path");
+    let config = PathBuf::from(raw_config);
+    let block = std::env::var("QUERVANT_HOST_INTEGRATION_BLOCK_RECONCILE")
+        .ok()
+        .map(PathBuf::from);
+    let hooks = Arc::new(test_support::HostTestHooks::new(None, block));
+    test_support::install(Arc::clone(&hooks));
+    let mut updates = hooks.subscribe();
+    let monitor = tokio::spawn(async move {
+        while updates.changed().await.is_ok() {
+            let snapshot = *updates.borrow();
+            if let Some(snapshot) = snapshot {
+                write_integration_frame(&snapshot.to_frame());
+            }
+        }
+    });
+    let pins: Arc<StdMutex<HashMap<String, ReaderPin<ScopedObjectStore<S3ObjectStore>>>>> =
+        Arc::new(StdMutex::new(HashMap::new()));
+    let command_task = tokio::spawn(integration_command_loop(pins));
+    let shutdown = CancellationToken::new();
+    let signal_shutdown = shutdown.clone();
+    tokio::spawn(async move {
+        crate::host::wait_for_shutdown_signal(signal_shutdown).await;
+    });
+    let result = crate::host::run_search_node(&config, shutdown).await;
+    command_task.abort();
+    test_support::clear();
+    monitor.abort();
+    match result {
+        Ok(()) => write_integration_frame("QVDONE\tOK"),
+        Err(error) => write_integration_frame(&format!("QVDONE\t{}", error.code())),
+    }
+    assert!(
+        result.is_ok(),
+        "integration child host shutdown failed: {result:?}"
+    );
+    std::process::exit(0);
+}
+
+fn spawn_integration_node(full_case: &str, config: &Path, extra_env: &[(&str, &str)]) -> SelfChild {
+    SelfChild::spawn(full_case, INTEGRATION_SELF_MODE, config, extra_env)
+}
+
+async fn integration_command(child: &mut SelfChild, id: u64, command: &str) -> Vec<String> {
+    child.send_line(&format!("{id}\t{command}")).await;
+    let prefix = format!("QVI\t{id}\t");
+    let line = child
+        .next_prefixed_line(&prefix, Duration::from_secs(90))
+        .await;
+    line.split('\t').map(str::to_owned).collect()
+}
+
+async fn integration_mutate(
+    child: &mut SelfChild,
+    id: u64,
+    assignment: Assignment,
+    key: &str,
+    body: &str,
+) -> Vec<String> {
+    integration_command(
+        child,
+        id,
+        &format!(
+            "MUTATE\t{}\t{}\t{}\t{}\t{key}\t{body}",
+            assignment.shard().shard(),
+            assignment.node_id().get(),
+            assignment.incarnation().get(),
+            assignment.assignment_revision().get(),
+        ),
+    )
+    .await
+}
+
+async fn integration_pin(
+    child: &mut SelfChild,
+    id: u64,
+    token: &str,
+    assignment: Assignment,
+) -> Vec<String> {
+    integration_command(
+        child,
+        id,
+        &format!(
+            "PIN\t{token}\t{}\t{}\t{}\t{}",
+            assignment.shard().shard(),
+            assignment.node_id().get(),
+            assignment.incarnation().get(),
+            assignment.assignment_revision().get(),
+        ),
+    )
+    .await
+}
+
+async fn integration_search(
+    child: &mut SelfChild,
+    id: u64,
+    token: &str,
+    term: &str,
+) -> Vec<String> {
+    integration_command(child, id, &format!("SEARCH\t{token}\t{term}")).await
+}
+
+async fn integration_unpin(child: &mut SelfChild, id: u64, token: &str) -> Vec<String> {
+    integration_command(child, id, &format!("UNPIN\t{token}")).await
+}
+
+async fn integration_status(
+    child: &mut SelfChild,
+    id: u64,
+    role: &str,
+    assignment: Assignment,
+) -> Vec<String> {
+    integration_command(
+        child,
+        id,
+        &format!(
+            "STATUS\t{role}\t{}\t{}\t{}\t{}",
+            assignment.shard().shard(),
+            assignment.node_id().get(),
+            assignment.incarnation().get(),
+            assignment.assignment_revision().get(),
+        ),
+    )
+    .await
+}
+
+struct IntegrationStat {
+    records: usize,
+    queued: usize,
+    unsettled: usize,
+    pins: u32,
+    predispatch: u32,
+    active: u32,
+    tasks_started: u64,
+    released: u64,
+    peak_reader_slots: u64,
+    peak_writer_slots: u64,
+    peak_materialization_slots: u64,
+    peak_memory_mib: u64,
+    peak_workspace_mib: u64,
+    held_reader_slots: u64,
+    held_writer_slots: u64,
+    held_materialization_slots: u64,
+    held_memory_mib: u64,
+    held_workspace_mib: u64,
+    reader_core_opens: u64,
+    reader_qpub_reads: u64,
+    reader_evidence: u64,
+    writer_core_opens: u64,
+    writer_qpub_reads: u64,
+    writer_evidence: u64,
+    writer_confirmations: u64,
+    reader_clean: bool,
+    writer_clean: bool,
+    admission_closed: bool,
+    cleanup_pending: bool,
+    reader_records: usize,
+    writer_records: usize,
+}
+
+fn parse_stat(fields: &[String]) -> IntegrationStat {
+    assert_eq!(
+        fields.get(2).map(String::as_str),
+        Some("STAT"),
+        "{fields:?}"
+    );
+    assert_eq!(fields.get(3).map(String::as_str), Some("OK"), "{fields:?}");
+    let n = |index: usize| -> u64 { fields[index + 4].parse().expect("stat integer") };
+    IntegrationStat {
+        records: n(0) as usize,
+        queued: n(1) as usize,
+        unsettled: n(2) as usize,
+        pins: n(3) as u32,
+        predispatch: n(4) as u32,
+        active: n(5) as u32,
+        tasks_started: n(6),
+        released: n(7),
+        peak_reader_slots: n(8),
+        peak_writer_slots: n(9),
+        peak_materialization_slots: n(10),
+        peak_memory_mib: n(11),
+        peak_workspace_mib: n(12),
+        held_reader_slots: n(13),
+        held_writer_slots: n(14),
+        held_materialization_slots: n(15),
+        held_memory_mib: n(16),
+        held_workspace_mib: n(17),
+        reader_core_opens: n(18),
+        reader_qpub_reads: n(19),
+        reader_evidence: n(20),
+        writer_core_opens: n(21),
+        writer_qpub_reads: n(22),
+        writer_evidence: n(23),
+        writer_confirmations: n(24),
+        reader_clean: n(25) != 0,
+        writer_clean: n(26) != 0,
+        admission_closed: n(27) != 0,
+        cleanup_pending: n(28) != 0,
+        reader_records: n(29) as usize,
+        writer_records: n(30) as usize,
+    }
+}
+
+async fn integration_stat(child: &mut SelfChild, id: u64) -> IntegrationStat {
+    let fields = integration_command(child, id, "STAT").await;
+    parse_stat(&fields)
+}
+
+async fn wait_cycle_after(child: &mut SelfChild, minimum: u64) -> test_support::HostCycleSnapshot {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(35);
+    loop {
+        let line = child
+            .next_prefixed_line("QVCYCLE", Duration::from_secs(30))
+            .await;
+        let snapshot = test_support::HostCycleSnapshot::parse_frame(&line)
+            .expect("valid integration cycle frame");
+        if snapshot.cycles >= minimum {
+            return snapshot;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "cycle timeout");
+    }
+}
+
+async fn observed_cycles(child: &mut SelfChild) -> u64 {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(35);
+    loop {
+        let line = child
+            .next_prefixed_line("QVCYCLE", Duration::from_secs(30))
+            .await;
+        let snapshot = test_support::HostCycleSnapshot::parse_frame(&line)
+            .expect("valid integration cycle frame");
+        if snapshot.cycles >= 1 && snapshot.membership_completions >= 1 {
+            return snapshot.cycles;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "initial cycle timeout"
+        );
+    }
+}
+
+fn live_key_for(node_id: NodeId) -> Vec<u8> {
+    crate::control::live_key(node_id)
+}
+
+fn decode_live_record(
+    rig: &ParentRig,
+    records: &BTreeMap<Vec<u8>, RawRecord>,
+    node_id: NodeId,
+) -> crate::control::types::LiveRecord {
+    let key = live_key_for(node_id);
+    let record = records.get(&key).expect("raw live record");
+    crate::control::decode_live(&record.value, cid().as_bytes(), rig.cluster().native())
+        .expect("canonical live record")
+}
+
+fn reader_report_count(
+    reports: &[crate::control::types::StoredReport],
+    shard_number: u32,
+    revision: u64,
+) -> usize {
+    reports
+        .iter()
+        .filter(|report| {
+            report.index_id == index_id()
+                && report.shard == shard_number
+                && report.assignment_rev.get() == revision
+        })
+        .count()
+}
+
+fn report_has_ready_for_generation(
+    reports: &[crate::control::types::StoredReport],
+    shard_number: u32,
+    generation: u64,
+) -> bool {
+    reports.iter().any(|report| {
+        report.index_id == index_id()
+            && report.shard == shard_number
+            && matches!(
+                report.report,
+                crate::control::ReaderReport::ReportedReady {
+                    generation: report_generation,
+                    ..
+                } if report_generation == generation
+            )
+    })
+}
+
+fn report_has_released(reports: &[crate::control::types::StoredReport], shard_number: u32) -> bool {
+    reports.iter().any(|report| {
+        report.index_id == index_id()
+            && report.shard == shard_number
+            && matches!(report.report, crate::control::ReaderReport::Released)
+    })
+}
+
+async fn integration_assignments_for(
+    rig: &ParentRig,
+    node_id: NodeId,
+    incarnation: Incarnation,
+) -> Vec<(Assignment, Assignment)> {
+    let view = ControlReader::new(rig.cluster().endpoints(&rig.cluster().pki.observer))
+        .view()
+        .await
+        .expect("control view");
+    let managed = view
+        .managed()
+        .iter()
+        .find(|managed| managed.index_id() == index_id())
+        .expect("managed index");
+    (0..2u32)
+        .map(|ordinal| {
+            let shard = managed
+                .shards()
+                .iter()
+                .find(|entry| entry.shard() == shard_id(ordinal))
+                .expect("managed shard");
+            let writer = shard
+                .writer()
+                .filter(|a| a.node_id() == node_id && a.incarnation() == incarnation)
+                .expect("writer assignment");
+            let reader = shard
+                .readers()
+                .iter()
+                .map(|entry| *entry.assignment())
+                .find(|a| a.node_id() == node_id && a.incarnation() == incarnation)
+                .expect("reader assignment");
+            (writer, reader)
+        })
+        .collect()
+}
+
+async fn wait_assignments_for_node(
+    rig: &ParentRig,
+    coord: &mut Coordinator,
+    node_id: NodeId,
+    incarnation: Incarnation,
+) -> Vec<(Assignment, Assignment)> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(40);
+    loop {
+        let _ = coord.tick().await;
+        let view = ControlReader::new(rig.cluster().endpoints(&rig.cluster().pki.observer))
+            .view()
+            .await
+            .expect("control view");
+        let Some(managed) = view
+            .managed()
+            .iter()
+            .find(|managed| managed.index_id() == index_id())
+        else {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "managed index timeout"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            continue;
+        };
+        let mut pairs = Vec::new();
+        for ordinal in 0..2u32 {
+            let Some(shard) = managed
+                .shards()
+                .iter()
+                .find(|entry| entry.shard() == shard_id(ordinal))
+            else {
+                pairs.clear();
+                break;
+            };
+            let writer = shard
+                .writer()
+                .filter(|a| a.node_id() == node_id && a.incarnation() == incarnation);
+            let reader = shard
+                .readers()
+                .iter()
+                .map(|entry| *entry.assignment())
+                .find(|a| a.node_id() == node_id && a.incarnation() == incarnation);
+            if let (Some(writer), Some(reader)) = (writer, reader) {
+                pairs.push((writer, reader));
+            } else {
+                pairs.clear();
+                break;
+            }
+        }
+        if pairs.len() == 2 {
+            return pairs;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "desired assignments timeout for node {node_id:?} incarnation {incarnation:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+async fn wait_reader_report_shard(
+    rig: &ParentRig,
+    shard: LogicalShardId,
+    is_writer: bool,
+    node_id: NodeId,
+    incarnation: Incarnation,
+    revision: Option<u64>,
+    predicate: impl Fn(ObservedReader) -> bool,
+    label: &str,
+) -> ObservedReader {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(35);
+    loop {
+        let view = ControlReader::new(rig.cluster().endpoints(&rig.cluster().pki.observer))
+            .view()
+            .await
+            .expect("control view");
+        let observed = view
+            .managed()
+            .iter()
+            .find(|managed| managed.index_id() == index_id())
+            .and_then(|managed| {
+                managed
+                    .shards()
+                    .iter()
+                    .find(|entry| entry.shard() == shard)
+                    .and_then(|entry| {
+                        entry.readers().iter().find_map(|reader| {
+                            let assignment = *reader.assignment();
+                            (assignment.node_id() == node_id
+                                && assignment.incarnation() == incarnation
+                                && revision.is_none_or(|value| {
+                                    assignment.assignment_revision().get() == value
+                                }))
+                            .then_some(reader.observed())
+                        })
+                    })
+            })
+            .unwrap_or(ObservedReader::NotObserved);
+        let _ = is_writer;
+        if predicate(observed) {
+            return observed;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "{label}: last observed {observed:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+async fn wait_probe_reader(
+    rig: &ParentRig,
+    transport: &Arc<LifecycleTransport>,
+    assignment: Assignment,
+    predicate: impl Fn(&SlotProbeResult) -> bool,
+    label: &str,
+) -> SlotProbeResult {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(35);
+    loop {
+        let result = transport
+            .reader_slot_probe()
+            .probe(
+                &SlotProbeRequest::new(rig.cluster().native(), assignment, None)
+                    .expect("probe request"),
+            )
+            .await;
+        if predicate(&result) {
+            return result;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "{label}: last probe {result:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+}
+
+async fn wait_probe_writer(
+    rig: &ParentRig,
+    transport: &Arc<LifecycleTransport>,
+    assignment: Assignment,
+    predicate: impl Fn(&crate::control::lifecycle::LifecycleResult) -> bool,
+    label: &str,
+) -> crate::control::lifecycle::LifecycleResult {
+    let cancel = CancellationToken::new();
+    let request =
+        crate::control::lifecycle::LifecycleRequest::new(rig.cluster().native(), assignment, None)
+            .expect("writer request");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(35);
+    loop {
+        let result = transport
+            .observe_writer(&request, Duration::from_secs(5), &cancel)
+            .await
+            .unwrap_or(crate::control::lifecycle::LifecycleResult::Unavailable);
+        if predicate(&result) {
+            return result;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "{label}: last writer probe {result:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+}
+
+fn integration_transport(
+    rig: &ParentRig,
+    client_leaf: &pki::Leaf,
+    client_pin: [u8; 32],
+    endpoint_node: NodeId,
+    endpoint_incarnation: Incarnation,
+    port: u16,
+) -> Arc<LifecycleTransport> {
+    let client_tls = ClientTlsMaterial::new(
+        client_leaf.cert_pem(),
+        client_leaf.key_pem(),
+        std::fs::read(&rig.cluster().pki.ca).unwrap(),
+        "localhost",
+    )
+    .unwrap();
+    let endpoints = vec![
+        LifecycleEndpointConfig::new(
+            endpoint_node,
+            endpoint_incarnation,
+            format!("https://127.0.0.1:{port}"),
+            client_tls,
+            client_pin,
+        )
+        .unwrap(),
+    ];
+    let freshness: Arc<dyn EnrollmentFreshness> = Arc::new(
+        EtcdEnrollmentFreshness::new(
+            crate::control::EtcdFactory::new(rig.cluster().endpoints(&rig.cluster().pki.coord_a)),
+            rig.roster.clone(),
+        )
+        .unwrap(),
+    );
+    LifecycleTransport::new(
+        cid(),
+        rig.cluster().native(),
+        rig.roster.clone(),
+        endpoints,
+        freshness,
+    )
+    .unwrap()
+}
+
+fn use_san_authority_leaf_node(config: &Path, leaf: &pki::Leaf) {
+    let mut value: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(config).expect("read config")).expect("config json");
+    value["authority_pinned_leaf"] = serde_json::json!(hex(&leaf.fingerprint));
+    write_private(config, &serde_json::to_vec(&value).unwrap());
+}
+
+fn use_san_authority_leaf_coordinator(config: &Path, leaf: &pki::Leaf) {
+    let mut value: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(config).expect("read config")).expect("config json");
+    let ca = value["authority_server"]["ca_file"].clone();
+    value["authority_server"] = serde_json::json!({
+        "cert_file": leaf.cert.display().to_string(),
+        "key_file": leaf.key.display().to_string(),
+        "ca_file": ca,
+    });
+    write_private(config, &serde_json::to_vec(&value).unwrap());
+}
+
+fn widen_integration_memory(config: &Path) {
+    let mut value: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(config).expect("read config")).expect("config json");
+    if let Some(entries) = value
+        .get_mut("capacity_roster")
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        for entry in entries {
+            if let Some(share) = entry
+                .get_mut("share")
+                .and_then(serde_json::Value::as_object_mut)
+            {
+                share.insert("memory_mib".to_owned(), serde_json::json!(8192));
+            }
+        }
+    }
+    write_private(config, &serde_json::to_vec(&value).unwrap());
+}
+
+async fn setup_single_node_rig(
+    label: &str,
+    second: bool,
+    full_case: &str,
+) -> (
+    ParentRig,
+    Coordinator,
+    PathBuf,
+    PathBuf,
+    PathBuf,
+    PathBuf,
+    u16,
+    u16,
+) {
+    let (mut rig, coord, _) = prepare_rig(label, second).await;
+    let workspace = rig.fresh_workspace(&format!("{label}-node"));
+    let config_dir = rig.fresh_dir(&format!("{label}-config"));
+    let verification = rig.fresh_dir(&format!("{label}-verify"));
+    let node_port = free_port();
+    let authority_port = free_port();
+    let node_config = write_node_config(
+        &rig,
+        &config_dir,
+        "node",
+        Incarnation::new(1).unwrap(),
+        &workspace,
+        node_port,
+        authority_port,
+    );
+    let server_leaf = rig.cluster().pki.members[0].clone();
+    use_san_authority_leaf_node(&node_config, &server_leaf);
+    widen_integration_memory(&node_config);
+    let _ = full_case;
+    (
+        rig,
+        coord,
+        workspace,
+        config_dir,
+        verification,
+        node_config,
+        node_port,
+        authority_port,
+    )
+}
+
+async fn install_owner_both(
+    rig: &ParentRig,
+    coord: &mut Coordinator,
+    label: &str,
+) -> Vec<WriterGrant> {
+    let mut grants = Vec::new();
+    for ordinal in 0..2u32 {
+        let shard = shard_id(ordinal);
+        let grant = allocate_writer_grant_ready(rig, coord, shard, label).await;
+        coord
+            .install_owner(shard, grant.grant_id(), &rig.fixture.authority_store(0))
+            .await
+            .expect("install integration owner");
+        grants.push(grant);
+    }
+    grants
+}
+
+async fn install_owner_shard0(
+    rig: &ParentRig,
+    coord: &mut Coordinator,
+    label: &str,
+) -> WriterGrant {
+    let grant = allocate_writer_grant_ready(rig, coord, shard_id(0), label).await;
+    coord
+        .install_owner(
+            shard_id(0),
+            grant.grant_id(),
+            &rig.fixture.authority_store(0),
+        )
+        .await
+        .expect("install integration shard0 owner");
+    grant
+}
+
+async fn wait_empty_handles(
+    rig: &ParentRig,
+    transport: &Arc<LifecycleTransport>,
+    assignments: &[(Assignment, Assignment)],
+) {
+    for (writer, reader) in assignments {
+        wait_reader_report_shard(
+            rig,
+            reader.shard(),
+            false,
+            reader.node_id(),
+            reader.incarnation(),
+            None,
+            |o| o == ObservedReader::ReportedEmpty,
+            "integration empty reader report",
+        )
+        .await;
+        wait_probe_reader(
+            rig,
+            transport,
+            *reader,
+            |probe| matches!(probe, SlotProbeResult::Empty(_)),
+            "integration empty reader probe",
+        )
+        .await;
+        wait_probe_writer(
+            rig,
+            transport,
+            *writer,
+            |probe| {
+                matches!(
+                    probe,
+                    crate::control::lifecycle::LifecycleResult::WriterEmpty(_)
+                )
+            },
+            "integration empty writer probe",
+        )
+        .await;
+    }
+}
+
+async fn wait_tcp_listener(port: u16) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        if tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .is_ok()
+        {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "listener on port {port} did not become reachable"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+async fn ensure_coordinator_leader(coord: &mut Coordinator) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(45);
+    loop {
+        match coord.tick().await {
+            Ok(
+                CoordinatorTick::Acquired { .. }
+                | CoordinatorTick::Stable { .. }
+                | CoordinatorTick::Changed { .. },
+            ) => return,
+            Ok(_)
+            | Err(
+                ControlError::Conflict
+                | ControlError::Unavailable
+                | ControlError::Deadline
+                | ControlError::AmbiguousWrite
+                | ControlError::LeaseLost
+                | ControlError::NotLeader,
+            ) => {}
+            Err(error) => panic!("unexpected coordinator leader failure: {error:?}"),
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "coordinator leader timeout"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+async fn stop_coordinator(child: HostChild) {
+    let status = child.stop_graceful().await;
+    assert!(status.success(), "coordinator child shutdown failed");
+}
+
+async fn stop_node(child: SelfChild) {
+    let status = child.stop_graceful().await;
+    assert!(status.success(), "node child shutdown failed");
+}
+
+fn coordinator_config_for(
+    rig: &ParentRig,
+    config_dir: &Path,
+    workspace: &Path,
+    verification: &Path,
+    node_port: u16,
+    authority_port: u16,
+    instructions: serde_json::Value,
+) -> PathBuf {
+    let config = write_coordinator_config(
+        rig,
+        config_dir,
+        "coordinator",
+        workspace,
+        node_port,
+        authority_port,
+        verification,
+        instructions,
+    );
+    let server_leaf = rig.cluster().pki.members[0].clone();
+    use_san_authority_leaf_coordinator(&config, &server_leaf);
+    widen_integration_memory(&config);
+    config
+}
+
+fn spawn_coordinator(config: &Path) -> HostChild {
+    let binary = host_binary("quervant-coordinator", "QUERVANT_HOST_COORDINATOR_BIN");
+    HostChild::spawn(&binary, config)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires owned three-member etcd and pinned RustFS; run tests/distributed/run-publication.sh"]
+async fn integration_i_real_r01_enrollment_empty_committed_active() {
+    if integration_child_requested() {
+        run_integration_i_child_host().await;
+        return;
+    }
+    let (
+        mut rig,
+        mut coord,
+        workspace,
+        config_dir,
+        verification,
+        node_config,
+        node_port,
+        authority_port,
+    ) = setup_single_node_rig("i01", true, R01_FULL_CASE).await;
+    let pki = rig.cluster().pki.clone();
+    let inc1 = Incarnation::new(1).unwrap();
+    let mut node_host = spawn_integration_node(R01_FULL_CASE, &node_config, &[]);
+    wait_node_live(&rig, inc1).await;
+
+    // Before trusted enrolment the node can register and serve mTLS, but no
+    // authenticated lifecycle probe can produce an eligible capability and no
+    // grant, publication or Active catalog transition occurs.
+    let provisional_reader = Assignment::new(
+        shard_id(0),
+        AssignmentRole::Reader,
+        node(),
+        inc1,
+        AssignmentRevision::new(1).unwrap(),
+    )
+    .unwrap();
+    let provisional_writer = Assignment::new(
+        shard_id(0),
+        AssignmentRole::WriterIntent,
+        node(),
+        inc1,
+        AssignmentRevision::new(1).unwrap(),
+    )
+    .unwrap();
+    let catalog_index_key = catalog_index_key(index_id());
+    let raw_before = rig.raw(b"/quervant/v1/").await;
+    assert_eq!(
+        crate::catalog::codec::IndexRecord::decode(
+            &raw_before
+                .get(&catalog_index_key)
+                .expect("catalog index")
+                .value
+        )
+        .unwrap()
+        .lifecycle,
+        crate::catalog::IndexLifecycle::Provisioned
+    );
+    let grants_before = rig.raw(b"/quervant/v1/publication/grants/").await;
+    assert!(
+        !grants_before.is_empty(),
+        "provisioning initialized empty grant domains"
+    );
+    for record in grants_before.values() {
+        let allocation = crate::catalog::codec::GrantAllocation::decode(&record.value)
+            .expect("canonical grant allocation");
+        assert!(
+            allocation.is_empty(),
+            "no writer grant may be allocated before enrolment"
+        );
+    }
+    let (qpub_before, etag_before, pointer_before) = read_qpub_at(&rig, 0);
+    assert!(pointer_before.owner().is_none() && pointer_before.committed().is_none());
+    let objects_before = rig.fixture.list_keys();
+    let probe_transport = integration_transport(
+        &rig,
+        &pki.coord_a,
+        pki.nodes[0].fingerprint,
+        node(),
+        inc1,
+        node_port,
+    );
+    let unenrolled_reader = probe_transport
+        .reader_slot_probe()
+        .probe(&SlotProbeRequest::new(rig.cluster().native(), provisional_reader, None).unwrap())
+        .await;
+    assert!(
+        matches!(unenrolled_reader, SlotProbeResult::Unavailable),
+        "unenrolled probe must not be positive: {unenrolled_reader:?}"
+    );
+    let cancel = CancellationToken::new();
+    let writer_request = crate::control::lifecycle::LifecycleRequest::new(
+        rig.cluster().native(),
+        provisional_writer,
+        None,
+    )
+    .unwrap();
+    let unenrolled_writer = probe_transport
+        .observe_writer(&writer_request, Duration::from_secs(5), &cancel)
+        .await
+        .unwrap_or(crate::control::lifecycle::LifecycleResult::Unavailable);
+    assert!(
+        matches!(
+            unenrolled_writer,
+            crate::control::lifecycle::LifecycleResult::Unavailable
+        ),
+        "unenrolled writer probe must not be positive: {unenrolled_writer:?}"
+    );
+    let raw_after_denial = rig.raw(b"/quervant/v1/").await;
+    assert_eq!(
+        raw_after_denial
+            .get(&catalog_index_key)
+            .map(|record| &record.value),
+        raw_before
+            .get(&catalog_index_key)
+            .map(|record| &record.value)
+    );
+    assert_eq!(
+        rig.raw(b"/quervant/v1/publication/grants/").await,
+        grants_before
+    );
+    assert_eq!(read_qpub_at(&rig, 0).0, qpub_before);
+    assert_eq!(read_qpub_at(&rig, 0).1, etag_before);
+    assert_eq!(rig.fixture.list_keys(), objects_before);
+
+    // Exact enrolment, assignments, grant installation and real handles.
+    enrol_live_node(&rig, &mut coord, inc1).await;
+    let assignments = wait_assignments_for_node(&rig, &mut coord, node(), inc1).await;
+    let _grants = install_owner_both(&rig, &mut coord, "i01").await;
+    wait_empty_handles(&rig, &probe_transport, &assignments).await;
+    let stat = integration_stat(&mut node_host, 1).await;
+    assert!(
+        stat.reader_records >= 2 && stat.writer_records >= 2,
+        "local owner handles exist"
+    );
+
+    // A local coordinator host supplies the authenticated Authority service.
+    coord
+        .resign()
+        .await
+        .expect("resign before coordinator host");
+    let coord_config = coordinator_config_for(
+        &rig,
+        &config_dir,
+        &workspace,
+        &verification,
+        node_port,
+        authority_port,
+        serde_json::json!([]),
+    );
+    let coord_child = spawn_coordinator(&coord_config);
+    wait_leader(&rig, CoordinatorId::new(1).unwrap()).await;
+    wait_tcp_listener(authority_port).await;
+
+    // Commit one real document through the owned writer handle.
+    let (writer0, reader0) = assignments[0];
+    let confirmed = integration_mutate(&mut node_host, 2, writer0, "r01-doc", "omega").await;
+    assert_eq!(
+        confirmed.get(3).map(String::as_str),
+        Some("OK"),
+        "{confirmed:?}"
+    );
+    assert_eq!(confirmed.get(4).map(String::as_str), Some("CONFIRMED"));
+    assert_eq!(confirmed.get(5).map(String::as_str), Some("1"));
+    let ready = wait_reader_report_shard(
+        &rig,
+        shard_id(0),
+        false,
+        node(),
+        inc1,
+        Some(reader0.assignment_revision().get()),
+        |o| matches!(o, ObservedReader::ReportedReady { generation: 1, .. }),
+        "r01 committed report",
+    )
+    .await;
+    assert!(matches!(
+        ready,
+        ObservedReader::ReportedReady { generation: 1, .. }
+    ));
+    let pointer = read_qpub_at(&rig, 0).2;
+    let committed = pointer.committed().expect("committed generation one");
+    let ready_probe = wait_probe_reader(
+        &rig,
+        &probe_transport,
+        reader0,
+        |probe| {
+            matches!(
+                probe,
+                SlotProbeResult::Ready(binding)
+                    if binding.assignment == reader0
+                        && binding.target == SlotTarget::Committed(committed)
+            )
+        },
+        "r01 committed reader probe",
+    )
+    .await;
+    assert!(matches!(ready_probe, SlotProbeResult::Ready(_)));
+    let fresh = open_fresh_reader_shard(&rig, 0, &pointer).await;
+    assert_eq!(
+        search_keys(fresh.reader.snapshot().as_ref(), "omega"),
+        vec!["r01-doc"]
+    );
+    drop(fresh.reader);
+    fresh.workspace.close().unwrap();
+
+    // The raw etcd grant/recovery records stay exact while catalog is still
+    // Provisioned until the trusted instruction.
+    let raw_committed = rig.raw(b"/quervant/v1/").await;
+    let grant_record = raw_committed
+        .get(&grant_key(shard_id(0)))
+        .expect("raw grant record");
+    let recovery_record = raw_committed
+        .get(&recovery_key(shard_id(0)))
+        .expect("raw recovery record");
+    assert!(!grant_record.value.is_empty());
+    assert_eq!(
+        crate::catalog::codec::IndexRecord::decode(
+            &raw_committed.get(&catalog_index_key).unwrap().value
+        )
+        .unwrap()
+        .lifecycle,
+        crate::catalog::IndexLifecycle::Provisioned
+    );
+
+    // Trusted activation instruction through a real Coordinator host.
+    stop_coordinator(coord_child).await;
+    let activation_config = coordinator_config_for(
+        &rig,
+        &config_dir,
+        &workspace,
+        &verification,
+        node_port,
+        authority_port,
+        serde_json::json!([{
+            "kind": "activate_index",
+            "index_id": 1,
+            "provisioning_operation": provisioning(0x91).to_string(),
+            "activation_operation": op(0x61).to_string(),
+        }]),
+    );
+    let before_catalog = rig.raw(b"/quervant/v1/catalog/").await;
+    let qpub_before_activation = capture_activation_qpub(&rig);
+    let active_coord = spawn_coordinator(&activation_config);
+    wait_leader(&rig, CoordinatorId::new(1).unwrap()).await;
+    wait_tcp_listener(authority_port).await;
+    let after_all = wait_index_active_raw(&mut rig, activation_operation()).await;
+    let after_catalog: BTreeMap<_, _> = after_all
+        .into_iter()
+        .filter(|(key, _)| key.starts_with(b"/quervant/v1/catalog/"))
+        .collect();
+    assert_catalog_transition(&before_catalog, &after_catalog, activation_operation());
+    assert_activation_qpub_unchanged(&rig, &qpub_before_activation);
+
+    // Stable replay: fresh authority observations continue while raw authority
+    // bytes, report sequence, physical opens and materializations stay fixed.
+    let _ = observed_cycles(&mut node_host).await;
+    let stat_before = integration_stat(&mut node_host, 3).await;
+    let qpub_before_replay = read_qpub_at(&rig, 0);
+    let publication_before = rig.raw(b"/quervant/v1/publication/").await;
+    let catalog_before_replay = rig.raw(b"/quervant/v1/catalog/").await;
+    let enrollment_before = rig.raw(b"/quervant/v1/enrollment/").await;
+    let raw_live_before = rig.raw(b"/quervant/v1/").await;
+    let live_before = decode_live_record(&rig, &raw_live_before, node());
+    let reader_digest = proxied_workspace_digest(&workspace.join("reader"));
+    let writer_digest = proxied_workspace_digest(&workspace.join("writer"));
+    let cycles = observed_cycles(&mut node_host).await;
+    let _ = wait_cycle_after(&mut node_host, cycles + 2).await;
+    let stat_after = integration_stat(&mut node_host, 4).await;
+    assert_eq!(stat_after.reader_core_opens, stat_before.reader_core_opens);
+    assert_eq!(stat_after.writer_core_opens, stat_before.writer_core_opens);
+    assert_eq!(stat_after.tasks_started, stat_before.tasks_started);
+    assert_eq!(
+        stat_after.peak_materialization_slots,
+        stat_before.peak_materialization_slots
+    );
+    assert!(
+        stat_after.reader_evidence > stat_before.reader_evidence
+            || stat_after.reader_qpub_reads > stat_before.reader_qpub_reads,
+        "stable reconcile keeps fresh authority checks"
+    );
+    assert_eq!(stat_after.pins, 0);
+    assert_eq!(stat_after.queued, 0);
+    assert_eq!(stat_after.unsettled, 0);
+    assert_eq!(read_qpub_at(&rig, 0).0, qpub_before_replay.0);
+    assert_eq!(read_qpub_at(&rig, 0).1, qpub_before_replay.1);
+    assert_eq!(
+        rig.raw(b"/quervant/v1/publication/").await,
+        publication_before
+    );
+    assert_eq!(
+        rig.raw(b"/quervant/v1/catalog/").await,
+        catalog_before_replay
+    );
+    assert_eq!(
+        rig.raw(b"/quervant/v1/enrollment/").await,
+        enrollment_before
+    );
+    let raw_live_after = rig.raw(b"/quervant/v1/").await;
+    let live_after = decode_live_record(&rig, &raw_live_after, node());
+    assert_eq!(live_after.report_seq, live_before.report_seq);
+    assert_eq!(live_after.reports, live_before.reports);
+    assert_eq!(
+        proxied_workspace_digest(&workspace.join("reader")),
+        reader_digest
+    );
+    assert_eq!(
+        proxied_workspace_digest(&workspace.join("writer")),
+        writer_digest
+    );
+
+    // Valid control already succeeded; wrong pin leaf and obsolete incarnation
+    // must both fail without mutating raw authority or QPUB.
+    let wrong_leaf = integration_transport(
+        &rig,
+        &pki.nodes[1],
+        pki.nodes[0].fingerprint,
+        node(),
+        inc1,
+        node_port,
+    );
+    let wrong_leaf_probe = wrong_leaf
+        .reader_slot_probe()
+        .probe(&SlotProbeRequest::new(rig.cluster().native(), reader0, None).unwrap())
+        .await;
+    assert!(
+        !matches!(
+            wrong_leaf_probe,
+            SlotProbeResult::Ready(_) | SlotProbeResult::Empty(_)
+        ),
+        "wrong pinned leaf must not produce readiness: {wrong_leaf_probe:?}"
+    );
+    let obsolete_assignment = Assignment::new(
+        reader0.shard(),
+        AssignmentRole::Reader,
+        node(),
+        Incarnation::new(2).unwrap(),
+        reader0.assignment_revision(),
+    )
+    .unwrap();
+    let obsolete = integration_transport(
+        &rig,
+        &pki.coord_a,
+        pki.nodes[1].fingerprint,
+        node(),
+        Incarnation::new(2).unwrap(),
+        node_port,
+    );
+    let obsolete_probe = obsolete
+        .reader_slot_probe()
+        .probe(&SlotProbeRequest::new(rig.cluster().native(), obsolete_assignment, None).unwrap())
+        .await;
+    assert!(
+        !matches!(
+            obsolete_probe,
+            SlotProbeResult::Ready(_) | SlotProbeResult::Empty(_)
+        ),
+        "old incarnation must not produce readiness: {obsolete_probe:?}"
+    );
+    assert_eq!(
+        rig.raw(b"/quervant/v1/publication/").await,
+        publication_before
+    );
+    assert_eq!(read_qpub_at(&rig, 0).0, qpub_before_replay.0);
+    assert_eq!(read_qpub_at(&rig, 0).1, qpub_before_replay.1);
+    assert_eq!(
+        grant_record.value,
+        publication_before[&grant_key(shard_id(0))].value
+    );
+    assert_eq!(
+        recovery_record.value,
+        publication_before[&recovery_key(shard_id(0))].value
+    );
+
+    stop_coordinator(active_coord).await;
+    stop_node(node_host).await;
+    rig.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires owned three-member etcd and pinned RustFS; run tests/distributed/run-publication.sh"]
+async fn integration_i_real_r02_pinned_reader_replacement_and_capacity() {
+    if integration_child_requested() {
+        run_integration_i_child_host().await;
+        return;
+    }
+    let (mut rig, mut coord) = prepare_two_node_both_rig("i02").await;
+    let pki = rig.cluster().pki.clone();
+    let inc1 = Incarnation::new(1).unwrap();
+    let workspace1 = rig.fresh_workspace("i02-node1");
+    let workspace2 = rig.fresh_workspace("i02-node2");
+    let config_dir = rig.fresh_dir("i02-config");
+    let verification = rig.fresh_dir("i02-verify");
+    let node1_port = free_port();
+    let node2_port = free_port();
+    let authority_port = free_port();
+    let node1_config = write_two_node_config(
+        &rig,
+        &config_dir,
+        "node1",
+        1,
+        0,
+        &workspace1,
+        &workspace2,
+        &workspace1,
+        node1_port,
+        authority_port,
+        None,
+    );
+    let node2_config = write_two_node_config(
+        &rig,
+        &config_dir,
+        "node2",
+        2,
+        1,
+        &workspace1,
+        &workspace2,
+        &workspace2,
+        node2_port,
+        authority_port,
+        None,
+    );
+    let coord_config = write_two_node_coordinator_config(
+        &rig,
+        &config_dir,
+        &workspace1,
+        &workspace2,
+        node1_port,
+        node2_port,
+        authority_port,
+        &verification,
+        serde_json::json!([]),
+    );
+    let server_leaf = rig.cluster().pki.members[0].clone();
+    use_san_authority_leaf_node(&node1_config, &server_leaf);
+    use_san_authority_leaf_node(&node2_config, &server_leaf);
+    use_san_authority_leaf_coordinator(&coord_config, &server_leaf);
+    let mut node1 = spawn_integration_node(R02_FULL_CASE, &node1_config, &[]);
+    let mut node2 = spawn_integration_node(R02_FULL_CASE, &node2_config, &[]);
+    wait_node_live_for(&rig, node_id(1), inc1).await;
+    wait_node_live_for(&rig, node_id(2), inc1).await;
+    enrol_activation_node(&rig, &mut coord, node_id(1), inc1).await;
+    enrol_activation_node(&rig, &mut coord, node_id(2), inc1).await;
+    let (writer0, reader0) = wait_shard_assignment(&rig, &mut coord, 0, Some(node_id(1))).await;
+    let reader0 = reader0.expect("node1 shard0 reader");
+    assert_eq!(reader0.node_id(), node_id(1));
+    let (writer1, reader1) = wait_shard_assignment(&rig, &mut coord, 1, Some(node_id(2))).await;
+    let reader1 = reader1.expect("node2 shard1 reader");
+    assert_eq!(reader1.node_id(), node_id(2));
+    let grant0 = allocate_writer_grant_ready(&rig, &mut coord, shard_id(0), "i02-0").await;
+    coord
+        .install_owner(
+            shard_id(0),
+            grant0.grant_id(),
+            &rig.fixture.authority_store(0),
+        )
+        .await
+        .expect("install shard0 owner");
+    assert_eq!(writer1.node_id(), node_id(2));
+    let grant1 = allocate_writer_grant_ready(&rig, &mut coord, shard_id(1), "i02-1").await;
+    coord
+        .install_owner(
+            shard_id(1),
+            grant1.grant_id(),
+            &rig.fixture.authority_store(1),
+        )
+        .await
+        .expect("install shard1 owner");
+    let transport = activation_transport(
+        &rig,
+        &[
+            (node_id(1), inc1, node1_port, pki.nodes[0].fingerprint),
+            (node_id(2), inc1, node2_port, pki.nodes[1].fingerprint),
+        ],
+    );
+    wait_reader_report_shard(
+        &rig,
+        shard_id(0),
+        false,
+        node_id(1),
+        inc1,
+        Some(reader0.assignment_revision().get()),
+        |o| o == ObservedReader::ReportedEmpty,
+        "r02 node1 shard0 empty",
+    )
+    .await;
+    wait_probe_reader(
+        &rig,
+        &transport,
+        reader0,
+        |probe| matches!(probe, SlotProbeResult::Empty(_)),
+        "r02 node1 reader empty probe",
+    )
+    .await;
+    wait_probe_writer(
+        &rig,
+        &transport,
+        writer0,
+        |probe| {
+            matches!(
+                probe,
+                crate::control::lifecycle::LifecycleResult::WriterEmpty(_)
+            )
+        },
+        "r02 node1 writer empty probe",
+    )
+    .await;
+    wait_reader_report_shard(
+        &rig,
+        shard_id(1),
+        false,
+        node_id(2),
+        inc1,
+        Some(reader1.assignment_revision().get()),
+        |o| o == ObservedReader::ReportedEmpty,
+        "r02 node2 shard1 empty",
+    )
+    .await;
+
+    coord
+        .resign()
+        .await
+        .expect("resign before coordinator host");
+    let coord_child = spawn_coordinator(&coord_config);
+    wait_leader(&rig, CoordinatorId::new(1).unwrap()).await;
+    wait_tcp_listener(authority_port).await;
+
+    // G1 commit and a real held ReaderLifecycle::pin on G1.
+    let g1 = integration_mutate(&mut node1, 10, writer0, "g1-doc", "alpha").await;
+    assert_eq!(g1.get(4).map(String::as_str), Some("CONFIRMED"), "{g1:?}");
+    assert_eq!(g1.get(5).map(String::as_str), Some("1"));
+    wait_reader_report_shard(
+        &rig,
+        shard_id(0),
+        false,
+        node_id(1),
+        inc1,
+        Some(reader0.assignment_revision().get()),
+        |o| matches!(o, ObservedReader::ReportedReady { generation: 1, .. }),
+        "r02 G1 ready",
+    )
+    .await;
+    let pin1 = integration_pin(&mut node1, 11, "g1", reader0).await;
+    assert_eq!(pin1.get(3).map(String::as_str), Some("OK"), "{pin1:?}");
+    assert_eq!(pin1.get(4).map(String::as_str), Some("COMMITTED:1"));
+    let stat_g1 = integration_stat(&mut node1, 12).await;
+    assert_eq!(stat_g1.pins, 1);
+    assert_eq!(
+        integration_search(&mut node1, 13, "g1", "alpha").await,
+        vec!["QVI", "13", "SEARCH", "OK", "1", "g1-doc"]
+    );
+
+    // G2 replacement overlaps the retained G1 pin using node1's configured
+    // second reader slot.
+    let g2 = integration_mutate(&mut node1, 14, writer0, "g2-doc", "beta").await;
+    assert_eq!(g2.get(4).map(String::as_str), Some("CONFIRMED"), "{g2:?}");
+    assert_eq!(g2.get(5).map(String::as_str), Some("2"));
+    let pointer2 = read_qpub_at(&rig, 0).2;
+    let committed2 = pointer2.committed().expect("G2 committed");
+    assert_eq!(committed2.generation().get(), 2);
+    wait_reader_report_shard(
+        &rig,
+        shard_id(0),
+        false,
+        node_id(1),
+        inc1,
+        Some(reader0.assignment_revision().get()),
+        |o| matches!(o, ObservedReader::ReportedReady { generation: 2, .. }),
+        "r02 G2 ready before G1 pin drains",
+    )
+    .await;
+    wait_probe_reader(
+        &rig,
+        &transport,
+        reader0,
+        |probe| {
+            matches!(
+                probe,
+                SlotProbeResult::Ready(binding)
+                    if binding.target == SlotTarget::Committed(committed2)
+            )
+        },
+        "r02 G2 probe",
+    )
+    .await;
+    let pin2 = integration_pin(&mut node1, 15, "g2", reader0).await;
+    assert_eq!(
+        pin2.get(4).map(String::as_str),
+        Some("COMMITTED:2"),
+        "{pin2:?}"
+    );
+    assert_eq!(
+        integration_search(&mut node1, 16, "g1", "alpha")
+            .await
+            .last()
+            .map(String::as_str),
+        Some("g1-doc")
+    );
+    assert_eq!(
+        integration_search(&mut node1, 17, "g1", "beta")
+            .await
+            .get(4)
+            .map(String::as_str),
+        Some("0")
+    );
+    assert_eq!(
+        integration_search(&mut node1, 18, "g2", "beta")
+            .await
+            .last()
+            .map(String::as_str),
+        Some("g2-doc")
+    );
+    let stat_overlap = integration_stat(&mut node1, 19).await;
+    assert_eq!(stat_overlap.pins, 2);
+    assert_eq!(stat_overlap.peak_reader_slots, 2);
+    assert!(stat_overlap.peak_reader_slots <= 2);
+    assert!(stat_overlap.peak_writer_slots <= 2);
+    assert!(stat_overlap.peak_materialization_slots <= 2);
+    assert!(stat_overlap.peak_memory_mib <= 4096);
+    assert!(stat_overlap.peak_workspace_mib <= 8192);
+    assert!(stat_overlap.held_reader_slots <= 2);
+    assert!(stat_overlap.held_memory_mib <= 4096);
+    assert!(stat_overlap.held_workspace_mib <= 8192);
+
+    // G3 is published while both slots are retained by pinned G1 and G2. The
+    // third physical open cannot start and no premature Released/ready G3 report
+    // is fabricated.
+    let g3 = integration_mutate(&mut node1, 20, writer0, "g3-doc", "gamma").await;
+    assert_eq!(g3.get(4).map(String::as_str), Some("CONFIRMED"), "{g3:?}");
+    assert_eq!(g3.get(5).map(String::as_str), Some("3"));
+    let pointer3 = read_qpub_at(&rig, 0).2;
+    assert_eq!(pointer3.committed().unwrap().generation().get(), 3);
+    let cycles = observed_cycles(&mut node1).await;
+    let _ = wait_cycle_after(&mut node1, cycles + 3).await;
+    let raw_live_saturated = rig.raw(b"/quervant/v1/").await;
+    let live_saturated = decode_live_record(&rig, &raw_live_saturated, node_id(1));
+    assert!(
+        !report_has_ready_for_generation(&live_saturated.reports, 0, 3),
+        "capacity-saturated G3 must not report ready"
+    );
+    assert!(
+        !report_has_released(&live_saturated.reports, 0),
+        "pinned G1/G2 must not report premature Released"
+    );
+    let saturated_probe = transport
+        .reader_slot_probe()
+        .probe(&SlotProbeRequest::new(rig.cluster().native(), reader0, None).unwrap())
+        .await;
+    let saturated_not_g3 = !matches!(
+        &saturated_probe,
+        SlotProbeResult::Ready(binding)
+            if binding.target == SlotTarget::Committed(pointer3.committed().unwrap())
+    );
+    assert!(
+        saturated_not_g3,
+        "saturated G3 must not install: {saturated_probe:?}"
+    );
+    let stat_saturated = integration_stat(&mut node1, 21).await;
+    assert_eq!(stat_saturated.peak_reader_slots, 2);
+    assert!(stat_saturated.held_reader_slots <= 2);
+    let objects_before_release = rig.fixture.list_keys();
+
+    // Releasing G1 releases its verified workspace; G3 admission then succeeds
+    // while G2 remains pinned and readable.
+    let unpin1 = integration_unpin(&mut node1, 22, "g1").await;
+    assert_eq!(unpin1.get(3).map(String::as_str), Some("OK"), "{unpin1:?}");
+    wait_reader_report_shard(
+        &rig,
+        shard_id(0),
+        false,
+        node_id(1),
+        inc1,
+        Some(reader0.assignment_revision().get()),
+        |o| matches!(o, ObservedReader::ReportedReady { generation: 3, .. }),
+        "r02 G3 ready after G1 release",
+    )
+    .await;
+    wait_probe_reader(
+        &rig,
+        &transport,
+        reader0,
+        |probe| {
+            matches!(
+                probe,
+                SlotProbeResult::Ready(binding)
+                    if binding.target == SlotTarget::Committed(pointer3.committed().unwrap())
+            )
+        },
+        "r02 G3 probe",
+    )
+    .await;
+    assert_eq!(
+        integration_search(&mut node1, 23, "g2", "beta")
+            .await
+            .last()
+            .map(String::as_str),
+        Some("g2-doc")
+    );
+    assert_eq!(
+        integration_search(&mut node1, 24, "g2", "gamma")
+            .await
+            .get(4)
+            .map(String::as_str),
+        Some("0")
+    );
+    let pin3 = integration_pin(&mut node1, 25, "g3", reader0).await;
+    assert_eq!(
+        pin3.get(4).map(String::as_str),
+        Some("COMMITTED:3"),
+        "{pin3:?}"
+    );
+    assert_eq!(
+        integration_search(&mut node1, 26, "g3", "gamma")
+            .await
+            .last()
+            .map(String::as_str),
+        Some("g3-doc")
+    );
+    assert_eq!(
+        rig.fixture.list_keys(),
+        objects_before_release,
+        "no remote deletion"
+    );
+
+    // Positive unpinned replacement control after releasing all pins.
+    assert_eq!(integration_unpin(&mut node1, 27, "g2").await[3], "OK");
+    assert_eq!(integration_unpin(&mut node1, 28, "g3").await[3], "OK");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(25);
+    loop {
+        let stat = integration_stat(&mut node1, 29).await;
+        if stat.pins == 0 && stat.queued == 0 && stat.unsettled == 0 {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "pins did not drain");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let g4 = integration_mutate(&mut node1, 30, writer0, "g4-doc", "delta").await;
+    assert_eq!(g4.get(4).map(String::as_str), Some("CONFIRMED"), "{g4:?}");
+    assert_eq!(g4.get(5).map(String::as_str), Some("4"));
+    wait_reader_report_shard(
+        &rig,
+        shard_id(0),
+        false,
+        node_id(1),
+        inc1,
+        Some(reader0.assignment_revision().get()),
+        |o| matches!(o, ObservedReader::ReportedReady { generation: 4, .. }),
+        "r02 positive unpinned G4",
+    )
+    .await;
+    let stat1 = integration_stat(&mut node1, 31).await;
+    let stat2 = integration_stat(&mut node2, 32).await;
+    assert!(!stat1.cleanup_pending);
+    assert!(!stat2.cleanup_pending);
+    assert!(stat1.peak_reader_slots + stat2.peak_reader_slots <= 4);
+    assert!(stat1.peak_writer_slots + stat2.peak_writer_slots <= 4);
+    assert!(stat1.peak_materialization_slots + stat2.peak_materialization_slots <= 4);
+    assert!(stat1.peak_memory_mib + stat2.peak_memory_mib <= 8192);
+    assert!(stat1.peak_workspace_mib + stat2.peak_workspace_mib <= 16384);
+
+    stop_coordinator(coord_child).await;
+    stop_node(node1).await;
+    stop_node(node2).await;
+    rig.finish().await;
+}
+
+use crate::control::NodeMode;
+
+async fn integration_receive(child: &mut SelfChild, id: u64) -> Vec<String> {
+    let prefix = format!("QVI\t{id}\t");
+    let line = child
+        .next_prefixed_line(&prefix, Duration::from_secs(90))
+        .await;
+    line.split('\t').map(str::to_owned).collect()
+}
+
+async fn integration_send_mutate(
+    child: &mut SelfChild,
+    id: u64,
+    assignment: Assignment,
+    key: &str,
+    body: &str,
+) {
+    child
+        .send_line(&format!(
+            "{id}\tMUTATE\t{}\t{}\t{}\t{}\t{key}\t{body}",
+            assignment.shard().shard(),
+            assignment.node_id().get(),
+            assignment.incarnation().get(),
+            assignment.assignment_revision().get(),
+        ))
+        .await;
+}
+
+fn two_node_capacity_entries(workspace1: &Path, workspace2: &Path) -> serde_json::Value {
+    serde_json::json!([
+        {
+            "node_id": 1,
+            "failure_domain": 1,
+            "roles": "both",
+            "reader_slots": 2,
+            "writer_slots": 2,
+            "bootstrap_slots": 2,
+            "memory_units": 12,
+            "disk_units": 16,
+            "host_id": 1,
+            "workspace_root": workspace1.display().to_string(),
+            "share": {
+                "readers": 2, "writers": 2, "materializations": 2,
+                "queue_items": 32, "memory_mib": 4096, "workspace_mib": 8192,
+                "in_flight_calls": 8, "get_rate_mib_s": 128, "get_burst_mib": 64
+            }
+        },
+        {
+            "node_id": 2,
+            "failure_domain": 2,
+            "roles": "both",
+            "reader_slots": 2,
+            "writer_slots": 2,
+            "bootstrap_slots": 2,
+            "memory_units": 12,
+            "disk_units": 16,
+            "host_id": 2,
+            "workspace_root": workspace2.display().to_string(),
+            "share": {
+                "readers": 2, "writers": 2, "materializations": 2,
+                "queue_items": 32, "memory_mib": 4096, "workspace_mib": 8192,
+                "in_flight_calls": 8, "get_rate_mib_s": 128, "get_burst_mib": 64
+            }
+        }
+    ])
+}
+
+fn write_two_node_config(
+    rig: &ParentRig,
+    config_dir: &Path,
+    name: &str,
+    id: u64,
+    leaf_index: usize,
+    workspace1: &Path,
+    workspace2: &Path,
+    own_workspace: &Path,
+    lifecycle_port: u16,
+    authority_port: u16,
+    authority_endpoint: Option<&str>,
+) -> PathBuf {
+    let cluster = rig.cluster();
+    let pki = &cluster.pki;
+    let leaf = &pki.nodes[leaf_index];
+    let ports: Vec<u16> = (0..3).map(|index| cluster.client_port_at(index)).collect();
+    let endpoints: Vec<serde_json::Value> = ports
+        .iter()
+        .map(|port| {
+            serde_json::json!({
+                "endpoint": format!("https://127.0.0.1:{port}"),
+                "dns_name": "localhost",
+                "ca_file": pki.ca.display().to_string(),
+                "cert_file": leaf.cert.display().to_string(),
+                "key_file": leaf.key.display().to_string(),
+            })
+        })
+        .collect();
+    let authority = authority_endpoint
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("https://127.0.0.1:{authority_port}"));
+    let value = serde_json::json!({
+        "version": 1,
+        "kind": "search_node",
+        "cluster_id": hex(cid().as_bytes()),
+        "native_cluster_id": cluster.native(),
+        "node_id": id,
+        "incarnation": 1,
+        "principal_id": format!("d03-node-{id:016x}"),
+        "enrollment_fingerprint": hex(&leaf.fingerprint),
+        "workspace_root": own_workspace.display().to_string(),
+        "etcd_endpoints": endpoints,
+        "capacity_roster": two_node_capacity_entries(workspace1, workspace2),
+        "s3_endpoint": rig.fixture.http.endpoint(),
+        "s3_region": rig.fixture.http.region(),
+        "s3_bucket": rig.fixture.bucket,
+        "s3_prefix": "",
+        "reader_credentials": {
+            "access_key": rig.fixture.reader.access,
+            "secret_key": rig.fixture.reader.secret,
+        },
+        "writer_credentials": {
+            "access_key": rig.fixture.writer.access,
+            "secret_key": rig.fixture.writer.secret,
+        },
+        "lifecycle_bind": format!("127.0.0.1:{lifecycle_port}"),
+        "lifecycle_server": {
+            "cert_file": leaf.cert.display().to_string(),
+            "key_file": leaf.key.display().to_string(),
+            "ca_file": pki.ca.display().to_string(),
+        },
+        "peer_bindings": [{
+            "principal_id": "coord-a",
+            "fingerprint": hex(&pki.coord_a.fingerprint),
+            "role": "coordinator",
+        }],
+        "authority_endpoint": authority,
+        "authority_pinned_leaf": hex(&pki.coord_b.fingerprint),
+        "authority_dns_name": "localhost",
+        "authority_ca_file": pki.ca.display().to_string(),
+        "authority_cert_file": leaf.cert.display().to_string(),
+        "authority_key_file": leaf.key.display().to_string(),
+    });
+    write_private(
+        &config_dir.join(format!("{name}.json")),
+        serde_json::to_vec(&value).unwrap().as_slice(),
+    )
+}
+
+fn write_two_node_coordinator_config(
+    rig: &ParentRig,
+    config_dir: &Path,
+    workspace1: &Path,
+    workspace2: &Path,
+    node1_port: u16,
+    node2_port: u16,
+    authority_port: u16,
+    verification: &Path,
+    instructions: serde_json::Value,
+) -> PathBuf {
+    let cluster = rig.cluster();
+    let pki = &cluster.pki;
+    let ports: Vec<u16> = (0..3).map(|index| cluster.client_port_at(index)).collect();
+    let endpoints: Vec<serde_json::Value> = ports
+        .iter()
+        .map(|port| {
+            serde_json::json!({
+                "endpoint": format!("https://127.0.0.1:{port}"),
+                "dns_name": "localhost",
+                "ca_file": pki.ca.display().to_string(),
+                "cert_file": pki.coord_a.cert.display().to_string(),
+                "key_file": pki.coord_a.key.display().to_string(),
+            })
+        })
+        .collect();
+    let value = serde_json::json!({
+        "version": 1,
+        "kind": "coordinator",
+        "cluster_id": hex(cid().as_bytes()),
+        "native_cluster_id": cluster.native(),
+        "coordinator_id": 1,
+        "etcd_endpoints": endpoints,
+        "enrollment_roster": [
+            {
+                "principal_id": "d03-node-0000000000000001",
+                "fingerprint": hex(&pki.nodes[0].fingerprint),
+                "node_id": 1,
+                "incarnation": 1,
+                "role": "search_node",
+            },
+            {
+                "principal_id": "d03-node-0000000000000002",
+                "fingerprint": hex(&pki.nodes[1].fingerprint),
+                "node_id": 2,
+                "incarnation": 1,
+                "role": "search_node",
+            }
+        ],
+        "capacity_roster": two_node_capacity_entries(workspace1, workspace2),
+        "s3_endpoint": rig.fixture.http.endpoint(),
+        "s3_region": rig.fixture.http.region(),
+        "s3_bucket": rig.fixture.bucket,
+        "s3_prefix": "",
+        "authority_credentials": {
+            "access_key": rig.fixture.authority.access,
+            "secret_key": rig.fixture.authority.secret,
+        },
+        "authority_bind": format!("127.0.0.1:{authority_port}"),
+        "authority_server": {
+            "cert_file": pki.coord_b.cert.display().to_string(),
+            "key_file": pki.coord_b.key.display().to_string(),
+            "ca_file": pki.ca.display().to_string(),
+        },
+        "lifecycle_endpoints": [
+            {
+                "node_id": 1,
+                "incarnation": 1,
+                "endpoint": format!("https://127.0.0.1:{node1_port}"),
+                "pinned_leaf": hex(&pki.nodes[0].fingerprint),
+                "dns_name": "localhost",
+                "ca_file": pki.ca.display().to_string(),
+                "cert_file": pki.coord_a.cert.display().to_string(),
+                "key_file": pki.coord_a.key.display().to_string(),
+            },
+            {
+                "node_id": 2,
+                "incarnation": 1,
+                "endpoint": format!("https://127.0.0.1:{node2_port}"),
+                "pinned_leaf": hex(&pki.nodes[1].fingerprint),
+                "dns_name": "localhost",
+                "ca_file": pki.ca.display().to_string(),
+                "cert_file": pki.coord_a.cert.display().to_string(),
+                "key_file": pki.coord_a.key.display().to_string(),
+            }
+        ],
+        "verification_workspace": verification.display().to_string(),
+        "authority_scope": {"index_id": 1, "shard": 0, "shard_count": 2},
+        "local_instructions": instructions,
+    });
+    write_private(
+        &config_dir.join("coordinator.json"),
+        serde_json::to_vec(&value).unwrap().as_slice(),
+    )
+}
+
+async fn prepare_two_node_both_rig(label: &str) -> (ParentRig, Coordinator) {
+    let cluster = ClusterFixture::start().await;
+    let expected = {
+        let _ = EtcdCatalog::bootstrap_new(cluster.config(&cluster.pki.catalog_bootstrap))
+            .await
+            .expect("catalog bootstrap");
+        let mut catalog = EtcdCatalog::open(cluster.config(&cluster.pki.catalog_writer))
+            .await
+            .expect("catalog open");
+        catalog
+            .create(op(1), index_name(), &text_schema(), 2)
+            .await
+            .expect("create index")
+            .entry_version()
+    };
+    bootstrap_control(cluster.endpoints(&cluster.pki.bootstrap))
+        .await
+        .expect("control bootstrap");
+    let fixture = PublicationFixture::provision(label, cid(), index_id(), 2).await;
+    let roster = EnrollmentRoster::new(
+        cid(),
+        cluster.native(),
+        vec![
+            EnrollmentEntry::new(
+                format!("d03-node-{:016x}", node_id(1).get()),
+                cluster.pki.nodes[0].fingerprint,
+                node_id(1),
+                Incarnation::new(1).unwrap(),
+                ServiceRole::SearchNode,
+            )
+            .unwrap(),
+            EnrollmentEntry::new(
+                format!("d03-node-{:016x}", node_id(2).get()),
+                cluster.pki.nodes[1].fingerprint,
+                node_id(2),
+                Incarnation::new(1).unwrap(),
+                ServiceRole::SearchNode,
+            )
+            .unwrap(),
+        ],
+    )
+    .unwrap();
+    let verifier_dir = temp_dir("i-two-verify");
+    let verifier = PublicationVerifier::new(verifier_dir.path());
+    let mut enrollment = Coordinator::with_enrollment(
+        cluster.endpoints(&cluster.pki.coord_a),
+        CoordinatorId::new(8).unwrap(),
+        roster.clone(),
+    )
+    .unwrap();
+    acquire(&mut enrollment).await;
+    match enrollment.bootstrap_enrollment().await {
+        Ok(_) | Err(ControlError::AlreadyInitialized) => {}
+        Err(error) => panic!("enrollment bootstrap: {error:?}"),
+    }
+    enrollment.resign().await.expect("resign enrollment");
+    let mut coord = Coordinator::new(
+        cluster.endpoints(&cluster.pki.coord_a),
+        CoordinatorId::new(1).unwrap(),
+    );
+    acquire(&mut coord).await;
+    for id_value in 1..=2u64 {
+        coord
+            .configure_node(
+                NodeProfile::new(
+                    node_id(id_value),
+                    FailureDomain::new(id_value as u32).unwrap(),
+                    RoleMask::BOTH,
+                    NodeCapacity::new(2, 2, 2, 12, 16).unwrap(),
+                )
+                .unwrap(),
+            )
+            .await
+            .expect("configure two-node profile");
+    }
+    coord
+        .manage_index(index_id(), PlacementPolicy::new(1, 2, 3, 3, 4).unwrap())
+        .await
+        .expect("manage index");
+    assert_eq!(
+        coord
+            .begin_provisioning(index_id(), expected, activation_provisioning())
+            .await
+            .expect("begin provisioning"),
+        BeginOutcome::Admitted
+    );
+    for ordinal in 0..2u32 {
+        let store = fixture.authority_store(ordinal as usize);
+        assert_eq!(
+            coord
+                .initialize_provisioning_shard(
+                    index_id(),
+                    activation_provisioning(),
+                    ordinal,
+                    &store,
+                )
+                .await
+                .expect("initialize shard"),
+            ConfirmOutcome::Confirmed
+        );
+    }
+    let finish_store = fixture.authority_store(0);
+    assert_eq!(
+        coord
+            .finish_provisioning(
+                index_id(),
+                activation_provisioning(),
+                op(0x92),
+                &finish_store
+            )
+            .await
+            .expect("finish provisioning"),
+        FinishOutcome::Provisioned
+    );
+    for ordinal in 0..2u32 {
+        let shard = shard_id(ordinal);
+        for id in [node_id(1), node_id(2)] {
+            cluster
+                .grant_exact_recovery_read(id, &recovery_key(shard))
+                .await;
+            cluster
+                .grant_exact_writer_control_read(id, &grant_key(shard), &recovery_key(shard))
+                .await;
+        }
+    }
+    (
+        ParentRig {
+            cluster: Some(cluster),
+            fixture,
+            roster,
+            verifier,
+            temps: vec![verifier_dir],
+        },
+        coord,
+    )
+}
+
+async fn wait_shard_assignment(
+    rig: &ParentRig,
+    coord: &mut Coordinator,
+    ordinal: u32,
+    expected_writer: Option<NodeId>,
+) -> (Assignment, Option<Assignment>) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(40);
+    loop {
+        let _ = coord.tick().await;
+        let view = ControlReader::new(rig.cluster().endpoints(&rig.cluster().pki.observer))
+            .view()
+            .await
+            .expect("control view");
+        if let Some(shard) = view
+            .managed()
+            .iter()
+            .find(|managed| managed.index_id() == index_id())
+            .and_then(|managed| {
+                managed
+                    .shards()
+                    .iter()
+                    .find(|shard| shard.shard() == shard_id(ordinal))
+            })
+        {
+            let writer = shard.writer();
+            let reader = shard
+                .readers()
+                .iter()
+                .map(|entry| *entry.assignment())
+                .next();
+            if let Some(writer) = writer
+                && reader.is_some()
+                && expected_writer.is_none_or(|expected| writer.node_id() == expected)
+            {
+                return (writer, reader);
+            }
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "shard {ordinal} assignment timeout expecting writer {expected_writer:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+async fn wait_shard0_assignment(
+    rig: &ParentRig,
+    coord: &mut Coordinator,
+    expected_writer: Option<NodeId>,
+) -> (Assignment, Option<Assignment>) {
+    wait_shard_assignment(rig, coord, 0, expected_writer).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires owned three-member etcd and pinned RustFS; run tests/distributed/run-publication.sh"]
+async fn integration_i_real_r03_fenced_writer_handoff_and_ambiguity() {
+    if integration_child_requested() {
+        run_integration_i_child_host().await;
+        return;
+    }
+    let (mut rig, mut coord) = prepare_two_node_both_rig("i03").await;
+    let pki = rig.cluster().pki.clone();
+    let inc1 = Incarnation::new(1).unwrap();
+    let workspace1 = rig.fresh_workspace("i03-node1");
+    let workspace2 = rig.fresh_workspace("i03-node2");
+    let config_dir = rig.fresh_dir("i03-config");
+    let verification = rig.fresh_dir("i03-verify");
+    let node1_port = free_port();
+    let node2_port = free_port();
+    let authority_port = free_port();
+    let authority_proxy = control_proxy::Proxy::start_with_limit(authority_port, 512)
+        .await
+        .expect("authority proxy");
+    let node1_config = write_two_node_config(
+        &rig,
+        &config_dir,
+        "node1",
+        1,
+        0,
+        &workspace1,
+        &workspace2,
+        &workspace1,
+        node1_port,
+        authority_port,
+        Some(&format!("https://127.0.0.1:{}", authority_proxy.port())),
+    );
+    let node2_config = write_two_node_config(
+        &rig,
+        &config_dir,
+        "node2",
+        2,
+        1,
+        &workspace1,
+        &workspace2,
+        &workspace2,
+        node2_port,
+        authority_port,
+        None,
+    );
+    let coord_config = write_two_node_coordinator_config(
+        &rig,
+        &config_dir,
+        &workspace1,
+        &workspace2,
+        node1_port,
+        node2_port,
+        authority_port,
+        &verification,
+        serde_json::json!([]),
+    );
+    let server_leaf = rig.cluster().pki.members[0].clone();
+    use_san_authority_leaf_node(&node1_config, &server_leaf);
+    use_san_authority_leaf_node(&node2_config, &server_leaf);
+    use_san_authority_leaf_coordinator(&coord_config, &server_leaf);
+    let mut node1 = spawn_integration_node(R03_FULL_CASE, &node1_config, &[]);
+    let mut node2 = spawn_integration_node(R03_FULL_CASE, &node2_config, &[]);
+    wait_node_live_for(&rig, node_id(1), inc1).await;
+    wait_node_live_for(&rig, node_id(2), inc1).await;
+    enrol_activation_node(&rig, &mut coord, node_id(1), inc1).await;
+    enrol_activation_node(&rig, &mut coord, node_id(2), inc1).await;
+    let (writer_old, reader_old) = wait_shard0_assignment(&rig, &mut coord, Some(node_id(1))).await;
+    assert_eq!(writer_old.node_id(), node_id(1));
+    let grant_one = allocate_writer_grant_ready(&rig, &mut coord, shard_id(0), "i03-old").await;
+    coord
+        .install_owner(
+            shard_id(0),
+            grant_one.grant_id(),
+            &rig.fixture.authority_store(0),
+        )
+        .await
+        .expect("install old owner");
+    let transport = activation_transport(
+        &rig,
+        &[
+            (node_id(1), inc1, node1_port, pki.nodes[0].fingerprint),
+            (node_id(2), inc1, node2_port, pki.nodes[1].fingerprint),
+        ],
+    );
+    wait_probe_writer(
+        &rig,
+        &transport,
+        writer_old,
+        |probe| {
+            matches!(
+                probe,
+                crate::control::lifecycle::LifecycleResult::WriterEmpty(_)
+            )
+        },
+        "r03 initial writer",
+    )
+    .await;
+    if let Some(reader) = reader_old {
+        wait_probe_reader(
+            &rig,
+            &transport,
+            reader,
+            |probe| matches!(probe, SlotProbeResult::Empty(_)),
+            "r03 initial reader",
+        )
+        .await;
+    }
+    coord.resign().await.expect("resign for coordinator host");
+    let coord_child = spawn_coordinator(&coord_config);
+    wait_leader(&rig, CoordinatorId::new(1).unwrap()).await;
+    wait_tcp_listener(authority_port).await;
+
+    // Establish the cached authenticated Authority channel with one ordinary
+    // commit, then arm one downstream hold for the next publication response.
+    let first = integration_mutate(&mut node1, 48, writer_old, "old-base", "alpha").await;
+    assert_eq!(
+        first.get(4).map(String::as_str),
+        Some("CONFIRMED"),
+        "{first:?}"
+    );
+    assert_eq!(first.get(5).map(String::as_str), Some("1"));
+    authority_proxy.hold().await.expect("arm authority hold");
+    integration_send_mutate(&mut node1, 50, writer_old, "old-late", "beta").await;
+    authority_proxy
+        .wait_hold_engaged(tokio::time::Instant::now() + Duration::from_secs(30))
+        .await
+        .expect("authority response held after real call");
+    let (qpub_parked, etag_parked, pointer_parked) = read_qpub_at(&rig, 0);
+    assert_eq!(pointer_parked.committed().unwrap().generation().get(), 2);
+    let committed_one = pointer_parked.committed().unwrap();
+    let fresh_one = open_fresh_reader_shard(&rig, 0, &pointer_parked).await;
+    assert_eq!(
+        search_keys(fresh_one.reader.snapshot().as_ref(), "alpha"),
+        vec!["old-base"]
+    );
+    assert_eq!(
+        search_keys(fresh_one.reader.snapshot().as_ref(), "beta"),
+        vec!["old-late"]
+    );
+    drop(fresh_one.reader);
+    fresh_one.workspace.close().unwrap();
+    let stat_parked = integration_stat(&mut node1, 51).await;
+    assert!(stat_parked.writer_core_opens >= 1);
+
+    // Move the writer assignment and grant to the separately enrolled successor
+    // while the old acknowledgment is still parked. The Authority host is
+    // terminated abruptly because its in-flight call is intentionally parked;
+    // the successor leader is admitted only after the durable leader lease ends.
+    let killed = coord_child.kill_abrupt().await;
+    assert!(
+        !killed.success(),
+        "parked Authority host kill must not report success"
+    );
+    acquire(&mut coord).await;
+    coord
+        .set_node_mode(node_id(1), NodeMode::Draining)
+        .await
+        .expect("drain old node");
+    let (writer_new, _) = wait_shard0_assignment(&rig, &mut coord, Some(node_id(2))).await;
+    assert_eq!(writer_new.node_id(), node_id(2));
+    let grant_two = allocate_writer_grant_ready(&rig, &mut coord, shard_id(0), "i03-new").await;
+    assert!(grant_two.epoch().get() > grant_one.epoch().get());
+    let installed = coord
+        .install_owner(
+            shard_id(0),
+            grant_two.grant_id(),
+            &rig.fixture.authority_store(0),
+        )
+        .await
+        .expect("install successor owner");
+    let (qpub_takeover, etag_takeover, pointer_takeover) = read_qpub_at(&rig, 0);
+    assert_eq!(pointer_takeover.owner(), Some(installed.owner()));
+    assert_eq!(pointer_takeover.committed(), Some(committed_one));
+    assert_eq!(pointer_takeover.recovery_generation().get(), 1);
+    let raw_grant_after = rig.raw(b"/quervant/v1/publication/grants/").await;
+    let grant_record = raw_grant_after
+        .get(&grant_key(shard_id(0)))
+        .expect("raw successor grant");
+    assert!(
+        raw_grant_after
+            .get(&grant_key(shard_id(0)))
+            .is_some_and(|record| record.version > 1)
+    );
+    assert_ne!(qpub_takeover, qpub_parked);
+    assert_ne!(etag_takeover, etag_parked);
+    assert!(!grant_record.value.is_empty());
+
+    // Release the parked old response. Its late completion cannot confirm or
+    // publish after successor installation.
+    authority_proxy
+        .release_hold()
+        .await
+        .expect("release parked response");
+    let late = integration_receive(&mut node1, 50).await;
+    assert!(
+        !(late.get(2).map(String::as_str) == Some("MUTATE")
+            && late.get(3).map(String::as_str) == Some("OK")
+            && late.get(4).map(String::as_str) == Some("CONFIRMED")),
+        "late old writer completion must not confirm: {late:?}"
+    );
+    let (qpub_after_late, etag_after_late, pointer_after_late) = read_qpub_at(&rig, 0);
+    assert_eq!(qpub_after_late, qpub_takeover);
+    assert_eq!(etag_after_late, etag_takeover);
+    assert_eq!(pointer_after_late.owner(), Some(installed.owner()));
+
+    // Read-only reconciliation of the original attempt cannot add a duplicate
+    // publication or confirm old work; the old assignment is not active.
+    let objects_before_reconcile = rig.fixture.list_keys();
+    let reconcile = integration_mutate(&mut node1, 52, writer_old, "", "").await;
+    assert!(
+        reconcile.get(3).map(String::as_str) == Some("OK")
+            || reconcile.get(3).map(String::as_str) == Some("ERR"),
+        "{reconcile:?}"
+    );
+    let stale_status = integration_status(&mut node1, 53, "writer", writer_old).await;
+    assert_ne!(stale_status.get(4).map(String::as_str), Some("READY"));
+    let stale_mutate = integration_mutate(&mut node1, 54, writer_old, "old-again", "gamma").await;
+    assert_eq!(
+        stale_mutate.get(3).map(String::as_str),
+        Some("ERR"),
+        "{stale_mutate:?}"
+    );
+    assert_eq!(read_qpub_at(&rig, 0).0, qpub_after_late);
+    assert_eq!(read_qpub_at(&rig, 0).1, etag_after_late);
+    assert_eq!(rig.fixture.list_keys(), objects_before_reconcile);
+
+    // The successor publishes exactly one further document from the preserved
+    // committed base.
+    coord
+        .resign()
+        .await
+        .expect("resign before successor authority");
+    let coord_child = spawn_coordinator(&coord_config);
+    wait_leader(&rig, CoordinatorId::new(1).unwrap()).await;
+    wait_probe_writer(
+        &rig,
+        &transport,
+        writer_new,
+        |probe| {
+            matches!(
+                probe,
+                crate::control::lifecycle::LifecycleResult::WriterCommitted(_)
+            )
+        },
+        "r03 successor writer ready",
+    )
+    .await;
+    let successor = integration_mutate(&mut node2, 55, writer_new, "new-doc", "gamma").await;
+    assert_eq!(
+        successor.get(4).map(String::as_str),
+        Some("CONFIRMED"),
+        "{successor:?}"
+    );
+    assert_eq!(successor.get(5).map(String::as_str), Some("3"));
+    let pointer_two = read_qpub_at(&rig, 0).2;
+    assert_eq!(pointer_two.committed().unwrap().generation().get(), 3);
+    let fresh_two = open_fresh_reader_shard(&rig, 0, &pointer_two).await;
+    assert_eq!(
+        search_keys(fresh_two.reader.snapshot().as_ref(), "alpha"),
+        vec!["old-base"]
+    );
+    assert_eq!(
+        search_keys(fresh_two.reader.snapshot().as_ref(), "beta"),
+        vec!["old-late"]
+    );
+    assert_eq!(
+        search_keys(fresh_two.reader.snapshot().as_ref(), "gamma"),
+        vec!["new-doc"]
+    );
+    drop(fresh_two.reader);
+    fresh_two.workspace.close().unwrap();
+    let keys = rig.fixture.list_keys();
+    let shard_root = rig.fixture.layouts[0].shard_root();
+    let intents = keys
+        .iter()
+        .filter(|key| key.starts_with(&format!("{shard_root}/authority/intents/g-")))
+        .count();
+    let history = keys
+        .iter()
+        .filter(|key| key.starts_with(&format!("{shard_root}/authority/history/g-")))
+        .count();
+    assert_eq!(intents, 3, "exactly one publication intent per generation");
+    assert_eq!(
+        history, 2,
+        "exactly one committed history per superseded generation"
+    );
+    // Sum of all concurrent two-node fixture peaks remains within the sum of
+    // configured shares and the cluster ceiling.
+    let stat1 = integration_stat(&mut node1, 56).await;
+    let stat2 = integration_stat(&mut node2, 57).await;
+    assert!(stat1.peak_reader_slots + stat2.peak_reader_slots <= 4);
+    assert!(stat1.peak_writer_slots + stat2.peak_writer_slots <= 4);
+    assert!(stat1.peak_materialization_slots + stat2.peak_materialization_slots <= 4);
+    assert!(stat1.peak_memory_mib + stat2.peak_memory_mib <= 8192);
+    assert!(stat1.peak_workspace_mib + stat2.peak_workspace_mib <= 16384);
+
+    stop_coordinator(coord_child).await;
+    stop_node(node1).await;
+    stop_node(node2).await;
+    authority_proxy.stop().await.expect("stop authority proxy");
+    rig.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires owned three-member etcd and pinned RustFS; run tests/distributed/run-publication.sh"]
+async fn integration_i_real_r04_failover_node_loss_restart() {
+    if integration_child_requested() {
+        run_integration_i_child_host().await;
+        return;
+    }
+    let (
+        mut rig,
+        mut coord,
+        workspace,
+        config_dir,
+        verification,
+        node_config,
+        node_port,
+        authority_port,
+    ) = setup_single_node_rig("i04", true, R04_FULL_CASE).await;
+    let pki = rig.cluster().pki.clone();
+    let inc1 = Incarnation::new(1).unwrap();
+    let inc2 = Incarnation::new(2).unwrap();
+    let mut node1 = spawn_integration_node(R04_FULL_CASE, &node_config, &[]);
+    wait_node_live(&rig, inc1).await;
+    enrol_live_node(&rig, &mut coord, inc1).await;
+    let assignments = wait_assignments_for_node(&rig, &mut coord, node(), inc1).await;
+    let _grant_one = install_owner_shard0(&rig, &mut coord, "i04-one").await;
+    let transport1 = integration_transport(
+        &rig,
+        &pki.coord_a,
+        pki.nodes[0].fingerprint,
+        node(),
+        inc1,
+        node_port,
+    );
+    wait_empty_handles(&rig, &transport1, &assignments[..1]).await;
+    coord
+        .resign()
+        .await
+        .expect("resign before coordinator host");
+    let coord_config = coordinator_config_for(
+        &rig,
+        &config_dir,
+        &workspace,
+        &verification,
+        node_port,
+        authority_port,
+        serde_json::json!([]),
+    );
+    let coord_child = spawn_coordinator(&coord_config);
+    wait_leader(&rig, CoordinatorId::new(1).unwrap()).await;
+    let (writer0, reader0) = assignments[0];
+    let committed = integration_mutate(&mut node1, 60, writer0, "r04-doc", "alpha").await;
+    assert_eq!(
+        committed.get(4).map(String::as_str),
+        Some("CONFIRMED"),
+        "{committed:?}"
+    );
+    assert_eq!(committed.get(5).map(String::as_str), Some("1"));
+    wait_reader_report_shard(
+        &rig,
+        shard_id(0),
+        false,
+        node(),
+        inc1,
+        Some(reader0.assignment_revision().get()),
+        |o| matches!(o, ObservedReader::ReportedReady { generation: 1, .. }),
+        "r04 committed reader",
+    )
+    .await;
+    let (qpub_one, etag_one, pointer_one) = read_qpub_at(&rig, 0);
+    let committed_one = pointer_one.committed().expect("committed generation one");
+    let objects_one = rig.fixture.list_keys();
+
+    // Stop the Coordinator child after a committed generation, then start a
+    // fresh leader. Kill the node abruptly without leave.
+    stop_coordinator(coord_child).await;
+    let status = node1.kill_abrupt().await;
+    assert!(
+        !status.success(),
+        "abrupt node kill must terminate non-successfully"
+    );
+    let stale_records = rig.raw(b"/quervant/v1/").await;
+    let stale_live = decode_live_record(&rig, &stale_records, node());
+    assert_eq!(stale_live.incarnation, inc1);
+    let stale_live_key = live_key_for(node());
+    assert!(stale_records.contains_key(&stale_live_key));
+    let before_leader = ControlReader::new(rig.cluster().endpoints(&rig.cluster().pki.observer))
+        .view()
+        .await
+        .unwrap();
+    let placement_signature = |view: &crate::control::ControlView| {
+        view.managed()
+            .iter()
+            .flat_map(|managed| managed.shards())
+            .map(|shard| {
+                (
+                    shard.shard(),
+                    shard.writer(),
+                    shard
+                        .readers()
+                        .iter()
+                        .map(|reader| (*reader.assignment(), reader.desired_mode()))
+                        .collect::<Vec<_>>(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let coord_child = spawn_coordinator(&coord_config);
+    wait_leader(&rig, CoordinatorId::new(1).unwrap()).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let after_leader = ControlReader::new(rig.cluster().endpoints(&rig.cluster().pki.observer))
+        .view()
+        .await
+        .unwrap();
+    assert_eq!(
+        after_leader.state_revision(),
+        before_leader.state_revision(),
+        "fresh leader must not mutate placement from a stale cached report"
+    );
+    assert_eq!(
+        placement_signature(&after_leader),
+        placement_signature(&before_leader)
+    );
+    assert!(after_leader.leader().is_some());
+    assert_eq!(read_qpub_at(&rig, 0).0, qpub_one);
+    assert_eq!(read_qpub_at(&rig, 0).1, etag_one);
+    assert_eq!(rig.fixture.list_keys(), objects_one);
+
+    // The old incarnation lease expires; its obsolete listener/incarnation is
+    // rejected and its workspace residue is left isolated for the successor.
+    let old_workspace_digest = proxied_workspace_digest(&workspace);
+    let expiry = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let records = rig.raw(b"/quervant/v1/").await;
+        if !records.contains_key(&stale_live_key) {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < expiry,
+            "abruptly killed node lease did not expire"
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    let obsolete_probe = transport1
+        .reader_slot_probe()
+        .probe(&SlotProbeRequest::new(rig.cluster().native(), reader0, None).unwrap())
+        .await;
+    assert!(
+        matches!(obsolete_probe, SlotProbeResult::Unavailable),
+        "obsolete incarnation listener must be unavailable: {obsolete_probe:?}"
+    );
+    stop_coordinator(coord_child).await;
+    acquire(&mut coord).await;
+
+    let workspace2 = rig.fresh_workspace("i04-node2");
+    let node2_port = free_port();
+    let node2_config = write_node_config(
+        &rig,
+        &config_dir,
+        "node-inc2",
+        inc2,
+        &workspace2,
+        node2_port,
+        authority_port,
+    );
+    let server_leaf = rig.cluster().pki.members[0].clone();
+    use_san_authority_leaf_node(&node2_config, &server_leaf);
+    widen_integration_memory(&node2_config);
+    for shard in [shard_id(0), shard_id(1)] {
+        rig.cluster()
+            .grant_exact_recovery_read(node_id(2), &recovery_key(shard))
+            .await;
+        rig.cluster()
+            .grant_exact_writer_control_read(node_id(2), &grant_key(shard), &recovery_key(shard))
+            .await;
+    }
+    let mut node2 = spawn_integration_node(R04_FULL_CASE, &node2_config, &[]);
+    wait_node_live(&rig, inc2).await;
+    enrol_live_node(&rig, &mut coord, inc2).await;
+    let assignments2 = wait_assignments_for_node(&rig, &mut coord, node(), inc2).await;
+    let grant_two = allocate_writer_grant_ready(&rig, &mut coord, shard_id(0), "i04-two").await;
+    let installed = coord
+        .install_owner(
+            shard_id(0),
+            grant_two.grant_id(),
+            &rig.fixture.authority_store(0),
+        )
+        .await
+        .expect("install failover owner");
+    let transport2 = integration_transport(
+        &rig,
+        &pki.coord_a,
+        pki.nodes[1].fingerprint,
+        node(),
+        inc2,
+        node2_port,
+    );
+    let (writer2, reader2) = assignments2[0];
+    wait_reader_report_shard(
+        &rig,
+        shard_id(0),
+        false,
+        node(),
+        inc2,
+        Some(reader2.assignment_revision().get()),
+        |o| matches!(o, ObservedReader::ReportedReady { generation: 1, .. }),
+        "r04 restarted reader ready",
+    )
+    .await;
+    wait_probe_reader(
+        &rig,
+        &transport2,
+        reader2,
+        |probe| {
+            matches!(
+                probe,
+                SlotProbeResult::Ready(binding)
+                    if binding.target == SlotTarget::Committed(committed_one)
+            )
+        },
+        "r04 restarted reader probe",
+    )
+    .await;
+    wait_probe_writer(
+        &rig,
+        &transport2,
+        writer2,
+        |probe| {
+            matches!(
+                probe,
+                crate::control::lifecycle::LifecycleResult::WriterCommitted(binding)
+                    if binding.target == SlotTarget::Committed(committed_one)
+            )
+        },
+        "r04 restarted writer probe",
+    )
+    .await;
+    let pointer_after = read_qpub_at(&rig, 0).2;
+    assert_eq!(pointer_after.owner(), Some(installed.owner()));
+    assert_eq!(pointer_after.committed(), Some(committed_one));
+    assert_eq!(pointer_after.recovery_generation().get(), 1);
+    let recovery = crate::catalog::codec::RecoveryControl::decode(
+        &rig.raw(b"/quervant/v1/").await[&recovery_key(shard_id(0))].value,
+    )
+    .expect("recovery control decode");
+    assert_eq!(recovery.phase, crate::catalog::codec::PHASE_NORMAL);
+    assert_eq!(recovery.effective_generation, 1);
+    assert_eq!(rig.fixture.list_keys(), objects_one, "no remote deletion");
+    assert_eq!(
+        proxied_workspace_digest(&workspace),
+        old_workspace_digest,
+        "old workspace is isolated/quarantined without mutation"
+    );
+    let fresh = open_fresh_reader_shard(&rig, 0, &pointer_one).await;
+    assert_eq!(
+        search_keys(fresh.reader.snapshot().as_ref(), "alpha"),
+        vec!["r04-doc"]
+    );
+    drop(fresh.reader);
+    fresh.workspace.close().unwrap();
+    let pin = integration_pin(&mut node2, 61, "r04", reader2).await;
+    assert_eq!(
+        pin.get(4).map(String::as_str),
+        Some("COMMITTED:1"),
+        "{pin:?}"
+    );
+    assert_eq!(
+        integration_search(&mut node2, 62, "r04", "alpha")
+            .await
+            .last()
+            .map(String::as_str),
+        Some("r04-doc")
+    );
+    let stat2 = integration_stat(&mut node2, 63).await;
+    assert!(
+        stat2.reader_core_opens >= 1,
+        "successor cold cache materialized"
+    );
+    assert!(!stat2.cleanup_pending);
+    assert_eq!(integration_unpin(&mut node2, 64, "r04").await[3], "OK");
+    coord.resign().await.expect("resign final coordinator");
+    stop_node(node2).await;
+    rig.finish().await;
+}
+
+async fn current_shard_reader(
+    rig: &ParentRig,
+    ordinal: u32,
+    node_id_value: NodeId,
+    incarnation_value: Incarnation,
+) -> Assignment {
+    let view = ControlReader::new(rig.cluster().endpoints(&rig.cluster().pki.observer))
+        .view()
+        .await
+        .expect("control view");
+    view.managed()
+        .iter()
+        .find(|managed| managed.index_id() == index_id())
+        .and_then(|managed| {
+            managed
+                .shards()
+                .iter()
+                .find(|shard| shard.shard() == shard_id(ordinal))
+                .and_then(|shard| {
+                    shard
+                        .readers()
+                        .iter()
+                        .map(|entry| *entry.assignment())
+                        .find(|assignment| {
+                            assignment.node_id() == node_id_value
+                                && assignment.incarnation() == incarnation_value
+                        })
+                })
+        })
+        .expect("current shard reader assignment")
+}
+
+async fn raw_set_reader_row(
+    rig: &mut ParentRig,
+    ordinal: u32,
+    new_revision: Option<u64>,
+    mode: Option<ReaderMode>,
+) -> (u64, u64) {
+    let state_key = b"/quervant/v1/control/state";
+    let pair = rig
+        .cluster_mut()
+        .root()
+        .try_exact(state_key)
+        .await
+        .expect("raw state read")
+        .expect("control state exists");
+    let mut state =
+        crate::control::decode_state(&pair.value, cid().as_bytes(), rig.cluster().native())
+            .expect("decode control state");
+    let state_rev = state.state_rev + 1;
+    state.state_rev = state_rev;
+    let shard = &mut state.managed[0].shards[ordinal as usize];
+    let row = shard
+        .readers
+        .iter_mut()
+        .find(|reader| reader.node_id == node() && reader.incarnation.get() == 1)
+        .expect("node reader row");
+    let old_rev = row.assignment_rev.get();
+    if let Some(revision) = new_revision {
+        row.assignment_rev = AssignmentRevision::new(revision).expect("reader revision");
+    }
+    if let Some(mode) = mode {
+        row.mode = mode;
+    }
+    let new_rev = row.assignment_rev.get();
+    let encoded = crate::control::encode_state(cid().as_bytes(), rig.cluster().native(), &state);
+    rig.cluster_mut()
+        .root()
+        .try_put(state_key, &encoded)
+        .await
+        .expect("raw state write");
+    (old_rev, new_rev)
+}
+
+async fn current_shard_writer(
+    rig: &ParentRig,
+    ordinal: u32,
+    node_id_value: NodeId,
+    incarnation_value: Incarnation,
+) -> Assignment {
+    let view = ControlReader::new(rig.cluster().endpoints(&rig.cluster().pki.observer))
+        .view()
+        .await
+        .expect("control view");
+    view.managed()
+        .iter()
+        .find(|managed| managed.index_id() == index_id())
+        .and_then(|managed| {
+            managed
+                .shards()
+                .iter()
+                .find(|shard| shard.shard() == shard_id(ordinal))
+                .and_then(|shard| shard.writer())
+        })
+        .filter(|assignment| {
+            assignment.node_id() == node_id_value && assignment.incarnation() == incarnation_value
+        })
+        .expect("current shard writer assignment")
+}
+
+async fn raw_set_writer_row(rig: &mut ParentRig, ordinal: u32, new_revision: u64) -> (u64, u64) {
+    let state_key = b"/quervant/v1/control/state";
+    let pair = rig
+        .cluster_mut()
+        .root()
+        .try_exact(state_key)
+        .await
+        .expect("raw state read")
+        .expect("control state exists");
+    let mut state =
+        crate::control::decode_state(&pair.value, cid().as_bytes(), rig.cluster().native())
+            .expect("decode control state");
+    state.state_rev += 1;
+    let shard = &mut state.managed[0].shards[ordinal as usize];
+    let writer = shard.writer.as_mut().expect("node writer row");
+    let old_rev = writer.assignment_rev.get();
+    writer.assignment_rev = AssignmentRevision::new(new_revision).expect("writer revision");
+    let new_rev = writer.assignment_rev.get();
+    let encoded = crate::control::encode_state(cid().as_bytes(), rig.cluster().native(), &state);
+    rig.cluster_mut()
+        .root()
+        .try_put(state_key, &encoded)
+        .await
+        .expect("raw state write");
+    (old_rev, new_rev)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires owned three-member etcd and pinned RustFS; run tests/distributed/run-publication.sh"]
+async fn integration_i_real_r05_stale_reports_assignment_and_recovery() {
+    if integration_child_requested() {
+        run_integration_i_child_host().await;
+        return;
+    }
+    let (mut rig, mut coord) = prepare_two_node_both_rig("i05").await;
+    let pki = rig.cluster().pki.clone();
+    let inc1 = Incarnation::new(1).unwrap();
+    let workspace1 = rig.fresh_workspace("i05-node1");
+    let workspace2 = rig.fresh_workspace("i05-node2");
+    let config_dir = rig.fresh_dir("i05-config");
+    let verification = rig.fresh_dir("i05-verify");
+    let node1_port = free_port();
+    let node2_port = free_port();
+    let authority_port = free_port();
+    let (upstream_host, upstream_port) = endpoint_host_port(rig.fixture.http.endpoint());
+    let proxy = objectstore_proxy::Proxy::start(&upstream_host, upstream_port).await;
+    let node1_config = write_two_node_config(
+        &rig,
+        &config_dir,
+        "node1",
+        1,
+        0,
+        &workspace1,
+        &workspace2,
+        &workspace1,
+        node1_port,
+        authority_port,
+        None,
+    );
+    let node2_config = write_two_node_config(
+        &rig,
+        &config_dir,
+        "node2",
+        2,
+        1,
+        &workspace1,
+        &workspace2,
+        &workspace2,
+        node2_port,
+        authority_port,
+        None,
+    );
+    let server_leaf = rig.cluster().pki.members[0].clone();
+    use_san_authority_leaf_node(&node1_config, &server_leaf);
+    use_san_authority_leaf_node(&node2_config, &server_leaf);
+    rewrite_s3_endpoint(&node1_config, &proxy.endpoint);
+    let mut node_host = spawn_integration_node(R05_FULL_CASE, &node1_config, &[]);
+    let node2_host = spawn_integration_node(R05_FULL_CASE, &node2_config, &[]);
+    wait_node_live_for(&rig, node_id(1), inc1).await;
+    wait_node_live_for(&rig, node_id(2), inc1).await;
+    enrol_activation_node(&rig, &mut coord, node_id(1), inc1).await;
+    enrol_activation_node(&rig, &mut coord, node_id(2), inc1).await;
+    let (writer0, reader0) = wait_shard_assignment(&rig, &mut coord, 0, Some(node_id(1))).await;
+    let reader0 = reader0.expect("node1 shard0 reader");
+    assert_eq!(reader0.node_id(), node_id(1));
+    let _ = wait_shard_assignment(&rig, &mut coord, 1, Some(node_id(2))).await;
+    let grant_one = allocate_writer_grant_ready(&rig, &mut coord, shard_id(0), "i05").await;
+    coord
+        .install_owner(
+            shard_id(0),
+            grant_one.grant_id(),
+            &rig.fixture.authority_store(0),
+        )
+        .await
+        .expect("install i05 owner");
+    let transport = activation_transport(
+        &rig,
+        &[
+            (node_id(1), inc1, node1_port, pki.nodes[0].fingerprint),
+            (node_id(2), inc1, node2_port, pki.nodes[1].fingerprint),
+        ],
+    );
+    wait_reader_report_shard(
+        &rig,
+        shard_id(0),
+        false,
+        node_id(1),
+        inc1,
+        Some(reader0.assignment_revision().get()),
+        |o| o == ObservedReader::ReportedEmpty,
+        "r05 initial empty",
+    )
+    .await;
+    wait_probe_reader(
+        &rig,
+        &transport,
+        reader0,
+        |probe| matches!(probe, SlotProbeResult::Empty(_)),
+        "r05 initial reader empty",
+    )
+    .await;
+    wait_probe_writer(
+        &rig,
+        &transport,
+        writer0,
+        |probe| {
+            matches!(
+                probe,
+                crate::control::lifecycle::LifecycleResult::WriterEmpty(_)
+            )
+        },
+        "r05 initial writer empty",
+    )
+    .await;
+
+    let _pointer_one = publish_document_shard(
+        &rig, &mut coord, 0, grant_one, inc1, "r05-g1", "alpha", 0xa1,
+    )
+    .await;
+    wait_reader_report_shard(
+        &rig,
+        shard_id(0),
+        false,
+        node_id(1),
+        inc1,
+        Some(reader0.assignment_revision().get()),
+        |o| matches!(o, ObservedReader::ReportedReady { generation: 1, .. }),
+        "r05 G1 ready",
+    )
+    .await;
+    let pin = integration_pin(&mut node_host, 70, "prev", reader0).await;
+    assert_eq!(
+        pin.get(4).map(String::as_str),
+        Some("COMMITTED:1"),
+        "{pin:?}"
+    );
+
+    // Park the old assignment-revision bootstrap at a real provider GET, then
+    // race the desired assignment revision to a new identity.
+    let release = Arc::new(tokio::sync::Notify::new());
+    proxy.add_rule(objectstore_proxy::Rule {
+        method: "GET".to_owned(),
+        key_contains: "data/index".to_owned(),
+        nth: 1,
+        fault: objectstore_proxy::Fault::DelayUntil(Arc::clone(&release)),
+    });
+    let baseline_gets = proxy.observed("GET", "data/index");
+    let pointer_two =
+        publish_document_shard(&rig, &mut coord, 0, grant_one, inc1, "r05-g2", "beta", 0xa2).await;
+    let committed_two = pointer_two.committed().expect("G2 committed");
+    let park_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    while proxy.observed("GET", "data/index") <= baseline_gets {
+        assert!(
+            tokio::time::Instant::now() < park_deadline,
+            "old reader bootstrap did not reach provider GET"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let qpub_g2 = capture_activation_qpub(&rig);
+    let publication_before_race = rig.raw(b"/quervant/v1/publication/").await;
+    let old_rev = reader0.assignment_revision().get();
+    let (_, new_rev) = raw_set_reader_row(&mut rig, 0, Some(old_rev + 1), None).await;
+    let new_reader = current_shard_reader(&rig, 0, node_id(1), inc1).await;
+    assert_eq!(new_reader.assignment_revision().get(), new_rev);
+    wait_reader_report_shard(
+        &rig,
+        shard_id(0),
+        false,
+        node_id(1),
+        inc1,
+        Some(new_rev),
+        |o| matches!(o, ObservedReader::ReportedReady { generation: 2, .. }),
+        "r05 fresh assignment rev ready",
+    )
+    .await;
+    wait_probe_reader(
+        &rig,
+        &transport,
+        new_reader,
+        |probe| {
+            matches!(
+                probe,
+                SlotProbeResult::Ready(binding)
+                    if binding.target == SlotTarget::Committed(committed_two)
+            )
+        },
+        "r05 fresh assignment probe",
+    )
+    .await;
+    let raw_after_race = rig.raw(b"/quervant/v1/").await;
+    let live_race = decode_live_record(&rig, &raw_after_race, node_id(1));
+    assert_activation_qpub_unchanged(&rig, &qpub_g2);
+    release.notify_waiters();
+    let cycles = observed_cycles(&mut node_host).await;
+    let _ = wait_cycle_after(&mut node_host, cycles + 2).await;
+    let raw_after_release = rig.raw(b"/quervant/v1/").await;
+    let live_after_release = decode_live_record(&rig, &raw_after_release, node_id(1));
+    assert_eq!(
+        live_after_release.report_seq, live_race.report_seq,
+        "parked old completion cannot publish a stale report"
+    );
+    assert!(
+        report_has_ready_for_generation(&live_after_release.reports, 0, 2),
+        "fresh rev2 report remains ready"
+    );
+    assert_eq!(
+        raw_after_release
+            .iter()
+            .filter(|(key, _)| key.starts_with(b"/quervant/v1/publication/"))
+            .map(|(key, record)| (key.clone(), record.clone()))
+            .collect::<BTreeMap<_, _>>(),
+        publication_before_race
+    );
+    assert_activation_qpub_unchanged(&rig, &qpub_g2);
+    let old_status = integration_status(&mut node_host, 71, "reader", reader0).await;
+    assert!(
+        !matches!(
+            old_status.get(4).map(String::as_str),
+            Some("READY") | Some("EMPTY")
+        ),
+        "old revision cannot install readiness: {old_status:?}"
+    );
+    let new_status = integration_status(&mut node_host, 72, "reader", new_reader).await;
+    assert_eq!(
+        new_status.get(4).map(String::as_str),
+        Some("READY"),
+        "{new_status:?}"
+    );
+    assert_eq!(new_status.get(6).map(String::as_str), Some("COMMITTED:2"));
+    assert_eq!(
+        integration_search(&mut node_host, 73, "prev", "alpha")
+            .await
+            .last()
+            .map(String::as_str),
+        Some("r05-g1")
+    );
+
+    ensure_coordinator_leader(&mut coord).await;
+    // Existing trusted recovery barrier on the committed shard closes writer
+    // admission while the previous generation remains readable by the pin.
+    let qpub_before_barrier = capture_activation_qpub(&rig);
+    let recovery_before = crate::catalog::codec::RecoveryControl::decode(
+        &rig.raw(b"/quervant/v1/").await[&recovery_key(shard_id(0))].value,
+    )
+    .expect("initial recovery control");
+    assert_eq!(recovery_before.effective_generation, 1);
+    let authority = RecoveryAuthorization::issue(&Principal::new(
+        "publication-authority".to_owned(),
+        ServiceRole::PublicationAuthority,
+    ))
+    .unwrap();
+    let recovery_operation =
+        crate::publication::RecoveryOperationId::from_source(RecoveryGeneration::new(1).unwrap())
+            .unwrap();
+    assert_eq!(
+        coord
+            .recover_generation(
+                &authority,
+                shard_id(0),
+                recovery_operation,
+                &rig.verifier,
+                Arc::new(rig.fixture.authority_store(0)),
+            )
+            .await
+            .expect("approved recovery barrier"),
+        crate::control::RecoveryOutcome::Reopened
+    );
+    let pointer_barrier = read_qpub_at(&rig, 0).2;
+    assert_eq!(pointer_barrier.recovery_generation().get(), 2);
+    assert_eq!(
+        pointer_barrier.state(),
+        crate::publication::PointerState::Normal
+    );
+    assert_eq!(pointer_barrier.committed(), Some(committed_two));
+    let recovery_after = crate::catalog::codec::RecoveryControl::decode(
+        &rig.raw(b"/quervant/v1/").await[&recovery_key(shard_id(0))].value,
+    )
+    .expect("recovered control");
+    assert_eq!(recovery_after.effective_generation, 2);
+    assert_eq!(recovery_after.phase, crate::catalog::codec::PHASE_NORMAL);
+    assert_eq!(
+        integration_search(&mut node_host, 74, "prev", "alpha")
+            .await
+            .last()
+            .map(String::as_str),
+        Some("r05-g1")
+    );
+    let raw_after_barrier = rig.raw(b"/quervant/v1/").await;
+    let qpub_after_barrier = capture_activation_qpub(&rig);
+    assert_ne!(qpub_after_barrier, qpub_before_barrier);
+    let cycles = observed_cycles(&mut node_host).await;
+    let _ = wait_cycle_after(&mut node_host, cycles + 2).await;
+    let raw_auto = rig.raw(b"/quervant/v1/").await;
+    assert_eq!(
+        raw_auto[&recovery_key(shard_id(0))],
+        raw_after_barrier[&recovery_key(shard_id(0))],
+        "no automatic recovery advancement"
+    );
+    assert_activation_qpub_unchanged(&rig, &qpub_after_barrier);
+    assert_eq!(
+        coord
+            .recover_generation(
+                &authority,
+                shard_id(0),
+                recovery_operation,
+                &rig.verifier,
+                Arc::new(rig.fixture.authority_store(0)),
+            )
+            .await
+            .expect("idempotent recovery replay"),
+        crate::control::RecoveryOutcome::AlreadyComplete
+    );
+    let writer_status = integration_status(&mut node_host, 75, "writer", writer0).await;
+    assert_ne!(writer_status.get(4).map(String::as_str), Some("READY"));
+
+    // Old writer work and an old-grant publication cannot advance the closed
+    // or recovered target or mutate QPUB/history/objects.
+    let objects_before_rejected = rig.fixture.list_keys();
+    let rejected_read = integration_mutate(&mut node_host, 76, writer0, "", "").await;
+    assert!(
+        rejected_read.get(3).map(String::as_str) != Some("OK")
+            || rejected_read.get(4).map(String::as_str) != Some("CONFIRMED"),
+        "old writer admission must remain closed after barrier: {rejected_read:?}"
+    );
+    assert_activation_qpub_unchanged(&rig, &qpub_after_barrier);
+    assert_eq!(rig.fixture.list_keys(), objects_before_rejected);
+    let base_two = RemoteBaseGeneration::Committed(
+        RemoteGeneration::new(2, committed_two.manifest()).unwrap(),
+    );
+    let stale_prepared =
+        prepare_text_generation_shard(&rig, shard_id(0), base_two.clone(), "r05-stale", "gamma")
+            .await;
+    let objects_after_prepare = rig.fixture.list_keys();
+    let stale_caller = {
+        let principal = Principal::new(node_principal(1), ServiceRole::SearchNode);
+        let enrollment = NodeEnrollment::new(node_principal(1), node(), inc1).unwrap();
+        PublicationCaller::node(&principal, &enrollment).unwrap()
+    };
+    let stale_attempt = PublishAttempt::new(
+        shard_id(0),
+        RecoveryGeneration::new(1).unwrap(),
+        grant_one.grant_id(),
+        pointer_barrier.revision(),
+        base_two,
+        stale_prepared.candidate().clone(),
+        crate::publication::PublicationId::from_bytes([0xc5; 16]).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        coord
+            .publish_generation(
+                &stale_caller,
+                stale_attempt,
+                &rig.verifier,
+                Arc::new(rig.fixture.authority_store(0)),
+            )
+            .await
+            .is_err(),
+        "historical old-grant attempt must not be admitted"
+    );
+    assert_activation_qpub_unchanged(&rig, &qpub_after_barrier);
+    assert_eq!(rig.fixture.list_keys(), objects_after_prepare);
+
+    // Finish the approved recovery sequence with a fresh generation-2 grant on
+    // a fresh writer assignment revision (the old assignment remains drained)
+    // and exact-generation reopen through the production Authority host.
+    let old_writer_rev = writer0.assignment_revision().get();
+    let (_, new_writer_rev) = raw_set_writer_row(&mut rig, 0, old_writer_rev + 1).await;
+    let writer_new = current_shard_writer(&rig, 0, node_id(1), inc1).await;
+    assert_eq!(writer_new.assignment_revision().get(), new_writer_rev);
+    ensure_coordinator_leader(&mut coord).await;
+    let grant_recovered =
+        allocate_writer_grant_ready(&rig, &mut coord, shard_id(0), "i05-rec").await;
+    assert_eq!(grant_recovered.recovery_generation().get(), 2);
+    let installed_recovered = coord
+        .install_owner(
+            shard_id(0),
+            grant_recovered.grant_id(),
+            &rig.fixture.authority_store(0),
+        )
+        .await
+        .expect("install recovered owner");
+    let pointer_recovered = read_qpub_at(&rig, 0).2;
+    assert_eq!(pointer_recovered.committed(), Some(committed_two));
+    assert_eq!(pointer_recovered.recovery_generation().get(), 2);
+    coord
+        .resign()
+        .await
+        .expect("resign before recovered authority");
+    let coord_config = write_two_node_coordinator_config(
+        &rig,
+        &config_dir,
+        &workspace1,
+        &workspace2,
+        node1_port,
+        node2_port,
+        authority_port,
+        &verification,
+        serde_json::json!([]),
+    );
+    use_san_authority_leaf_coordinator(&coord_config, &server_leaf);
+    let coord_child = spawn_coordinator(&coord_config);
+    wait_leader(&rig, CoordinatorId::new(1).unwrap()).await;
+    wait_tcp_listener(authority_port).await;
+    wait_probe_writer(
+        &rig,
+        &transport,
+        writer_new,
+        |probe| {
+            matches!(
+                probe,
+                crate::control::lifecycle::LifecycleResult::WriterCommitted(binding)
+                    if binding.target == SlotTarget::Committed(committed_two)
+                        && binding.grant == grant_recovered
+                        && binding.owner == installed_recovered.owner()
+            )
+        },
+        "r05 recovered writer ready",
+    )
+    .await;
+    let recovered =
+        integration_mutate(&mut node_host, 77, writer_new, "r05-recovered", "delta").await;
+    assert_eq!(
+        recovered.get(4).map(String::as_str),
+        Some("CONFIRMED"),
+        "{recovered:?}"
+    );
+    assert_eq!(recovered.get(5).map(String::as_str), Some("3"));
+    let pointer_three = read_qpub_at(&rig, 0).2;
+    assert_eq!(pointer_three.recovery_generation().get(), 2);
+    let fresh = open_fresh_reader_shard(&rig, 0, &pointer_three).await;
+    for term in ["alpha", "beta", "delta"] {
+        assert!(!search_keys(fresh.reader.snapshot().as_ref(), term).is_empty());
+    }
+    drop(fresh.reader);
+    fresh.workspace.close().unwrap();
+    assert_eq!(
+        integration_search(&mut node_host, 78, "prev", "delta")
+            .await
+            .get(4)
+            .map(String::as_str),
+        Some("0"),
+        "existing G2 pin still reads only generation two"
+    );
+    let final_status = integration_status(&mut node_host, 79, "writer", writer_new).await;
+    assert_eq!(
+        final_status.get(4).map(String::as_str),
+        Some("READY"),
+        "{final_status:?}"
+    );
+    assert_eq!(final_status.get(6).map(String::as_str), Some("COMMITTED:3"));
+    assert_eq!(integration_unpin(&mut node_host, 80, "prev").await[3], "OK");
+    stop_coordinator(coord_child).await;
+    stop_node(node_host).await;
+    stop_node(node2_host).await;
+    proxy.stop().await;
+    rig.finish().await;
+}
+
+fn rewrite_etcd_endpoint(config: &Path, port: u16) {
+    let mut value: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(config).expect("read config")).expect("config json");
+    let mut endpoint = value["etcd_endpoints"][0].clone();
+    endpoint["endpoint"] = serde_json::json!(format!("https://127.0.0.1:{port}"));
+    value["etcd_endpoints"] = serde_json::json!([endpoint]);
+    write_private(config, &serde_json::to_vec(&value).unwrap());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires owned three-member etcd and pinned RustFS; run tests/distributed/run-publication.sh"]
+async fn integration_i_real_r06_outages_cancellation_cleanup() {
+    if integration_child_requested() {
+        run_integration_i_child_host().await;
+        return;
+    }
+    let (mut rig, mut coord) = prepare_two_node_both_rig("i06").await;
+    let pki = rig.cluster().pki.clone();
+    let inc1 = Incarnation::new(1).unwrap();
+    let workspace1 = rig.fresh_workspace("i06-node1");
+    let workspace2 = rig.fresh_workspace("i06-node2");
+    let config_dir = rig.fresh_dir("i06-config");
+    let verification = rig.fresh_dir("i06-verify");
+    let node1_port = free_port();
+    let node2_port = free_port();
+    let authority_port = free_port();
+    let (upstream_host, upstream_port) = endpoint_host_port(rig.fixture.http.endpoint());
+    let storage_proxy = objectstore_proxy::Proxy::start(&upstream_host, upstream_port).await;
+    let etcd_proxy = control_proxy::Proxy::start_with_limit(rig.cluster().client_port_at(0), 512)
+        .await
+        .expect("etcd proxy");
+    let node1_config = write_two_node_config(
+        &rig,
+        &config_dir,
+        "node1",
+        1,
+        0,
+        &workspace1,
+        &workspace2,
+        &workspace1,
+        node1_port,
+        authority_port,
+        None,
+    );
+    let node2_config = write_two_node_config(
+        &rig,
+        &config_dir,
+        "node2",
+        2,
+        1,
+        &workspace1,
+        &workspace2,
+        &workspace2,
+        node2_port,
+        authority_port,
+        None,
+    );
+    let server_leaf = rig.cluster().pki.members[0].clone();
+    use_san_authority_leaf_node(&node1_config, &server_leaf);
+    use_san_authority_leaf_node(&node2_config, &server_leaf);
+    rewrite_s3_endpoint(&node1_config, &storage_proxy.endpoint);
+    rewrite_etcd_endpoint(&node1_config, etcd_proxy.port());
+    let mut node_host = spawn_integration_node(R06_FULL_CASE, &node1_config, &[]);
+    let node2_host = spawn_integration_node(R06_FULL_CASE, &node2_config, &[]);
+    wait_node_live_for(&rig, node_id(1), inc1).await;
+    wait_node_live_for(&rig, node_id(2), inc1).await;
+    enrol_activation_node(&rig, &mut coord, node_id(1), inc1).await;
+    enrol_activation_node(&rig, &mut coord, node_id(2), inc1).await;
+    let (writer0, reader0) = wait_shard_assignment(&rig, &mut coord, 0, Some(node_id(1))).await;
+    let reader0 = reader0.expect("node1 shard0 reader");
+    assert_eq!(reader0.node_id(), node_id(1));
+    let _ = wait_shard_assignment(&rig, &mut coord, 1, Some(node_id(2))).await;
+    let grant0 = allocate_writer_grant_ready(&rig, &mut coord, shard_id(0), "i06").await;
+    coord
+        .install_owner(
+            shard_id(0),
+            grant0.grant_id(),
+            &rig.fixture.authority_store(0),
+        )
+        .await
+        .expect("install i06 owner");
+    let transport = activation_transport(
+        &rig,
+        &[
+            (node_id(1), inc1, node1_port, pki.nodes[0].fingerprint),
+            (node_id(2), inc1, node2_port, pki.nodes[1].fingerprint),
+        ],
+    );
+    wait_reader_report_shard(
+        &rig,
+        shard_id(0),
+        false,
+        node_id(1),
+        inc1,
+        Some(reader0.assignment_revision().get()),
+        |o| o == ObservedReader::ReportedEmpty,
+        "r06 initial empty",
+    )
+    .await;
+    wait_probe_reader(
+        &rig,
+        &transport,
+        reader0,
+        |probe| matches!(probe, SlotProbeResult::Empty(_)),
+        "r06 initial reader empty",
+    )
+    .await;
+    wait_probe_writer(
+        &rig,
+        &transport,
+        writer0,
+        |probe| {
+            matches!(
+                probe,
+                crate::control::lifecycle::LifecycleResult::WriterEmpty(_)
+            )
+        },
+        "r06 initial writer empty",
+    )
+    .await;
+    ensure_coordinator_leader(&mut coord).await;
+    coord
+        .resign()
+        .await
+        .expect("resign before coordinator host");
+    let coord_config = write_two_node_coordinator_config(
+        &rig,
+        &config_dir,
+        &workspace1,
+        &workspace2,
+        node1_port,
+        node2_port,
+        authority_port,
+        &verification,
+        serde_json::json!([]),
+    );
+    use_san_authority_leaf_coordinator(&coord_config, &server_leaf);
+    let coord_child = spawn_coordinator(&coord_config);
+    wait_leader(&rig, CoordinatorId::new(1).unwrap()).await;
+    wait_tcp_listener(authority_port).await;
+
+    // Generation one, then hold a real pin while a bounded generation-two
+    // materialization is parked at the real storage boundary.
+    let g1 = integration_mutate(&mut node_host, 90, writer0, "r06-g1", "alpha").await;
+    assert_eq!(g1.get(4).map(String::as_str), Some("CONFIRMED"), "{g1:?}");
+    wait_reader_report_shard(
+        &rig,
+        shard_id(0),
+        false,
+        node_id(1),
+        inc1,
+        Some(reader0.assignment_revision().get()),
+        |o| matches!(o, ObservedReader::ReportedReady { generation: 1, .. }),
+        "r06 G1 ready",
+    )
+    .await;
+    let pin_g1 = integration_pin(&mut node_host, 91, "g1", reader0).await;
+    assert_eq!(
+        pin_g1.get(4).map(String::as_str),
+        Some("COMMITTED:1"),
+        "{pin_g1:?}"
+    );
+    stop_coordinator(coord_child).await;
+    acquire(&mut coord).await;
+    let release_materialization = Arc::new(tokio::sync::Notify::new());
+    storage_proxy.add_rule(objectstore_proxy::Rule {
+        method: "GET".to_owned(),
+        key_contains: "manifests/g-0000000000000002".to_owned(),
+        nth: 1,
+        fault: objectstore_proxy::Fault::DelayUntil(Arc::clone(&release_materialization)),
+    });
+    let baseline_gets = storage_proxy.observed("GET", "manifests/g-0000000000000002");
+    let pointer2 =
+        publish_document_shard(&rig, &mut coord, 0, grant0, inc1, "r06-g2", "beta", 0xb2).await;
+    assert_eq!(pointer2.committed().unwrap().generation().get(), 2);
+    let park_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    while storage_proxy.observed("GET", "manifests/g-0000000000000002") <= baseline_gets {
+        assert!(
+            tokio::time::Instant::now() < park_deadline,
+            "bounded materialization did not reach storage boundary"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let raw_parked = rig.raw(b"/quervant/v1/").await;
+    let live_parked = decode_live_record(&rig, &raw_parked, node());
+    assert!(!report_has_ready_for_generation(&live_parked.reports, 0, 2));
+    assert_eq!(
+        integration_search(&mut node_host, 93, "g1", "alpha")
+            .await
+            .last()
+            .map(String::as_str),
+        Some("r06-g1"),
+        "existing G1 pin remains readable while G2 materialization is parked"
+    );
+    let qpub_g2 = capture_activation_qpub(&rig);
+    assert_eq!(
+        read_qpub_at(&rig, 0)
+            .2
+            .committed()
+            .unwrap()
+            .generation()
+            .get(),
+        2
+    );
+    assert_activation_qpub_unchanged(&rig, &qpub_g2);
+    release_materialization.notify_waiters();
+    wait_reader_report_shard(
+        &rig,
+        shard_id(0),
+        false,
+        node_id(1),
+        inc1,
+        Some(reader0.assignment_revision().get()),
+        |o| matches!(o, ObservedReader::ReportedReady { generation: 2, .. }),
+        "r06 G2 ready after materialization release",
+    )
+    .await;
+    let committed2 = read_qpub_at(&rig, 0).2.committed().unwrap();
+
+    // Cancel/drain the owning reader operation with a failed cleanup. The
+    // charge remains, no Released is fabricated, and reuse is blocked until
+    // the owned cleanup retry succeeds.
+    assert_eq!(
+        integration_command(&mut node_host, 94, "FAIL_CLEANUP\treader").await[3],
+        "OK"
+    );
+    let drain_assignment = current_shard_reader(&rig, 0, node_id(1), inc1).await;
+    let drain_rev = drain_assignment.assignment_revision().get();
+    let cancel_frame = integration_command(
+        &mut node_host,
+        941,
+        &format!(
+            "CANCEL_READER\t{}\t{}\t{}\t{}",
+            drain_assignment.shard().shard(),
+            drain_assignment.node_id().get(),
+            drain_assignment.incarnation().get(),
+            drain_rev,
+        ),
+    )
+    .await;
+    assert_eq!(
+        cancel_frame.get(2).map(String::as_str),
+        Some("CANCEL_READER"),
+        "{cancel_frame:?}"
+    );
+    let drain_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let stat_failed = loop {
+        let stat = integration_stat(&mut node_host, 95).await;
+        if stat.cleanup_pending {
+            break stat;
+        }
+        let status = integration_status(&mut node_host, 951, "reader", drain_assignment).await;
+        assert_ne!(
+            status.get(4).map(String::as_str),
+            Some("READY"),
+            "cancelled reader must decide readiness closed: {status:?}"
+        );
+        assert!(
+            tokio::time::Instant::now() < drain_deadline,
+            "failed cleanup did not retain quarantine"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    assert!(
+        stat_failed.cleanup_pending,
+        "failed cleanup must retain quarantine"
+    );
+    assert!(stat_failed.pins >= 1, "held pin retains its charge");
+    let raw_drain = rig.raw(b"/quervant/v1/").await;
+    let live_drain = decode_live_record(&rig, &raw_drain, node());
+    assert!(
+        !report_has_released(&live_drain.reports, 0),
+        "failed cleanup cannot report Released"
+    );
+    let blocked_pin = integration_pin(&mut node_host, 96, "blocked", drain_assignment).await;
+    assert_eq!(
+        blocked_pin.get(3).map(String::as_str),
+        Some("ERR"),
+        "{blocked_pin:?}"
+    );
+    let retry = integration_command(
+        &mut node_host,
+        97,
+        &format!(
+            "RETRY_CLEANUP\treader\t{}\t{}\t{}\t{}",
+            drain_assignment.shard().shard(),
+            drain_assignment.node_id().get(),
+            drain_assignment.incarnation().get(),
+            drain_assignment.assignment_revision().get(),
+        ),
+    )
+    .await;
+    assert_eq!(retry.get(3).map(String::as_str), Some("OK"), "{retry:?}");
+    let stat_retried = integration_stat(&mut node_host, 98).await;
+    assert!(
+        !stat_retried.cleanup_pending,
+        "owned retry clears cleanup quarantine"
+    );
+    assert_eq!(
+        integration_search(&mut node_host, 99, "g1", "alpha")
+            .await
+            .last()
+            .map(String::as_str),
+        Some("r06-g1"),
+        "previous pin remains readable through cancellation and drain"
+    );
+    let (_, restored_rev) = raw_set_reader_row(&mut rig, 0, Some(drain_rev + 1), None).await;
+    let restored = current_shard_reader(&rig, 0, node_id(1), inc1).await;
+    assert_eq!(restored.assignment_revision().get(), restored_rev);
+    wait_reader_report_shard(
+        &rig,
+        shard_id(0),
+        false,
+        node_id(1),
+        inc1,
+        Some(restored_rev),
+        |o| matches!(o, ObservedReader::ReportedReady { generation: 2, .. }),
+        "r06 restored reader ready",
+    )
+    .await;
+    wait_probe_reader(
+        &rig,
+        &transport,
+        restored,
+        |probe| {
+            matches!(
+                probe,
+                SlotProbeResult::Ready(binding)
+                    if binding.target == SlotTarget::Committed(committed2)
+            )
+        },
+        "r06 restored reader probe",
+    )
+    .await;
+    assert_eq!(integration_unpin(&mut node_host, 100, "g1").await[3], "OK");
+    let drain_release = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let stat = integration_stat(&mut node_host, 1001).await;
+        if stat.pins == 0 && !stat.cleanup_pending && stat.queued == 0 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < drain_release,
+            "old pin cleanup did not settle"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let raw_drain_released = rig.raw(b"/quervant/v1/").await;
+    let live_drain_released = decode_live_record(&rig, &raw_drain_released, node());
+    assert!(
+        !report_has_released(&live_drain_released.reports, 0),
+        "cancelled reader must not fabricate Released"
+    );
+    let qpub_after_drain = capture_activation_qpub(&rig);
+    assert_activation_qpub_unchanged(&rig, &qpub_after_drain);
+
+    // Storage temporarily unavailable: one real materialization receives 503,
+    // produces no false ready/Released, then the same service opens G3.
+    ensure_coordinator_leader(&mut coord).await;
+    storage_proxy.add_rule(objectstore_proxy::Rule {
+        method: "GET".to_owned(),
+        key_contains: "manifests/g-0000000000000003".to_owned(),
+        nth: 1,
+        fault: objectstore_proxy::Fault::Return503,
+    });
+    let outage_gets = storage_proxy.observed("GET", "manifests/g-0000000000000003");
+    let pointer3 =
+        publish_document_shard(&rig, &mut coord, 0, grant0, inc1, "r06-g3", "gamma", 0xb3).await;
+    assert_eq!(pointer3.committed().unwrap().generation().get(), 3);
+    let storage_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    while storage_proxy.observed("GET", "manifests/g-0000000000000003") <= outage_gets {
+        assert!(
+            tokio::time::Instant::now() < storage_deadline,
+            "storage outage request not observed"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let raw_outage = rig.raw(b"/quervant/v1/").await;
+    let live_outage = decode_live_record(&rig, &raw_outage, node());
+    assert!(!report_has_ready_for_generation(&live_outage.reports, 0, 3));
+    assert!(!report_has_released(&live_outage.reports, 0));
+    assert_eq!(
+        read_qpub_at(&rig, 0)
+            .2
+            .committed()
+            .unwrap()
+            .generation()
+            .get(),
+        3
+    );
+    wait_reader_report_shard(
+        &rig,
+        shard_id(0),
+        false,
+        node_id(1),
+        inc1,
+        Some(restored_rev),
+        |o| matches!(o, ObservedReader::ReportedReady { generation: 3, .. }),
+        "r06 G3 opens after temporary storage outage",
+    )
+    .await;
+    let fresh3 = open_fresh_reader_shard(&rig, 0, &pointer3).await;
+    assert_eq!(
+        search_keys(fresh3.reader.snapshot().as_ref(), "gamma"),
+        vec!["r06-g3"]
+    );
+    drop(fresh3.reader);
+    fresh3.workspace.close().unwrap();
+
+    // Control temporarily unavailable: node cannot publish or fabricate
+    // readiness; restore reconciles exact authority and commits G4.
+    ensure_coordinator_leader(&mut coord).await;
+    coord
+        .resign()
+        .await
+        .expect("resign for control authority host");
+    let coord_config = write_two_node_coordinator_config(
+        &rig,
+        &config_dir,
+        &workspace1,
+        &workspace2,
+        node1_port,
+        node2_port,
+        authority_port,
+        &verification,
+        serde_json::json!([]),
+    );
+    use_san_authority_leaf_coordinator(&coord_config, &server_leaf);
+    let coord_child = spawn_coordinator(&coord_config);
+    wait_leader(&rig, CoordinatorId::new(1).unwrap()).await;
+    wait_tcp_listener(authority_port).await;
+    let before_outage = rig.raw(b"/quervant/v1/").await;
+    let live_before_outage = decode_live_record(&rig, &before_outage, node());
+    let qpub_before_outage = capture_activation_qpub(&rig);
+    let objects_before_outage = rig.fixture.list_keys();
+    let proxy_bytes_before =
+        etcd_proxy.client_bytes_forwarded() + etcd_proxy.server_bytes_forwarded();
+    etcd_proxy.partition().await.expect("partition node etcd");
+    let control_refusal =
+        integration_mutate(&mut node_host, 102, writer0, "r06-blocked", "epsilon").await;
+    assert_eq!(
+        control_refusal.get(3).map(String::as_str),
+        Some("ERR"),
+        "control outage must refuse node publication: {control_refusal:?}"
+    );
+    assert_activation_qpub_unchanged(&rig, &qpub_before_outage);
+    assert_eq!(rig.fixture.list_keys(), objects_before_outage);
+    let raw_during_outage = rig.raw(b"/quervant/v1/").await;
+    let live_during_outage = decode_live_record(&rig, &raw_during_outage, node());
+    assert_eq!(
+        live_during_outage.report_seq, live_before_outage.report_seq,
+        "control outage fabricates no report sequence"
+    );
+    assert!(!report_has_released(&live_during_outage.reports, 0));
+    etcd_proxy.restore().await.expect("restore node etcd");
+    let restore_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let bytes = etcd_proxy.client_bytes_forwarded() + etcd_proxy.server_bytes_forwarded();
+        if bytes > proxy_bytes_before {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < restore_deadline,
+            "control path did not recover traffic"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    wait_probe_writer(
+        &rig,
+        &transport,
+        writer0,
+        |probe| {
+            matches!(
+                probe,
+                crate::control::lifecycle::LifecycleResult::WriterCommitted(_)
+            )
+        },
+        "r06 writer recovered after control outage",
+    )
+    .await;
+    let g4 = integration_mutate(&mut node_host, 103, writer0, "r06-g4", "delta").await;
+    assert_eq!(g4.get(4).map(String::as_str), Some("CONFIRMED"), "{g4:?}");
+    assert_eq!(g4.get(5).map(String::as_str), Some("4"));
+    let pointer4 = read_qpub_at(&rig, 0).2;
+    assert_eq!(pointer4.committed().unwrap().generation().get(), 4);
+    let fresh4 = open_fresh_reader_shard(&rig, 0, &pointer4).await;
+    assert_eq!(
+        search_keys(fresh4.reader.snapshot().as_ref(), "delta"),
+        vec!["r06-g4"]
+    );
+    drop(fresh4.reader);
+    fresh4.workspace.close().unwrap();
+    let keys = rig.fixture.list_keys();
+    let shard_root = rig.fixture.layouts[0].shard_root();
+    assert_eq!(
+        keys.iter()
+            .filter(|key| key.starts_with(&format!("{shard_root}/authority/intents/g-")))
+            .count(),
+        4,
+        "exactly four unique publication intents (no duplicate outage publication)"
+    );
+    assert_eq!(
+        keys.iter()
+            .filter(|key| key.starts_with(&format!("{shard_root}/authority/history/g-")))
+            .count(),
+        3
+    );
+    assert!(
+        objects_before_outage.iter().all(|key| keys.contains(key)),
+        "no committed object deleted"
+    );
+    let stat_end = integration_stat(&mut node_host, 104).await;
+    assert!(!stat_end.cleanup_pending);
+    assert!(stat_end.peak_reader_slots <= 2);
+    assert!(stat_end.peak_writer_slots <= 2);
+    assert!(stat_end.peak_materialization_slots <= 2);
+    assert!(stat_end.peak_memory_mib <= 4096);
+    assert!(stat_end.peak_workspace_mib <= 8192);
+    stop_coordinator(coord_child).await;
+    stop_node(node_host).await;
+    stop_node(node2_host).await;
+    etcd_proxy.stop().await.expect("stop etcd proxy");
+    storage_proxy.stop().await;
+    rig.finish().await;
+}

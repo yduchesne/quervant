@@ -781,6 +781,12 @@ class SyntheticRunnerProtocolTests(unittest.TestCase):
       "    [[ \"${QA_OMIT_HOST_CASE:-}\" != host_real_r08_shutdown_quarantine_retains_lock_until_task_settlement ]] && echo 'host::tests_real::host_real_r08_shutdown_quarantine_retains_lock_until_task_settlement: test'\n"
       "    [[ \"${QA_OMIT_HOST_CASE:-}\" != host_real_r09_live_in_flight_bound_and_recovery ]] && echo 'host::tests_real::host_real_r09_live_in_flight_bound_and_recovery: test'\n"
       "    [[ \"${QA_OMIT_HOST_CASE:-}\" != host_real_r10_supervisor_worker_completion_and_panic ]] && echo 'host::tests_real::host_real_r10_supervisor_worker_completion_and_panic: test'\n"
+      "    [[ \"${QA_OMIT_HOST_CASE:-}\" != integration_i::integration_i_real_r01_enrollment_empty_committed_active ]] && echo 'host::tests_real::integration_i::integration_i_real_r01_enrollment_empty_committed_active: test'\n"
+      "    [[ \"${QA_OMIT_HOST_CASE:-}\" != integration_i::integration_i_real_r02_pinned_reader_replacement_and_capacity ]] && echo 'host::tests_real::integration_i::integration_i_real_r02_pinned_reader_replacement_and_capacity: test'\n"
+      "    [[ \"${QA_OMIT_HOST_CASE:-}\" != integration_i::integration_i_real_r03_fenced_writer_handoff_and_ambiguity ]] && echo 'host::tests_real::integration_i::integration_i_real_r03_fenced_writer_handoff_and_ambiguity: test'\n"
+      "    [[ \"${QA_OMIT_HOST_CASE:-}\" != integration_i::integration_i_real_r04_failover_node_loss_restart ]] && echo 'host::tests_real::integration_i::integration_i_real_r04_failover_node_loss_restart: test'\n"
+      "    [[ \"${QA_OMIT_HOST_CASE:-}\" != integration_i::integration_i_real_r05_stale_reports_assignment_and_recovery ]] && echo 'host::tests_real::integration_i::integration_i_real_r05_stale_reports_assignment_and_recovery: test'\n"
+      "    [[ \"${QA_OMIT_HOST_CASE:-}\" != integration_i::integration_i_real_r06_outages_cancellation_cleanup ]] && echo 'host::tests_real::integration_i::integration_i_real_r06_outages_cancellation_cleanup: test'\n"
             "    echo 'control::tests::etcd_channel_real::etcd_channel_real_stalled_transport_invalidates_cached_generation: test'\n"
             '    [[ "${QA_DUPLICATE_HOST_CASE:-0}" == "1" ]] && echo "host::tests_real::host_real_r01_node_reader_empty_commit_and_probe: test"\n'
             '    [[ "${QA_DUPLICATE_LIFECYCLE_CASE:-0}" == "1" ]] && echo "control::tests::lifecycle_rpc_real::lifecycle_rpc_real_g01_reader_empty_commit_and_replacement: test"\n'
@@ -2536,7 +2542,7 @@ class SyntheticRunnerProtocolTests(unittest.TestCase):
             )
             self.assertEqual(
                 parent_log.read_text(encoding="utf-8").splitlines(),
-                ["--version", "fetch --locked", "fetch --locked", list_call, smoke_call],
+                ["--version", "fetch --locked", list_call, smoke_call],
             )
             self.assertEqual(parent.returncode, 1, parent.stderr)
             payload = assert_result_schema(self, parent_artifact, "TEST_FAILURE", 1)
@@ -2665,7 +2671,7 @@ class SyntheticRunnerProtocolTests(unittest.TestCase):
             "--ignored --test-threads=1 --exact " + smoke_id
         )
         child_calls = ["fetch --locked", list_call, smoke_call]
-        parent_calls = ["--version", "fetch --locked", "fetch --locked", list_call, smoke_call]
+        parent_calls = ["--version", "fetch --locked", list_call, smoke_call]
         with tempfile.TemporaryDirectory() as raw:
             base = Path(raw)
             os.chmod(base, 0o700)
@@ -3348,8 +3354,8 @@ class SyntheticRunnerProtocolTests(unittest.TestCase):
             + host
             + ["host_process_r01_binaries_env_credentials_and_root_contention"]
         )
-        self.assertEqual(len(full), 110)
-        self.assertEqual(len(set(full)), 110)
+        self.assertEqual(len(full), 116)
+        self.assertEqual(len(set(full)), 116)
         modes = (
             (
                 "integration-smoke",
@@ -3369,6 +3375,14 @@ class SyntheticRunnerProtocolTests(unittest.TestCase):
                 array("WRITER_F2_SMOKE_TESTS"),
             ),
             ("lifecycle-smoke", ["--lifecycle-smoke"], lifecycle),
+            (
+                "lifecycle-integration-smoke",
+                ["--lifecycle-integration-smoke"],
+                [
+                    "host::tests_real::integration_i::"
+                    "integration_i_real_r01_enrollment_empty_committed_active"
+                ],
+            ),
             ("host-smoke", ["--host-smoke"], array("HOST_SMOKE_TESTS")),
             ("active-smoke", ["--active-smoke"], active),
             ("activation-evidence-smoke", ["--activation-evidence-smoke"], [activation[0]]),
@@ -3382,10 +3396,11 @@ class SyntheticRunnerProtocolTests(unittest.TestCase):
             "writer-smoke": 7,
             "writer-f2-smoke": 8,
             "lifecycle-smoke": 3,
+            "lifecycle-integration-smoke": 1,
             "host-smoke": 8,
             "active-smoke": 3,
             "activation-evidence-smoke": 1,
-            "full": 110,
+            "full": 116,
         }
         for mode_name, _args, roster in modes:
             self.assertEqual(len(roster), expected_counts[mode_name], mode_name)

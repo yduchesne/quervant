@@ -34,6 +34,7 @@
 #   tests/rustfs/run-d04.sh --host-smoke        D05-G2 focused host supervisor/lease/resource and stalled control-channel recovery smoke
 #   tests/rustfs/run-d04.sh --active-smoke      D05-H focused format-1 Active publication and reader/writer smoke
 #   tests/rustfs/run-d04.sh --activation-evidence-smoke D05-H2 focused real R1 activation evidence smoke
+#   tests/rustfs/run-d04.sh --lifecycle-integration-smoke D05-I R01 lifecycle integration smoke only
 set -euo pipefail
 
 readonly SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -98,7 +99,22 @@ readonly -a HOST_REAL_LIB_TESTS=(
   host::tests_real::host_real_r09_live_in_flight_bound_and_recovery
   host::tests_real::host_real_r10_supervisor_worker_completion_and_panic
   control::tests::etcd_channel_real::etcd_channel_real_stalled_transport_invalidates_cached_generation
+  host::tests_real::integration_i::integration_i_real_r01_enrollment_empty_committed_active
+  host::tests_real::integration_i::integration_i_real_r02_pinned_reader_replacement_and_capacity
+  host::tests_real::integration_i::integration_i_real_r03_fenced_writer_handoff_and_ambiguity
+  host::tests_real::integration_i::integration_i_real_r04_failover_node_loss_restart
+  host::tests_real::integration_i::integration_i_real_r05_stale_reports_assignment_and_recovery
+  host::tests_real::integration_i::integration_i_real_r06_outages_cancellation_cleanup
 )
+readonly -a LIFECYCLE_INTEGRATION_REAL_LIB_TESTS=(
+  host::tests_real::integration_i::integration_i_real_r01_enrollment_empty_committed_active
+  host::tests_real::integration_i::integration_i_real_r02_pinned_reader_replacement_and_capacity
+  host::tests_real::integration_i::integration_i_real_r03_fenced_writer_handoff_and_ambiguity
+  host::tests_real::integration_i::integration_i_real_r04_failover_node_loss_restart
+  host::tests_real::integration_i::integration_i_real_r05_stale_reports_assignment_and_recovery
+  host::tests_real::integration_i::integration_i_real_r06_outages_cancellation_cleanup
+)
+readonly LIFECYCLE_INTEGRATION_SMOKE_TEST="host::tests_real::integration_i::integration_i_real_r01_enrollment_empty_committed_active"
 readonly -a ACTIVATION_EVIDENCE_REAL_LIB_TESTS=(
   host::tests_real::activation_real_r1_two_shards_empty_and_committed_real_probes
   host::tests_real::activation_real_r2_degraded_reader_and_missing_role_exact_work
@@ -684,7 +700,7 @@ mode="full"
 mode_selected=0
 child_artifact_arg=""
 usage_error=0
-usage_text="usage: $0 [--artifact-dir DIR] [--credential-smoke|--credential-boundary-smoke|--core-preparation-smoke|--metadata-smoke|--standalone-counter-regression|--publication|--publication-smoke|--authority-smoke|--authority-rpc-smoke|--reader-smoke|--writer-smoke|--writer-f2-smoke|--lifecycle-smoke|--host-smoke|--active-smoke|--activation-evidence-smoke]"
+usage_text="usage: $0 [--artifact-dir DIR] [--credential-smoke|--credential-boundary-smoke|--core-preparation-smoke|--metadata-smoke|--standalone-counter-regression|--publication|--publication-smoke|--authority-smoke|--authority-rpc-smoke|--reader-smoke|--writer-smoke|--writer-f2-smoke|--lifecycle-smoke|--lifecycle-integration-smoke|--host-smoke|--active-smoke|--activation-evidence-smoke]"
 while [[ "$#" -gt 0 ]]; do
   case "$1" in
     --artifact-dir)
@@ -738,6 +754,9 @@ while [[ "$#" -gt 0 ]]; do
       shift ;;
     --lifecycle-smoke)
       if [[ "$mode_selected" -eq 0 ]]; then mode="lifecycle-smoke"; mode_selected=1; else usage_error=1; fi
+      shift ;;
+    --lifecycle-integration-smoke)
+      if [[ "$mode_selected" -eq 0 ]]; then mode="lifecycle-integration-smoke"; mode_selected=1; else usage_error=1; fi
       shift ;;
     --host-smoke)
       if [[ "$mode_selected" -eq 0 ]]; then mode="host-smoke"; mode_selected=1; else usage_error=1; fi
@@ -1059,20 +1078,26 @@ require_pinned_protoc() {
   local resolved
   log "resolving and checking the pinned vendored protoc"
   local fetch_status=0
-  run_sanitized cargo fetch --locked >/dev/null || fetch_status=$?
-  if [[ "$fetch_status" -ne 0 ]]; then
-    if [[ "$fetch_status" -lt 1 || "$fetch_status" -gt 123 ]]; then
-      unknown_fail ABNORMAL_CHILD_EXIT 3 "cargo fetch --locked failed with abnormal status ${fetch_status}"
+  if [[ -n "${PROTOC:-}" ]]; then
+    if ! resolved="$(python3 tests/etcd/protoc-path.py 2>/dev/null)"; then
+      RESULT_REASON=PROTOC_UNAVAILABLE env_fail "could not resolve the pinned vendored protoc"
     fi
-    RESULT_REASON=CARGO_FETCH_FAILED env_fail "cargo fetch --locked failed while resolving the pinned vendored protoc"
+    if [[ "$(realpath "$PROTOC")" != "$(realpath "$resolved")" ]]; then
+      RESULT_REASON=PROTOC_MISMATCH env_fail "ambient PROTOC is not the pinned vendored binary"
+    fi
+  else
+    run_sanitized cargo fetch --locked >/dev/null || fetch_status=$?
+    if [[ "$fetch_status" -ne 0 ]]; then
+      if [[ "$fetch_status" -lt 1 || "$fetch_status" -gt 123 ]]; then
+        unknown_fail ABNORMAL_CHILD_EXIT 3 "cargo fetch --locked failed with abnormal status ${fetch_status}"
+      fi
+      RESULT_REASON=CARGO_FETCH_FAILED env_fail "cargo fetch --locked failed while resolving the pinned vendored protoc"
+    fi
+    if ! resolved="$(python3 tests/etcd/protoc-path.py 2>/dev/null)"; then
+      RESULT_REASON=PROTOC_UNAVAILABLE env_fail "could not resolve the pinned vendored protoc"
+    fi
+    export PROTOC="$resolved"
   fi
-  if ! resolved="$(python3 tests/etcd/protoc-path.py 2>/dev/null)"; then
-    RESULT_REASON=PROTOC_UNAVAILABLE env_fail "could not resolve the pinned vendored protoc"
-  fi
-  if [[ -n "${PROTOC:-}" ]] && [[ "$(realpath "$PROTOC")" != "$(realpath "$resolved")" ]]; then
-    RESULT_REASON=PROTOC_MISMATCH env_fail "ambient PROTOC is not the pinned vendored binary"
-  fi
-  export PROTOC="$resolved"
   if [[ "$("$PROTOC" --version 2>/dev/null)" != "libprotoc 31.1" ]]; then
     RESULT_REASON=PROTOC_VERSION env_fail "unexpected pinned protoc version"
   fi
@@ -1239,7 +1264,7 @@ run_distributed_target_proof() {
   validate_successful_test_proof "$label" "$expected"
 }
 
-if [[ "$mode" == "publication" || "$mode" == "publication-smoke" || "$mode" == "authority-smoke" || "$mode" == "authority-rpc-smoke" || "$mode" == "reader-smoke" || "$mode" == "writer-smoke" || "$mode" == "writer-f2-smoke" || "$mode" == "lifecycle-smoke" || "$mode" == "host-smoke" || "$mode" == "active-smoke" || "$mode" == "activation-evidence-smoke" ]]; then
+if [[ "$mode" == "publication" || "$mode" == "publication-smoke" || "$mode" == "authority-smoke" || "$mode" == "authority-rpc-smoke" || "$mode" == "reader-smoke" || "$mode" == "writer-smoke" || "$mode" == "writer-f2-smoke" || "$mode" == "lifecycle-smoke" || "$mode" == "lifecycle-integration-smoke" || "$mode" == "host-smoke" || "$mode" == "active-smoke" || "$mode" == "activation-evidence-smoke" ]]; then
   # The combined owned-etcd + real-provider target polls a large orchestration
   # future; keep a bounded, explicit test-thread stack rather than relying on
   # the harness default.
@@ -1303,6 +1328,28 @@ if [[ "$mode" == "publication" || "$mode" == "publication-smoke" || "$mode" == "
         test_fail MISSING_OR_DUPLICATE_CASE "D05-H3 lib target is missing or duplicating executable test ${name}"
       fi
     done
+  fi
+  if [[ "$mode" == "publication" || "$mode" == "lifecycle-integration-smoke" ]]; then
+    if [[ "$(printf '%s\n' "${LIFECYCLE_INTEGRATION_REAL_LIB_TESTS[@]}" | sort | uniq -d)" != "" ]]; then
+      test_fail INVALID_CASE_SELECTION "D05-I lifecycle integration selection contains duplicate case names"
+    fi
+    if [[ "${#LIFECYCLE_INTEGRATION_REAL_LIB_TESTS[@]}" -eq 0 ]]; then
+      test_fail INVALID_CASE_SELECTION "D05-I lifecycle integration selection is empty"
+    fi
+    for name in "${LIFECYCLE_INTEGRATION_REAL_LIB_TESTS[@]}"; do
+      if [[ "$(grep -Fxc "${name}: test" <<< "$g2_list")" != "1" ]]; then
+        test_fail MISSING_OR_DUPLICATE_CASE "D05-I lib target is missing or duplicating executable test ${name}"
+      fi
+    done
+    if [[ "$(grep -Fxc "${LIFECYCLE_INTEGRATION_SMOKE_TEST}: test" <<< "$g2_list")" != "1" ]]; then
+      test_fail MISSING_OR_DUPLICATE_CASE "D05-I lib target is missing or duplicating smoke case ${LIFECYCLE_INTEGRATION_SMOKE_TEST}"
+    fi
+  fi
+  if [[ "$mode" == "lifecycle-integration-smoke" ]]; then
+    log "running the D05-I lifecycle integration smoke case serially"
+    run_distributed_lib_exact "D05-I lifecycle integration smoke" "$LIFECYCLE_INTEGRATION_SMOKE_TEST" || exit $?
+    log "D05-I lifecycle integration smoke passed"
+    pass_exit "LIFECYCLE_INTEGRATION_SMOKE_PASSED"
   fi
   if [[ "$mode" == "publication" || "$mode" == "host-smoke" || "$mode" == "activation-evidence-smoke" ]]; then
     if [[ "$(printf '%s\n' "${HOST_REAL_LIB_TESTS[@]}" | sort | uniq -d)" != "" ]]; then
