@@ -2705,6 +2705,46 @@ fn activation_wire(txn: &crate::control::backend::ActivationTxn) -> ControlTxn {
     }
 }
 
+fn with_activation_bound(
+    txn: &crate::control::backend::ActivationTxn,
+    prefix: &[u8],
+    bound: i64,
+) -> crate::control::backend::ActivationTxn {
+    let mut candidate = txn.clone();
+    let mut found = false;
+    for compare in &mut candidate.compares {
+        if let ControlCompare::PrefixModRevisionBefore {
+            prefix: candidate_prefix,
+            bound: candidate_bound,
+            ..
+        } = compare
+            && candidate_prefix.as_slice() == prefix
+        {
+            *candidate_bound = bound;
+            found = true;
+        }
+    }
+    assert!(found, "range prefix must exist");
+    candidate
+}
+
+fn with_pinned_revision(
+    txn: &crate::control::backend::ActivationTxn,
+    expected: i64,
+) -> crate::control::backend::ActivationTxn {
+    let mut candidate = txn.clone();
+    let mut found = false;
+    for compare in &mut candidate.compares {
+        if let ControlCompare::ModRevisionEq(_, candidate_expected) = compare {
+            *candidate_expected = expected;
+            found = true;
+            break;
+        }
+    }
+    assert!(found, "pinned equality compare must exist");
+    candidate
+}
+
 fn meta_catalog_version(model: &Model) -> u64 {
     let pair = model.current(&meta_key()).expect("meta");
     MetaRecord::decode(&pair.value)
@@ -3431,6 +3471,200 @@ async fn activation_h3_t11_dropped_ack_reconciles_receipt_and_absence_stays_ambi
 }
 
 #[tokio::test]
+async fn activation_h3_f1_raised_bound_admits_rewrite_and_repaired_route_refuses() {
+    for (key, expected_prefix) in [
+        (grant_key(shard_of(2, 0)), activation_grant_prefix(id1())),
+        (
+            recovery_key(shard_of(2, 1)),
+            activation_recovery_prefix(id1()),
+        ),
+    ] {
+        let mut fixture = ActivationFixture::new(2, 1, 1, vec![SlotTarget::Empty; 2]).await;
+        let evidence = fixture.collect().await.expect("H2 evidence");
+        let anchor = evidence.anchor_revision();
+        let txn = build_activation_txn(evidence).expect("canonical txn");
+        assert_eq!(txn.anchor_revision, anchor);
+        txn.validate().expect("canonical valid positive control");
+        {
+            let mut model = fixture.model.lock().unwrap();
+            let pair = model.current(&key).unwrap().clone();
+            let at = model.revision + 1;
+            assert!(at > anchor, "post-H2 rewrite must have later revision");
+            model.put_at(at, key.clone(), pair.value, 0);
+        }
+        let before = fixture.model_image();
+        {
+            let model = fixture.model.lock().unwrap();
+            for compare in &txn.compares {
+                if !matches!(compare, ControlCompare::PrefixModRevisionBefore { .. }) {
+                    assert!(
+                        model.compare_holds(compare),
+                        "all point guards stay stable after same-byte rewrite: {compare:?}"
+                    );
+                }
+            }
+        }
+
+        // Canonical bound fails at the range compare with no raw change.
+        let mut canonical_model = fixture.model.lock().unwrap().clone();
+        let reply = canonical_model.txn(&activation_wire(&txn)).unwrap();
+        assert!(!reply.succeeded, "canonical range bound must fail");
+        assert_eq!(model_image(&canonical_model), before);
+
+        // A test-only raised-bound wire transaction reaches only the same
+        // range/point guards and commits exactly the three catalog writes.
+        let weakened = with_activation_bound(&txn, &expected_prefix, i64::MAX);
+        assert_eq!(
+            weakened.validate().unwrap_err(),
+            ControlError::CorruptMetadata,
+            "typed route validation rejects raised bound"
+        );
+        let weakened_wire = activation_wire(&weakened);
+        let mut weakened_model = fixture.model.lock().unwrap().clone();
+        let reply = weakened_model.txn(&weakened_wire).unwrap();
+        assert!(
+            reply.succeeded,
+            "raised bound is load-bearing for the post-observation rewrite"
+        );
+        let after = model_image(&weakened_model);
+        assert_three_write_activation(
+            &before,
+            &after,
+            id1(),
+            fixture.provisioning,
+            fixture.activation,
+        );
+
+        // Submission refuses the weakened typed transaction before any backend
+        // call or catalog change.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let backend = fixture.connector.connect(0, deadline).await.unwrap();
+        let mut store = Store::new(backend, cid(), NATIVE);
+        let result = store.submit_activation(deadline, weakened, anchor).await;
+        assert_eq!(result.unwrap_err(), ControlError::CorruptMetadata);
+        assert_eq!(fixture.activation_txn_calls(), 0);
+        assert_eq!(fixture.model_image(), before);
+    }
+
+    // Valid typed submission still commits exactly three writes.
+    let mut positive = ActivationFixture::new(1, 1, 1, vec![SlotTarget::Empty]).await;
+    let before = positive.model_image();
+    let evidence = positive.collect().await.expect("positive H2 evidence");
+    let anchor = evidence.anchor_revision();
+    let txn = build_activation_txn(evidence).unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let backend = positive.connector.connect(0, deadline).await.unwrap();
+    let mut store = Store::new(backend, cid(), NATIVE);
+    let outcome = store
+        .submit_activation(deadline, txn, anchor)
+        .await
+        .expect("valid submit");
+    assert!(matches!(
+        outcome,
+        crate::control::store::CommitOutcome::Committed { revision } if revision > anchor
+    ));
+    assert_eq!(positive.activation_txn_calls(), 1);
+    let after = positive.model_image();
+    assert_three_write_activation(
+        &before,
+        &after,
+        id1(),
+        positive.provisioning,
+        positive.activation,
+    );
+}
+
+#[tokio::test]
+async fn activation_h3_f1_anchor_binding_validator_and_submit_negatives() {
+    let mut fixture = ActivationFixture::new(1, 1, 1, vec![SlotTarget::Empty]).await;
+    let evidence = fixture.collect().await.expect("H2 evidence");
+    let anchor = evidence.anchor_revision();
+    let valid = build_activation_txn(evidence).unwrap();
+    assert!(anchor > 0);
+    assert_eq!(valid.anchor_revision, anchor);
+    valid.validate().expect("valid positive validator control");
+
+    let grant = activation_grant_prefix(id1());
+    let recovery = activation_recovery_prefix(id1());
+    let raised = anchor + 2;
+    let mut cases = vec![
+        (
+            with_activation_bound(&valid, &grant, raised),
+            ControlError::CorruptMetadata,
+        ),
+        (
+            with_activation_bound(&valid, &recovery, raised),
+            ControlError::CorruptMetadata,
+        ),
+        (
+            with_activation_bound(&valid, &grant, i64::MAX),
+            ControlError::CorruptMetadata,
+        ),
+        (
+            with_activation_bound(&valid, &recovery, i64::MAX),
+            ControlError::CorruptMetadata,
+        ),
+        (
+            with_activation_bound(
+                &with_activation_bound(&valid, &grant, raised),
+                &recovery,
+                raised + 1,
+            ),
+            ControlError::CorruptMetadata,
+        ),
+        (
+            with_pinned_revision(&valid, anchor + 1),
+            ControlError::CorruptMetadata,
+        ),
+    ];
+    let mut zero_anchor = valid.clone();
+    zero_anchor.anchor_revision = 0;
+    cases.push((zero_anchor, ControlError::CorruptMetadata));
+    let mut negative_anchor = valid.clone();
+    negative_anchor.anchor_revision = -1;
+    cases.push((negative_anchor, ControlError::CorruptMetadata));
+    let mut overflow_anchor = valid.clone();
+    overflow_anchor.anchor_revision = i64::MAX;
+    cases.push((overflow_anchor, ControlError::LimitExceeded));
+
+    for (candidate, expected) in &cases {
+        assert_eq!(
+            candidate.validate().unwrap_err(),
+            *expected,
+            "direct validator negative"
+        );
+    }
+
+    let before = fixture.model_image();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let backend = fixture.connector.connect(0, deadline).await.unwrap();
+    let mut store = Store::new(backend, cid(), NATIVE);
+    let mut submits: Vec<_> = cases
+        .into_iter()
+        .map(|(candidate, expected)| {
+            let read_r = candidate.anchor_revision;
+            (candidate, read_r, expected)
+        })
+        .collect();
+    submits.push((valid.clone(), anchor + 1, ControlError::InvalidInput));
+    submits.push((valid.clone(), 0, ControlError::InvalidInput));
+    if anchor > 1 {
+        submits.push((valid.clone(), anchor - 1, ControlError::InvalidInput));
+    }
+    for (candidate, read_r, expected) in submits {
+        let calls_before = fixture.activation_txn_calls();
+        let result = store.submit_activation(deadline, candidate, read_r).await;
+        assert_eq!(result.unwrap_err(), expected);
+        assert_eq!(fixture.activation_txn_calls(), calls_before);
+        assert_eq!(
+            fixture.model_image(),
+            before,
+            "failed submit leaves raw catalog"
+        );
+    }
+}
+
+#[tokio::test]
 async fn activation_h3_txn_route_rejects_foreign_duplicate_and_malformed_shapes() {
     let mut fixture = ActivationFixture::new(1, 1, 1, vec![SlotTarget::Empty]).await;
     let evidence = fixture.collect().await.unwrap();
@@ -3531,17 +3765,18 @@ async fn activation_h3_txn_route_rejects_foreign_duplicate_and_malformed_shapes(
     }
     assert!(candidate.validate().is_err());
 
-    // Revision-plus-one overflow fails before submission in the builder.
-    let mut overflow = valid.clone();
-    for compare in &mut overflow.compares {
+    // Raised bounds are rejected by independent route validation, while
+    // checked builder/projection overflow remains LimitExceeded.
+    let mut raised = valid.clone();
+    for compare in &mut raised.compares {
         if let ControlCompare::PrefixModRevisionBefore { bound, .. } = compare {
             *bound = i64::MAX;
         }
     }
-    // Route validation accepts a representable positive bound; overflow is
-    // rejected by checked addition in the builder/projection, not by silently
-    // wrapping.
-    assert!(overflow.validate().is_ok());
+    assert_eq!(
+        raised.validate().unwrap_err(),
+        ControlError::CorruptMetadata
+    );
     let overflow_projection = plan_activation_guards(
         &valid.compares[..1],
         ActivationFixture::new(1, 1, 1, vec![SlotTarget::Empty])

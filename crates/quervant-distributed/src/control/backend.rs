@@ -2103,6 +2103,7 @@ pub(crate) struct ActivationTxn {
     pub(crate) index: IndexId,
     pub(crate) operation: OperationId,
     pub(crate) provisioning_operation: ProvisioningOperationId,
+    pub(crate) anchor_revision: i64,
     pub(crate) participants: Vec<(NodeId, Incarnation)>,
     pub(crate) compares: Vec<ControlCompare>,
     pub(crate) writes: Vec<ControlWrite>,
@@ -2121,6 +2122,13 @@ impl ActivationTxn {
         {
             return Err(ControlError::CorruptMetadata);
         }
+        if self.anchor_revision <= 0 {
+            return Err(ControlError::CorruptMetadata);
+        }
+        let range_bound = self
+            .anchor_revision
+            .checked_add(1)
+            .ok_or(ControlError::LimitExceeded)?;
         let mut participants = self.participants.clone();
         participants.sort_unstable();
         participants.dedup();
@@ -2255,7 +2263,7 @@ impl ActivationTxn {
             seen.push(identity);
             match compare {
                 ControlCompare::PrefixModRevisionBefore { prefix, end, bound } => {
-                    if *bound <= 0
+                    if *bound != range_bound
                         || prefix.as_slice() != key
                         || end.len() > MAX_KEY_BYTES
                         || end <= prefix
@@ -2325,7 +2333,7 @@ impl ActivationTxn {
                     }
                 }
                 ControlCompare::ModRevisionEq(_, expected) => {
-                    if *expected <= 0 {
+                    if *expected <= 0 || *expected > self.anchor_revision {
                         return Err(ControlError::CorruptMetadata);
                     }
                     match class {

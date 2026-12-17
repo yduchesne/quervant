@@ -1663,10 +1663,13 @@ Each range guard uses a checked exclusive `prefix_end` and the real etcd
 comparison is encoded with `with_range(end)` and `CompareOp::Less`; point-key
 compares and unchecked prefix guards are rejected. Route validation
 independently enforces canonical key grammar, exact compare kinds/counts, exact
-participant set, two precise prefixes, exactly three durable unleased Put
-destinations (meta, Active index, operation receipt), canonical decoded record
-relationships, the empty failure branch, 96 compares and the actual 256 KiB
-encoded-size ceiling. H2's source and domain records are not rescanned or
+participant set, two precise prefixes, both range bounds equal to the consumed
+anchor's checked successor, every pinned equality revision at or before that
+anchor, exactly three durable unleased Put destinations (meta, Active index,
+operation receipt), canonical decoded record relationships, the empty failure
+branch, 96 compares and the actual 256 KiB encoded-size ceiling; submission
+also requires the supplied read revision to equal the transaction anchor before
+any backend call. H2's source and domain records are not rescanned or
 re-probed between evidence collection and submission.
 
 A trusted activation call first classifies an existing receipt or Active state
@@ -1704,8 +1707,10 @@ raw map deltas and QPUB preservation, refusal with unchanged raw maps for
 incomplete bitmaps/domains/roles/reports/identities, degraded one-of-two reader
 eligibility, expired proof/compaction/cancellation non-submission, actual typed
 128-shard/16-node compare shape (80 compares, two range ends, three writes),
-post-H2 first/last grant/recovery mutation rejection with a disposable
-range-guard-removal negative control and unrelated-prefix positive control,
+post-H2 first/last grant/recovery mutation rejection with disposable
+range-guard-removal and raised-bound negative controls plus direct validator
+and store-level anchor/bound/read-revision negatives, and an unrelated-prefix
+positive control,
 independent denial/state/catalog/leader guards, concurrent single-winner
 submission, zero-work replay/no-op, changed-input conflict even on Active, and
 dropped-acknowledgment reconciliation versus absent/unreadable-receipt

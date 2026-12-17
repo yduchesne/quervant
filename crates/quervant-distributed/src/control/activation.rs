@@ -826,6 +826,7 @@ pub(crate) fn build_activation_txn(evidence: ActivationEvidence) -> ControlResul
         index,
         operation: activation_operation,
         provisioning_operation,
+        anchor_revision: anchor.revision,
         participants,
         compares,
         writes,

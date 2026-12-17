@@ -1204,6 +1204,9 @@ impl<B: ControlBackend> Store<B> {
         if spec.cluster != *self.cluster_id.as_bytes() || spec.native != self.native {
             return Err(ControlError::InvalidInput);
         }
+        if read_r != spec.anchor_revision {
+            return Err(ControlError::InvalidInput);
+        }
         spec.validate()?;
         crate::control::backend::check_deadline(deadline)?;
         let future = self.backend.activation_txn(spec);

@@ -235,6 +235,7 @@ async fn build_real_txn(
         index,
         operation: activation_operation,
         provisioning_operation,
+        anchor_revision: anchor,
         participants: Vec::new(),
         compares,
         writes,
