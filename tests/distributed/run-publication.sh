@@ -463,7 +463,8 @@ readonly -a DELEGATED_ACTIVATION_TRANSITION_CASES=(
   host::tests_real::activation_transition_real_r2_host_instruction_degraded_reader
   host::tests_real::activation_transition_real_r3_missing_role_refusal
   host::tests_real::activation_transition_real_r4_first_last_domain_mutations_and_positive_control
-  host::tests_real::activation_transition_real_r5_revocation_and_leader_lease_loss_block
+  host::tests_real::activation_transition_real_r5_revocation_blocks_activation
+  host::tests_real::activation_transition_real_r6_leader_lease_loss_blocks_activation
   host::tests_real::activation_transition_real_r7_race_lost_ack_replay_conflict_and_noop
   host::tests_real::activation_transition_real_r8_d04_publication_history_transfer_and_recovery
 )
@@ -663,7 +664,15 @@ if [[ "$child_status" -ne 0 ]]; then
     printf '%s\n' "$child_cases_text" >> "$case_log"
   fi
   record_case "rustfs_child_${mode}" FAIL "CHILD_EXIT_${child_status}" "tests/distributed/run-publication.sh" "delegated real-service runner failed"
-  printf 'run-publication.sh: delegated RustFS child failed with status %s\n' "$child_status" >&2
+  printf 'run-publication.sh: delegated RustFS child failed with status %s (outcome=%s reason=%s)\n' \
+    "$child_status" "$child_outcome" "$child_reason" >&2
+  if [[ "$child_cases_valid" -eq 1 ]]; then
+    if ! python3 tests/qa/run_artifact.py failure-summary --dir "$child_aux" >&2; then
+      printf 'run-publication.sh: could not format validated child failure summary\n' >&2
+    fi
+  else
+    printf 'run-publication.sh: delegated RustFS child reported no validated case evidence\n' >&2
+  fi
   case "$child_outcome" in
     TEST_FAILURE)
       result_outcome="TEST_FAILURE"

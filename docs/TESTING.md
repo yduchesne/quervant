@@ -1711,18 +1711,27 @@ post-H2 first/last grant/recovery mutation rejection with disposable
 range-guard-removal and raised-bound negative controls plus direct validator
 and store-level anchor/bound/read-revision negatives, and an unrelated-prefix
 positive control,
-independent denial/state/catalog/leader guards, concurrent single-winner
+independent denial/state/catalog/leader guards, post-H2 denial and
+leader-lease removed-guard negative controls proving every unaffected guard
+holds, the canonical wire transaction fails with zero three-write delta, a
+test-only wire transaction omitting only the relevant guard family commits
+exactly three writes, and the repaired typed route rejects that weakened shape
+before backend submission, concurrent single-winner
 submission, zero-work replay/no-op, changed-input conflict even on Active, and
 dropped-acknowledgment reconciliation versus absent/unreadable-receipt
 ambiguity. Real cases R1–R8 run over the owned authenticated three-member etcd
 v3.6.17 and pinned RustFS fixtures with real mTLS Search Node processes,
 scoped credentials and root-only raw etcd/RustFS verification: R1/R2 invoke the
 production host instruction for two-shard Empty/committed and degraded
-one-reader activation, R3 refuses a missing role before submission, R4–R6
-park the real transaction after H2 and mutate first/last grant/recovery keys,
-revoke a participant, expire the leader lease and run an unrelated-prefix
-positive control while proving zero of three catalog writes and unchanged QPUB,
-R7 races a successor with a dropped acknowledgment and verifies raw catalog
+one-reader activation, R3 refuses a missing role before submission, R4 parks
+the real transaction after H2 to mutate first/last grant/recovery keys plus an
+unrelated-prefix positive control, R5 inserts the exact participant denial
+after H2, and R6 revokes the selected leader lease after H2; R5/R6 verify the
+forwarded typed transaction carries the canonical denial or leader
+mod/value/lease guards, prove the root-observed fault precondition, require
+exactly one actual inner etcd activation submission returning a failed compare,
+and prove zero of three catalog writes and unchanged QPUB. R7 races a successor
+with a dropped acknowledgment and verifies raw catalog
 version/Active bytes/one immutable receipt, exact replay, changed-input conflict
 and different-id no-op, and R8 runs normal publication, historical reconcile,
 recovery barrier and a new-grant owner transfer on the truly transitioned
@@ -1732,12 +1741,16 @@ index. Existing H2 and inherited D04 cases remain selected.
 `activation_transition_real_etcd_*` cases from the lib target and executes each
 exactly once. `tests/rustfs/run-d04.sh --publication` and the no-argument
 `tests/distributed/run-publication.sh` select every new combined H3 real case
-exactly once in addition to all inherited rosters. The runner artifact contract,
-private standalone behavior, `CODEGRINDER_CHECK_ARTIFACT_DIR` precedence,
-sanitized per-case evidence, atomic single-link mode-0600 `result.json` and
-fail-closed empty/missing/duplicate/skipped/failed handling are unchanged; QA
-synthetic tests cover the new roster entries and missing/duplicate activation
-case discovery.
+exactly once in addition to all inherited rosters. The combined runner relays a
+bounded concise failure summary directly to stderr from validated child
+`cases.json` records only, preserving safe case identity, status, error code,
+repository-relative source and numeric line/column when available while
+excluding raw child output, forged markers and unsafe paths. The runner artifact
+contract, private standalone behavior, `CODEGRINDER_CHECK_ARTIFACT_DIR`
+precedence, sanitized per-case evidence, atomic single-link mode-0600
+`result.json` and fail-closed empty/missing/duplicate/skipped/failed handling
+are retained; QA synthetic tests cover the new roster entries,
+missing/duplicate activation case discovery and the validated failure relay.
 
 D05-H3 qualifies only the pinned single-instance RustFS and owned three-member
 etcd topology. Active is an admission record, not a cross-store generation

@@ -96,8 +96,8 @@ pub mod types;
 pub(crate) use backend::Connector;
 #[cfg(test)]
 pub(crate) use backend::{
-    ActivationTxn, ControlBackend, ControlTxn, DesiredTxn, EnrollmentTxn, GrantTxn, LeaseReply,
-    ProvisioningTxn, RecoveryTxn,
+    ActivationTxn, ControlBackend, ControlCompare, ControlTxn, DesiredTxn, EnrollmentTxn, GrantTxn,
+    LeaseReply, ProvisioningTxn, RecoveryTxn,
 };
 #[cfg(test)]
 pub(crate) use backend::{leader_key, live_key, state_key};

@@ -110,7 +110,8 @@ readonly -a ACTIVATION_TRANSITION_REAL_LIB_TESTS=(
   host::tests_real::activation_transition_real_r2_host_instruction_degraded_reader
   host::tests_real::activation_transition_real_r3_missing_role_refusal
   host::tests_real::activation_transition_real_r4_first_last_domain_mutations_and_positive_control
-  host::tests_real::activation_transition_real_r5_revocation_and_leader_lease_loss_block
+  host::tests_real::activation_transition_real_r5_revocation_blocks_activation
+  host::tests_real::activation_transition_real_r6_leader_lease_loss_blocks_activation
   host::tests_real::activation_transition_real_r7_race_lost_ack_replay_conflict_and_noop
   host::tests_real::activation_transition_real_r8_d04_publication_history_transfer_and_recovery
 )

@@ -360,9 +360,17 @@ added.
 
 R4–R6 use a forwarding connector wrapper that parks the real activation
 transaction after H2 and before forwarding, then injects a root-only first/last
-grant or recovery rewrite, participant denial, or leader lease loss; the raw
-etcd catalog remains unchanged with zero of three writes and root-observed QPUB
-bytes/ETags stay intact, while an unrelated-prefix mutation still commits. R7
+grant or recovery rewrite (R4), exact participant denial (R5) or selected
+leader lease loss (R6); R5/R6 separately verify the parked typed transaction's
+canonical denial or leader mod/value/lease guards, prove the root-observed
+fault precondition, and observe exactly one actual inner etcd submission whose
+compare returns `succeeded=false`. The raw etcd catalog remains unchanged with
+zero of three writes and root-observed QPUB bytes/ETags stay intact, while an
+unrelated-prefix mutation still commits. Native T7 negative controls remove
+only the denial or leader guard family from a disposable wire transaction: the
+canonical transaction rejects with zero writes, the weakened wire transaction
+commits exactly three writes, and the repaired typed route rejects it before
+backend submission. R7
 revokes the old leader lease while one real transaction is parked, elects a
 successor, drops the successor's forwarded acknowledgment and proves exact
 receipt reconciliation, raw catalog version/Active bytes/single immutable

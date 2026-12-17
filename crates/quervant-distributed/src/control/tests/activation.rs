@@ -3198,6 +3198,113 @@ async fn activation_h3_t6_post_h2_domain_mutations_block_and_range_guard_is_load
     assert_eq!(result.unwrap(), ActivationOutcome::Activated);
 }
 
+fn activation_compare_key(compare: &ControlCompare) -> &[u8] {
+    match compare {
+        ControlCompare::VersionEq(key, _)
+        | ControlCompare::ModRevisionEq(key, _)
+        | ControlCompare::ValueEq(key, _)
+        | ControlCompare::LeaseEq(key, _)
+        | ControlCompare::PrefixVersionZero(key) => key,
+        ControlCompare::PrefixModRevisionBefore { prefix, .. } => prefix,
+    }
+}
+
+async fn assert_removed_activation_guard_control(
+    fixture: ActivationFixture,
+    txn: crate::control::backend::ActivationTxn,
+    anchor: i64,
+    target_key: Vec<u8>,
+    is_denial: bool,
+) {
+    let before = fixture.model_image();
+    {
+        let model = fixture.model.lock().unwrap();
+        let mut target_failed = false;
+        for compare in &txn.compares {
+            if activation_compare_key(compare) == target_key.as_slice() {
+                if !model.compare_holds(compare) {
+                    target_failed = true;
+                }
+            } else {
+                assert!(
+                    model.compare_holds(compare),
+                    "unaffected guard must hold after the post-H2 fault: {compare:?}"
+                );
+            }
+        }
+        assert!(
+            target_failed,
+            "post-H2 fault must invalidate the relevant guard family"
+        );
+    }
+    let mut canonical_model = fixture.model.lock().unwrap().clone();
+    let reply = canonical_model.txn(&activation_wire(&txn)).unwrap();
+    assert!(
+        !reply.succeeded,
+        "canonical wire transaction must reject the post-H2 fault"
+    );
+    assert_eq!(
+        model_image(&canonical_model),
+        before,
+        "rejected canonical wire transaction must leave every record unchanged"
+    );
+
+    let mut weakened = txn.clone();
+    if is_denial {
+        weakened.compares.retain(|compare| {
+            !matches!(
+                compare,
+                ControlCompare::VersionEq(key, 0)
+                    if key.as_slice() == target_key.as_slice()
+            )
+        });
+    } else {
+        weakened
+            .compares
+            .retain(|compare| activation_compare_key(compare) != target_key.as_slice());
+    }
+    assert!(
+        weakened.compares.len() < txn.compares.len(),
+        "weakened wire transaction must omit the relevant guard family"
+    );
+    assert_eq!(
+        weakened.validate().unwrap_err(),
+        ControlError::CorruptMetadata,
+        "typed route validation must reject the weakened guard shape"
+    );
+    let mut weakened_model = fixture.model.lock().unwrap().clone();
+    let reply = weakened_model.txn(&activation_wire(&weakened)).unwrap();
+    assert!(
+        reply.succeeded,
+        "removing only the relevant guard family must commit the three writes"
+    );
+    let after = model_image(&weakened_model);
+    assert_three_write_activation(
+        &before,
+        &after,
+        id1(),
+        fixture.provisioning,
+        fixture.activation,
+    );
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let backend = fixture.connector.connect(0, deadline).await.unwrap();
+    let mut store = Store::new(backend, cid(), NATIVE);
+    let calls_before = fixture.activation_txn_calls();
+    let result = store.submit_activation(deadline, weakened, anchor).await;
+    assert_eq!(
+        result.unwrap_err(),
+        ControlError::CorruptMetadata,
+        "repaired typed route must reject the weakened shape before backend submission"
+    );
+    assert_eq!(fixture.activation_txn_calls(), calls_before);
+    assert_eq!(
+        fixture.model_image(),
+        before,
+        "rejected weakened submission must leave the raw map unchanged"
+    );
+}
+
 #[tokio::test]
 async fn activation_h3_t7_catalog_state_denial_and_leader_guard_changes_block() {
     #[derive(Clone, Copy, Debug)]
@@ -3270,6 +3377,63 @@ async fn activation_h3_t7_catalog_state_denial_and_leader_guard_changes_block() 
         assert_eq!(after.1[&meta_key()].value, before.1[&meta_key()].value);
         assert!(!after.1.contains_key(&op_key(fixture.activation)));
     }
+
+    // Negative control: post-H2 denial insertion leaves every unrelated guard
+    // intact. The canonical wire transaction rejects it with zero writes, while
+    // a disposable test-only wire transaction omitting only the denial guard
+    // commits exactly the three catalog writes. The repaired typed route refuses
+    // that weakened shape before any backend submission.
+    let mut denial_fixture = ActivationFixture::new(1, 1, 1, vec![SlotTarget::Empty]).await;
+    let evidence = denial_fixture.collect().await.expect("H2 denial evidence");
+    let denial_anchor = evidence.anchor_revision();
+    let denial_txn = build_activation_txn(evidence).expect("canonical denial txn");
+    let denial = {
+        let cluster = *cid().as_bytes();
+        let entry = entry_for(1);
+        let key = node_key(&cluster, entry.node(), entry.incarnation());
+        let denial = denial_key(&cluster, entry.node(), entry.incarnation());
+        let mut model = denial_fixture.model.lock().unwrap();
+        let pair = model.current(&key).expect("node binding").clone();
+        let binding = decode_binding(&pair.value, &cluster, NATIVE).unwrap();
+        let value = encode_denial(&cluster, NATIVE, &binding).unwrap();
+        let at = model.revision + 1;
+        model.put_at(at, denial.clone(), value, 0);
+        denial
+    };
+    assert_removed_activation_guard_control(
+        denial_fixture,
+        denial_txn,
+        denial_anchor,
+        denial,
+        true,
+    )
+    .await;
+
+    // Negative control: post-H2 leader lease expiry leaves every unrelated
+    // guard intact. The canonical wire transaction rejects it with zero writes,
+    // while omitting only the leader mod/value/lease guard family commits
+    // exactly the three writes; the repaired typed route refuses it.
+    let mut leader_fixture = ActivationFixture::new(1, 1, 1, vec![SlotTarget::Empty]).await;
+    let evidence = leader_fixture.collect().await.expect("H2 leader evidence");
+    let leader_anchor = evidence.anchor_revision();
+    let leader_txn = build_activation_txn(evidence).expect("canonical leader txn");
+    let leader_lease = leader_fixture
+        .model
+        .lock()
+        .unwrap()
+        .current(&leader_key())
+        .expect("leader present")
+        .lease;
+    assert!(leader_lease > 0);
+    leader_fixture.model.lock().unwrap().expire(leader_lease);
+    assert_removed_activation_guard_control(
+        leader_fixture,
+        leader_txn,
+        leader_anchor,
+        leader_key(),
+        false,
+    )
+    .await;
 }
 
 #[tokio::test]

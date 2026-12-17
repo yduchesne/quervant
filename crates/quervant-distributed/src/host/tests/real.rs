@@ -6107,11 +6107,33 @@ type ActivationPause = (
     tokio::sync::oneshot::Receiver<()>,
 );
 
+#[derive(Default)]
+struct ActivationInnerObservation {
+    parked_spec: Option<crate::control::ActivationTxn>,
+    inner_calls: usize,
+    inner_replies: usize,
+    failed_compares: usize,
+    committed: usize,
+    inner_errors: usize,
+    last_reply_succeeded: Option<bool>,
+}
+
+#[derive(Debug)]
+struct ActivationInnerObservationSnapshot {
+    inner_calls: usize,
+    inner_replies: usize,
+    failed_compares: usize,
+    committed: usize,
+    inner_errors: usize,
+    last_reply_succeeded: Option<bool>,
+}
+
 #[derive(Clone)]
 struct ActivationFaultConnector {
     inner: std::sync::Arc<crate::control::EtcdFactory>,
     pause: std::sync::Arc<StdMutex<Option<ActivationPause>>>,
     drop_ack: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    observation: std::sync::Arc<StdMutex<ActivationInnerObservation>>,
 }
 
 impl ActivationFaultConnector {
@@ -6120,6 +6142,7 @@ impl ActivationFaultConnector {
             inner: std::sync::Arc::new(crate::control::EtcdFactory::new(endpoints)),
             pause: std::sync::Arc::new(StdMutex::new(None)),
             drop_ack: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            observation: std::sync::Arc::new(StdMutex::new(ActivationInnerObservation::default())),
         }
     }
 
@@ -6138,12 +6161,29 @@ impl ActivationFaultConnector {
     fn drop_next_ack(&self) {
         self.drop_ack.store(true, AtomicOrdering::SeqCst);
     }
+
+    fn parked_spec(&self) -> Option<crate::control::ActivationTxn> {
+        self.observation.lock().unwrap().parked_spec.clone()
+    }
+
+    fn observation(&self) -> ActivationInnerObservationSnapshot {
+        let observation = self.observation.lock().unwrap();
+        ActivationInnerObservationSnapshot {
+            inner_calls: observation.inner_calls,
+            inner_replies: observation.inner_replies,
+            failed_compares: observation.failed_compares,
+            committed: observation.committed,
+            inner_errors: observation.inner_errors,
+            last_reply_succeeded: observation.last_reply_succeeded,
+        }
+    }
 }
 
 struct ActivationFaultBackend {
     inner: crate::control::EtcdControlBackend,
     pause: std::sync::Arc<StdMutex<Option<ActivationPause>>>,
     drop_ack: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    observation: std::sync::Arc<StdMutex<ActivationInnerObservation>>,
 }
 
 impl crate::catalog::kv::Kv for ActivationFaultBackend {
@@ -6260,12 +6300,31 @@ impl crate::control::ControlBackend for ActivationFaultBackend {
     > {
         let pause = self.pause.lock().unwrap().take();
         let drop_ack = std::sync::Arc::clone(&self.drop_ack);
+        let observation = std::sync::Arc::clone(&self.observation);
         Box::pin(async move {
+            observation.lock().unwrap().parked_spec = Some(spec.clone());
             if let Some((arrived, release)) = pause {
                 let _ = arrived.send(());
                 let _ = tokio::time::timeout(Duration::from_secs(60), release).await;
             }
-            let reply = self.inner.activation_txn(spec).await?;
+            observation.lock().unwrap().inner_calls += 1;
+            let reply = match self.inner.activation_txn(spec).await {
+                Ok(reply) => {
+                    let mut observed = observation.lock().unwrap();
+                    observed.inner_replies += 1;
+                    observed.last_reply_succeeded = Some(reply.succeeded);
+                    if reply.succeeded {
+                        observed.committed += 1;
+                    } else {
+                        observed.failed_compares += 1;
+                    }
+                    reply
+                }
+                Err(error) => {
+                    observation.lock().unwrap().inner_errors += 1;
+                    return Err(error);
+                }
+            };
             if drop_ack.swap(false, AtomicOrdering::SeqCst) {
                 return Err(crate::catalog::kv::KvFailure::Unavailable);
             }
@@ -6345,11 +6404,13 @@ impl crate::control::Connector for ActivationFaultConnector {
         let inner = self.inner.connect(index, deadline);
         let pause = std::sync::Arc::clone(&self.pause);
         let drop_ack = std::sync::Arc::clone(&self.drop_ack);
+        let observation = std::sync::Arc::clone(&self.observation);
         Box::pin(async move {
             Ok(ActivationFaultBackend {
                 inner: inner.await?,
                 pause,
                 drop_ack,
+                observation,
             })
         })
     }
@@ -7211,6 +7272,58 @@ fn assert_catalog_unchanged(
             "catalog key changed: {key:?}"
         );
     }
+    for key in before.keys().chain(after.keys()) {
+        if key.starts_with(b"/quervant/v1/catalog/") {
+            assert_eq!(
+                after.get(key),
+                before.get(key),
+                "unexpected catalog delta: {key:?}"
+            );
+        }
+    }
+}
+
+fn capture_activation_qpub(rig: &ParentRig) -> Vec<(Vec<u8>, Option<String>)> {
+    (0..2u32)
+        .map(|ordinal| {
+            let (bytes, etag, _) = read_qpub_at(rig, ordinal);
+            (bytes, etag)
+        })
+        .collect()
+}
+
+fn assert_activation_qpub_unchanged(rig: &ParentRig, before: &[(Vec<u8>, Option<String>)]) {
+    for ordinal in 0..2u32 {
+        let (bytes, etag, _) = read_qpub_at(rig, ordinal);
+        assert_eq!(bytes, before[ordinal as usize].0);
+        assert_eq!(etag, before[ordinal as usize].1);
+    }
+}
+
+fn assert_single_failed_activation_compare(connector: &ActivationFaultConnector) {
+    let observation = connector.observation();
+    assert_eq!(
+        observation.inner_calls, 1,
+        "expected exactly one actual inner etcd activation submission: {observation:?}"
+    );
+    assert_eq!(
+        observation.inner_replies, 1,
+        "inner submission must receive an etcd reply: {observation:?}"
+    );
+    assert_eq!(
+        observation.failed_compares, 1,
+        "inner etcd compare must reject the mutated guard: {observation:?}"
+    );
+    assert_eq!(observation.committed, 0, "{observation:?}");
+    assert_eq!(
+        observation.inner_errors, 0,
+        "transport or backend failure must not masquerade as compare rejection: {observation:?}"
+    );
+    assert_eq!(
+        observation.last_reply_succeeded,
+        Some(false),
+        "{observation:?}"
+    );
 }
 
 fn assert_catalog_transition(
@@ -7494,103 +7607,239 @@ async fn activation_transition_real_r4_first_last_domain_mutations_and_positive_
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires owned three-member etcd and pinned RustFS; run tests/distributed/run-publication.sh"]
-async fn activation_transition_real_r5_revocation_and_leader_lease_loss_block() {
-    for revoke in [true, false] {
-        let label = if revoke { "h3r5rev" } else { "h3r5lease" };
-        let mut activation = setup_activation_single_node(label, false).await;
-        let connector = ActivationFaultConnector::new(
-            activation
-                .rig
-                .cluster()
-                .endpoints(&activation.rig.cluster().pki.coord_a),
-        );
-        let before = activation.rig.raw(b"/quervant/v1/").await;
-        let qpub_before: Vec<(Vec<u8>, Option<String>)> = (0..2u32)
-            .map(|ordinal| {
-                let (bytes, etag, _) = read_qpub_at(&activation.rig, ordinal);
-                (bytes, etag)
-            })
-            .collect();
-        let mut driver = activation_harness_driver(&activation.rig, connector.clone()).await;
-        let request = wait_activation_precheck_ready(&driver).await;
-        let (pointer, transport) = activation_inputs(&activation).await;
-        let (arrived, release) = connector.arm_pause();
-        let mut future = Box::pin(driver.activate_index(request, &pointer, transport.as_ref()));
-        tokio::select! {
-            biased;
-            arrived = arrived => { arrived.expect("arrival"); }
-            result = &mut future => panic!("completed before boundary: {result:?}"),
-        }
-        if revoke {
-            let cluster_bytes = *cid().as_bytes();
-            let native = activation.rig.cluster().native();
-            let hex_cluster: String = cluster_bytes
-                .iter()
-                .map(|byte| format!("{byte:02x}"))
-                .collect();
-            let node_key = format!(
-                "/quervant/v1/enrollment/{hex_cluster}/node/{:016x}/{:016x}",
-                node().get(),
-                Incarnation::new(1).unwrap().get()
-            )
-            .into_bytes();
-            let binding_pair = activation
-                .rig
-                .cluster_mut()
-                .root()
-                .try_exact(&node_key)
-                .await
-                .expect("root binding read")
-                .expect("binding exists");
-            let binding =
-                crate::enrollment::decode_binding(&binding_pair.value, &cluster_bytes, native)
-                    .expect("canonical binding");
-            let denial =
-                crate::enrollment::denial_key(&cluster_bytes, node(), Incarnation::new(1).unwrap());
-            let value =
-                crate::enrollment::encode_denial(&cluster_bytes, native, &binding).expect("denial");
-            activation
-                .rig
-                .cluster_mut()
-                .root()
-                .try_put(&denial, &value)
-                .await
-                .expect("fixture-only denial");
-        } else {
-            let leader_key = b"/quervant/v1/control/leader";
-            let leader = activation
-                .rig
-                .cluster_mut()
-                .root()
-                .try_exact(leader_key)
-                .await
-                .expect("leader read")
-                .expect("leader present");
-            activation
-                .rig
-                .cluster_mut()
-                .root()
-                .try_revoke_lease(leader.lease)
-                .await
-                .expect("revoke leader lease");
-            let after_revoke = activation.rig.raw(b"/quervant/v1/").await;
-            assert_catalog_unchanged(&before, &after_revoke, activation_operation());
-        }
-        let _ = release.send(());
-        let result = future.await;
-        assert!(
-            result.is_err(),
-            "{label}: changed guard must fail the real transaction"
-        );
-        let after = activation.rig.raw(b"/quervant/v1/").await;
-        assert_catalog_unchanged(&before, &after, activation_operation());
-        for ordinal in 0..2u32 {
-            let (bytes, etag, _) = read_qpub_at(&activation.rig, ordinal);
-            assert_eq!(bytes, qpub_before[ordinal as usize].0);
-            assert_eq!(etag, qpub_before[ordinal as usize].1);
-        }
-        stop_activation_node_and_finish(activation).await;
+async fn activation_transition_real_r5_revocation_blocks_activation() {
+    let mut activation = setup_activation_single_node("h3r5rev", false).await;
+    let connector = ActivationFaultConnector::new(
+        activation
+            .rig
+            .cluster()
+            .endpoints(&activation.rig.cluster().pki.coord_a),
+    );
+    let before = activation.rig.raw(b"/quervant/v1/").await;
+    let qpub_before = capture_activation_qpub(&activation.rig);
+    let mut driver = activation_harness_driver(&activation.rig, connector.clone()).await;
+    let request = wait_activation_precheck_ready(&driver).await;
+    let (pointer, transport) = activation_inputs(&activation).await;
+    let (arrived, release) = connector.arm_pause();
+    let mut future = Box::pin(driver.activate_index(request, &pointer, transport.as_ref()));
+    tokio::select! {
+        biased;
+        arrived = arrived => { arrived.expect("arrival"); }
+        result = &mut future => panic!("completed before boundary: {result:?}"),
     }
+    let cluster_bytes = *cid().as_bytes();
+    let native = activation.rig.cluster().native();
+    let hex_cluster: String = cluster_bytes
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let node_key = format!(
+        "/quervant/v1/enrollment/{hex_cluster}/node/{:016x}/{:016x}",
+        node().get(),
+        Incarnation::new(1).unwrap().get()
+    )
+    .into_bytes();
+    let binding_pair = activation
+        .rig
+        .cluster_mut()
+        .root()
+        .try_exact(&node_key)
+        .await
+        .expect("root binding read")
+        .expect("participant binding must exist before revocation");
+    let binding = crate::enrollment::decode_binding(&binding_pair.value, &cluster_bytes, native)
+        .expect("canonical binding");
+    let denial =
+        crate::enrollment::denial_key(&cluster_bytes, node(), Incarnation::new(1).unwrap());
+    let value = crate::enrollment::encode_denial(&cluster_bytes, native, &binding)
+        .expect("canonical denial encoding");
+    let parked = connector
+        .parked_spec()
+        .expect("parked activation transaction must be forwarded");
+    parked.validate().expect("canonical parked transaction");
+    assert!(
+        parked
+            .participants
+            .contains(&(node(), Incarnation::new(1).unwrap())),
+        "parked transaction must include the node participant"
+    );
+    let denial_guards = parked
+        .compares
+        .iter()
+        .filter(|compare| {
+            matches!(
+                compare,
+                crate::control::ControlCompare::VersionEq(key, 0)
+                    if key.as_slice() == denial.as_slice()
+            )
+        })
+        .count();
+    assert_eq!(
+        denial_guards, 1,
+        "parked transaction must carry the canonical participant denial absence guard"
+    );
+    let absent = activation
+        .rig
+        .cluster_mut()
+        .root()
+        .try_exact(&denial)
+        .await
+        .expect("root denial precondition read");
+    assert!(
+        absent.is_none(),
+        "participant denial must be absent before fault injection"
+    );
+    activation
+        .rig
+        .cluster_mut()
+        .root()
+        .try_put(&denial, &value)
+        .await
+        .expect("fixture-only participant denial");
+    let present = activation
+        .rig
+        .cluster_mut()
+        .root()
+        .try_exact(&denial)
+        .await
+        .expect("root denial verification read")
+        .expect("participant denial must be present after injection");
+    assert_eq!(
+        present.value, value,
+        "participant denial must encode the exact known binding"
+    );
+    assert_eq!(present.lease, 0);
+    let _ = release.send(());
+    let result = future.await;
+    assert_eq!(
+        result.unwrap_err(),
+        ControlError::Conflict,
+        "revoked participant must fail the real etcd activation compare"
+    );
+    assert_single_failed_activation_compare(&connector);
+    let after = activation.rig.raw(b"/quervant/v1/").await;
+    assert_catalog_unchanged(&before, &after, activation_operation());
+    assert_activation_qpub_unchanged(&activation.rig, &qpub_before);
+    stop_activation_node_and_finish(activation).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires owned three-member etcd and pinned RustFS; run tests/distributed/run-publication.sh"]
+async fn activation_transition_real_r6_leader_lease_loss_blocks_activation() {
+    let mut activation = setup_activation_single_node("h3r6lease", false).await;
+    let connector = ActivationFaultConnector::new(
+        activation
+            .rig
+            .cluster()
+            .endpoints(&activation.rig.cluster().pki.coord_a),
+    );
+    let before = activation.rig.raw(b"/quervant/v1/").await;
+    let qpub_before = capture_activation_qpub(&activation.rig);
+    let mut driver = activation_harness_driver(&activation.rig, connector.clone()).await;
+    let request = wait_activation_precheck_ready(&driver).await;
+    let (pointer, transport) = activation_inputs(&activation).await;
+    let (arrived, release) = connector.arm_pause();
+    let mut future = Box::pin(driver.activate_index(request, &pointer, transport.as_ref()));
+    tokio::select! {
+        biased;
+        arrived = arrived => { arrived.expect("arrival"); }
+        result = &mut future => panic!("completed before boundary: {result:?}"),
+    }
+    let leader_key = b"/quervant/v1/control/leader";
+    let leader = activation
+        .rig
+        .cluster_mut()
+        .root()
+        .try_exact(leader_key)
+        .await
+        .expect("leader read")
+        .expect("leader must exist before revocation");
+    assert_eq!(leader.key, leader_key.as_slice());
+    assert!(
+        leader.lease > 0,
+        "selected leader key must have a positive lease before revocation"
+    );
+    let leader_ttl = activation
+        .rig
+        .cluster_mut()
+        .root()
+        .lease_time_to_live(leader.lease)
+        .await
+        .expect("leader lease time-to-live read");
+    assert!(
+        leader_ttl > 0,
+        "leader lease must be live before injected revocation, observed ttl {leader_ttl}"
+    );
+    let parked = connector
+        .parked_spec()
+        .expect("parked activation transaction must be forwarded");
+    parked.validate().expect("canonical parked transaction");
+    let mut leader_mod = None;
+    let mut leader_value = None;
+    let mut leader_lease = None;
+    let mut leader_guard_count = 0usize;
+    for compare in &parked.compares {
+        match compare {
+            crate::control::ControlCompare::ModRevisionEq(key, expected)
+                if key.as_slice() == leader_key =>
+            {
+                assert!(leader_mod.replace(*expected).is_none());
+                leader_guard_count += 1;
+            }
+            crate::control::ControlCompare::ValueEq(key, expected)
+                if key.as_slice() == leader_key =>
+            {
+                assert!(leader_value.replace(expected.clone()).is_none());
+                leader_guard_count += 1;
+            }
+            crate::control::ControlCompare::LeaseEq(key, expected)
+                if key.as_slice() == leader_key =>
+            {
+                assert!(leader_lease.replace(*expected).is_none());
+                leader_guard_count += 1;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(
+        leader_guard_count, 3,
+        "parked transaction must carry the canonical leader mod/value/lease guards"
+    );
+    assert_eq!(leader_mod, Some(leader.mod_revision));
+    assert_eq!(leader_value.as_deref(), Some(leader.value.as_slice()));
+    assert_eq!(leader_lease, Some(leader.lease));
+    activation
+        .rig
+        .cluster_mut()
+        .root()
+        .try_revoke_lease(leader.lease)
+        .await
+        .expect("revoke selected leader lease");
+    let after_revoke = activation
+        .rig
+        .cluster_mut()
+        .root()
+        .try_exact(leader_key)
+        .await
+        .expect("leader absence read");
+    assert!(
+        after_revoke.is_none(),
+        "selected leader key must be absent after injected lease revocation"
+    );
+    let after_revoke_raw = activation.rig.raw(b"/quervant/v1/").await;
+    assert_catalog_unchanged(&before, &after_revoke_raw, activation_operation());
+    let _ = release.send(());
+    let result = future.await;
+    assert_eq!(
+        result.unwrap_err(),
+        ControlError::Conflict,
+        "leader lease loss must fail the real etcd activation compare"
+    );
+    assert_single_failed_activation_compare(&connector);
+    let after = activation.rig.raw(b"/quervant/v1/").await;
+    assert_catalog_unchanged(&before, &after, activation_operation());
+    assert_activation_qpub_unchanged(&activation.rig, &qpub_before);
+    stop_activation_node_and_finish(activation).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
