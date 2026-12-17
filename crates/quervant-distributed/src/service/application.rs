@@ -32,6 +32,8 @@ use tokio::time::Instant;
 use quervant_objectstore::ConditionalObjectStore;
 
 use crate::catalog::{ClusterId, LogicalShardId};
+use crate::control::activation::{ActivationOutcome, ActivationProbe, ActivationRequest};
+use crate::control::placement::PointerReader;
 use crate::control::{
     ChangeOutcome, Connector, ControlError, CoordinatorDriver, CoordinatorTick, Incarnation,
     NodeId, OwnershipInstallation,
@@ -395,6 +397,8 @@ pub(crate) struct PublicationService<C: Connector, S: ConditionalObjectStore + '
     renewal_state: AtomicU64,
     publication_proof_uncertain: AtomicBool,
     stats: ApplicationStats,
+    activation_probe: Option<Arc<dyn ActivationProbe>>,
+    activation_pointer: Option<Arc<dyn PointerReader>>,
     #[cfg(test)]
     pre_dispatch_pause: std::sync::Mutex<Option<PreDispatchPause>>,
     #[cfg(test)]
@@ -479,6 +483,8 @@ impl<C: Connector, S: ConditionalObjectStore + 'static> PublicationService<C, S>
             renewal_state: AtomicU64::new(RenewalAdmission::pack(0, RenewalAdmission::Ready)),
             publication_proof_uncertain: AtomicBool::new(false),
             stats: ApplicationStats::default(),
+            activation_probe: None,
+            activation_pointer: None,
             #[cfg(test)]
             pre_dispatch_pause: std::sync::Mutex::new(None),
             #[cfg(test)]
@@ -494,6 +500,18 @@ impl<C: Connector, S: ConditionalObjectStore + 'static> PublicationService<C, S>
     #[must_use]
     pub(crate) const fn scope(&self) -> AuthorityScope {
         self.scope
+    }
+
+    /// Attach the production H2 observation inputs used only by the local host
+    /// activation instruction.
+    pub(crate) fn with_activation(
+        mut self,
+        probe: Arc<dyn ActivationProbe>,
+        pointer: Arc<dyn PointerReader>,
+    ) -> Self {
+        self.activation_probe = Some(probe);
+        self.activation_pointer = Some(pointer);
+        self
     }
 
     /// Returns a snapshot of the bounded application counters.
@@ -615,6 +633,36 @@ impl<C: Connector, S: ConditionalObjectStore + 'static> PublicationService<C, S>
             .await
         {
             Ok(installation) => TrustedOutcome::Completed(installation),
+            Err(error) => TrustedOutcome::Failed(error),
+        }
+    }
+
+    /// Run one explicit local Provisioned -> Active instruction through the
+    /// sole Coordinator turn and configured H2 production inputs.
+    pub(crate) async fn trusted_activate_index(
+        &self,
+        request: ActivationRequest,
+    ) -> TrustedOutcome<ActivationOutcome> {
+        if request.index != self.scope.shard().index() {
+            return TrustedOutcome::Failed(ControlError::InvalidInput);
+        }
+        let Some(mut coordinator) = self.trusted_turn().await else {
+            return TrustedOutcome::Deferred;
+        };
+        if !coordinator.is_fully_configured_for_activation() {
+            return TrustedOutcome::Failed(ControlError::NotInitialized);
+        }
+        let (Some(probe), Some(pointer)) = (
+            self.activation_probe.as_ref(),
+            self.activation_pointer.as_ref(),
+        ) else {
+            return TrustedOutcome::Failed(ControlError::NotInitialized);
+        };
+        match coordinator
+            .activate_index(request, pointer.as_ref(), probe.as_ref())
+            .await
+        {
+            Ok(outcome) => TrustedOutcome::Completed(outcome),
             Err(error) => TrustedOutcome::Failed(error),
         }
     }

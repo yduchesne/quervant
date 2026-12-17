@@ -18,7 +18,8 @@ use quervant_objectstore::{ConditionalObjectStore, S3ObjectStore};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use crate::control::placement::ObjectStorePointerReader;
+use crate::control::activation::{ActivationProbe, ActivationRequest};
+use crate::control::placement::{ObjectStorePointerReader, PointerReader};
 use crate::control::{ChangeOutcome, Connector, ControlError, CoordinatorDriver, EtcdFactory};
 use crate::publication::{GrantId, PublicationVerifier};
 use crate::rpc::authority::AuthorityServer;
@@ -64,6 +65,9 @@ fn instruction_wait_error(error: ControlError) -> bool {
             | ControlError::InvalidLifecycle
             | ControlError::NotInitialized
             | ControlError::AlreadyInitialized
+            | ControlError::MissingAuthority
+            | ControlError::Revoked
+            | ControlError::LimitExceeded
     )
 }
 
@@ -209,6 +213,22 @@ pub(crate) async fn instruction_phase<C: Connector, S: ConditionalObjectStore + 
             match service.trusted_install_owner(shard, grant_id).await {
                 TrustedOutcome::Completed(_) => {
                     state.allocated = None;
+                    state.complete_instruction();
+                    InstructionPhaseOutcome::Completed
+                }
+                TrustedOutcome::Deferred => InstructionPhaseOutcome::WaitForEvidence,
+                TrustedOutcome::Failed(error) => classify(error),
+            }
+        }
+        LocalInstruction::ActivateIndex {
+            index,
+            provisioning_operation,
+            activation_operation,
+        } => {
+            let request =
+                ActivationRequest::new(index, provisioning_operation, activation_operation);
+            match service.trusted_activate_index(request).await {
+                TrustedOutcome::Completed(_) => {
                     state.complete_instruction();
                     InstructionPhaseOutcome::Completed
                 }
@@ -638,13 +658,15 @@ pub async fn run_coordinator(
     )
     .map_err(|_| HostError::InvalidConfig)?;
     let probe = transport.reader_slot_probe();
-    let pointer = Arc::new(ObjectStorePointerReader::new(Arc::clone(&authority_store)));
+    let pointer: Arc<dyn PointerReader> =
+        Arc::new(ObjectStorePointerReader::new(Arc::clone(&authority_store)));
+    let activation_probe: Arc<dyn ActivationProbe> = transport;
     let driver = CoordinatorDriver::with_guarded_placement(
         connector,
         config.coordinator_id,
         config.enrollment_roster.clone(),
         config.capacity_roster.clone(),
-        pointer,
+        Arc::clone(&pointer),
         probe,
     )
     .map_err(|_| HostError::InvalidConfig)?;
@@ -671,7 +693,8 @@ pub async fn run_coordinator(
     );
     let service = Arc::new(
         PublicationService::new(bindings, driver, scope, authority_store, verifier)
-            .map_err(|_| HostError::InvalidConfig)?,
+            .map_err(|_| HostError::InvalidConfig)?
+            .with_activation(activation_probe, Arc::clone(&pointer)),
     );
     let authority_tls = config.take_authority_tls()?;
     let server = AuthorityServer::new(authority_tls, Arc::clone(&service))

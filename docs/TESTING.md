@@ -1641,3 +1641,119 @@ transition or a promise of continued readiness. D05-H3 must fence its write and
 actual users must recheck eligibility; out-of-band rollback, deletion and
 disaster recovery remain D14 responsibilities. The real cases qualify only the
 pinned etcd/RustFS topology, not arbitrary S3 providers or throughput.
+
+## D05-H3 fenced activation transition and runner selection
+
+D05-H3 implements the fenced `Provisioned -> Active` catalog transition in
+`quervant-distributed`. The catalog owns a narrow activation payload plan built
+from the validated, pinned `ActivationCatalogContext`: the next canonical meta
+version is computed with checked arithmetic, the Active index preserves every
+non-lifecycle field while advancing its entry version once, and one immutable
+Activate receipt binds the exact `activate_digest`, index, current name and
+frozen schema version/digest. Existing tag bytes and unprovisioned tombstones
+remain unchanged; `Activate` is not added to the ordinary catalog command path.
+
+The dedicated private `ActivationTxn` route extends the existing etcd control
+backend. H3 consumes one private H2 `ActivationEvidence` by value, keeps its
+desired-state guards unaltered, adds exact mod-revision guards for index, name,
+schema and provisioning progress, absence guards for the operation key and each
+distinct participating denial, and exactly two bounded `mod_revision <
+anchor_revision + 1` range guards for the per-index grant and recovery prefixes.
+Each range guard uses a checked exclusive `prefix_end` and the real etcd
+comparison is encoded with `with_range(end)` and `CompareOp::Less`; point-key
+compares and unchecked prefix guards are rejected. Route validation
+independently enforces canonical key grammar, exact compare kinds/counts, exact
+participant set, two precise prefixes, both range bounds equal to the consumed
+anchor's checked successor, every pinned equality revision at or before that
+anchor, exactly three durable unleased Put destinations (meta, Active index,
+operation receipt), canonical decoded record relationships, the empty failure
+branch, 96 compares and the actual 256 KiB encoded-size ceiling; submission
+also requires the supplied read revision to equal the transaction anchor before
+any backend call. H2's source and domain records are not rescanned or
+re-probed between evidence collection and submission.
+
+A trusted activation call first classifies an existing receipt or Active state
+with fresh pinned reads. An exact Activate receipt for a valid Active index is a
+read-only replay; an already valid Active index under a different unused
+activation operation id is a read-only no-op that creates no receipt and does
+not advance the catalog version; the same operation id with changed index or
+provisioning input is `OperationConflict`. The provisioning progress binding is
+validated even for no-op outcomes. A fresh Provisioned index collects H2
+evidence once, immediately submits its consumed transaction under the same
+10-second operation/deadline and lease limits, and checks the reply's native
+cluster id, revision and local deadline. A definite failed compare performs one
+fresh pinned read to distinguish an exact winner or typed prerequisite change
+from `Conflict`, and never resubmits the consumed evidence. Any submitted
+unknown acknowledgment performs at most one bounded fresh pinned receipt/index
+observation: an exact committed Activate receipt and valid Active record confirm
+replay, while absent, unreadable or inconsistent evidence remains
+`AmbiguousWrite`. Local leadership loss never authorizes a new submission; a
+later explicit turn always starts from fresh receipt/control/H2 observation.
+
+The production Coordinator host JSON accepts one local `activate_index`
+instruction carrying exact index, provisioning operation and activation
+operation ids. Configuration rejects malformed or zero ids, extra fields,
+out-of-scope indexes and missing guarded lifecycle inputs before any work. The
+instruction worker calls through the sole `PublicationService::trusted_turn`
+lock and renewal admission path using the configured `LifecycleTransport` and
+`ObjectStorePointerReader` as production H2 inputs. No node RPC or external
+activation surface is added. Confirmed new commit, exact replay and valid
+Active no-op advance the instruction; incomplete prerequisites wait for a fresh
+explicit turn and uncertainty uses the existing bounded 1/2/4/5-second retry
+cadence with fresh observation. Quiet host ticks never synthesize activation.
+
+Native acceptance covers T1–T11 and route-validation negatives: exact three-write
+raw map deltas and QPUB preservation, refusal with unchanged raw maps for
+incomplete bitmaps/domains/roles/reports/identities, degraded one-of-two reader
+eligibility, expired proof/compaction/cancellation non-submission, actual typed
+128-shard/16-node compare shape (80 compares, two range ends, three writes),
+post-H2 first/last grant/recovery mutation rejection with disposable
+range-guard-removal and raised-bound negative controls plus direct validator
+and store-level anchor/bound/read-revision negatives, and an unrelated-prefix
+positive control,
+independent denial/state/catalog/leader guards, post-H2 denial and
+leader-lease removed-guard negative controls proving every unaffected guard
+holds, the canonical wire transaction fails with zero three-write delta, a
+test-only wire transaction omitting only the relevant guard family commits
+exactly three writes, and the repaired typed route rejects that weakened shape
+before backend submission, concurrent single-winner
+submission, zero-work replay/no-op, changed-input conflict even on Active, and
+dropped-acknowledgment reconciliation versus absent/unreadable-receipt
+ambiguity. Real cases R1–R8 run over the owned authenticated three-member etcd
+v3.6.17 and pinned RustFS fixtures with real mTLS Search Node processes,
+scoped credentials and root-only raw etcd/RustFS verification: R1/R2 invoke the
+production host instruction for two-shard Empty/committed and degraded
+one-reader activation, R3 refuses a missing role before submission, R4 parks
+the real transaction after H2 to mutate first/last grant/recovery keys plus an
+unrelated-prefix positive control, R5 inserts the exact participant denial
+after H2, and R6 revokes the selected leader lease after H2; R5/R6 verify the
+forwarded typed transaction carries the canonical denial or leader
+mod/value/lease guards, prove the root-observed fault precondition, require
+exactly one actual inner etcd activation submission returning a failed compare,
+and prove zero of three catalog writes and unchanged QPUB. R7 races a successor
+with a dropped acknowledgment and verifies raw catalog
+version/Active bytes/one immutable receipt, exact replay, changed-input conflict
+and different-id no-op, and R8 runs normal publication, historical reconcile,
+recovery barrier and a new-grant owner transfer on the truly transitioned
+index. Existing H2 and inherited D04 cases remain selected.
+
+`tests/etcd/run.sh` discovers the ignored in-crate
+`activation_transition_real_etcd_*` cases from the lib target and executes each
+exactly once. `tests/rustfs/run-d04.sh --publication` and the no-argument
+`tests/distributed/run-publication.sh` select every new combined H3 real case
+exactly once in addition to all inherited rosters. The combined runner relays a
+bounded concise failure summary directly to stderr from validated child
+`cases.json` records only, preserving safe case identity, status, error code,
+repository-relative source and numeric line/column when available while
+excluding raw child output, forged markers and unsafe paths. The runner artifact
+contract, private standalone behavior, `CODEGRINDER_CHECK_ARTIFACT_DIR`
+precedence, sanitized per-case evidence, atomic single-link mode-0600
+`result.json` and fail-closed empty/missing/duplicate/skipped/failed handling
+are retained; QA synthetic tests cover the new roster entries,
+missing/duplicate activation case discovery and the validated failure relay.
+
+D05-H3 qualifies only the pinned single-instance RustFS and owned three-member
+etcd topology. Active is an admission record, not a cross-store generation
+vector, continuing readiness guarantee, or protection against out-of-band
+metadata deletion/rollback (D14 responsibility). No vector, query fan-out,
+external activation RPC, arbitrary S3 provider or timing claim is included.

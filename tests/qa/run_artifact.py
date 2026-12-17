@@ -27,6 +27,7 @@ MAX_CASE_ID = 256
 MAX_SOURCE = 200
 MAX_STREAM_LINE = 512
 MAX_STREAM_EMIT = 2048
+MAX_FAILURE_SUMMARY = 64
 
 OUTCOMES = ("PASS", "TEST_FAILURE", "ENVIRONMENT_FAILURE", "UNKNOWN")
 CASE_STATUSES = ("PASS", "FAIL", "ERROR", "NOT_RUN")
@@ -45,6 +46,7 @@ STREAM_RESULT_RE = re.compile(
     r"([0-9]{1,9}) ignored; ([0-9]{1,9}) measured; ([0-9]{1,9}) filtered out"
     r"(?:; finished in [0-9]{1,9}\.[0-9]{1,9}s)?$"
 )
+LINE_COLUMN_RE = re.compile(r"\bline ([0-9]{1,7}) column ([0-9]{1,7})\b")
 PANIC_LOCATION_RE = re.compile(
     r"^thread '(?:[^']{1,256})' (?:\([0-9]{1,10}\) )?panicked at "
     r"((?:crates|tests|benchmarks)/[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*\.rs):"
@@ -385,6 +387,39 @@ def emit_cases_tsv(directory: str) -> str:
     )
 
 
+def format_failure_summary(directory: str) -> str:
+    """Return bounded safe lines for non-PASS validated case records.
+
+    Only the validated case identity, status, error code, repository-relative
+    source and numeric line/column extracted from the sanitized context are
+    emitted.  Arbitrary context text is never returned.
+    """
+    cases = read_cases(directory)
+    failing = [case for case in cases if case["status"] != "PASS"]
+    lines: list[str] = []
+    for case in failing[:MAX_FAILURE_SUMMARY]:
+        match = LINE_COLUMN_RE.search(case["context"])
+        if match is not None:
+            location = f"{case['source']}:{match.group(1)}:{match.group(2)}"
+        else:
+            location = f"{case['source']} (line/column unavailable)"
+        error_code = case["error_code"] or "NONE"
+        lines.append(
+            f"failure case={case['id']} status={case['status']} "
+            f"error_code={error_code} source={location}"
+        )
+    if len(failing) > MAX_FAILURE_SUMMARY:
+        lines.append(
+            f"failure summary truncated: "
+            f"{len(failing) - MAX_FAILURE_SUMMARY} additional non-PASS cases"
+        )
+    if not failing:
+        lines.append(
+            "failure summary: no non-PASS case recorded; child outcome retained"
+        )
+    return "\n".join(lines) + "\n"
+
+
 def write_result(
     directory: str,
     outcome: str,
@@ -508,6 +543,8 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     read_result_parser.add_argument("--dir", required=True)
     emit_cases_parser = sub.add_parser("emit-cases")
     emit_cases_parser.add_argument("--dir", required=True)
+    failure_summary_parser = sub.add_parser("failure-summary")
+    failure_summary_parser.add_argument("--dir", required=True)
     write = sub.add_parser("write-result")
     write.add_argument("--dir", required=True)
     write.add_argument("--outcome", required=True)
@@ -534,6 +571,9 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if args.command == "emit-cases":
             sys.stdout.write(emit_cases_tsv(args.dir))
+            return 0
+        if args.command == "failure-summary":
+            sys.stdout.write(format_failure_summary(args.dir))
             return 0
         cases = load_cases(args.cases)
         write_result(args.dir, args.outcome, args.exit_code, args.reason_code, cases)

@@ -105,6 +105,16 @@ readonly -a ACTIVATION_EVIDENCE_REAL_LIB_TESTS=(
   host::tests_real::activation_real_r3_parked_probe_and_real_denial_refuses
 )
 readonly ACTIVATION_EVIDENCE_SMOKE_TEST="host::tests_real::activation_real_r1_two_shards_empty_and_committed_real_probes"
+readonly -a ACTIVATION_TRANSITION_REAL_LIB_TESTS=(
+  host::tests_real::activation_transition_real_r1_trusted_host_instruction_empty_and_committed
+  host::tests_real::activation_transition_real_r2_host_instruction_degraded_reader
+  host::tests_real::activation_transition_real_r3_missing_role_refusal
+  host::tests_real::activation_transition_real_r4_first_last_domain_mutations_and_positive_control
+  host::tests_real::activation_transition_real_r5_revocation_blocks_activation
+  host::tests_real::activation_transition_real_r6_leader_lease_loss_blocks_activation
+  host::tests_real::activation_transition_real_r7_race_lost_ack_replay_conflict_and_noop
+  host::tests_real::activation_transition_real_r8_d04_publication_history_transfer_and_recovery
+)
 readonly -a HOST_SMOKE_TESTS=(
   host::tests_real::host_real_r05_stable_cycles_and_coordinator_disconnection
   host::tests_real::host_real_r05_extra_dial_control_rejected_after_retry
@@ -1281,6 +1291,19 @@ if [[ "$mode" == "publication" || "$mode" == "publication-smoke" || "$mode" == "
       test_fail MISSING_OR_DUPLICATE_CASE "D05-H2 lib target is missing or duplicating smoke case ${ACTIVATION_EVIDENCE_SMOKE_TEST}"
     fi
   fi
+  if [[ "$mode" == "publication" ]]; then
+    if [[ "$(printf '%s\n' "${ACTIVATION_TRANSITION_REAL_LIB_TESTS[@]}" | sort | uniq -d)" != "" ]]; then
+      test_fail INVALID_CASE_SELECTION "D05-H3 activation transition selection contains duplicate case names"
+    fi
+    if [[ "${#ACTIVATION_TRANSITION_REAL_LIB_TESTS[@]}" -eq 0 ]]; then
+      test_fail INVALID_CASE_SELECTION "D05-H3 activation transition selection is empty"
+    fi
+    for name in "${ACTIVATION_TRANSITION_REAL_LIB_TESTS[@]}"; do
+      if [[ "$(grep -Fxc "${name}: test" <<< "$g2_list")" != "1" ]]; then
+        test_fail MISSING_OR_DUPLICATE_CASE "D05-H3 lib target is missing or duplicating executable test ${name}"
+      fi
+    done
+  fi
   if [[ "$mode" == "publication" || "$mode" == "host-smoke" || "$mode" == "activation-evidence-smoke" ]]; then
     if [[ "$(printf '%s\n' "${HOST_REAL_LIB_TESTS[@]}" | sort | uniq -d)" != "" ]]; then
       test_fail INVALID_CASE_SELECTION "D05-G2 host selection contains duplicate case names"
@@ -1585,6 +1608,10 @@ if [[ "$mode" == "publication" || "$mode" == "publication-smoke" || "$mode" == "
   log "running the D05-H2 activation evidence real cases serially against ${QUERVANT_RUSTFS_ENDPOINT}"
   for name in "${ACTIVATION_EVIDENCE_REAL_LIB_TESTS[@]}"; do
     run_distributed_lib_exact "D05-H2 activation evidence" "$name" || exit $?
+  done
+  log "running the D05-H3 activation transition real cases serially against ${QUERVANT_RUSTFS_ENDPOINT}"
+  for name in "${ACTIVATION_TRANSITION_REAL_LIB_TESTS[@]}"; do
+    run_distributed_lib_exact "D05-H3 activation transition" "$name" || exit $?
   done
   log "D04-P2/D04-D/D04-E/D04-G2/D04-I/D05-C/D05-E/D05-F publication and writer acceptance passed"
   log "D05-G lifecycle RPC acceptance passed"

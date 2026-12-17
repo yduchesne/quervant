@@ -334,3 +334,49 @@ evidence for the pinned single-instance RustFS and owned three-member etcd
 topology. Coordinator hosts are limited to the configured one-shard Authority
 scope, and G2 serves Provisioned indexes only with no public mutation/query,
 enrollment, recovery or general administration RPC.
+
+## D05-H3 fenced activation transition evidence
+
+D05-H3 implements the trusted `Provisioned -> Active` transition with a
+dedicated, independently validated `ActivationTxn` route. One H2 evidence value
+is consumed into a single guarded etcd transaction with exact desired/catalog/
+denial/operation and checked grant/recovery range guards and exactly three
+durable catalog writes (meta, Active index, Activate receipt). Replay, valid
+Active no-op, changed-input conflict, definite compare conflict re-observation
+and at-most-one bounded post-submission reconciliation preserve the distinction
+between pre-submit deadline rejection and post-submit `AmbiguousWrite`. The
+production host instruction is local-only, scope-checked and gated by the same
+sole Coordinator turn, renewal admission, lifecycle transport and QPUB reader as
+other trusted host operations. No external activation RPC or node interface is
+added.
+
+| Evidence | Command |
+|---|---|
+| Native activation transition T1–T11, route validation, H2 regressions and synthetic runner coverage | `cargo test --locked -p quervant-distributed --all-features --lib activation_` |
+| Real etcd-only activation transaction and range-guard cases | `bash tests/etcd/run.sh` (discovers every ignored `activation_transition_real_etcd_*` lib case exactly once) |
+| Combined real etcd + pinned RustFS host/transition R1–R8 cases plus inherited H2 and D04 rosters | `bash tests/distributed/run-publication.sh` (and delegated `bash tests/rustfs/run-d04.sh --publication`) |
+| Synthetic runner artifact, roster, sanitization and missing/duplicate discovery tests | `python3 -m unittest discover -s tests/qa -p 'test_*.py'` |
+| Affected-package coverage | `cargo llvm-cov --locked -p quervant-distributed --all-targets --all-features --no-cfg-coverage --fail-under-lines 85` |
+
+R4–R6 use a forwarding connector wrapper that parks the real activation
+transaction after H2 and before forwarding, then injects a root-only first/last
+grant or recovery rewrite (R4), exact participant denial (R5) or selected
+leader lease loss (R6); R5/R6 separately verify the parked typed transaction's
+canonical denial or leader mod/value/lease guards, prove the root-observed
+fault precondition, and observe exactly one actual inner etcd submission whose
+compare returns `succeeded=false`. The raw etcd catalog remains unchanged with
+zero of three writes and root-observed QPUB bytes/ETags stay intact, while an
+unrelated-prefix mutation still commits. Native T7 negative controls remove
+only the denial or leader guard family from a disposable wire transaction: the
+canonical transaction rejects with zero writes, the weakened wire transaction
+commits exactly three writes, and the repaired typed route rejects it before
+backend submission. R7
+revokes the old leader lease while one real transaction is parked, elects a
+successor, drops the successor's forwarded acknowledgment and proves exact
+receipt reconciliation, raw catalog version/Active bytes/single immutable
+receipt, replay, changed-input conflict and different-id no-op. R8 performs
+generation publication, historical reconciliation, recovery barrier and new
+epoch grant/owner transfer on the H3-transitioned index. Local success remains
+fixture evidence for the pinned topology only; out-of-band metadata deletion or
+rollback, arbitrary S3 providers, continued readiness and timing claims remain
+outside this transition and owned by D14 or later qualification.

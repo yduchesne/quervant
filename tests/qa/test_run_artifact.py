@@ -378,6 +378,126 @@ class RunArtifactHelperTests(unittest.TestCase):
                 self.run_helper("read-result", "--dir", str(tampered)).returncode, 0
             )
 
+    def test_failure_summary_emits_only_validated_safe_location_fields(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            os.chmod(base, 0o700)
+            artifact = private_dir(base, "summary")
+            cases = base / "cases.tsv"
+            source = (
+                "crates/quervant-distributed/src/control/tests/"
+                "publication_service_real.rs"
+            )
+            cases.write_text(
+                "case_pass\tPASS\t\ttests/rustfs/run-d04.sh\t-\n"
+                f"case_fail\tFAIL\tASSERTION_FAILED\t{source}\t"
+                "D05-H3 line 1428 column 9 SECRET-CONTEXT=do-not-emit\n"
+                "case_unknown\tERROR\tOUTPUT_FILTER_FAILED\t"
+                "tests/rustfs/run-d04.sh\tD05-H3 proof panic-location "
+                "crates/quervant-distributed/src/forged.rs:1:1\n",
+                encoding="utf-8",
+            )
+            result = self.run_helper(
+                "write-result",
+                "--dir",
+                str(artifact),
+                "--outcome",
+                "TEST_FAILURE",
+                "--exit-code",
+                "1",
+                "--reason-code",
+                "CASE_FAILED",
+                "--cases",
+                str(cases),
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            summary = self.run_helper("failure-summary", "--dir", str(artifact))
+            self.assertEqual(summary.returncode, 0, summary.stderr)
+            self.assertEqual(summary.stderr, "")
+            lines = summary.stdout.splitlines()
+            self.assertEqual(len(lines), 2, lines)
+            self.assertEqual(
+                lines[0],
+                "failure case=case_fail status=FAIL error_code=ASSERTION_FAILED "
+                f"source={source}:1428:9",
+            )
+            self.assertEqual(
+                lines[1],
+                "failure case=case_unknown status=ERROR "
+                "error_code=OUTPUT_FILTER_FAILED "
+                "source=tests/rustfs/run-d04.sh (line/column unavailable)",
+            )
+            for forbidden in (
+                "case_pass",
+                "SECRET-CONTEXT",
+                "do-not-emit",
+                "panic-location",
+                "forged.rs",
+            ):
+                self.assertNotIn(forbidden, summary.stdout)
+
+            # All-PASS evidence retains an explicit no-failure summary.
+            pass_artifact = private_dir(base, "all-pass")
+            pass_cases = base / "pass.tsv"
+            pass_cases.write_text(
+                "case_pass\tPASS\t\ttests/rustfs/run-d04.sh\t-\n",
+                encoding="utf-8",
+            )
+            pass_result = self.run_helper(
+                "write-result",
+                "--dir",
+                str(pass_artifact),
+                "--outcome",
+                "PASS",
+                "--exit-code",
+                "0",
+                "--reason-code",
+                "PASSED",
+                "--cases",
+                str(pass_cases),
+            )
+            self.assertEqual(pass_result.returncode, 0, pass_result.stderr)
+            pass_summary = self.run_helper(
+                "failure-summary", "--dir", str(pass_artifact)
+            )
+            self.assertEqual(pass_summary.returncode, 0, pass_summary.stderr)
+            self.assertEqual(
+                pass_summary.stdout,
+                "failure summary: no non-PASS case recorded; child outcome retained\n",
+            )
+
+            # Invalid/unsafe cases evidence fails closed without emitting it.
+            unsafe = private_dir(base, "unsafe")
+            (unsafe / "result.json").write_text(
+                '{"version":1,"outcome":"TEST_FAILURE","exit_code":1,'
+                '"reason_code":"CASE_FAILED"}\n',
+                encoding="utf-8",
+            )
+            os.chmod(unsafe / "result.json", 0o600)
+            (unsafe / "cases.json").write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "cases": [
+                            {
+                                "id": "case_unsafe",
+                                "status": "FAIL",
+                                "error_code": "ASSERTION_FAILED",
+                                "source": "../escape.rs",
+                                "context": "line 1 column 2",
+                            }
+                        ],
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            os.chmod(unsafe / "cases.json", 0o600)
+            rejected = self.run_helper("failure-summary", "--dir", str(unsafe))
+            self.assertNotEqual(rejected.returncode, 0)
+            self.assertEqual(rejected.stdout, "")
+            self.assertNotIn("escape.rs", rejected.stderr)
+
     def test_outcomes_exit_consistency_and_invalid_inputs(self) -> None:
         with tempfile.TemporaryDirectory() as raw:
             base = Path(raw)
@@ -637,6 +757,14 @@ class SyntheticRunnerProtocolTests(unittest.TestCase):
             "    if [[ \"${QA_OMIT_ACTIVATION_SMOKE:-0}\" != \"1\" ]]; then echo \'host::tests_real::activation_real_r1_two_shards_empty_and_committed_real_probes: test\'; fi\n"
             "    echo \'host::tests_real::activation_real_r2_degraded_reader_and_missing_role_exact_work: test\'\n"
             "    echo \'host::tests_real::activation_real_r3_parked_probe_and_real_denial_refuses: test\'\n"
+            "    echo \'host::tests_real::activation_transition_real_r1_trusted_host_instruction_empty_and_committed: test\'\n"
+            "    echo \'host::tests_real::activation_transition_real_r2_host_instruction_degraded_reader: test\'\n"
+            "    echo \'host::tests_real::activation_transition_real_r3_missing_role_refusal: test\'\n"
+            "    echo \'host::tests_real::activation_transition_real_r4_first_last_domain_mutations_and_positive_control: test\'\n"
+            "    echo \'host::tests_real::activation_transition_real_r5_revocation_blocks_activation: test\'\n"
+            "    echo \'host::tests_real::activation_transition_real_r6_leader_lease_loss_blocks_activation: test\'\n"
+            "    echo \'host::tests_real::activation_transition_real_r7_race_lost_ack_replay_conflict_and_noop: test\'\n"
+            "    echo \'host::tests_real::activation_transition_real_r8_d04_publication_history_transfer_and_recovery: test\'\n"
             "    if [[ \"${QA_DUPLICATE_ACTIVATION_SMOKE:-0}\" == \"1\" ]]; then echo \'host::tests_real::activation_real_r1_two_shards_empty_and_committed_real_probes: test\'; fi\n"
             "    [[ \"${QA_OMIT_LIFECYCLE_CASE:-}\" != lifecycle_rpc_real_g01_reader_empty_commit_and_replacement ]] && echo 'control::tests::lifecycle_rpc_real::lifecycle_rpc_real_g01_reader_empty_commit_and_replacement: test'\n"
             "    [[ \"${QA_OMIT_LIFECYCLE_CASE:-}\" != lifecycle_rpc_real_g02_writer_confirmation_handoff_and_release ]] && echo 'control::tests::lifecycle_rpc_real::lifecycle_rpc_real_g02_writer_confirmation_handoff_and_release: test'\n"
@@ -1368,12 +1496,249 @@ class SyntheticRunnerProtocolTests(unittest.TestCase):
             self.assertEqual(len(propagated), 1)
             self.assertEqual(propagated[0]["source"], source_path)
             self.assertEqual(propagated[0]["error_code"], "ASSERTION_FAILED")
+            self.assertIn(f"{source_path}:1428:9", located.stderr)
+            self.assertIn(propagated[0]["id"], located.stderr)
+            self.assertIn("ASSERTION_FAILED", located.stderr)
+            self.assertNotIn("panic-location", located.stderr)
             persisted = located.stdout + located.stderr
             for path in located_artifact.iterdir():
                 persisted += path.read_text(encoding="utf-8")
             self.assertNotIn("SECRET-PANIC-MESSAGE", persisted)
             self.assertNotIn("child-panic-secret", persisted)
             self.assertEqual(list(tmp.iterdir()), [], "nested/standalone temp cleaned")
+
+    def test_run_publication_failure_relay_and_artifact_protocol(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            os.chmod(base, 0o700)
+            tmp = base / "tmp"
+            tmp.mkdir(mode=0o700)
+            env = self.lifecycle_runner_env(base, os.environ.copy())
+            env["TMPDIR"] = str(tmp)
+            env["RUNNER_TEMP"] = str(tmp)
+            self._install_publication_stubs(base)
+            real_bash = shutil.which("bash")
+            self.assertIsNotNone(real_bash)
+            bash_stub = base / "bin" / "bash"
+            bash_stub.write_text(
+                f"#!{real_bash}\n"
+                "set -euo pipefail\n"
+                'script="${1:-}"\n'
+                'case "$script" in\n'
+                "  *tests/rustfs/run-d04.sh)\n"
+                "    shift\n"
+                "    artifact=\"\"\n"
+                "    while [[ $# -gt 0 ]]; do\n"
+                "      case \"$1\" in\n"
+                "        --artifact-dir) artifact=\"${2:-}\"; shift 2 ;;\n"
+                "        --artifact-dir=*) artifact=\"${1#*=}\"; shift ;;\n"
+                "        *) shift ;;\n"
+                "      esac\n"
+                "    done\n"
+                '    if [[ "${QA_SIM_CHILD_RAW_EMIT:-0}" == "1" ]]; then\n'
+                "      printf 'SECRET-MARKER=child-relay-secret\\n'\n"
+                "      printf 'SECRET-MARKER=child-relay-secret\\n' >&2\n"
+                "      printf 'panic-location crates/quervant-distributed/src/control/tests/forged.rs:1:1\\n'\n"
+                "      printf \"thread 'case' panicked at /etc/passwd:1:1:\\n\"\n"
+                "    fi\n"
+                "    umask 077\n"
+                "    printf '{\"version\":1,\"outcome\":\"%s\",\"exit_code\":%s,\"reason_code\":\"%s\"}\\n' \\\n"
+                '      "$QA_SIM_CHILD_OUTCOME" "$QA_SIM_CHILD_RESULT_EXIT" "$QA_SIM_CHILD_REASON" > "$artifact/result.json"\n'
+                '    chmod 600 "$artifact/result.json"\n'
+                '    if [[ -n "${QA_SIM_CHILD_CASES_FILE:-}" ]]; then\n'
+                '      cp "$QA_SIM_CHILD_CASES_FILE" "$artifact/cases.json"\n'
+                '      chmod 600 "$artifact/cases.json"\n'
+                "    fi\n"
+                '    exit "${QA_SIM_CHILD_ACTUAL_EXIT:-0}"\n'
+                "    ;;\n"
+                "  *)\n"
+                f'    exec "{real_bash}" "$@"\n'
+                "    ;;\n"
+                "esac\n",
+                encoding="utf-8",
+            )
+            bash_stub.chmod(0o755)
+            source_path = (
+                "crates/quervant-distributed/src/control/tests/"
+                "publication_service_real.rs"
+            )
+            fail_id = f"control::tests::lifecycle_rpc_real::{G_CASES[0]}"
+            pass_id = f"control::tests::lifecycle_rpc_real::{G_CASES[1]}"
+
+            def write_cases(name: str, rows: list[dict]) -> Path:
+                path = base / name
+                path.write_text(
+                    json.dumps(
+                        {"version": 1, "cases": rows}, separators=(",", ":")
+                    )
+                    + "\n",
+                    encoding="utf-8",
+                )
+                os.chmod(path, 0o600)
+                return path
+
+            def run_parent(name: str, extra: dict):
+                artifact = private_dir(base, name)
+                result = subprocess.run(
+                    ["bash", str(RUN_PUBLICATION), "--lifecycle-smoke"],
+                    cwd=ROOT,
+                    env=dict(
+                        env,
+                        CODEGRINDER_CHECK_ARTIFACT_DIR=str(artifact),
+                        **extra,
+                    ),
+                    capture_output=True,
+                    text=True,
+                    timeout=120,
+                )
+                return result, artifact
+
+            safe_cases = write_cases(
+                "safe-cases.json",
+                [
+                    {
+                        "id": pass_id,
+                        "status": "PASS",
+                        "error_code": "",
+                        "source": "tests/rustfs/run-d04.sh",
+                        "context": "-",
+                    },
+                    {
+                        "id": fail_id,
+                        "status": "FAIL",
+                        "error_code": "ASSERTION_FAILED",
+                        "source": source_path,
+                        "context": "D05-H3 line 1428 column 9",
+                    },
+                ],
+            )
+            result, artifact = run_parent(
+                "relay-safe",
+                {
+                    "QA_SIM_CHILD_OUTCOME": "TEST_FAILURE",
+                    "QA_SIM_CHILD_RESULT_EXIT": "1",
+                    "QA_SIM_CHILD_REASON": "TEST_CASE_FAILED",
+                    "QA_SIM_CHILD_ACTUAL_EXIT": "1",
+                    "QA_SIM_CHILD_CASES_FILE": str(safe_cases),
+                    "QA_SIM_CHILD_RAW_EMIT": "1",
+                },
+            )
+            self.assertEqual(result.returncode, 1, result.stderr)
+            payload = assert_result_schema(
+                self, artifact, "TEST_FAILURE", 1
+            )
+            self.assertEqual(payload["reason_code"], "CHILD_TEST_FAILURE")
+            self.assertIn(
+                f"failure case={fail_id} status=FAIL "
+                "error_code=ASSERTION_FAILED "
+                f"source={source_path}:1428:9",
+                result.stderr,
+            )
+            persisted = result.stdout + result.stderr
+            for path in artifact.iterdir():
+                persisted += path.read_text(encoding="utf-8")
+            for forbidden in (
+                "child-relay-secret",
+                "SECRET-MARKER",
+                "forged.rs",
+                "panic-location",
+                "/etc/passwd",
+            ):
+                self.assertNotIn(forbidden, persisted)
+            cases = json.loads(
+                (artifact / "cases.json").read_text(encoding="utf-8")
+            )["cases"]
+            self.assertEqual(
+                [case["id"] for case in cases].count(fail_id), 1, cases
+            )
+            self.assertEqual(
+                [case["id"] for case in cases].count(pass_id), 1, cases
+            )
+
+            # Invalid/unsafe child cases are never relayed or trusted.
+            unsafe_cases = write_cases(
+                "unsafe-cases.json",
+                [
+                    {
+                        "id": fail_id,
+                        "status": "FAIL",
+                        "error_code": "ASSERTION_FAILED",
+                        "source": "../escape.rs",
+                        "context": "line 1 column 2",
+                    }
+                ],
+            )
+            result, artifact = run_parent(
+                "relay-unsafe",
+                {
+                    "QA_SIM_CHILD_OUTCOME": "TEST_FAILURE",
+                    "QA_SIM_CHILD_RESULT_EXIT": "1",
+                    "QA_SIM_CHILD_REASON": "TEST_CASE_FAILED",
+                    "QA_SIM_CHILD_ACTUAL_EXIT": "1",
+                    "QA_SIM_CHILD_CASES_FILE": str(unsafe_cases),
+                    "QA_SIM_CHILD_RAW_EMIT": "1",
+                },
+            )
+            self.assertEqual(result.returncode, 3, result.stderr)
+            payload = assert_result_schema(self, artifact, "UNKNOWN", 3)
+            self.assertEqual(payload["reason_code"], "CHILD_CASES_INVALID")
+            persisted = result.stdout + result.stderr
+            for path in artifact.iterdir():
+                persisted += path.read_text(encoding="utf-8")
+            self.assertNotIn("escape.rs", persisted)
+            self.assertNotIn("child-relay-secret", persisted)
+            self.assertNotIn("forged.rs", persisted)
+            self.assertEqual(list(tmp.iterdir()), [], "relay temp cleaned")
+            bash_stub.unlink()
+
+            # Supplied-variable precedence, standalone cleanup, and earlier
+            # evidence preservation on the combined runner.
+            supplied = private_dir(base, "supplied")
+            supplied_env = dict(env, CODEGRINDER_CHECK_ARTIFACT_DIR=str(supplied))
+            supplied_run = subprocess.run(
+                ["bash", str(RUN_PUBLICATION), "--lifecycle-smoke"],
+                cwd=ROOT,
+                env=supplied_env,
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            self.assertEqual(supplied_run.returncode, 0, supplied_run.stderr)
+            assert_result_schema(self, supplied, "PASS", 0)
+            self.assertEqual(list(tmp.iterdir()), [], "supplied temp cleaned")
+
+            standalone_env = dict(env)
+            standalone_env.pop("CODEGRINDER_CHECK_ARTIFACT_DIR", None)
+            standalone_run = subprocess.run(
+                ["bash", str(RUN_PUBLICATION), "--lifecycle-smoke"],
+                cwd=ROOT,
+                env=standalone_env,
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            self.assertEqual(standalone_run.returncode, 0, standalone_run.stderr)
+            self.assertEqual(list(tmp.iterdir()), [], "standalone temp cleaned")
+
+            preserved = private_dir(base, "preserved")
+            sentinel = (
+                b'{"version":1,"outcome":"UNKNOWN","exit_code":3,'
+                b'"reason_code":"SENTINEL"}\n'
+            )
+            (preserved / "result.json").write_bytes(sentinel)
+            os.chmod(preserved / "result.json", 0o600)
+            preserve_run = subprocess.run(
+                ["bash", str(RUN_PUBLICATION), "--lifecycle-smoke"],
+                cwd=ROOT,
+                env=dict(env, CODEGRINDER_CHECK_ARTIFACT_DIR=str(preserved)),
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            self.assertNotEqual(preserve_run.returncode, 0)
+            self.assertEqual((preserved / "result.json").read_bytes(), sentinel)
+            self.assertFalse((preserved / "cases.json").exists())
+            self.assertEqual(list(tmp.iterdir()), [], "preserved temp cleaned")
 
     def test_owned_fixture_failure_persists_no_secret(self) -> None:
         with tempfile.TemporaryDirectory() as raw:
@@ -2961,6 +3326,7 @@ class SyntheticRunnerProtocolTests(unittest.TestCase):
         lifecycle = array("LIFECYCLE_REAL_LIB_TESTS")
         host = array("HOST_REAL_LIB_TESTS")
         activation = array("ACTIVATION_EVIDENCE_REAL_LIB_TESTS")
+        activation_transition = array("ACTIVATION_TRANSITION_REAL_LIB_TESTS")
         active = [
             "active_real_owner_transfer_publication_and_history",
             "control::tests::publication_g2_real::active_real_publication_recovery_barrier",
@@ -2970,6 +3336,7 @@ class SyntheticRunnerProtocolTests(unittest.TestCase):
             publication[:-1]
             + active
             + activation
+            + activation_transition
             + g2
             + i_cases
             + service
@@ -2981,8 +3348,8 @@ class SyntheticRunnerProtocolTests(unittest.TestCase):
             + host
             + ["host_process_r01_binaries_env_credentials_and_root_contention"]
         )
-        self.assertEqual(len(full), 102)
-        self.assertEqual(len(set(full)), 102)
+        self.assertEqual(len(full), 110)
+        self.assertEqual(len(set(full)), 110)
         modes = (
             (
                 "integration-smoke",
@@ -3018,7 +3385,7 @@ class SyntheticRunnerProtocolTests(unittest.TestCase):
             "host-smoke": 8,
             "active-smoke": 3,
             "activation-evidence-smoke": 1,
-            "full": 102,
+            "full": 110,
         }
         for mode_name, _args, roster in modes:
             self.assertEqual(len(roster), expected_counts[mode_name], mode_name)
@@ -3331,6 +3698,10 @@ class EtcdRunnerProtocolTests(unittest.TestCase):
             "      echo 'control::tests::enrollment_real::enrollment_real_lost_acknowledgment_fenced_conflicts_and_no_resubmit: test'\n"
             '      if [[ "${QA_RUN_DUP_LIB:-0}" == "1" ]]; then echo \'control::tests::enrollment_real::enrollment_real_lost_acknowledgment_fenced_conflicts_and_no_resubmit: test\'; fi\n'
             "    fi\n"
+            '    if [[ "${QA_RUN_MISSING_ACTIVATION:-0}" != "1" ]]; then\n'
+            "      echo 'control::tests::activation_etcd_real::activation_transition_real_etcd_positive_and_domain_guards: test'\n"
+            '      if [[ "${QA_RUN_DUP_ACTIVATION:-0}" == "1" ]]; then echo \'control::tests::activation_etcd_real::activation_transition_real_etcd_positive_and_domain_guards: test\'; fi\n'
+            "    fi\n"
             "  fi\n"
             "  exit 0\n"
             "fi\n"
@@ -3572,6 +3943,7 @@ class EtcdRunnerProtocolTests(unittest.TestCase):
                 "enrollment_real_etcd_durable_binding_rbac_and_denial",
                 "enrollment_real_negative_control",
                 "control::tests::enrollment_real::enrollment_real_lost_acknowledgment_fenced_conflicts_and_no_resubmit",
+                "control::tests::activation_etcd_real::activation_transition_real_etcd_positive_and_domain_guards",
             ]
             for name in expected_ids:
                 self.assertEqual(full_ids.count(name), 1, full_ids)
@@ -4011,6 +4383,8 @@ class EtcdRunnerProtocolTests(unittest.TestCase):
                 ("enrollment-duplicate", {"QA_RUN_DUP_ENROLLMENT": "1"}, "duplicate discovered D05 cases"),
                 ("lib-missing", {"QA_RUN_MISSING_LIB": "1"}, "no ignored in-crate enrollment_real_* case discovered"),
                 ("lib-duplicate", {"QA_RUN_DUP_LIB": "1"}, "duplicate discovered in-crate D05 cases"),
+                ("activation-missing", {"QA_RUN_MISSING_ACTIVATION": "1"}, "no ignored in-crate activation_transition_real_etcd_* case discovered"),
+                ("activation-duplicate", {"QA_RUN_DUP_ACTIVATION": "1"}, "duplicate discovered in-crate activation cases"),
             ):
                 result, artifact, calls = run_case(name, extra)
                 self.assertEqual(result.returncode, 1, (name, result.stderr))

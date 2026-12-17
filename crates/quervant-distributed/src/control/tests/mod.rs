@@ -26,9 +26,10 @@ use crate::local::LocalOperationId;
 use crate::publication::{CommittedGeneration, PublicationPointer};
 
 use super::backend::{
-    Connector, ControlBackend, ControlCompare, ControlTxn, ControlWrite, DesiredTxn, EnrollmentTxn,
-    GrantTxn, LeaseReply, MAX_CONTROL_COMPARES, ProvisioningTxn, RecoveryKind, RecoveryTxn,
-    checked_kv_header, epoch_key, leader_key, live_key, state_key, term_key, validate_lease_reply,
+    ActivationTxn, Connector, ControlBackend, ControlCompare, ControlTxn, ControlWrite, DesiredTxn,
+    EnrollmentTxn, GrantTxn, LeaseReply, MAX_CONTROL_COMPARES, ProvisioningTxn, RecoveryKind,
+    RecoveryTxn, checked_kv_header, epoch_key, leader_key, live_key, state_key, term_key,
+    validate_lease_reply,
 };
 use super::codec;
 use super::driver::{
@@ -246,6 +247,14 @@ impl Model {
                 .keys()
                 .filter(|key| key.starts_with(prefix))
                 .all(|key| self.current(key).is_none()),
+            ControlCompare::PrefixModRevisionBefore { prefix, end, bound } => self
+                .data
+                .keys()
+                .filter(|key| {
+                    key.as_slice() >= prefix.as_slice() && key.as_slice() < end.as_slice()
+                })
+                .filter_map(|key| self.current(key))
+                .all(|version| version.mod_revision < *bound),
         }
     }
 
@@ -395,6 +404,7 @@ enum ScriptInvocation {
     Provisioning(ProvisioningTxn),
     GrantTxn(GrantTxn),
     RecoveryTxn(RecoveryTxn),
+    ActivationTxn(ActivationTxn),
     EnrollmentTxn(EnrollmentTxn),
     RecoveryTxnKind(RecoveryKind),
     Grant(i64),
@@ -404,6 +414,7 @@ enum ScriptInvocation {
     AnyTxn,
     AnyProvisioningTxn,
     AnyGrantTxn,
+    AnyActivationTxn,
     AnyEnrollmentTxn,
     AnyGrant,
     AnyRenew,
@@ -419,6 +430,7 @@ impl ScriptInvocation {
                 | Self::Provisioning(_)
                 | Self::GrantTxn(_)
                 | Self::RecoveryTxn(_)
+                | Self::ActivationTxn(_)
                 | Self::EnrollmentTxn(_)
                 | Self::Grant(_)
                 | Self::Renew(_)
@@ -432,6 +444,7 @@ impl ScriptInvocation {
             | (Self::AnyTxn, Self::Txn(_))
             | (Self::AnyProvisioningTxn, Self::Provisioning(_))
             | (Self::AnyGrantTxn, Self::GrantTxn(_))
+            | (Self::AnyActivationTxn, Self::ActivationTxn(_))
             | (Self::AnyEnrollmentTxn, Self::EnrollmentTxn(_))
             | (Self::AnyGrant, Self::Grant(_))
             | (Self::AnyRenew, Self::Renew(_)) => true,
@@ -577,6 +590,7 @@ enum Call {
     Provisioning(ProvisioningTxn),
     GrantTxn(GrantTxn),
     RecoveryTxn(RecoveryTxn),
+    ActivationTxn(ActivationTxn),
     EnrollmentTxn(EnrollmentTxn),
     Grant(i64),
     Renew(i64),
@@ -588,6 +602,7 @@ enum TxnRoute {
     Provisioning(ProvisioningTxn),
     Grant(GrantTxn),
     Recovery(RecoveryTxn),
+    Activation(ActivationTxn),
     Enrollment(EnrollmentTxn),
 }
 
@@ -710,6 +725,10 @@ impl FakeBackend {
             TxnRoute::Recovery(spec) => (
                 Call::RecoveryTxn(spec.clone()),
                 ScriptInvocation::RecoveryTxn(spec.clone()),
+            ),
+            TxnRoute::Activation(spec) => (
+                Call::ActivationTxn(spec.clone()),
+                ScriptInvocation::ActivationTxn(spec.clone()),
             ),
             TxnRoute::Enrollment(spec) => (
                 Call::EnrollmentTxn(spec.clone()),
@@ -889,6 +908,25 @@ impl ControlBackend for FakeBackend {
             writes: spec.writes.clone(),
         };
         self.run_txn(wire, TxnRoute::Recovery(spec))
+    }
+
+    fn activation_txn<'a>(
+        &'a mut self,
+        spec: ActivationTxn,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<TxnReply, KvFailure>> + Send + 'a>>
+    {
+        if spec.validate().is_err() {
+            return Box::pin(async { Err(KvFailure::InvalidResponse) });
+        }
+        self.invocations
+            .lock()
+            .unwrap()
+            .push(ScriptInvocation::ActivationTxn(spec.clone()));
+        let wire = ControlTxn {
+            compares: spec.compares.clone(),
+            writes: spec.writes.clone(),
+        };
+        self.run_txn(wire, TxnRoute::Activation(spec))
     }
 
     fn desired_txn<'a>(
@@ -1574,6 +1612,7 @@ fn compare_label(compare: &ControlCompare) -> String {
         ControlCompare::ValueEq(key, _) => ("value", key),
         ControlCompare::LeaseEq(key, _) => ("lease", key),
         ControlCompare::PrefixVersionZero(key) => ("prefix", key),
+        ControlCompare::PrefixModRevisionBefore { prefix, .. } => ("range-mod-before", prefix),
     };
     let key = String::from_utf8_lossy(key);
     format!("{kind}:{key}")
@@ -2789,6 +2828,7 @@ mod publication_g2;
 mod publication_g2_real;
 mod publication_i_model;
 
+mod activation_etcd_real;
 mod enrollment;
 mod enrollment_real;
 mod etcd_channel_real;

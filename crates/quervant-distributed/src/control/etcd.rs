@@ -24,8 +24,9 @@ use crate::catalog::etcd::{
 use crate::catalog::kv::{Kv, KvFailure, RangeReply, RangeSpec, TxnReply, TxnSpec};
 
 use super::backend::{
-    Connector, ControlBackend, ControlCompare, ControlTxn, ControlWrite, DesiredTxn, EnrollmentTxn,
-    GrantTxn, LeaseReply, ProvisioningTxn, RecoveryTxn, checked_kv_header, validate_lease_reply,
+    ActivationTxn, Connector, ControlBackend, ControlCompare, ControlTxn, ControlWrite, DesiredTxn,
+    EnrollmentTxn, GrantTxn, LeaseReply, ProvisioningTxn, RecoveryTxn, checked_kv_header,
+    validate_lease_reply,
 };
 use super::types::{ControlError, ControlResult};
 
@@ -637,6 +638,10 @@ fn build_control_txn(compares: &[ControlCompare], writes: &[ControlWrite]) -> Tx
             ControlCompare::PrefixVersionZero(prefix) => {
                 Compare::version(prefix.clone(), CompareOp::Equal, 0).with_prefix()
             }
+            ControlCompare::PrefixModRevisionBefore { prefix, end, bound } => {
+                Compare::mod_revision(prefix.clone(), CompareOp::Less, *bound)
+                    .with_range(end.clone())
+            }
         })
         .collect();
     let writes: Vec<TxnOp> = writes
@@ -752,6 +757,18 @@ impl ControlBackend for EtcdControlBackend {
         Box::pin(async move {
             spec.validate().map_err(|_| KvFailure::InvalidResponse)?;
             let txn = build_control_txn(&spec.compares, &spec.writes);
+            self.send_txn(txn).await
+        })
+    }
+
+    fn activation_txn<'a>(
+        &'a mut self,
+        spec: ActivationTxn,
+    ) -> Pin<Box<dyn Future<Output = Result<TxnReply, KvFailure>> + Send + 'a>> {
+        Box::pin(async move {
+            spec.validate().map_err(|_| KvFailure::InvalidResponse)?;
+            let (compares, writes) = spec.parts();
+            let txn = build_control_txn(compares, writes);
             self.send_txn(txn).await
         })
     }

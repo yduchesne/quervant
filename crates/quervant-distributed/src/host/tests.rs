@@ -500,6 +500,92 @@ fn coordinator_config_validates_rosters_pins_scope_and_instructions() {
 }
 
 #[test]
+fn coordinator_config_validates_activation_instruction_identity_and_shape() {
+    use crate::host::LocalInstruction;
+    let dir = temp_dir("activation-instruction");
+    let pki_dir = temp_dir("activation-instruction-pki");
+    let pki = pki::generate(pki_dir.path());
+    let workspace = dir.path().join("workspace");
+    let verification = dir.path().join("verify");
+    for path in [&workspace, &verification] {
+        std::fs::create_dir(path).unwrap();
+        std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+            .unwrap();
+    }
+    let provisioning = "51".repeat(16);
+    let activation = "61".repeat(16);
+    let mut valid = base_coordinator_json(&pki, &workspace, &verification);
+    valid["local_instructions"] = json!([{
+        "kind": "activate_index",
+        "index_id": 1,
+        "provisioning_operation": provisioning,
+        "activation_operation": activation,
+    }]);
+    let path = write_json(&dir.path().join("activate.json"), &valid);
+    let config = CoordinatorConfig::load(path.to_str().unwrap()).expect("valid activation config");
+    assert_eq!(config.instructions.len(), 1);
+    assert!(matches!(
+        config.instructions[0],
+        LocalInstruction::ActivateIndex {
+            index,
+            provisioning_operation,
+            activation_operation,
+        } if index.get() == 1
+            && provisioning_operation.operation_id().as_bytes() == &[0x51; 16]
+            && activation_operation.as_bytes() == &[0x61; 16]
+    ));
+
+    for (label, mutate) in [
+        (
+            "out-of-scope index",
+            Box::new(|value: &mut Value| {
+                value["local_instructions"][0]["index_id"] = json!(2);
+            }) as Box<dyn FnOnce(&mut Value)>,
+        ),
+        (
+            "malformed provisioning id",
+            Box::new(|value: &mut Value| {
+                value["local_instructions"][0]["provisioning_operation"] = json!("short");
+            }),
+        ),
+        (
+            "uppercase activation id",
+            Box::new(|value: &mut Value| {
+                value["local_instructions"][0]["activation_operation"] = json!("AB".repeat(16));
+            }),
+        ),
+        (
+            "zero activation id",
+            Box::new(|value: &mut Value| {
+                value["local_instructions"][0]["activation_operation"] = json!("00".repeat(16));
+            }),
+        ),
+        (
+            "extra instruction field",
+            Box::new(|value: &mut Value| {
+                value["local_instructions"][0]["cluster_id"] = json!("ignored");
+            }),
+        ),
+        (
+            "missing lifecycle endpoints",
+            Box::new(|value: &mut Value| {
+                value["lifecycle_endpoints"] = json!([]);
+            }),
+        ),
+    ] {
+        let mut candidate = valid.clone();
+        mutate(&mut candidate);
+        let path = write_json(&dir.path().join(format!("{label}.json")), &candidate);
+        let path_text = path.to_str().unwrap();
+        assert_eq!(
+            CoordinatorConfig::load(path_text).err(),
+            Some(HostError::InvalidConfig),
+            "{label}"
+        );
+    }
+}
+
+#[test]
 fn node_config_binds_every_tls_leaf_to_exact_enrollment_fingerprint() {
     let dir = temp_dir("node-leaf-binding");
     let pki_dir = temp_dir("node-leaf-pki");

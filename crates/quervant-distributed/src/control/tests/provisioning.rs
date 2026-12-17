@@ -236,6 +236,7 @@ fn compare_keys(spec: &ProvisioningTxn) -> Vec<Vec<u8>> {
             | ControlCompare::ValueEq(key, _)
             | ControlCompare::LeaseEq(key, _)
             | ControlCompare::PrefixVersionZero(key) => key.clone(),
+            ControlCompare::PrefixModRevisionBefore { prefix, .. } => prefix.clone(),
         })
         .collect()
 }

@@ -76,6 +76,43 @@ fn unchanged_header(capability: u32, id: u8) -> HeaderInput {
     header(capability, id)
 }
 
+struct FailingActivationProbe;
+
+impl crate::control::activation::ActivationProbe for FailingActivationProbe {
+    fn observe<'a>(
+        &'a self,
+        _request: &'a crate::control::lifecycle::LifecycleRequest,
+        _timeout: std::time::Duration,
+        _cancel: &'a tokio_util::sync::CancellationToken,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = crate::control::lifecycle::LifecycleResult>
+                + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(async { crate::control::lifecycle::LifecycleResult::Unavailable })
+    }
+}
+
+struct FailingActivationPointer;
+
+impl crate::control::placement::PointerReader for FailingActivationPointer {
+    fn read<'a>(
+        &'a self,
+        _shard: LogicalShardId,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = crate::control::ControlResult<crate::publication::PublicationPointer>,
+                > + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(async { Err(crate::control::ControlError::MissingAuthority) })
+    }
+}
+
 pub(super) struct NativeRig {
     model: Arc<Mutex<Model>>,
     connector: FakeConnector,
@@ -251,7 +288,11 @@ impl NativeRig {
                 Arc::clone(&objects),
                 PublicationVerifier::new(temp_workspace(name)),
             )
-            .unwrap(),
+            .unwrap()
+            .with_activation(
+                Arc::new(FailingActivationProbe),
+                Arc::new(FailingActivationPointer),
+            ),
         );
         objects.reset();
         Self {
@@ -4241,4 +4282,55 @@ async fn host_instruction_worker_retries_1_2_4_5_without_resetting_on_successful
     let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
     rig.connector.script().assert_done();
     let _ = InstructionState::new(vec![]);
+}
+
+#[tokio::test]
+async fn host_trusted_activation_admission_scope_deferred_and_h2_failure() {
+    use crate::control::activation::{ActivationOutcome, ActivationRequest};
+    use crate::service::application::TrustedOutcome;
+    let rig = NativeRig::ready("trusted-activation-native").await;
+    let before = rig.etcd_image();
+    let out_of_scope = rig
+        .service
+        .trusted_activate_index(ActivationRequest::new(
+            IndexId::new(2).unwrap(),
+            provisioning_op(0x91),
+            op(0x93),
+        ))
+        .await;
+    assert_eq!(
+        out_of_scope,
+        TrustedOutcome::Failed(ControlError::InvalidInput)
+    );
+    assert_eq!(rig.etcd_image(), before);
+    let failed = rig
+        .service
+        .trusted_activate_index(ActivationRequest::new(
+            id1(),
+            provisioning_op(0x91),
+            op(0x93),
+        ))
+        .await;
+    assert!(
+        matches!(
+            failed,
+            TrustedOutcome::Failed(ControlError::MissingAuthority | ControlError::StaleAssignment)
+        ),
+        "{failed:?}"
+    );
+    assert_eq!(rig.etcd_image(), before);
+    let guard = rig.service.coordinator_for_test().lock().await;
+    assert_eq!(
+        rig.service
+            .trusted_activate_index(ActivationRequest::new(
+                id1(),
+                provisioning_op(0x91),
+                op(0x93),
+            ))
+            .await,
+        TrustedOutcome::Deferred
+    );
+    drop(guard);
+    assert_eq!(rig.etcd_image(), before);
+    let _ = std::marker::PhantomData::<ActivationOutcome>;
 }

@@ -35,8 +35,8 @@ use crate::publication::{
 };
 
 use super::backend::{
-    CATALOG_META_KEY, Connector, ControlBackend, ControlCompare, MAX_CONTROL_COMPARES,
-    MAX_CONTROL_WRITES,
+    ActivationTxn, CATALOG_META_KEY, Connector, ControlBackend, ControlCompare, ControlWrite,
+    MAX_CONTROL_COMPARES, MAX_CONTROL_WRITES, SelectedReaderWitness,
 };
 use super::driver::{
     CoordinatorDriver, CoordinatorSession, allocation_high_epoch, bounded, normal_recovery_gate,
@@ -75,6 +75,17 @@ pub(crate) const MAX_PLANNED_ACTIVATION_COMPARES: usize = MAX_ACTIVATION_DESIRED
     + MAX_ACTIVATION_DENIAL_GUARDS
     + ACTIVATION_OPERATION_GUARDS
     + ACTIVATION_PREFIX_GUARDS;
+
+/// Internal outcome of one trusted activation invocation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ActivationOutcome {
+    /// This invocation committed the exact activation transaction.
+    Activated,
+    /// An exact immutable Activate receipt and valid Active record already exist.
+    Replay,
+    /// The index is already valid Active under a different unused operation id.
+    AlreadyActive,
+}
 
 /// One validated activation target identity.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -496,6 +507,12 @@ fn convert_planned_compare(compare: &ControlCompare) -> ActivationPlannedCompare
                 bound: 1,
             }
         }
+        ControlCompare::PrefixModRevisionBefore { prefix, bound, .. } => {
+            ActivationPlannedCompare::PrefixModRevisionBefore {
+                prefix: prefix.clone(),
+                bound: *bound,
+            }
+        }
     }
 }
 
@@ -616,6 +633,7 @@ pub(crate) struct ActivationEvidence {
     catalog: ActivationCatalogContext,
     desired_guards: Vec<ControlCompare>,
     denial_keys: Vec<Vec<u8>>,
+    participants: Vec<(super::types::NodeId, Incarnation)>,
     shards: Vec<ShardActivationEvidence>,
     guard_summary: ActivationGuardSummary,
 }
@@ -690,6 +708,11 @@ impl ActivationEvidence {
     pub(crate) fn denial_keys(&self) -> &[Vec<u8>] {
         &self.denial_keys
     }
+    /// The exact distinct participating node/incarnation set.
+    #[must_use]
+    pub(crate) fn participants(&self) -> &[(super::types::NodeId, Incarnation)] {
+        &self.participants
+    }
     /// The complete per-shard pointer and physical matches.
     #[must_use]
     pub(crate) fn shards(&self) -> &[ShardActivationEvidence] {
@@ -700,6 +723,146 @@ impl ActivationEvidence {
     pub(crate) const fn guard_summary(&self) -> ActivationGuardSummary {
         self.guard_summary
     }
+}
+
+/// Build the single consumed H3 transaction directly from one validated
+/// evidence value and its narrow catalog payload plan. No domain rescan, reprobe
+/// or evidence retry occurs here; the transaction uses the exact actual encoded
+/// payload lengths for its final 256 KiB validation.
+pub(crate) fn build_activation_txn(evidence: ActivationEvidence) -> ControlResult<ActivationTxn> {
+    let commit = evidence
+        .catalog
+        .plan_activation(evidence.activation_operation)
+        .map_err(map_activation_catalog)?;
+    let ActivationEvidence {
+        index,
+        provisioning_operation,
+        activation_operation,
+        anchor,
+        catalog,
+        desired_guards,
+        denial_keys,
+        participants,
+        shards,
+        guard_summary,
+    } = evidence;
+    if anchor.revision <= 0 {
+        return Err(ControlError::CorruptMetadata);
+    }
+    let bound = anchor
+        .revision
+        .checked_add(1)
+        .ok_or(ControlError::LimitExceeded)?;
+    let expected_shard_count = usize::try_from(catalog.binding.routing.shard_count())
+        .map_err(|_| ControlError::CorruptMetadata)?;
+    if shards.len() != expected_shard_count {
+        return Err(ControlError::CorruptMetadata);
+    }
+    let mut selected_readers = Vec::with_capacity(shards.len());
+    for (ordinal, shard) in shards.iter().enumerate() {
+        let shard_number = u32::try_from(ordinal).map_err(|_| ControlError::CorruptMetadata)?;
+        let expected_shard = catalog
+            .binding
+            .shard(catalog.index.cluster_id, shard_number)
+            .map_err(|_| ControlError::CorruptMetadata)?;
+        let writer = shard.writer_assignment();
+        let reader = shard.reader_assignment();
+        if shard.shard() != expected_shard
+            || writer.shard() != expected_shard
+            || writer.role() != AssignmentRole::WriterIntent
+            || reader.shard() != expected_shard
+            || reader.role() != AssignmentRole::Reader
+        {
+            return Err(ControlError::CorruptMetadata);
+        }
+        selected_readers.push(SelectedReaderWitness {
+            shard: shard_number,
+            node: reader.node_id(),
+            incarnation: reader.incarnation(),
+            assignment_revision: reader.assignment_revision(),
+        });
+    }
+    let desired_count = desired_guards.len();
+    if desired_count != guard_summary.desired_guards
+        || denial_keys.len() != guard_summary.denial_guards
+        || catalog.activation_operation_key != op_key(activation_operation)
+    {
+        return Err(ControlError::CorruptMetadata);
+    }
+    let mut compares = desired_guards;
+    for pair in [
+        &catalog.index_pair,
+        &catalog.name_pair,
+        &catalog.schema_pair,
+        &catalog.provisioning_pair,
+    ] {
+        if pair.mod_revision <= 0 || pair.key.is_empty() || pair.key.len() > 256 {
+            return Err(ControlError::CorruptMetadata);
+        }
+        compares.push(ControlCompare::ModRevisionEq(
+            pair.key.clone(),
+            pair.mod_revision,
+        ));
+    }
+    for key in &denial_keys {
+        if key.is_empty() || key.len() > 256 {
+            return Err(ControlError::CorruptMetadata);
+        }
+        compares.push(ControlCompare::VersionEq(key.clone(), 0));
+    }
+    compares.push(ControlCompare::VersionEq(
+        catalog.activation_operation_key.clone(),
+        0,
+    ));
+    for prefix in [
+        activation_grant_prefix(index),
+        activation_recovery_prefix(index),
+    ] {
+        let end = prefix_end(&prefix);
+        if prefix.is_empty() || prefix.len() > 256 || end <= prefix || end.len() > 256 {
+            return Err(ControlError::CorruptMetadata);
+        }
+        compares.push(ControlCompare::PrefixModRevisionBefore { prefix, end, bound });
+    }
+    if compares.len() != guard_summary.compares
+        || guard_summary.catalog_guards != 4
+        || guard_summary.operation_guards != 1
+        || guard_summary.prefix_guards != ACTIVATION_PREFIX_GUARDS
+        || guard_summary.writes != 3
+    {
+        return Err(ControlError::CorruptMetadata);
+    }
+    let writes = vec![
+        ControlWrite::Put {
+            key: CATALOG_META_KEY.to_vec(),
+            value: commit.meta_value,
+            lease: None,
+        },
+        ControlWrite::Put {
+            key: index_key(index),
+            value: commit.index_value,
+            lease: None,
+        },
+        ControlWrite::Put {
+            key: op_key(activation_operation),
+            value: commit.receipt_value,
+            lease: None,
+        },
+    ];
+    let txn = ActivationTxn {
+        cluster: *catalog.index.cluster_id.as_bytes(),
+        native: catalog.native_etcd_id,
+        index,
+        operation: activation_operation,
+        provisioning_operation,
+        anchor_revision: anchor.revision,
+        participants,
+        selected_readers,
+        compares,
+        writes,
+    };
+    txn.validate()?;
+    Ok(txn)
 }
 
 fn map_activation_catalog(error: CatalogError) -> ControlError {
@@ -1193,6 +1356,7 @@ pub(crate) async fn collect<C: Connector, P: ActivationProbe + ?Sized>(
         &mut store, &snapshot, &plans, roster, deadline, session, native,
     )
     .await?;
+    let participants: Vec<_> = admitted.iter().copied().collect();
     for plan in &mut plans {
         plan.reader_candidates.retain(|assignment| {
             admitted.contains(&(assignment.node_id(), assignment.incarnation()))
@@ -1463,6 +1627,7 @@ pub(crate) async fn collect<C: Connector, P: ActivationProbe + ?Sized>(
         catalog,
         desired_guards,
         denial_keys,
+        participants,
         shards: shard_evidence,
         guard_summary,
     })

@@ -1795,6 +1795,107 @@ pub(crate) struct ActivationCatalogContext {
     pub(crate) index: IndexRecord,
     pub(crate) provisioning: ProvisioningRecord,
     pub(crate) binding: ProvisioningBinding,
+    /// Meta allocator/version values already read at the pinned anchor.
+    pub(crate) meta_next_index: u64,
+    pub(crate) catalog_version: CatalogVersion,
+    pub(crate) native_etcd_id: u64,
+}
+
+/// The bounded pre-submission classification of one activation request at a
+/// fresh pinned anchor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ActivationPrecheck {
+    /// Exact Provisioned operation with an unused activation operation id.
+    Fresh,
+    /// Exact immutable Activate receipt for a valid Active index.
+    Replay,
+    /// Valid Active index under a different unused activation operation id.
+    AlreadyActive,
+}
+
+/// The canonical catalog payloads of one activation mutation.
+pub(crate) struct ActivationCommit {
+    pub(crate) meta_value: Vec<u8>,
+    pub(crate) index_value: Vec<u8>,
+    pub(crate) receipt_value: Vec<u8>,
+}
+
+impl ActivationCatalogContext {
+    /// Build the exact canonical meta, Active index and Activate receipt from
+    /// this validated Provisioned context without performing any further I/O.
+    pub(crate) fn plan_activation(
+        &self,
+        activation_operation: OperationId,
+    ) -> CatalogResult<ActivationCommit> {
+        if self.index.lifecycle != IndexLifecycle::Provisioned
+            || self.provisioning.operation != self.binding.operation
+            || self.binding.index_id != self.index.index_id
+            || self.binding.schema_version != self.index.schema_version
+            || self.binding.schema_sha != self.index.schema_sha
+            || self.binding.routing != self.index.routing
+            || !self.provisioning.is_complete()
+            || self.meta_next_index == 0
+            || self.native_etcd_id == 0
+        {
+            return Err(CatalogError::CorruptMetadata);
+        }
+        let expected_index_key = index_key(self.index.index_id);
+        let expected_name_key = name_key(&self.index.name);
+        let expected_schema_key = schema_key(self.index.index_id, self.index.schema_version);
+        let expected_provisioning_key = provisioning_key(self.index.index_id);
+        let expected_operation_key = op_key(activation_operation);
+        if self.index_pair.key != expected_index_key
+            || self.name_pair.key != expected_name_key
+            || self.schema_pair.key != expected_schema_key
+            || self.provisioning_pair.key != expected_provisioning_key
+            || self.activation_operation_key != expected_operation_key
+            || self.index_pair.mod_revision <= 0
+            || self.name_pair.mod_revision <= 0
+            || self.schema_pair.mod_revision <= 0
+            || self.provisioning_pair.mod_revision <= 0
+            || self.index_pair.value != self.index.encode()?
+            || self.provisioning_pair.value != self.provisioning.encode()?
+        {
+            return Err(CatalogError::CorruptMetadata);
+        }
+        let next_version = self.catalog_version.checked_next()?;
+        let entry_version =
+            EntryVersion::new(next_version.get()).map_err(|_| CatalogError::LimitExceeded)?;
+        let meta = build_meta(
+            self.index.cluster_id,
+            self.native_etcd_id,
+            self.meta_next_index,
+            next_version,
+        );
+        let updated = IndexRecord {
+            lifecycle: IndexLifecycle::Active,
+            entry_version,
+            ..self.index.clone()
+        };
+        let digest = activate_digest(
+            self.index.cluster_id,
+            activation_operation,
+            self.index.index_id,
+            self.provisioning.operation,
+        );
+        let receipt = ReceiptRecord {
+            cluster_id: self.index.cluster_id,
+            operation_id: activation_operation,
+            command_kind: command_tag::ACTIVATE,
+            command_sha: digest,
+            catalog_version: next_version,
+            index_id: self.index.index_id,
+            resulting_name: self.index.name.clone(),
+            resulting_lifecycle: IndexLifecycle::Active,
+            resulting_schema_version: self.index.schema_version,
+            resulting_schema_sha: self.index.schema_sha,
+        };
+        Ok(ActivationCommit {
+            meta_value: meta.encode()?,
+            index_value: updated.encode()?,
+            receipt_value: receipt.encode()?,
+        })
+    }
 }
 
 impl<K: Kv + Send> Catalog<K> {
@@ -1805,6 +1906,104 @@ impl<K: Kv + Send> Catalog<K> {
     /// canonical bitmap and matching provisioning operation/frozen binding,
     /// and an absent activation operation key. Existing `Active`, an occupied
     /// activation operation key and malformed/inconsistent records fail closed.
+    /// Classify one activation request at a fresh pinned catalog anchor.
+    ///
+    /// Existing Activate receipts and Active no-ops are resolved only after
+    /// validating the exact index, provisioning binding and receipt identity.
+    /// Malformed or inconsistent records fail closed.
+    pub(crate) async fn control_activation_precheck(
+        &mut self,
+        deadline: tokio::time::Instant,
+        guard: &ControlCatalogGuard,
+        index: IndexId,
+        provisioning_operation: ProvisioningOperationId,
+        activation_operation: OperationId,
+    ) -> CatalogResult<ActivationPrecheck> {
+        let meta = self.read_meta_at_guard(deadline, guard).await?;
+        let expected_digest = activate_digest(
+            self.cluster_id,
+            activation_operation,
+            index,
+            provisioning_operation,
+        );
+        if let Some(pair) = self
+            .read_exact(
+                deadline,
+                op_key(activation_operation),
+                Some(guard.view.revision()),
+            )
+            .await?
+        {
+            require_immutable_pair(&pair)?;
+            let receipt = ReceiptRecord::decode(&pair.value)?;
+            if receipt.cluster_id != self.cluster_id || receipt.operation_id != activation_operation
+            {
+                return Err(CatalogError::CorruptMetadata);
+            }
+            if receipt.command_kind != command_tag::ACTIVATE
+                || receipt.index_id != index
+                || receipt.command_sha != expected_digest
+            {
+                return Err(CatalogError::OperationConflict);
+            }
+            let Some(loaded) = self
+                .load_entry_inner(deadline, guard.view, meta.next_index, index, None)
+                .await?
+            else {
+                return Err(CatalogError::CorruptMetadata);
+            };
+            if loaded.record.lifecycle != IndexLifecycle::Active {
+                return Err(CatalogError::CorruptMetadata);
+            }
+            let Some((_, provisioning)) = self
+                .read_provisioning_record(deadline, guard.view.revision(), index)
+                .await?
+            else {
+                return Err(CatalogError::CorruptMetadata);
+            };
+            if provisioning.operation != provisioning_operation {
+                return Err(CatalogError::OperationConflict);
+            }
+            let binding = ProvisioningBinding::from_record(&provisioning);
+            if !binding.matches(&loaded.record) || !provisioning.is_complete() {
+                return Err(CatalogError::CorruptMetadata);
+            }
+            if receipt.resulting_lifecycle != IndexLifecycle::Active
+                || receipt.resulting_schema_version != loaded.record.schema_version
+                || receipt.resulting_schema_sha != loaded.record.schema_sha
+                || receipt.catalog_version.get() == 0
+                || receipt.catalog_version.get() > loaded.record.entry_version.get()
+            {
+                return Err(CatalogError::CorruptMetadata);
+            }
+            return finish_read(deadline, ActivationPrecheck::Replay);
+        }
+        let Some(loaded) = self
+            .load_entry_inner(deadline, guard.view, meta.next_index, index, None)
+            .await?
+        else {
+            return Err(CatalogError::NotFound);
+        };
+        let Some((_, provisioning)) = self
+            .read_provisioning_record(deadline, guard.view.revision(), index)
+            .await?
+        else {
+            return Err(CatalogError::NotFound);
+        };
+        if provisioning.operation != provisioning_operation {
+            return Err(CatalogError::OperationConflict);
+        }
+        let binding = ProvisioningBinding::from_record(&provisioning);
+        if !binding.matches(&loaded.record) || !provisioning.is_complete() {
+            return Err(CatalogError::CorruptMetadata);
+        }
+        match loaded.record.lifecycle {
+            IndexLifecycle::Provisioned => finish_read(deadline, ActivationPrecheck::Fresh),
+            IndexLifecycle::Active => finish_read(deadline, ActivationPrecheck::AlreadyActive),
+            _ => Err(CatalogError::InvalidLifecycle),
+        }
+    }
+
     pub(crate) async fn control_activation_catalog(
         &mut self,
         deadline: tokio::time::Instant,
@@ -1862,6 +2061,9 @@ impl<K: Kv + Send> Catalog<K> {
                 index: loaded.record,
                 provisioning,
                 binding,
+                meta_next_index: meta.next_index,
+                catalog_version: meta.view.catalog_version(),
+                native_etcd_id: self.native_id,
             },
         )
     }

@@ -2276,6 +2276,235 @@ impl<C: Connector> CoordinatorDriver<C> {
         super::activation::collect(self, &session, deadline, request, pointer, probe).await
     }
 
+    // -- index activation (D05-H3) -----------------------------------------
+
+    /// Whether this driver was built with the complete enrollment + guarded
+    /// placement configuration required by the trusted activation entry.
+    #[must_use]
+    pub(crate) const fn is_fully_configured_for_activation(&self) -> bool {
+        self.roster.is_some() && self.guarded.is_some()
+    }
+
+    /// Run one trusted, fenced Provisioned -> Active transition.
+    ///
+    /// Existing exact receipts and valid Active no-ops perform only pinned
+    /// catalog/control reads. A fresh Provisioned index collects H2 evidence
+    /// once, consumes it into one dedicated activation transaction, and submits
+    /// it under the same deadline/session. Any submitted uncertainty permits at
+    /// most one bounded read-only reconciliation and never reuses evidence.
+    #[allow(dead_code)]
+    pub(crate) async fn activate_index(
+        &mut self,
+        request: super::activation::ActivationRequest,
+        pointer: &dyn PointerReader,
+        probe: &dyn super::activation::ActivationProbe,
+    ) -> ControlResult<super::activation::ActivationOutcome> {
+        use super::activation::ActivationOutcome;
+        let deadline = operation_deadline()?;
+        let Some(session) = self.session.take() else {
+            return Err(ControlError::NotLeader);
+        };
+        let result = self
+            .activate_index_inner(&session, deadline, request, pointer, probe)
+            .await;
+        let effective = bounded(deadline, session.valid_until);
+        let now = Instant::now();
+        match result {
+            Ok(outcome) => {
+                if now >= effective {
+                    if matches!(outcome, ActivationOutcome::Activated) {
+                        emit_lost(ControlError::AmbiguousWrite);
+                        self.maybe_rotate(ControlError::AmbiguousWrite);
+                        return Err(ControlError::AmbiguousWrite);
+                    }
+                    self.maybe_rotate(ControlError::Deadline);
+                    return Err(ControlError::Deadline);
+                }
+                self.session = Some(session);
+                Ok(outcome)
+            }
+            Err(error) if keep_on_semantic(error) => {
+                if now >= effective {
+                    self.maybe_rotate(ControlError::Deadline);
+                    return Err(ControlError::Deadline);
+                }
+                self.session = Some(session);
+                Err(error)
+            }
+            Err(ControlError::Conflict) => {
+                if self.still_leader(&session, deadline).await {
+                    self.session = Some(session);
+                }
+                Err(ControlError::Conflict)
+            }
+            Err(error) => {
+                if self.guarded.is_some()
+                    && matches!(
+                        error,
+                        ControlError::Unavailable
+                            | ControlError::Deadline
+                            | ControlError::SnapshotExpired
+                            | ControlError::AmbiguousWrite
+                            | ControlError::LeaseUncertain
+                    )
+                    && now < deadline
+                {
+                    self.session = Some(session);
+                    return Err(error);
+                }
+                emit_lost(error);
+                self.maybe_rotate(error);
+                Err(error)
+            }
+        }
+    }
+
+    fn activation_clock(deadline: Instant, session: &CoordinatorSession) -> ControlResult<()> {
+        if Instant::now() >= session.valid_until {
+            return Err(ControlError::LeaseLost);
+        }
+        if Instant::now() >= deadline {
+            return Err(ControlError::Deadline);
+        }
+        Ok(())
+    }
+
+    async fn activate_index_inner(
+        &self,
+        session: &CoordinatorSession,
+        deadline: Instant,
+        request: super::activation::ActivationRequest,
+        pointer: &dyn PointerReader,
+        probe: &dyn super::activation::ActivationProbe,
+    ) -> ControlResult<super::activation::ActivationOutcome> {
+        use super::activation::ActivationOutcome;
+        use crate::catalog::store::ActivationPrecheck;
+        let deadline = bounded(deadline, session.valid_until);
+        Self::activation_clock(deadline, session)?;
+        let (mut store, snapshot) = self
+            .prepare_admin(session, deadline, Some(request.index), None)
+            .await?;
+        let precheck = store
+            .activation_precheck(
+                deadline,
+                &snapshot,
+                request.index,
+                request.provisioning_operation,
+                request.operation,
+            )
+            .await?;
+        drop(store);
+        drop(snapshot);
+        match precheck {
+            ActivationPrecheck::Replay => {
+                Self::activation_clock(deadline, session)?;
+                Ok(ActivationOutcome::Replay)
+            }
+            ActivationPrecheck::AlreadyActive => {
+                Self::activation_clock(deadline, session)?;
+                Ok(ActivationOutcome::AlreadyActive)
+            }
+            ActivationPrecheck::Fresh => {
+                let evidence =
+                    super::activation::collect(self, session, deadline, request, pointer, probe)
+                        .await?;
+                let read_r = evidence.anchor_revision();
+                let txn = super::activation::build_activation_txn(evidence)?;
+                Self::activation_clock(deadline, session)?;
+                let mut submit_store =
+                    connect_store(&self.connector, self.selector, deadline).await?;
+                let submit_deadline = bounded(deadline, session.valid_until);
+                if Instant::now() >= session.valid_until {
+                    return Err(ControlError::LeaseLost);
+                }
+                check_deadline(submit_deadline)?;
+                match submit_store
+                    .submit_activation(submit_deadline, txn, read_r)
+                    .await
+                {
+                    Ok(super::store::CommitOutcome::Committed { .. }) => {
+                        if Instant::now() >= deadline || Instant::now() >= session.valid_until {
+                            return Err(ControlError::AmbiguousWrite);
+                        }
+                        Ok(ActivationOutcome::Activated)
+                    }
+                    Ok(super::store::CommitOutcome::Conflict) => {
+                        self.reclassify_activation_after_conflict(session, deadline, request)
+                            .await
+                    }
+                    Err(ControlError::AmbiguousWrite) => {
+                        self.reconcile_activation_after_submission(deadline, request)
+                            .await
+                    }
+                    Err(error) => Err(error),
+                }
+            }
+        }
+    }
+
+    async fn reclassify_activation_after_conflict(
+        &self,
+        session: &CoordinatorSession,
+        deadline: Instant,
+        request: super::activation::ActivationRequest,
+    ) -> ControlResult<super::activation::ActivationOutcome> {
+        use super::activation::ActivationOutcome;
+        use crate::catalog::store::ActivationPrecheck;
+        let read_deadline = bounded(deadline, session.valid_until);
+        if Instant::now() >= read_deadline {
+            return Err(ControlError::Conflict);
+        }
+        let mut store = connect_store(&self.connector, self.selector, read_deadline).await?;
+        let snapshot = store
+            .snapshot(read_deadline, Some(request.index), None)
+            .await?;
+        match store
+            .activation_precheck(
+                read_deadline,
+                &snapshot,
+                request.index,
+                request.provisioning_operation,
+                request.operation,
+            )
+            .await?
+        {
+            ActivationPrecheck::Replay => Ok(ActivationOutcome::Replay),
+            ActivationPrecheck::AlreadyActive => Ok(ActivationOutcome::AlreadyActive),
+            ActivationPrecheck::Fresh => Err(ControlError::Conflict),
+        }
+    }
+
+    async fn reconcile_activation_after_submission(
+        &self,
+        deadline: Instant,
+        request: super::activation::ActivationRequest,
+    ) -> ControlResult<super::activation::ActivationOutcome> {
+        use super::activation::ActivationOutcome;
+        use crate::catalog::store::ActivationPrecheck;
+        if Instant::now() >= deadline {
+            return Err(ControlError::AmbiguousWrite);
+        }
+        let Ok(mut store) = connect_store(&self.connector, self.selector, deadline).await else {
+            return Err(ControlError::AmbiguousWrite);
+        };
+        let Ok(snapshot) = store.snapshot(deadline, Some(request.index), None).await else {
+            return Err(ControlError::AmbiguousWrite);
+        };
+        match store
+            .activation_precheck(
+                deadline,
+                &snapshot,
+                request.index,
+                request.provisioning_operation,
+                request.operation,
+            )
+            .await
+        {
+            Ok(ActivationPrecheck::Replay) => Ok(ActivationOutcome::Replay),
+            _ => Err(ControlError::AmbiguousWrite),
+        }
+    }
+
     // -- admin operations ---------------------------------------------------
 
     pub(crate) async fn prepare_admin(
@@ -6558,6 +6787,19 @@ impl Coordinator {
         self.driver
             .finish_provisioning(index, operation, finish_operation, objects)
             .await
+    }
+
+    /// Trusted crate-internal activation transition used by the production
+    /// local host instruction and in-crate acceptance tests. No public node or
+    /// external RPC exposes this operation.
+    #[allow(dead_code)]
+    pub(crate) async fn activate_index(
+        &mut self,
+        request: super::activation::ActivationRequest,
+        pointer: &dyn PointerReader,
+        probe: &dyn super::activation::ActivationProbe,
+    ) -> ControlResult<super::activation::ActivationOutcome> {
+        self.driver.activate_index(request, pointer, probe).await
     }
 
     /// Allocate or replay one durable writer grant for a logical shard.
