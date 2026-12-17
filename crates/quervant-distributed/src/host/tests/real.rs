@@ -2070,10 +2070,24 @@ async fn run_r05_control_case(
                 .expect("captured trigger attempt");
             assert_eq!(attempt.connects, 1);
             assert_eq!(attempt.physical_dials, 2);
-            assert_eq!(
-                attempt.class,
-                super::test_support::LoopResultClass::Recoverable
+            let restore_begin = final_capture
+                .restore_begin_us
+                .expect("restore-begin marker recorded");
+            assert!(
+                attempt.started_us < restore_begin,
+                "{label}: extra-dial trigger must start during the outage before restore"
             );
+            let trigger_completed = attempt
+                .completed_us
+                .expect("extra-dial trigger attempt must complete");
+            match attempt.class {
+                super::test_support::LoopResultClass::Recoverable => {}
+                super::test_support::LoopResultClass::Success => assert!(
+                    trigger_completed > restore_begin,
+                    "{label}: trigger success completed at or before restore begin"
+                ),
+                other => panic!("{label}: trigger returned unsupported result class {other:?}"),
+            }
         }
         super::test_support::R05ControlMode::SkipReconcileWait => {
             let validation = final_capture.validate_phase();

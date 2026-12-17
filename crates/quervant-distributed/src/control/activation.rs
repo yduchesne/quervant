@@ -114,6 +114,130 @@ pub(crate) trait ActivationProbe: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = LifecycleResult> + Send + 'a>>;
 }
 
+#[cfg(test)]
+pub(crate) mod domain_accounting {
+    use std::cell::RefCell;
+
+    #[derive(Clone, Copy, Debug, Default)]
+    pub(crate) struct Usage {
+        pub(crate) live_bytes: usize,
+        pub(crate) peak_bytes: usize,
+        pub(crate) live_pairs: usize,
+        pub(crate) peak_pairs: usize,
+        pub(crate) pages: usize,
+    }
+
+    #[derive(Default)]
+    struct State {
+        live_bytes: usize,
+        peak_bytes: usize,
+        live_pairs: usize,
+        peak_pairs: usize,
+        pages: usize,
+    }
+
+    thread_local! {
+        static STATE: RefCell<State> = RefCell::new(State::default());
+    }
+
+    pub(crate) fn reset() {
+        STATE.with(|state| *state.borrow_mut() = State::default());
+    }
+
+    pub(crate) fn add(bytes: usize) {
+        STATE.with(|state| {
+            let mut state = state.borrow_mut();
+            state.live_bytes = state
+                .live_bytes
+                .checked_add(bytes)
+                .expect("domain accounting byte overflow");
+            state.live_pairs = state
+                .live_pairs
+                .checked_add(1)
+                .expect("domain accounting pair overflow");
+            state.peak_bytes = state.peak_bytes.max(state.live_bytes);
+            state.peak_pairs = state.peak_pairs.max(state.live_pairs);
+        });
+    }
+
+    pub(crate) fn remove(bytes: usize) {
+        STATE.with(|state| {
+            let mut state = state.borrow_mut();
+            state.live_bytes = state
+                .live_bytes
+                .checked_sub(bytes)
+                .expect("domain accounting byte underflow");
+            state.live_pairs = state
+                .live_pairs
+                .checked_sub(1)
+                .expect("domain accounting pair underflow");
+        });
+    }
+
+    pub(crate) fn record_page() {
+        STATE.with(|state| {
+            state.borrow_mut().pages += 1;
+        });
+    }
+
+    pub(crate) fn snapshot() -> Usage {
+        STATE.with(|state| {
+            let state = state.borrow();
+            Usage {
+                live_bytes: state.live_bytes,
+                peak_bytes: state.peak_bytes,
+                live_pairs: state.live_pairs,
+                peak_pairs: state.peak_pairs,
+                pages: state.pages,
+            }
+        })
+    }
+}
+
+/// Test-only live raw key/value payload accounting for one owned domain pair.
+/// In production builds this is a zero-sized field with no drop work.
+#[derive(Debug)]
+struct RawDomainGuard {
+    #[cfg(test)]
+    bytes: usize,
+}
+
+impl RawDomainGuard {
+    fn new(_pair: &KvPair) -> Self {
+        #[cfg(test)]
+        let bytes = _pair.key.len() + _pair.value.len();
+        #[cfg(test)]
+        domain_accounting::add(bytes);
+        Self {
+            #[cfg(test)]
+            bytes,
+        }
+    }
+}
+
+#[cfg(test)]
+impl Drop for RawDomainGuard {
+    fn drop(&mut self) {
+        domain_accounting::remove(self.bytes);
+    }
+}
+
+struct DomainPair {
+    pair: KvPair,
+    guard: RawDomainGuard,
+}
+
+impl DomainPair {
+    fn new(pair: KvPair) -> Self {
+        let guard = RawDomainGuard::new(&pair);
+        Self { pair, guard }
+    }
+
+    fn pair(&self) -> &KvPair {
+        &self.pair
+    }
+}
+
 /// One exact bounded domain guard input retained for H3.
 #[derive(Debug)]
 pub(crate) struct ActivationPairEvidence {
@@ -123,17 +247,28 @@ pub(crate) struct ActivationPairEvidence {
     pub(crate) mod_revision: i64,
     pub(crate) version: i64,
     pub(crate) lease: i64,
+    guard: RawDomainGuard,
 }
 
-impl From<&KvPair> for ActivationPairEvidence {
-    fn from(pair: &KvPair) -> Self {
+impl From<DomainPair> for ActivationPairEvidence {
+    fn from(pair: DomainPair) -> Self {
+        let DomainPair { pair, guard } = pair;
+        let KvPair {
+            key,
+            value,
+            create_revision,
+            mod_revision,
+            version,
+            lease,
+        } = pair;
         Self {
-            key: pair.key.clone(),
-            value: pair.value.clone(),
-            create_revision: pair.create_revision,
-            mod_revision: pair.mod_revision,
-            version: pair.version,
-            lease: pair.lease,
+            key,
+            value,
+            create_revision,
+            mod_revision,
+            version,
+            lease,
+            guard,
         }
     }
 }
@@ -685,14 +820,19 @@ fn parse_domain_key(prefix: &[u8], key: &[u8]) -> Option<u32> {
     Some(value)
 }
 
-async fn scan_domain<B: ControlBackend>(
+async fn scan_domain_pages<B, F>(
     store: &mut Store<B>,
     deadline: Instant,
     anchor: i64,
     index: IndexId,
     shards: &[LogicalShardId],
     kind: DomainKind,
-) -> ControlResult<Vec<KvPair>> {
+    mut accept: F,
+) -> ControlResult<()>
+where
+    B: ControlBackend,
+    F: FnMut(usize, DomainPair) -> ControlResult<()>,
+{
     if shards.is_empty() || shards.len() > usize::try_from(MAX_ACTIVATION_SHARDS).unwrap_or(0) {
         return Err(ControlError::LimitExceeded);
     }
@@ -705,8 +845,8 @@ async fn scan_domain<B: ControlBackend>(
         return Err(ControlError::CorruptMetadata);
     }
     let mut start = prefix.clone();
-    let mut pairs = Vec::with_capacity(shards.len());
     let mut total_bytes = 0usize;
+    let mut processed = 0usize;
     loop {
         if Instant::now() >= deadline {
             return Err(ControlError::Deadline);
@@ -722,20 +862,24 @@ async fn scan_domain<B: ControlBackend>(
                 ),
             )
             .await?;
+        #[cfg(test)]
+        domain_accounting::record_page();
         if reply.revision < anchor {
             return Err(ControlError::CorruptMetadata);
         }
         let page_len = reply.pairs.len();
         let more = reply.more;
-        for pair in reply.pairs {
+        let page: Vec<DomainPair> = reply.pairs.into_iter().map(DomainPair::new).collect();
+        let mut next_start = None;
+        for (page_index, pair) in page.into_iter().enumerate() {
             total_bytes = total_bytes
-                .checked_add(pair.key.len())
-                .and_then(|sum| sum.checked_add(pair.value.len()))
+                .checked_add(pair.pair().key.len())
+                .and_then(|sum| sum.checked_add(pair.pair().value.len()))
                 .ok_or(ControlError::LimitExceeded)?;
             if total_bytes > MAX_ACTIVATION_DOMAIN_BYTES {
                 return Err(ControlError::LimitExceeded);
             }
-            let ordinal = pairs.len();
+            let ordinal = processed;
             if ordinal >= shards.len() {
                 return Err(ControlError::CorruptMetadata);
             }
@@ -744,8 +888,8 @@ async fn scan_domain<B: ControlBackend>(
                 DomainKind::Grant => grant_key(shard),
                 DomainKind::Recovery => recovery_key(shard),
             };
-            if pair.key != expected_key {
-                if let Some(found) = parse_domain_key(&prefix, &pair.key)
+            if pair.pair().key != expected_key {
+                if let Some(found) = parse_domain_key(&prefix, &pair.pair().key)
                     && found > u32::try_from(ordinal).unwrap_or(u32::MAX)
                 {
                     if usize::try_from(found)
@@ -758,31 +902,77 @@ async fn scan_domain<B: ControlBackend>(
                 }
                 return Err(ControlError::CorruptMetadata);
             }
-            validate_domain_pair(&pair, shard, kind, true, true).map_err(map_domain_catalog)?;
-            pairs.push(pair);
+            validate_domain_pair(pair.pair(), shard, kind, true, true)
+                .map_err(map_domain_catalog)?;
+            if more && page_index + 1 == page_len {
+                let mut cursor = pair.pair().key.clone();
+                cursor.push(0);
+                next_start = Some(cursor);
+            }
+            processed += 1;
+            accept(ordinal, pair)?;
         }
         if more {
-            if pairs.len() >= shards.len()
+            if processed >= shards.len()
                 || page_len != usize::try_from(ACTIVATION_DOMAIN_PAGE).unwrap_or(32)
             {
                 return Err(ControlError::CorruptMetadata);
             }
-            let Some(last) = pairs.last() else {
+            let Some(next) = next_start else {
                 return Err(ControlError::CorruptMetadata);
             };
-            start = last.key.clone();
-            start.push(0);
-            if start >= end {
+            if next >= end {
                 return Err(ControlError::CorruptMetadata);
             }
+            start = next;
         } else {
             break;
         }
     }
-    if pairs.len() < shards.len() {
+    if processed < shards.len() {
         return Err(ControlError::MissingAuthority);
     }
-    Ok(pairs)
+    Ok(())
+}
+
+async fn compare_domain<B: ControlBackend>(
+    store: &mut Store<B>,
+    deadline: Instant,
+    anchor: i64,
+    index: IndexId,
+    shards: &[LogicalShardId],
+    kind: DomainKind,
+    evidence: &[ShardActivationEvidence],
+) -> ControlResult<bool> {
+    let mut mismatch = false;
+    scan_domain_pages(
+        store,
+        deadline,
+        anchor,
+        index,
+        shards,
+        kind,
+        |ordinal, pair| {
+            let shard = evidence.get(ordinal).ok_or(ControlError::CorruptMetadata)?;
+            let expected = match kind {
+                DomainKind::Grant => shard.grant_pair(),
+                DomainKind::Recovery => shard.recovery_pair(),
+            };
+            let actual = pair.pair();
+            if actual.key != expected.key
+                || actual.value != expected.value
+                || actual.create_revision != expected.create_revision
+                || actual.mod_revision != expected.mod_revision
+                || actual.version != expected.version
+                || actual.lease != expected.lease
+            {
+                mismatch = true;
+            }
+            Ok(())
+        },
+    )
+    .await?;
+    Ok(mismatch)
 }
 
 struct ShardPlan {
@@ -792,8 +982,6 @@ struct ShardPlan {
 }
 
 struct DomainState {
-    grant_pair: KvPair,
-    recovery_pair: KvPair,
     grant: WriterGrant,
     owner: InstalledOwner,
     generation: RecoveryGeneration,
@@ -803,10 +991,25 @@ struct DomainState {
 struct PreShard {
     plan: ShardPlan,
     domain: DomainState,
+    grant_pair: DomainPair,
+    recovery_pair: DomainPair,
     pointer: PublicationPointer,
     target: SlotTarget,
-    authority: ShardAuthority,
     eligible_readers: Vec<(Assignment, ObservedReader)>,
+}
+
+struct ShardDomainOwner {
+    grant: Option<DomainPair>,
+    recovery: Option<DomainPair>,
+}
+
+impl ShardDomainOwner {
+    const fn empty() -> Self {
+        Self {
+            grant: None,
+            recovery: None,
+        }
+    }
 }
 
 struct ParticipantState {
@@ -985,44 +1188,65 @@ pub(crate) async fn collect<C: Connector, P: ActivationProbe + ?Sized>(
         .ok_or(ControlError::StaleAssignment)?;
     validate_snapshot_binding(&snapshot, managed, &catalog, request)?;
 
-    let plans = build_shard_plans(&snapshot, managed, cluster, &catalog)?;
-    let (participant_states, denial_keys) = validate_participants_with_native(
-        &mut store, &snapshot, managed, roster, deadline, session, native,
+    let mut plans = build_shard_plans(&snapshot, managed, cluster, &catalog)?;
+    let (participant_states, denial_keys, admitted) = validate_participants_with_native(
+        &mut store, &snapshot, &plans, roster, deadline, session, native,
     )
     .await?;
+    for plan in &mut plans {
+        plan.reader_candidates.retain(|assignment| {
+            admitted.contains(&(assignment.node_id(), assignment.incarnation()))
+        });
+        if plan.reader_candidates.is_empty() {
+            return Err(ControlError::StaleAssignment);
+        }
+    }
     check_clock(deadline, session)?;
 
     let shards: Vec<LogicalShardId> = plans.iter().map(|plan| plan.shard).collect();
-    let grant_pairs = scan_domain(
+    let mut owners: Vec<ShardDomainOwner> = (0..shards.len())
+        .map(|_| ShardDomainOwner::empty())
+        .collect();
+    scan_domain_pages(
         &mut store,
         deadline,
         snapshot.revision,
         request.index,
         &shards,
         DomainKind::Grant,
+        |ordinal, pair| {
+            let owner = owners
+                .get_mut(ordinal)
+                .ok_or(ControlError::CorruptMetadata)?;
+            owner.grant = Some(pair);
+            Ok(())
+        },
     )
     .await?;
-    let recovery_pairs = scan_domain(
+    scan_domain_pages(
         &mut store,
         deadline,
         snapshot.revision,
         request.index,
         &shards,
         DomainKind::Recovery,
+        |ordinal, pair| {
+            let owner = owners
+                .get_mut(ordinal)
+                .ok_or(ControlError::CorruptMetadata)?;
+            owner.recovery = Some(pair);
+            Ok(())
+        },
     )
     .await?;
     check_clock(deadline, session)?;
 
+    let mut owners = owners.into_iter();
     let mut pre_shards = Vec::with_capacity(plans.len());
     for (ordinal, plan) in plans.into_iter().enumerate() {
-        let grant_pair = grant_pairs
-            .get(ordinal)
-            .cloned()
-            .ok_or(ControlError::MissingAuthority)?;
-        let recovery_pair = recovery_pairs
-            .get(ordinal)
-            .cloned()
-            .ok_or(ControlError::MissingAuthority)?;
+        let owner = owners.next().ok_or(ControlError::MissingAuthority)?;
+        let grant_pair = owner.grant.ok_or(ControlError::MissingAuthority)?;
+        let recovery_pair = owner.recovery.ok_or(ControlError::MissingAuthority)?;
         let domain = validate_domain_state(&plan, &catalog, &grant_pair, &recovery_pair)?;
         let pointer_value = read_pointer(pointer, plan.shard, deadline, session, &cancel).await?;
         if pointer_value.shard() != plan.shard
@@ -1059,18 +1283,28 @@ pub(crate) async fn collect<C: Connector, P: ActivationProbe + ?Sized>(
         pre_shards.push(PreShard {
             plan,
             domain,
+            grant_pair,
+            recovery_pair,
             pointer: pointer_value,
             target,
-            authority,
             eligible_readers,
         });
     }
     check_clock(deadline, session)?;
 
     let mut shard_evidence = Vec::with_capacity(pre_shards.len());
-    for pre in &pre_shards {
+    for pre in pre_shards {
+        let PreShard {
+            plan,
+            domain,
+            grant_pair,
+            recovery_pair,
+            pointer: pointer_value,
+            target,
+            eligible_readers,
+        } = pre;
         check_clock(deadline, session)?;
-        let writer_request = LifecycleRequest::new(native, pre.plan.writer, None)?;
+        let writer_request = LifecycleRequest::new(native, plan.writer, None)?;
         let writer_result =
             invoke_probe(probe, &writer_request, deadline, session, &cancel).await?;
         let writer_binding = match writer_result {
@@ -1079,9 +1313,9 @@ pub(crate) async fn collect<C: Connector, P: ActivationProbe + ?Sized>(
             }
             _ => return Err(ControlError::StaleAssignment),
         };
-        validate_writer_binding(&pre.plan, &pre.domain, pre.target, &writer_binding)?;
+        validate_writer_binding(&plan, &domain, target, &writer_binding)?;
         let mut matched_reader = None;
-        for (assignment, report) in &pre.eligible_readers {
+        for (assignment, report) in &eligible_readers {
             check_clock(deadline, session)?;
             let reader_request = LifecycleRequest::new(native, *assignment, None)?;
             let reader_result =
@@ -1091,7 +1325,7 @@ pub(crate) async fn collect<C: Connector, P: ActivationProbe + ?Sized>(
                 | LifecycleResult::ReaderCommitted(binding) => binding,
                 _ => continue,
             };
-            if !reader_binding_matches(&binding, *assignment, pre.target, &catalog.binding) {
+            if !reader_binding_matches(&binding, *assignment, target, &catalog.binding) {
                 continue;
             }
             matched_reader = Some((*assignment, *report, binding));
@@ -1101,20 +1335,19 @@ pub(crate) async fn collect<C: Connector, P: ActivationProbe + ?Sized>(
             return Err(ControlError::StaleAssignment);
         };
         shard_evidence.push(ShardActivationEvidence {
-            shard: pre.plan.shard,
-            writer_assignment: pre.plan.writer,
-            writer_grant: pre.domain.grant,
-            installed_owner: pre.domain.owner,
-            pointer: pre.pointer,
-            target: pre.target,
+            shard: plan.shard,
+            writer_assignment: plan.writer,
+            writer_grant: domain.grant,
+            installed_owner: domain.owner,
+            pointer: pointer_value,
+            target,
             writer_binding,
             reader_assignment,
             reader_report,
             reader_binding,
-            grant_pair: ActivationPairEvidence::from(&pre.domain.grant_pair),
-            recovery_pair: ActivationPairEvidence::from(&pre.domain.recovery_pair),
+            grant_pair: ActivationPairEvidence::from(grant_pair),
+            recovery_pair: ActivationPairEvidence::from(recovery_pair),
         });
-        let _ = pre.authority;
     }
     check_clock(deadline, session)?;
 
@@ -1167,25 +1400,27 @@ pub(crate) async fn collect<C: Connector, P: ActivationProbe + ?Sized>(
         native,
     )
     .await?;
-    let fresh_grants = scan_domain(
+    let fresh_grants_changed = compare_domain(
         &mut fresh_store,
         deadline,
         fresh_snapshot.revision,
         request.index,
         &shards,
         DomainKind::Grant,
+        &shard_evidence,
     )
     .await?;
-    let fresh_recoveries = scan_domain(
+    let fresh_recoveries_changed = compare_domain(
         &mut fresh_store,
         deadline,
         fresh_snapshot.revision,
         request.index,
         &shards,
         DomainKind::Recovery,
+        &shard_evidence,
     )
     .await?;
-    if fresh_grants != grant_pairs || fresh_recoveries != recovery_pairs {
+    if fresh_grants_changed || fresh_recoveries_changed {
         return Err(ControlError::StaleAssignment);
     }
     for evidence in &shard_evidence {
@@ -1237,41 +1472,54 @@ pub(crate) async fn collect<C: Connector, P: ActivationProbe + ?Sized>(
 async fn validate_participants_with_native<B: ControlBackend>(
     store: &mut Store<B>,
     snapshot: &Snapshot,
-    managed: &ManagedRecord,
+    plans: &[ShardPlan],
     roster: &EnrollmentRoster,
     deadline: Instant,
     session: &CoordinatorSession,
     native: u64,
-) -> ControlResult<(Vec<ParticipantState>, Vec<Vec<u8>>)> {
-    let mut participants: BTreeSet<(NodeId, Incarnation)> = BTreeSet::new();
-    for shard in &managed.shards {
-        if let Some(writer) = &shard.writer {
-            participants.insert((writer.node_id, writer.incarnation));
-        }
-        for reader in &shard.readers {
-            participants.insert((reader.node_id, reader.incarnation));
+) -> ControlResult<(
+    Vec<ParticipantState>,
+    Vec<Vec<u8>>,
+    BTreeSet<(NodeId, Incarnation)>,
+)> {
+    let mut targets: BTreeSet<(NodeId, Incarnation)> = BTreeSet::new();
+    let mut mandatory: BTreeSet<(NodeId, Incarnation)> = BTreeSet::new();
+    for plan in plans {
+        let writer = (plan.writer.node_id(), plan.writer.incarnation());
+        targets.insert(writer);
+        mandatory.insert(writer);
+        for reader in &plan.reader_candidates {
+            targets.insert((reader.node_id(), reader.incarnation()));
         }
     }
-    if participants.len() > MAX_NODES {
+    if targets.len() > MAX_NODES {
         return Err(ControlError::LimitExceeded);
     }
     let cluster = *snapshot.cluster_id.as_bytes();
-    let mut observations = Vec::with_capacity(participants.len());
-    let mut denial_keys = Vec::with_capacity(participants.len());
-    for (node, incarnation) in participants {
+    let mut observations = Vec::with_capacity(targets.len());
+    let mut denial_keys = Vec::with_capacity(targets.len());
+    let mut admitted = BTreeSet::new();
+    for (node, incarnation) in targets {
         check_clock(deadline, session)?;
-        let entry = roster
-            .find_node(node, incarnation)
-            .ok_or(ControlError::MissingAuthority)?;
+        let is_mandatory = mandatory.contains(&(node, incarnation));
+        let Some(entry) = roster.find_node(node, incarnation) else {
+            if is_mandatory {
+                return Err(ControlError::MissingAuthority);
+            }
+            continue;
+        };
         let observed = store
             .observe_enrollment(deadline, snapshot.revision, entry)
             .await
             .map_err(map_enrollment)?;
-        observed
-            .complete_binding(&cluster, native, entry)
-            .map_err(map_enrollment)?;
+        match observed.complete_binding(&cluster, native, entry) {
+            Ok(_) => {}
+            Err(ControlError::NotFound | ControlError::Revoked) if !is_mandatory => continue,
+            Err(error) => return Err(map_enrollment(error)),
+        }
         let denial = crate::enrollment::denial_key(&cluster, node, incarnation);
         denial_keys.push(denial);
+        admitted.insert((node, incarnation));
         observations.push(ParticipantState {
             entry: entry.clone(),
             observation: observed,
@@ -1282,7 +1530,7 @@ async fn validate_participants_with_native<B: ControlBackend>(
     if denial_keys.len() > MAX_ACTIVATION_DENIAL_GUARDS {
         return Err(ControlError::LimitExceeded);
     }
-    Ok((observations, denial_keys))
+    Ok((observations, denial_keys, admitted))
 }
 
 async fn revalidate_participants<B: ControlBackend>(
@@ -1317,17 +1565,19 @@ async fn revalidate_participants<B: ControlBackend>(
 fn validate_domain_state(
     plan: &ShardPlan,
     catalog: &ActivationCatalogContext,
-    grant_pair: &KvPair,
-    recovery_pair: &KvPair,
+    grant_pair: &DomainPair,
+    recovery_pair: &DomainPair,
 ) -> ControlResult<DomainState> {
-    validate_domain_pair(grant_pair, plan.shard, DomainKind::Grant, true, true)
+    let grant_kv = grant_pair.pair();
+    let recovery_kv = recovery_pair.pair();
+    validate_domain_pair(grant_kv, plan.shard, DomainKind::Grant, true, true)
         .map_err(map_domain_catalog)?;
-    validate_domain_pair(recovery_pair, plan.shard, DomainKind::Recovery, true, true)
+    validate_domain_pair(recovery_kv, plan.shard, DomainKind::Recovery, true, true)
         .map_err(map_domain_catalog)?;
     let allocation =
-        GrantAllocation::decode(&grant_pair.value).map_err(|_| ControlError::CorruptMetadata)?;
+        GrantAllocation::decode(&grant_kv.value).map_err(|_| ControlError::CorruptMetadata)?;
     let recovery =
-        RecoveryControl::decode(&recovery_pair.value).map_err(|_| ControlError::CorruptMetadata)?;
+        RecoveryControl::decode(&recovery_kv.value).map_err(|_| ControlError::CorruptMetadata)?;
     let generation = RecoveryGeneration::new(allocation.recovery_generation)
         .map_err(|_| ControlError::CorruptMetadata)?;
     let gate_operation = normal_recovery_gate(plan.shard, generation, &allocation, &recovery)?;
@@ -1356,8 +1606,6 @@ fn validate_domain_state(
     )
     .map_err(|_| ControlError::CorruptMetadata)?;
     Ok(DomainState {
-        grant_pair: grant_pair.clone(),
-        recovery_pair: recovery_pair.clone(),
         grant,
         owner,
         generation,

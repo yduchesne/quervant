@@ -25,10 +25,10 @@ use crate::catalog::{
     ProvisioningOperationId, RoutingTopology, SchemaVersion,
 };
 use crate::control::activation::{
-    ACTIVATION_DOMAIN_PAGE, ACTIVATION_PREFIX_GUARDS, ActivationEvidence, ActivationPlannedCompare,
-    ActivationPlannedWrite, ActivationProbe, ActivationRequest, MAX_ACTIVATION_COMPARES,
-    MAX_ACTIVATION_DOMAIN_BYTES, MAX_PLANNED_ACTIVATION_COMPARES, plan_activation_guards,
-    validate_activation_guard_projection,
+    ACTIVATION_DOMAIN_PAGE, ACTIVATION_PREFIX_GUARDS, ActivationEvidence, ActivationPairEvidence,
+    ActivationPlannedCompare, ActivationPlannedWrite, ActivationProbe, ActivationRequest,
+    MAX_ACTIVATION_COMPARES, MAX_ACTIVATION_DOMAIN_BYTES, MAX_PLANNED_ACTIVATION_COMPARES,
+    domain_accounting, plan_activation_guards, validate_activation_guard_projection,
 };
 use crate::control::driver::stored_writer_grant;
 use crate::control::lifecycle::{LifecycleRequest, LifecycleResult, WriterSlotBinding};
@@ -39,7 +39,8 @@ use crate::control::types::{
     ShardRecord, StoredReport, WriterRecord,
 };
 use crate::enrollment::{
-    EnrollmentEntry, EnrollmentRoster, decode_binding, denial_key, encode_denial,
+    EnrollmentEntry, EnrollmentRoster, count_key, decode_binding, denial_key, encode_denial,
+    leaf_key, node_key, principal_key,
 };
 use crate::publication::{
     GrantId, InstalledOwner, OwnerEpoch, PointerRevision, PublicationPointer, RecoveryGeneration,
@@ -234,6 +235,7 @@ struct ScriptedProbe {
     sequences: Mutex<BTreeMap<ProbeKey, VecDeque<LifecycleResult>>>,
     calls: Mutex<Vec<(LifecycleRequest, Duration)>>,
     barrier: Mutex<Option<ProbeBarrier>>,
+    barrier_for: Mutex<Option<ProbeKey>>,
     active: AtomicUsize,
     peak: AtomicUsize,
 }
@@ -245,6 +247,7 @@ impl ScriptedProbe {
             sequences: Mutex::new(BTreeMap::new()),
             calls: Mutex::new(Vec::new()),
             barrier: Mutex::new(None),
+            barrier_for: Mutex::new(None),
             active: AtomicUsize::new(0),
             peak: AtomicUsize::new(0),
         })
@@ -278,6 +281,17 @@ impl ScriptedProbe {
             .count()
     }
     fn arm_barrier(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        *self.barrier_for.lock().unwrap() = None;
+        self.arm_barrier_inner()
+    }
+    fn arm_barrier_for(
+        &self,
+        assignment: Assignment,
+    ) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        *self.barrier_for.lock().unwrap() = Some(probe_key(assignment));
+        self.arm_barrier_inner()
+    }
+    fn arm_barrier_inner(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
         let (arrived_tx, arrived_rx) = oneshot::channel();
         let (release_tx, release_rx) = oneshot::channel();
         *self.barrier.lock().unwrap() = Some(ProbeBarrier {
@@ -314,7 +328,16 @@ impl ActivationProbe for ScriptedProbe {
             self.peak.fetch_max(active, AtomicOrdering::SeqCst);
             let _guard = ProbeActiveGuard(&self.active);
             self.calls.lock().unwrap().push((*request, timeout));
-            let barrier = self.barrier.lock().unwrap().take();
+            let barrier = {
+                let key = probe_key(request.assignment);
+                let mut target = self.barrier_for.lock().unwrap();
+                if target.as_ref().is_none_or(|expected| *expected == key) {
+                    *target = None;
+                    self.barrier.lock().unwrap().take()
+                } else {
+                    None
+                }
+            };
             if let Some(barrier) = barrier {
                 let _ = barrier.arrived.send(());
                 tokio::select! {
@@ -360,6 +383,19 @@ impl ActivationFixture {
         target_readers: u8,
         targets: Vec<SlotTarget>,
     ) -> Self {
+        let roster_nodes: Vec<u64> = (1..=node_count)
+            .map(|n| u64::try_from(n).unwrap())
+            .collect();
+        Self::new_with_roster_nodes(count, node_count, target_readers, targets, &roster_nodes).await
+    }
+
+    async fn new_with_roster_nodes(
+        count: u32,
+        node_count: usize,
+        target_readers: u8,
+        targets: Vec<SlotTarget>,
+        roster_nodes: &[u64],
+    ) -> Self {
         assert_eq!(targets.len(), usize::try_from(count).unwrap());
         let (model, seed) = model_with_catalog(count);
         let connector = FakeConnector::new(model.clone());
@@ -367,9 +403,7 @@ impl ActivationFixture {
         let roster = EnrollmentRoster::new(
             cid(),
             NATIVE,
-            (1..=node_count)
-                .map(|n| entry_for(u64::try_from(n).unwrap()))
-                .collect(),
+            roster_nodes.iter().map(|n| entry_for(*n)).collect(),
         )
         .unwrap();
         let mut coord = CoordinatorDriver::with_enrollment(
@@ -402,12 +436,9 @@ impl ActivationFixture {
             nodes.push(node);
         }
         coord.bootstrap_enrollment().await.unwrap();
-        for n in 1..=node_count {
+        for &n in roster_nodes {
             coord
-                .enrol_node(
-                    node_id(u64::try_from(n).unwrap()),
-                    Incarnation::new(1).unwrap(),
-                )
+                .enrol_node(node_id(n), Incarnation::new(1).unwrap())
                 .await
                 .unwrap();
         }
@@ -556,6 +587,54 @@ impl ActivationFixture {
     fn model_image(&self) -> Image {
         model_image(&self.model.lock().unwrap())
     }
+}
+
+async fn fixture_with_readers(readers: &[(u64, ReaderMode)]) -> ActivationFixture {
+    let max_node = readers
+        .iter()
+        .map(|(node, _)| usize::try_from(*node).unwrap())
+        .max()
+        .unwrap_or(1)
+        .max(1);
+    let roster_nodes: Vec<u64> = (1..=u64::try_from(max_node).unwrap()).collect();
+    fixture_with_readers_for_roster(readers, &roster_nodes).await
+}
+
+async fn fixture_with_readers_for_roster(
+    readers: &[(u64, ReaderMode)],
+    roster_nodes: &[u64],
+) -> ActivationFixture {
+    let max_node = readers
+        .iter()
+        .map(|(node, _)| usize::try_from(*node).unwrap())
+        .max()
+        .unwrap_or(1)
+        .max(1);
+    let mut fixture = ActivationFixture::new_with_roster_nodes(
+        1,
+        max_node,
+        1,
+        vec![SlotTarget::Empty],
+        roster_nodes,
+    )
+    .await;
+    let assignment_rev = fixture.managed().shards[0].writer.unwrap().assignment_rev;
+    rewrite_state(&fixture.model, |state| {
+        state.managed[0].shards[0].readers = readers
+            .iter()
+            .map(|(node, mode)| ReaderRecord {
+                node_id: node_id(*node),
+                incarnation: Incarnation::new(1).unwrap(),
+                assignment_rev,
+                mode: *mode,
+            })
+            .collect();
+    });
+    let managed = fixture.managed();
+    let targets = fixture.targets.clone();
+    refresh_live_reports(&fixture.model, &managed, &targets);
+    fixture.install_positive_probes();
+    fixture
 }
 
 fn shard_of(count: u32, ordinal: u32) -> LogicalShardId {
@@ -849,6 +928,98 @@ fn inject_denial(model: &Arc<Mutex<Model>>, node: NodeId, incarnation: Incarnati
     let value = encode_denial(&cluster, NATIVE, &binding).unwrap();
     let at = model_guard.revision + 1;
     model_guard.put_at(at, key, value, 0);
+}
+
+fn enrollment_binding_keys(node: u64) -> [Vec<u8>; 3] {
+    let cluster = *cid().as_bytes();
+    let entry = entry_for(node);
+    [
+        principal_key(&cluster, entry.principal_bytes()).unwrap(),
+        leaf_key(&cluster, entry.fingerprint()),
+        node_key(&cluster, entry.node(), entry.incarnation()),
+    ]
+}
+
+fn delete_enrollment_binding(model: &Arc<Mutex<Model>>, node: u64) {
+    let keys = enrollment_binding_keys(node);
+    let mut model = model.lock().unwrap();
+    let at = model.revision + 1;
+    for key in keys {
+        model.delete_at(at, &key);
+    }
+}
+
+fn rewrite_enrollment_key_lease(model: &Arc<Mutex<Model>>, node: u64, lease: i64) {
+    let key = enrollment_binding_keys(node)[0].clone();
+    let mut model = model.lock().unwrap();
+    let value = model.current(&key).unwrap().value.clone();
+    let at = model.revision + 1;
+    model.put_at(at, key, value, lease);
+}
+
+fn corrupt_enrollment_binding_value(model: &Arc<Mutex<Model>>, node: u64) {
+    let key = enrollment_binding_keys(node)[2].clone();
+    let mut model = model.lock().unwrap();
+    let versions = model.data.get_mut(&key).unwrap();
+    versions.last_mut().unwrap().value[0] ^= 0xff;
+}
+
+fn conflict_enrollment_identity(model: &Arc<Mutex<Model>>, node: u64, source: u64) {
+    let cluster = *cid().as_bytes();
+    let source_entry = entry_for(source);
+    let source_key = node_key(&cluster, source_entry.node(), source_entry.incarnation());
+    let keys = enrollment_binding_keys(node);
+    let mut model = model.lock().unwrap();
+    let source_value = model.current(&source_key).unwrap().value.clone();
+    for key in keys {
+        let versions = model.data.get_mut(&key).unwrap();
+        versions.last_mut().unwrap().value = source_value.clone();
+    }
+}
+
+fn corrupt_denial(model: &Arc<Mutex<Model>>, node: u64) {
+    inject_denial(model, node_id(node), Incarnation::new(1).unwrap());
+    let cluster = *cid().as_bytes();
+    let key = denial_key(&cluster, node_id(node), Incarnation::new(1).unwrap());
+    let mut model = model.lock().unwrap();
+    let mut value = model.current(&key).unwrap().value.clone();
+    value[0] ^= 0xff;
+    let at = model.revision + 1;
+    model.put_at(at, key, value, 0);
+}
+
+fn enrollment_node_key_reads(connector: &FakeConnector, node: u64) -> usize {
+    let cluster = *cid().as_bytes();
+    let key = node_key(&cluster, node_id(node), Incarnation::new(1).unwrap());
+    connector
+        .invocations()
+        .iter()
+        .filter(|invocation| {
+            matches!(
+                invocation,
+                ScriptInvocation::Range(spec)
+                    if spec.end.is_none() && spec.start == key
+            )
+        })
+        .count()
+}
+
+fn domain_range_invocations(connector: &FakeConnector) -> usize {
+    connector
+        .invocations()
+        .iter()
+        .filter(|invocation| match invocation {
+            ScriptInvocation::Range(spec) => {
+                spec.end.is_some()
+                    && spec.revision.is_some()
+                    && (spec.start.starts_with(b"/quervant/v1/publication/grants/")
+                        || spec
+                            .start
+                            .starts_with(b"/quervant/v1/publication/recovery/"))
+            }
+            _ => false,
+        })
+        .count()
 }
 
 fn page_request(model: &Model, prefix: &[u8], anchor: i64, start: Vec<u8>) -> RangeSpec {
@@ -1891,4 +2062,589 @@ async fn activation_n12_retry_is_fresh_without_cached_evidence() {
     assert_eq!(fixture.probe.calls_for(reader), 1);
     assert!(fixture.pointers.reads() > before_reads);
     assert!(fixture.probe.calls().len() > before_calls);
+}
+
+// F1 — an irrelevant nonqualifying reader row (denied Drain) must not block a
+// valid enrolled Assign reader.
+#[tokio::test]
+async fn activation_f1_denied_drain_reader_does_not_block_valid_assign_reader() {
+    let mut fixture =
+        fixture_with_readers(&[(2, ReaderMode::Drain), (3, ReaderMode::Assign)]).await;
+    inject_denial(&fixture.model, node_id(2), Incarnation::new(1).unwrap());
+    let before = fixture.model_image();
+    let managed = fixture.managed();
+    let shard_record = &managed.shards[0];
+    let drain = fixture.reader_assignment(0, shard_record, &shard_record.readers[0]);
+    let assign = fixture.reader_assignment(0, shard_record, &shard_record.readers[1]);
+    let evidence = fixture
+        .collect()
+        .await
+        .expect("valid Assign reader must still qualify beside denied Drain row");
+    assert_eq!(
+        evidence.shards()[0].writer_assignment().node_id(),
+        node_id(1)
+    );
+    assert_eq!(evidence.shards()[0].reader_assignment(), assign);
+    assert_eq!(fixture.probe.calls_for(drain), 0);
+    assert_eq!(fixture.probe.calls_for(assign), 1);
+    assert_eq!(fixture.probe.calls().len(), 2);
+    assert_eq!(fixture.pointers.reads(), 2);
+    assert_eq!(fixture.model_image(), before);
+}
+
+fn model_domain_pair(model: &Model, key: &[u8]) -> KvPair {
+    let version = model.current(key).expect("seeded domain pair");
+    KvPair {
+        key: key.to_vec(),
+        value: version.value.clone(),
+        create_revision: version.create_revision,
+        mod_revision: version.mod_revision,
+        version: version.version,
+        lease: version.lease,
+    }
+}
+
+fn model_domain_payload_bounds(model: &Model, shard_count: u32) -> (usize, usize) {
+    let mut total = 0usize;
+    let mut max_page = 0usize;
+    for domain_keys in [
+        (0..shard_count)
+            .map(|ordinal| grant_key(shard_of(shard_count, ordinal)))
+            .collect::<Vec<_>>(),
+        (0..shard_count)
+            .map(|ordinal| recovery_key(shard_of(shard_count, ordinal)))
+            .collect::<Vec<_>>(),
+    ] {
+        for key in &domain_keys {
+            let pair = model_domain_pair(model, key);
+            total += pair.key.len() + pair.value.len();
+        }
+        for chunk in domain_keys.chunks(ACTIVATION_DOMAIN_PAGE as usize) {
+            let page: usize = chunk
+                .iter()
+                .map(|key| {
+                    let pair = model_domain_pair(model, key);
+                    pair.key.len() + pair.value.len()
+                })
+                .sum();
+            max_page = max_page.max(page);
+        }
+    }
+    (total, max_page)
+}
+
+fn assert_pair_evidence_matches(evidence: &ActivationPairEvidence, pair: &KvPair) {
+    assert_eq!(evidence.key, pair.key);
+    assert_eq!(evidence.value, pair.value);
+    assert_eq!(evidence.create_revision, pair.create_revision);
+    assert_eq!(evidence.mod_revision, pair.mod_revision);
+    assert_eq!(evidence.version, pair.version);
+    assert_eq!(evidence.lease, pair.lease);
+}
+
+// F2 — one retained raw copy per initial domain pair plus at most one response
+// page, with exact final identities and zero retained pairs after release.
+#[tokio::test]
+async fn activation_f2_domain_payload_ownership_and_incremental_recheck() {
+    let mut fixture = ActivationFixture::new(128, 16, 2, vec![SlotTarget::Empty; 128]).await;
+    let (retained_bytes, max_page_bytes) = {
+        let model = fixture.model.lock().unwrap();
+        model_domain_payload_bounds(&model, 128)
+    };
+    let before = fixture.model_image();
+    domain_accounting::reset();
+    let evidence = fixture.collect().await.expect("128-shard evidence");
+    let usage = domain_accounting::snapshot();
+    assert_eq!(usage.pages, 16, "four pages x two domains x two anchors");
+    let bound = retained_bytes + max_page_bytes;
+    assert!(
+        usage.peak_bytes <= bound,
+        "peak raw domain bytes {} exceeded one retained copy {retained_bytes} plus one page {max_page_bytes} = {bound}",
+        usage.peak_bytes
+    );
+    assert!(
+        usage.peak_pairs <= 256 + 32,
+        "peak raw domain pair ownership {} exceeded 256 retained + 32 page",
+        usage.peak_pairs
+    );
+    assert_eq!(usage.live_pairs, 256);
+    assert_eq!(usage.live_bytes, retained_bytes);
+    {
+        let model = fixture.model.lock().unwrap();
+        for (ordinal, shard) in evidence.shards().iter().enumerate() {
+            let shard_id = shard_of(128, u32::try_from(ordinal).unwrap());
+            let grant = model_domain_pair(&model, &grant_key(shard_id));
+            let recovery = model_domain_pair(&model, &recovery_key(shard_id));
+            assert_eq!(shard.shard(), shard_id);
+            assert_pair_evidence_matches(shard.grant_pair(), &grant);
+            assert_pair_evidence_matches(shard.recovery_pair(), &recovery);
+        }
+    }
+    assert_eq!(fixture.model_image(), before);
+    drop(evidence);
+    let released = domain_accounting::snapshot();
+    assert_eq!(released.live_pairs, 0, "evidence release owns no raw pairs");
+    assert_eq!(released.live_bytes, 0, "evidence release frees all payload");
+
+    // Cancellation while parked at the first probe releases every owned pair.
+    domain_accounting::reset();
+    let (arrived, _release) = fixture.probe.arm_barrier();
+    let mut future = Box::pin(fixture.collect());
+    let mut arrived = arrived;
+    tokio::select! {
+        biased;
+        result = &mut arrived => result.unwrap(),
+        result = &mut future => panic!("unexpected completion before cancellation: {result:?}"),
+    }
+    let parked = domain_accounting::snapshot();
+    assert_eq!(parked.pages, 8, "initial four grant + four recovery pages");
+    assert_eq!(parked.live_pairs, 256);
+    assert_eq!(parked.live_bytes, retained_bytes);
+    assert!(parked.peak_bytes <= bound);
+    drop(future);
+    assert_eq!(fixture.probe.active(), 0);
+    let cancelled = domain_accounting::snapshot();
+    assert_eq!(cancelled.live_pairs, 0);
+    assert_eq!(cancelled.live_bytes, 0);
+
+    // A later explicit invocation re-observes and succeeds fresh.
+    domain_accounting::reset();
+    let retry = fixture
+        .collect()
+        .await
+        .expect("fresh retry after cancellation");
+    assert_eq!(retry.shards().len(), 128);
+    drop(retry);
+    let retried = domain_accounting::snapshot();
+    assert_eq!(retried.live_pairs, 0);
+    assert_eq!(retried.live_bytes, 0);
+}
+
+// F2 — a changed last shard (grant MVCC-only or recovery value) during a
+// parked probe refuses at the fresh scan without retained ownership.
+#[tokio::test]
+async fn activation_f2_changed_last_shard_during_parked_probe_refuses() {
+    #[derive(Clone, Copy, Debug)]
+    enum Change {
+        GrantMvcc,
+        GrantValue,
+        RecoveryValue,
+    }
+    for change in [Change::GrantMvcc, Change::GrantValue, Change::RecoveryValue] {
+        let mut fixture = ActivationFixture::new(33, 2, 1, vec![SlotTarget::Empty; 33]).await;
+        let shard = fixture.shard(32);
+        let (arrived, release) = fixture.probe.arm_barrier();
+        let model = fixture.model.clone();
+        let before = fixture.model_image();
+        let txn_before = txn_invocations(&fixture.connector);
+        let mutation = async move {
+            arrived.await.unwrap();
+            let mut model = model.lock().unwrap();
+            match change {
+                Change::GrantMvcc => {
+                    let pair = model.current(&grant_key(shard)).unwrap().clone();
+                    let at = model.revision + 1;
+                    model.put_at(at, grant_key(shard), pair.value, 0);
+                }
+                Change::GrantValue => {
+                    let pair = model.current(&grant_key(shard)).unwrap().clone();
+                    let mut record = GrantAllocation::decode(&pair.value).unwrap();
+                    record.highest_epoch = Some(2);
+                    let grant_record = record.grant.as_mut().unwrap();
+                    let mut id = [0u8; 16];
+                    id[..8].copy_from_slice(&1u64.to_be_bytes());
+                    id[8..].copy_from_slice(&2u64.to_be_bytes());
+                    grant_record.grant_id = id;
+                    let at = model.revision + 1;
+                    model.put_at(at, grant_key(shard), record.encode().unwrap(), 0);
+                }
+                Change::RecoveryValue => {
+                    let mut pair = [0u8; 16];
+                    pair[..8].copy_from_slice(&1u64.to_be_bytes());
+                    pair[8..].copy_from_slice(&2u64.to_be_bytes());
+                    let record = RecoveryControl::operational(shard, PHASE_FENCING, pair).unwrap();
+                    let at = model.revision + 1;
+                    model.put_at(at, recovery_key(shard), record.encode().unwrap(), 0);
+                }
+            }
+            let _ = release.send(());
+        };
+        domain_accounting::reset();
+        let (result, ()) = tokio::join!(fixture.collect(), mutation);
+        assert_eq!(
+            result.unwrap_err(),
+            ControlError::StaleAssignment,
+            "{change:?} must be rejected at the fresh scan"
+        );
+        let usage = domain_accounting::snapshot();
+        assert_eq!(
+            usage.pages, 8,
+            "{change:?} scans two pages per domain at both anchors"
+        );
+        assert_eq!(usage.live_pairs, 0, "{change:?} releases all pairs");
+        assert_eq!(usage.live_bytes, 0, "{change:?} releases all payload");
+        assert!(usage.peak_pairs <= 66 + 32);
+        assert_eq!(fixture.probe.active(), 0);
+        assert_eq!(txn_invocations(&fixture.connector), txn_before);
+        assert_eq!(fixture.model_image().0, before.0 + 1);
+    }
+}
+
+// F1 — optional reader absence/revocation is classified before admission and
+// never rescues or poisons another valid reader; all-ineligible rows refuse
+// before any QPUB probe or domain read.
+#[tokio::test]
+async fn activation_f1_optional_reader_absent_and_revoked_binding() {
+    // Absent binding index on optional node 2 permits the valid node 3.
+    let mut absent =
+        fixture_with_readers(&[(2, ReaderMode::Assign), (3, ReaderMode::Assign)]).await;
+    delete_enrollment_binding(&absent.model, 2);
+    let before = absent.model_image();
+    let managed = absent.managed();
+    let shard_record = &managed.shards[0];
+    let absent_assignment = absent.reader_assignment(0, shard_record, &shard_record.readers[0]);
+    let valid_assignment = absent.reader_assignment(0, shard_record, &shard_record.readers[1]);
+    let absent_reads_before = [
+        enrollment_node_key_reads(&absent.connector, 1),
+        enrollment_node_key_reads(&absent.connector, 2),
+        enrollment_node_key_reads(&absent.connector, 3),
+    ];
+    let evidence = absent
+        .collect()
+        .await
+        .expect("absent optional binding skipped");
+    assert_eq!(evidence.shards()[0].reader_assignment(), valid_assignment);
+    assert_eq!(absent.probe.calls_for(absent_assignment), 0);
+    assert_eq!(absent.probe.calls_for(valid_assignment), 1);
+    assert_eq!(absent.pointers.reads(), 2);
+    assert_eq!(absent.model_image(), before);
+    assert_eq!(
+        enrollment_node_key_reads(&absent.connector, 2) - absent_reads_before[1],
+        1
+    );
+    assert_eq!(
+        enrollment_node_key_reads(&absent.connector, 3) - absent_reads_before[2],
+        2
+    );
+    assert_eq!(
+        enrollment_node_key_reads(&absent.connector, 1) - absent_reads_before[0],
+        2
+    );
+    let cluster = *cid().as_bytes();
+    let mut expected_denials = vec![
+        denial_key(&cluster, node_id(1), Incarnation::new(1).unwrap()),
+        denial_key(&cluster, node_id(3), Incarnation::new(1).unwrap()),
+    ];
+    expected_denials.sort();
+    assert_eq!(evidence.denial_keys(), expected_denials.as_slice());
+
+    // Revoked denial on optional node 2 permits the valid node 3 and does not
+    // retain the excluded node as a denial guard.
+    let mut revoked =
+        fixture_with_readers(&[(2, ReaderMode::Assign), (3, ReaderMode::Assign)]).await;
+    inject_denial(&revoked.model, node_id(2), Incarnation::new(1).unwrap());
+    let before = revoked.model_image();
+    let managed = revoked.managed();
+    let shard_record = &managed.shards[0];
+    let revoked_assignment = revoked.reader_assignment(0, shard_record, &shard_record.readers[0]);
+    let valid_assignment = revoked.reader_assignment(0, shard_record, &shard_record.readers[1]);
+    let revoked_reads_before = [
+        enrollment_node_key_reads(&revoked.connector, 1),
+        enrollment_node_key_reads(&revoked.connector, 2),
+        enrollment_node_key_reads(&revoked.connector, 3),
+    ];
+    let evidence = revoked
+        .collect()
+        .await
+        .expect("revoked optional binding skipped");
+    assert_eq!(evidence.shards()[0].reader_assignment(), valid_assignment);
+    assert_eq!(revoked.probe.calls_for(revoked_assignment), 0);
+    assert_eq!(revoked.probe.calls_for(valid_assignment), 1);
+    assert_eq!(revoked.pointers.reads(), 2);
+    assert_eq!(revoked.model_image(), before);
+    assert_eq!(evidence.denial_keys(), expected_denials.as_slice());
+    assert_eq!(
+        enrollment_node_key_reads(&revoked.connector, 2) - revoked_reads_before[1],
+        1
+    );
+    assert_eq!(
+        enrollment_node_key_reads(&revoked.connector, 3) - revoked_reads_before[2],
+        2
+    );
+
+    // Absent roster entry for optional node 2 permits the valid node 3 without
+    // any enrolment observation for the unlisted node.
+    let mut unlisted = fixture_with_readers_for_roster(
+        &[(2, ReaderMode::Assign), (3, ReaderMode::Assign)],
+        &[1, 3],
+    )
+    .await;
+    let before = unlisted.model_image();
+    let managed = unlisted.managed();
+    let shard_record = &managed.shards[0];
+    let unlisted_assignment = unlisted.reader_assignment(0, shard_record, &shard_record.readers[0]);
+    let valid_assignment = unlisted.reader_assignment(0, shard_record, &shard_record.readers[1]);
+    let unlisted_reads_before = [
+        enrollment_node_key_reads(&unlisted.connector, 1),
+        enrollment_node_key_reads(&unlisted.connector, 2),
+        enrollment_node_key_reads(&unlisted.connector, 3),
+    ];
+    let evidence = unlisted
+        .collect()
+        .await
+        .expect("unlisted optional reader skipped");
+    assert_eq!(evidence.shards()[0].reader_assignment(), valid_assignment);
+    assert_eq!(unlisted.probe.calls_for(unlisted_assignment), 0);
+    assert_eq!(unlisted.probe.calls_for(valid_assignment), 1);
+    assert_eq!(unlisted.pointers.reads(), 2);
+    assert_eq!(unlisted.model_image(), before);
+    assert_eq!(enrollment_node_key_reads(&unlisted.connector, 2), 0);
+    assert_eq!(
+        enrollment_node_key_reads(&unlisted.connector, 3) - unlisted_reads_before[2],
+        2
+    );
+    assert_eq!(
+        enrollment_node_key_reads(&unlisted.connector, 1) - unlisted_reads_before[0],
+        2
+    );
+    assert_eq!(evidence.denial_keys(), expected_denials.as_slice());
+
+    // Sole optional reader absent, revoked, or unlisted refuses cheaply with no
+    // QPUB, probe, or domain work.
+    for case in ["absent", "revoked", "unlisted"] {
+        let (mut fixture, assignment) = match case {
+            "absent" => {
+                let fixture = fixture_with_readers(&[(2, ReaderMode::Assign)]).await;
+                delete_enrollment_binding(&fixture.model, 2);
+                let managed = fixture.managed();
+                let assignment =
+                    fixture.reader_assignment(0, &managed.shards[0], &managed.shards[0].readers[0]);
+                (fixture, assignment)
+            }
+            "revoked" => {
+                let fixture = fixture_with_readers(&[(2, ReaderMode::Assign)]).await;
+                inject_denial(&fixture.model, node_id(2), Incarnation::new(1).unwrap());
+                let managed = fixture.managed();
+                let assignment =
+                    fixture.reader_assignment(0, &managed.shards[0], &managed.shards[0].readers[0]);
+                (fixture, assignment)
+            }
+            "unlisted" => {
+                let fixture =
+                    fixture_with_readers_for_roster(&[(2, ReaderMode::Assign)], &[1]).await;
+                let managed = fixture.managed();
+                let assignment =
+                    fixture.reader_assignment(0, &managed.shards[0], &managed.shards[0].readers[0]);
+                (fixture, assignment)
+            }
+            _ => unreachable!(),
+        };
+        let before = fixture.model_image();
+        let domains_before = domain_range_invocations(&fixture.connector);
+        assert_eq!(
+            fixture.collect().await.unwrap_err(),
+            ControlError::StaleAssignment,
+            "{case} sole reader must refuse before QPUB/probes"
+        );
+        assert_eq!(fixture.pointers.reads(), 0);
+        assert_eq!(fixture.probe.calls().len(), 0);
+        assert_eq!(fixture.probe.calls_for(assignment), 0);
+        assert_eq!(
+            domain_range_invocations(&fixture.connector),
+            domains_before,
+            "{case} sole reader refuses before domain scans"
+        );
+        assert_eq!(fixture.model_image(), before);
+    }
+
+    // All-ineligible reader rows refuse before any QPUB or probe.
+    let mut all_denied =
+        fixture_with_readers(&[(2, ReaderMode::Assign), (3, ReaderMode::Assign)]).await;
+    inject_denial(&all_denied.model, node_id(2), Incarnation::new(1).unwrap());
+    inject_denial(&all_denied.model, node_id(3), Incarnation::new(1).unwrap());
+    let before = all_denied.model_image();
+    assert_eq!(
+        all_denied.collect().await.unwrap_err(),
+        ControlError::StaleAssignment
+    );
+    assert_eq!(all_denied.pointers.reads(), 0);
+    assert_eq!(all_denied.probe.calls().len(), 0);
+    assert_eq!(all_denied.model_image(), before);
+}
+
+// F1 — uncertain or malformed optional-reader observations fail the attempt
+// with the existing typed safe errors rather than being treated as absence.
+#[tokio::test]
+async fn activation_f1_optional_reader_errors_are_not_silently_excluded() {
+    #[derive(Clone, Copy, Debug)]
+    enum Fault {
+        MissingCounter,
+        LeasedBinding,
+        MalformedBinding,
+        MalformedDenial,
+        IdentityConflict,
+        ReadUnavailable,
+        ReadPermissionDenied,
+        ReadCompacted,
+        ReadDeadline,
+    }
+    for fault in [
+        Fault::MissingCounter,
+        Fault::LeasedBinding,
+        Fault::MalformedBinding,
+        Fault::MalformedDenial,
+        Fault::IdentityConflict,
+        Fault::ReadUnavailable,
+        Fault::ReadPermissionDenied,
+        Fault::ReadCompacted,
+        Fault::ReadDeadline,
+    ] {
+        let mut fixture =
+            fixture_with_readers(&[(2, ReaderMode::Assign), (3, ReaderMode::Assign)]).await;
+        match fault {
+            Fault::MissingCounter => {
+                let key = count_key(cid().as_bytes());
+                let mut model = fixture.model.lock().unwrap();
+                let at = model.revision + 1;
+                model.delete_at(at, &key);
+            }
+            Fault::LeasedBinding => rewrite_enrollment_key_lease(&fixture.model, 2, 7),
+            Fault::MalformedBinding => corrupt_enrollment_binding_value(&fixture.model, 2),
+            Fault::MalformedDenial => corrupt_denial(&fixture.model, 2),
+            Fault::IdentityConflict => conflict_enrollment_identity(&fixture.model, 2, 1),
+            Fault::ReadUnavailable
+            | Fault::ReadPermissionDenied
+            | Fault::ReadCompacted
+            | Fault::ReadDeadline => {
+                let cluster = *cid().as_bytes();
+                let key = node_key(&cluster, node_id(2), Incarnation::new(1).unwrap());
+                let anchor = fixture.model.lock().unwrap().revision;
+                let spec = RangeSpec::exact(key, Some(anchor));
+                let action = match fault {
+                    Fault::ReadUnavailable => ScriptAction::KvFailure(KvFailure::Unavailable),
+                    Fault::ReadPermissionDenied => {
+                        ScriptAction::KvFailure(KvFailure::PermissionDenied)
+                    }
+                    Fault::ReadCompacted => ScriptAction::KvFailure(KvFailure::Compacted),
+                    Fault::ReadDeadline => ScriptAction::KvFailure(KvFailure::Deadline),
+                    _ => unreachable!(),
+                };
+                fixture
+                    .connector
+                    .script()
+                    .push(ScriptInvocation::Range(spec), action);
+            }
+        }
+        let before = fixture.model_image();
+        let domains_before = domain_range_invocations(&fixture.connector);
+        let error = fixture.collect().await.unwrap_err();
+        let expected = match fault {
+            Fault::MissingCounter => ControlError::MissingAuthority,
+            Fault::LeasedBinding | Fault::MalformedBinding | Fault::MalformedDenial => {
+                ControlError::CorruptMetadata
+            }
+            Fault::IdentityConflict => ControlError::StaleAssignment,
+            Fault::ReadUnavailable => ControlError::Unavailable,
+            Fault::ReadPermissionDenied => ControlError::PermissionDenied,
+            Fault::ReadCompacted => ControlError::SnapshotExpired,
+            Fault::ReadDeadline => ControlError::Deadline,
+        };
+        assert_eq!(error, expected, "{fault:?} must fail with its typed error");
+        assert_eq!(fixture.pointers.reads(), 0, "{fault:?} precedes QPUB");
+        assert_eq!(fixture.probe.calls().len(), 0, "{fault:?} precedes probes");
+        assert_eq!(
+            domain_range_invocations(&fixture.connector),
+            domains_before,
+            "{fault:?} precedes domain scans"
+        );
+        assert_eq!(fixture.model_image(), before);
+    }
+}
+
+// F1 — a denial added during a parked positive reader probe refuses without
+// evidence or mutation, even when another admitted reader supplied the match
+// or could supply a later fresh attempt.
+#[tokio::test]
+async fn activation_f1_parked_selected_reader_denial_and_fresh_retry() {
+    // Positive control: unchanged selected reader succeeds.
+    let mut positive =
+        fixture_with_readers(&[(2, ReaderMode::Assign), (3, ReaderMode::Assign)]).await;
+    let managed = positive.managed();
+    let shard_record = &managed.shards[0];
+    let selected = positive.reader_assignment(0, shard_record, &shard_record.readers[0]);
+    let other = positive.reader_assignment(0, shard_record, &shard_record.readers[1]);
+    assert!(selected.node_id() < other.node_id());
+    let evidence = positive.collect().await.expect("positive control");
+    assert_eq!(evidence.shards()[0].reader_assignment(), selected);
+    assert_eq!(positive.probe.calls_for(selected), 1);
+    assert_eq!(positive.probe.calls_for(other), 0);
+
+    // Deny the admitted but unselected reader during the parked positive
+    // selected-reader probe: the fresh participant recheck must refuse even
+    // though the selected reader matched physically.
+    let mut unselected =
+        fixture_with_readers(&[(2, ReaderMode::Assign), (3, ReaderMode::Assign)]).await;
+    let managed = unselected.managed();
+    let shard_record = &managed.shards[0];
+    let selected = unselected.reader_assignment(0, shard_record, &shard_record.readers[0]);
+    let other = unselected.reader_assignment(0, shard_record, &shard_record.readers[1]);
+    let (arrived, release) = unselected.probe.arm_barrier_for(selected);
+    let model = unselected.model.clone();
+    let txns_before = txn_invocations(&unselected.connector);
+    let mutation = async move {
+        arrived.await.unwrap();
+        inject_denial(&model, other.node_id(), other.incarnation());
+        let image = {
+            let guard = model.lock().unwrap();
+            model_image(&guard)
+        };
+        let _ = release.send(());
+        image
+    };
+    let (result, injected_image) = tokio::join!(unselected.collect(), mutation);
+    assert_eq!(result.unwrap_err(), ControlError::Revoked);
+    assert_eq!(unselected.probe.active(), 0);
+    assert_eq!(unselected.probe.calls_for(selected), 1);
+    assert_eq!(unselected.probe.calls_for(other), 0);
+    assert_eq!(txn_invocations(&unselected.connector), txns_before);
+    assert_eq!(unselected.model_image(), injected_image);
+    // A later explicit invocation re-observes: the still-valid selected reader
+    // qualifies fresh without reusing any prior proof.
+    let retry = unselected.collect().await.expect("fresh retry");
+    assert_eq!(retry.shards()[0].reader_assignment(), selected);
+    assert_eq!(unselected.probe.calls_for(selected), 2);
+    assert_eq!(unselected.probe.calls_for(other), 0);
+
+    // Deny the selected reader during its own parked positive probe, while the
+    // other admitted reader remains valid: this attempt refuses, but a new
+    // explicit invocation excludes the revoked optional reader and succeeds
+    // with the other reader.
+    let mut selected_denied =
+        fixture_with_readers(&[(2, ReaderMode::Assign), (3, ReaderMode::Assign)]).await;
+    let managed = selected_denied.managed();
+    let shard_record = &managed.shards[0];
+    let selected = selected_denied.reader_assignment(0, shard_record, &shard_record.readers[0]);
+    let other = selected_denied.reader_assignment(0, shard_record, &shard_record.readers[1]);
+    let (arrived, release) = selected_denied.probe.arm_barrier_for(selected);
+    let model = selected_denied.model.clone();
+    let txns_before = txn_invocations(&selected_denied.connector);
+    let mutation = async move {
+        arrived.await.unwrap();
+        inject_denial(&model, selected.node_id(), selected.incarnation());
+        let image = {
+            let guard = model.lock().unwrap();
+            model_image(&guard)
+        };
+        let _ = release.send(());
+        image
+    };
+    let (result, injected_image) = tokio::join!(selected_denied.collect(), mutation);
+    assert_eq!(result.unwrap_err(), ControlError::Revoked);
+    assert_eq!(selected_denied.probe.active(), 0);
+    assert_eq!(txns_before, txn_invocations(&selected_denied.connector));
+    assert_eq!(selected_denied.model_image(), injected_image);
+    let retry = selected_denied.collect().await.expect("fresh invocation");
+    assert_eq!(retry.shards()[0].reader_assignment(), other);
+    assert_eq!(selected_denied.probe.calls_for(selected), 1);
+    assert_eq!(selected_denied.probe.calls_for(other), 1);
 }
