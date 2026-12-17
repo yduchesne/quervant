@@ -1226,7 +1226,13 @@ pub(crate) struct ReaderLifecycle<S: ObjectStore + 'static> {
     fail_cleanup: Arc<AtomicBool>,
     fail_workspace_removal: Arc<AtomicBool>,
     #[cfg(test)]
+    fail_cleanups: Arc<std::sync::atomic::AtomicU32>,
+    #[cfg(test)]
     probes: Mutex<TransitionProbes>,
+    #[cfg(test)]
+    failures: Mutex<Vec<(Assignment, u64, ReaderError)>>,
+    #[cfg(test)]
+    failure_sequence: AtomicU64,
 }
 
 /// Test-only deterministic interleaving seams for the transition boundary.
@@ -1318,7 +1324,13 @@ impl<S: ObjectStore + 'static> ReaderLifecycle<S> {
             fail_cleanup: Arc::new(AtomicBool::new(false)),
             fail_workspace_removal: Arc::new(AtomicBool::new(false)),
             #[cfg(test)]
+            fail_cleanups: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            #[cfg(test)]
             probes: Mutex::new(TransitionProbes::default()),
+            #[cfg(test)]
+            failures: Mutex::new(Vec::new()),
+            #[cfg(test)]
+            failure_sequence: AtomicU64::new(0),
         }
     }
 
@@ -1503,6 +1515,25 @@ impl<S: ObjectStore + 'static> ReaderLifecycle<S> {
     #[cfg(test)]
     pub(crate) fn fail_next_cleanup(&self) {
         self.fail_cleanup.store(true, Ordering::SeqCst);
+    }
+
+    /// Force the next `count` owned cleanup attempts to fail.
+    #[cfg(test)]
+    pub(crate) fn fail_next_cleanups(&self, count: u32) {
+        self.fail_cleanups.store(count, Ordering::SeqCst);
+    }
+
+    /// Clear any remaining forced cleanup failures for an explicit retry.
+    #[cfg(test)]
+    pub(crate) fn clear_cleanup_failures(&self) {
+        self.fail_cleanups.store(0, Ordering::SeqCst);
+        self.fail_cleanup.store(false, Ordering::SeqCst);
+    }
+
+    /// Refresh the cached guarded proof without admitting or dispatching work.
+    #[cfg(test)]
+    pub(crate) async fn refresh_proof_for_test(&self, assignment: Assignment) {
+        let _ = self.observe_evidence(assignment).await;
     }
 
     /// Force the next exact private-workspace removal to be refused once.
@@ -1734,6 +1765,51 @@ impl<S: ObjectStore + 'static> ReaderLifecycle<S> {
     /// installed exact reader and its pins untouched, and an observed failure of
     /// the exact assignment closes new acquisition for it.
     pub(crate) async fn reconcile(
+        &self,
+        assignment: Assignment,
+    ) -> Result<ReaderObservation, ReaderError> {
+        let result = self.reconcile_inner(assignment).await;
+        #[cfg(test)]
+        if let Err(error) = &result {
+            self.record_failure_for_test(assignment, *error);
+        }
+        result
+    }
+
+    #[cfg(test)]
+    fn record_failure_for_test(&self, assignment: Assignment, error: ReaderError) {
+        const MAX_TEST_FAILURES: usize = 32;
+        let sequence = self.failure_sequence.fetch_add(1, Ordering::SeqCst) + 1;
+        let mut records = self.failures.lock().expect("reader failures lock");
+        if let Some(entry) = records
+            .iter_mut()
+            .find(|(observed, _, _)| *observed == assignment)
+        {
+            *entry = (assignment, sequence, error);
+            return;
+        }
+        if records.len() >= MAX_TEST_FAILURES {
+            records.remove(0);
+        }
+        records.push((assignment, sequence, error));
+    }
+
+    /// Latest bounded test-only typed reconcile failure for one exact
+    /// assignment. It performs no I/O and never alters lifecycle state.
+    #[cfg(test)]
+    pub(crate) fn last_failure_for_test(
+        &self,
+        assignment: Assignment,
+    ) -> Option<(u64, ReaderError)> {
+        self.failures
+            .lock()
+            .expect("reader failures lock")
+            .iter()
+            .find(|(observed, _, _)| *observed == assignment)
+            .map(|(_, sequence, error)| (*sequence, *error))
+    }
+
+    async fn reconcile_inner(
         &self,
         assignment: Assignment,
     ) -> Result<ReaderObservation, ReaderError> {
@@ -2586,10 +2662,27 @@ impl<S: ObjectStore + 'static> ReaderLifecycle<S> {
             });
         let fail = Arc::clone(&self.fail_cleanup);
         let refuse_removal = Arc::clone(&self.fail_workspace_removal);
+        #[cfg(test)]
+        let fail_cleanups = Arc::clone(&self.fail_cleanups);
         let cleanup_cell = Arc::clone(&cell);
         let cleanup = Box::new(move || {
             // A failed cleanup is retained as a real quarantine; a retry runs
             // the same owned callback and releases only after verified success.
+            #[cfg(test)]
+            {
+                let mut current = fail_cleanups.load(Ordering::SeqCst);
+                while current > 0 {
+                    match fail_cleanups.compare_exchange_weak(
+                        current,
+                        current - 1,
+                        Ordering::SeqCst,
+                        Ordering::SeqCst,
+                    ) {
+                        Ok(_) => return Err(CleanupFailure),
+                        Err(next) => current = next,
+                    }
+                }
+            }
             if fail.swap(false, Ordering::SeqCst) {
                 return Err(CleanupFailure);
             }

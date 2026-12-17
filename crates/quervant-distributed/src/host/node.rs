@@ -610,6 +610,8 @@ async fn reconcile_loop<V: ReconcileViewSource, T: ReconcileCycle + ?Sized>(
             return;
         }
         #[cfg(test)]
+        super::test_support::integration_reconcile_gate(&cancel).await;
+        #[cfg(test)]
         let (view, attempt_id) = {
             super::test_support::record_reconcile_attempt();
             super::test_support::record_control_view_attempt();
@@ -941,14 +943,6 @@ pub async fn run_search_node(
         Arc::clone(&reader_store),
         reader_config,
     ));
-    #[cfg(test)]
-    if super::test_support::active().is_some() {
-        super::test_support::install_runtime(super::test_support::HostRuntimeAccess {
-            owner: Arc::clone(&owner),
-            reader: Arc::clone(&reader),
-            reader_store: Arc::clone(&reader_store),
-        });
-    }
     let publisher = Arc::new(LazyAuthorityPublisher::new(&config));
     let mut writer_config = WriterConfig::new(lock.root().join(WRITER_DIR));
     writer_config.transfer = RemoteTransferConfig::default()
@@ -962,6 +956,15 @@ pub async fn run_search_node(
         writer_store,
         writer_config,
     ));
+    #[cfg(test)]
+    if super::test_support::active().is_some() {
+        super::test_support::install_runtime(super::test_support::HostRuntimeAccess {
+            owner: Arc::clone(&owner),
+            reader: Arc::clone(&reader),
+            reader_store: Arc::clone(&reader_store),
+            writer: Arc::clone(&writer),
+        });
+    }
 
     let host = LifecycleHost::new(
         config.cluster,
@@ -988,6 +991,8 @@ pub async fn run_search_node(
         observer,
     )
     .map_err(|_| HostError::InvalidConfig)?;
+    #[cfg(test)]
+    super::test_support::install_lifecycle_service(Arc::clone(&service));
     let server_tls = config.take_lifecycle_tls()?;
     let server =
         LifecycleServer::new(server_tls, Arc::clone(&service)).map_err(|_| HostError::TlsConfig)?;

@@ -5,8 +5,9 @@
 //! cycle snapshot (a watch channel, not an event queue) and deterministic
 //! blocking fronts for shutdown/abort regression cases.
 
+use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -1029,7 +1030,12 @@ pub(crate) struct HostTestHooks {
     server_trigger: Mutex<Option<ServerTaskOutcome>>,
     server_notify: Notify,
     supervisor_selection: Mutex<Option<(SupervisorSelectionKind, u64)>>,
+    instruction_attempts: AtomicU64,
+    instruction_events: Mutex<VecDeque<String>>,
+    instruction_notify: Notify,
 }
+
+const MAX_INSTRUCTION_EVENTS: usize = 64;
 
 impl HostTestHooks {
     pub(crate) fn new(
@@ -1061,6 +1067,9 @@ impl HostTestHooks {
             server_trigger: Mutex::new(None),
             server_notify: Notify::new(),
             supervisor_selection: Mutex::new(None),
+            instruction_attempts: AtomicU64::new(0),
+            instruction_events: Mutex::new(VecDeque::new()),
+            instruction_notify: Notify::new(),
         }
     }
 
@@ -1486,6 +1495,40 @@ impl HostTestHooks {
         let _ = self.latest.send(Some(snapshot));
     }
 
+    pub(crate) fn latest_cycle(&self) -> HostCycleSnapshot {
+        self.latest.borrow().unwrap_or_default()
+    }
+
+    fn push_instruction_frame(&self, frame: String) {
+        let mut events = self
+            .instruction_events
+            .lock()
+            .expect("instruction events lock");
+        if events.len() >= MAX_INSTRUCTION_EVENTS {
+            events.pop_front();
+        }
+        events.push_back(frame);
+        drop(events);
+        self.instruction_notify.notify_waiters();
+    }
+
+    async fn next_instruction_frame(&self) -> String {
+        loop {
+            let notified = self.instruction_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if let Some(frame) = self
+                .instruction_events
+                .lock()
+                .expect("instruction events lock")
+                .pop_front()
+            {
+                return frame;
+            }
+            notified.await;
+        }
+    }
+
     pub(crate) fn authority_channels(&self) -> u64 {
         self.authority_channels.load(Ordering::SeqCst)
     }
@@ -1508,12 +1551,129 @@ pub(crate) struct HostRuntimeAccess {
     pub(crate) owner: Arc<crate::local::LocalOwner>,
     pub(crate) reader: Arc<crate::local::ReaderLifecycle<quervant_objectstore::S3ObjectStore>>,
     pub(crate) reader_store: Arc<quervant_objectstore::S3ObjectStore>,
+    pub(crate) writer: Arc<crate::local::WriterLifecycle<quervant_objectstore::S3ObjectStore>>,
 }
 
 static RUNTIME_ACCESS: Mutex<Option<HostRuntimeAccess>> = Mutex::new(None);
+static LIFECYCLE_SERVICE: Mutex<Option<Arc<crate::service::lifecycle::LifecycleService>>> =
+    Mutex::new(None);
+static INTEGRATION_RECONCILE_PAUSED: AtomicBool = AtomicBool::new(false);
+static INTEGRATION_RECONCILE_GATE_ENGAGED: AtomicBool = AtomicBool::new(false);
+
+pub(crate) struct IntegrationHostObservation {
+    pub(crate) paused: bool,
+    pub(crate) gate_engaged: bool,
+    pub(crate) control_view_attempts: u64,
+    pub(crate) control_view_completions: u64,
+    pub(crate) control_connect_attempts: u64,
+    pub(crate) control_physical_dials: u64,
+    pub(crate) reconcile_attempts: u64,
+    pub(crate) reconcile_completions: u64,
+    pub(crate) authority_channels: u64,
+    pub(crate) cycles: u64,
+    pub(crate) report_attempts: u64,
+}
+
+pub(crate) fn begin_instruction_attempt(operation: crate::catalog::OperationId) -> u64 {
+    let Some(hooks) = active() else {
+        return 0;
+    };
+    let attempt = hooks.instruction_attempts.fetch_add(1, Ordering::SeqCst) + 1;
+    hooks.push_instruction_frame(format!("QVINS\tSTART\t{attempt}\t{operation}"));
+    attempt
+}
+
+pub(crate) fn finish_instruction_attempt(
+    attempt: u64,
+    operation: crate::catalog::OperationId,
+    outcome: &str,
+    detail: &str,
+    advanced: bool,
+) {
+    let Some(hooks) = active() else {
+        return;
+    };
+    if attempt == 0 {
+        return;
+    }
+    hooks.push_instruction_frame(format!(
+        "QVINS\tRESULT\t{attempt}\t{operation}\t{outcome}\t{detail}\t{}",
+        u8::from(advanced)
+    ));
+}
+
+pub(crate) async fn next_instruction_frame() -> String {
+    let Some(hooks) = active() else {
+        return std::future::pending().await;
+    };
+    hooks.next_instruction_frame().await
+}
+
+pub(crate) fn integration_host_observation() -> IntegrationHostObservation {
+    let hooks = active();
+    let cycle = hooks
+        .as_ref()
+        .map(|hooks| hooks.latest_cycle())
+        .unwrap_or_default();
+    IntegrationHostObservation {
+        paused: INTEGRATION_RECONCILE_PAUSED.load(Ordering::SeqCst),
+        gate_engaged: INTEGRATION_RECONCILE_GATE_ENGAGED.load(Ordering::SeqCst),
+        control_view_attempts: hooks
+            .as_ref()
+            .map_or(0, |hooks| hooks.control_view_attempts()),
+        control_view_completions: hooks
+            .as_ref()
+            .map_or(0, |hooks| hooks.control_view_completions()),
+        control_connect_attempts: hooks
+            .as_ref()
+            .map_or(0, |hooks| hooks.control_connect_attempts()),
+        control_physical_dials: hooks
+            .as_ref()
+            .map_or(0, |hooks| hooks.control_physical_dials()),
+        reconcile_attempts: hooks.as_ref().map_or(0, |hooks| hooks.reconcile_attempts()),
+        reconcile_completions: hooks
+            .as_ref()
+            .map_or(0, |hooks| hooks.reconcile_completions()),
+        authority_channels: hooks.as_ref().map_or(0, |hooks| hooks.authority_channels()),
+        cycles: cycle.cycles,
+        report_attempts: cycle.report_attempts,
+    }
+}
 
 pub(crate) fn install_runtime(access: HostRuntimeAccess) {
     *RUNTIME_ACCESS.lock().expect("runtime access lock") = Some(access);
+}
+
+pub(crate) fn install_lifecycle_service(service: Arc<crate::service::lifecycle::LifecycleService>) {
+    *LIFECYCLE_SERVICE.lock().expect("lifecycle service lock") = Some(service);
+}
+
+pub(crate) fn lifecycle_stats() -> Option<crate::service::lifecycle::LifecycleStatsSnapshot> {
+    LIFECYCLE_SERVICE
+        .lock()
+        .expect("lifecycle service lock")
+        .as_ref()
+        .map(|service| service.stats())
+}
+
+pub(crate) fn set_integration_reconcile_paused(paused: bool) {
+    INTEGRATION_RECONCILE_PAUSED.store(paused, Ordering::SeqCst);
+}
+
+pub(crate) async fn integration_reconcile_gate(cancel: &tokio_util::sync::CancellationToken) {
+    if !INTEGRATION_RECONCILE_PAUSED.load(Ordering::SeqCst) {
+        INTEGRATION_RECONCILE_GATE_ENGAGED.store(false, Ordering::SeqCst);
+        return;
+    }
+    INTEGRATION_RECONCILE_GATE_ENGAGED.store(true, Ordering::SeqCst);
+    while INTEGRATION_RECONCILE_PAUSED.load(Ordering::SeqCst) && !cancel.is_cancelled() {
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => break,
+            () = tokio::time::sleep(Duration::from_millis(10)) => {}
+        }
+    }
+    INTEGRATION_RECONCILE_GATE_ENGAGED.store(false, Ordering::SeqCst);
 }
 
 pub(crate) type HostRuntimeSnapshot = (
@@ -1533,6 +1693,25 @@ pub(crate) fn take_runtime_snapshot() -> Option<HostRuntimeSnapshot> {
     })
 }
 
+pub(crate) type HostIntegrationRuntimeSnapshot = (
+    Arc<crate::local::LocalOwner>,
+    Arc<crate::local::ReaderLifecycle<quervant_objectstore::S3ObjectStore>>,
+    Arc<crate::local::WriterLifecycle<quervant_objectstore::S3ObjectStore>>,
+    Arc<quervant_objectstore::S3ObjectStore>,
+);
+
+pub(crate) fn take_integration_runtime_snapshot() -> Option<HostIntegrationRuntimeSnapshot> {
+    let guard = RUNTIME_ACCESS.lock().expect("runtime access lock");
+    guard.as_ref().map(|access| {
+        (
+            Arc::clone(&access.owner),
+            Arc::clone(&access.reader),
+            Arc::clone(&access.writer),
+            Arc::clone(&access.reader_store),
+        )
+    })
+}
+
 pub(crate) fn install(hooks: Arc<HostTestHooks>) {
     *ACTIVE.lock().expect("host test hooks lock") = Some(hooks);
 }
@@ -1540,6 +1719,9 @@ pub(crate) fn install(hooks: Arc<HostTestHooks>) {
 pub(crate) fn clear() {
     *ACTIVE.lock().expect("host test hooks lock") = None;
     *RUNTIME_ACCESS.lock().expect("runtime access lock") = None;
+    *LIFECYCLE_SERVICE.lock().expect("lifecycle service lock") = None;
+    INTEGRATION_RECONCILE_PAUSED.store(false, Ordering::SeqCst);
+    INTEGRATION_RECONCILE_GATE_ENGAGED.store(false, Ordering::SeqCst);
 }
 
 pub(crate) fn active() -> Option<Arc<HostTestHooks>> {

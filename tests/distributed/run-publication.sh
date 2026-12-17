@@ -17,6 +17,7 @@
 #   tests/distributed/run-publication.sh --writer-smoke
 #   tests/distributed/run-publication.sh --writer-f2-smoke
 #   tests/distributed/run-publication.sh --lifecycle-smoke
+#   tests/distributed/run-publication.sh --lifecycle-integration-smoke
 #   tests/distributed/run-publication.sh --host-smoke
 #   tests/distributed/run-publication.sh --active-smoke
 #   tests/distributed/run-publication.sh --activation-evidence-smoke
@@ -59,7 +60,7 @@ env_fail() {
   exit 2
 }
 usage_fail() {
-  printf '%s\n' "usage: run-publication.sh [--integration-smoke|--authority-smoke|--authority-rpc-smoke|--reader-smoke|--writer-smoke|--writer-f2-smoke|--lifecycle-smoke|--host-smoke|--active-smoke|--activation-evidence-smoke]" >&2
+  printf '%s\n' "usage: run-publication.sh [--integration-smoke|--authority-smoke|--authority-rpc-smoke|--reader-smoke|--writer-smoke|--writer-f2-smoke|--lifecycle-smoke|--lifecycle-integration-smoke|--host-smoke|--active-smoke|--activation-evidence-smoke]" >&2
   result_outcome="ENVIRONMENT_FAILURE"
   result_reason="INVALID_USAGE"
   result_exit=2
@@ -193,6 +194,7 @@ if [ "$#" -eq 1 ]; then
     --writer-smoke) mode="writer-smoke" ;;
     --writer-f2-smoke) mode="writer-f2-smoke" ;;
     --lifecycle-smoke) mode="lifecycle-smoke" ;;
+    --lifecycle-integration-smoke) mode="lifecycle-integration-smoke" ;;
     --host-smoke) mode="host-smoke" ;;
     --active-smoke) mode="active-smoke" ;;
     --activation-evidence-smoke) mode="activation-evidence-smoke" ;;
@@ -431,6 +433,15 @@ readonly -a DELEGATED_HOST_CASES=(
   host::tests_real::host_real_r09_live_in_flight_bound_and_recovery
   host::tests_real::host_real_r10_supervisor_worker_completion_and_panic
   control::tests::etcd_channel_real::etcd_channel_real_stalled_transport_invalidates_cached_generation
+  host::tests_real::integration_i::integration_i_real_r01_enrollment_empty_committed_active
+  host::tests_real::integration_i::integration_i_real_r02_pinned_reader_replacement_and_capacity
+  host::tests_real::integration_i::integration_i_real_r03_fenced_writer_handoff_and_ambiguity
+  host::tests_real::integration_i::integration_i_real_r04_failover_node_loss_restart
+  host::tests_real::integration_i::integration_i_real_r05_stale_reports_assignment_and_recovery
+  host::tests_real::integration_i::integration_i_real_r06_outages_cancellation_cleanup
+)
+readonly -a DELEGATED_LIFECYCLE_INTEGRATION_SMOKE_CASES=(
+  host::tests_real::integration_i::integration_i_real_r01_enrollment_empty_committed_active
 )
 readonly -a DELEGATED_HOST_SMOKE_CASES=(
   host::tests_real::host_real_r05_stable_cycles_and_coordinator_disconnection
@@ -603,6 +614,9 @@ case "$mode" in
   lifecycle-smoke)
     run_child_sanitized env -u CODEGRINDER_CHECK_ARTIFACT_DIR bash tests/rustfs/run-d04.sh --lifecycle-smoke --artifact-dir "$child_aux" || child_status=$?
     ;;
+  lifecycle-integration-smoke)
+    run_child_sanitized env -u CODEGRINDER_CHECK_ARTIFACT_DIR bash tests/rustfs/run-d04.sh --lifecycle-integration-smoke --artifact-dir "$child_aux" || child_status=$?
+    ;;
   host-smoke)
     run_child_sanitized env -u CODEGRINDER_CHECK_ARTIFACT_DIR bash tests/rustfs/run-d04.sh --host-smoke --artifact-dir "$child_aux" || child_status=$?
     ;;
@@ -729,6 +743,9 @@ case "$mode" in
   lifecycle-smoke)
     expected_roster=("${DELEGATED_LIFECYCLE_CASES[@]}")
     ;;
+  lifecycle-integration-smoke)
+    expected_roster=("${DELEGATED_LIFECYCLE_INTEGRATION_SMOKE_CASES[@]}")
+    ;;
   host-smoke)
     expected_roster=("${DELEGATED_HOST_SMOKE_CASES[@]}")
     ;;
@@ -795,6 +812,10 @@ case "$mode" in
   lifecycle-smoke)
     echo "D05-G lifecycle smoke passed"
     pass_exit "LIFECYCLE_SMOKE_PASSED"
+    ;;
+  lifecycle-integration-smoke)
+    echo "D05-I lifecycle integration smoke passed"
+    pass_exit "LIFECYCLE_INTEGRATION_SMOKE_PASSED"
     ;;
   host-smoke)
     echo "D05-G2 host smoke passed"

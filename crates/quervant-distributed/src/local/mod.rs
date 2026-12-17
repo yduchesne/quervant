@@ -75,6 +75,11 @@ mod store;
 mod writer;
 
 #[cfg(test)]
+pub(crate) use writer::{
+    CoreStage, LocalWriterTarget, WriterOperationError, WriterOperationOutcome,
+};
+
+#[cfg(test)]
 #[path = "../../tests/support/reader_real.rs"]
 mod reader_real;
 #[cfg(test)]
@@ -115,6 +120,8 @@ use crate::control::{
 };
 
 pub(crate) use reader::RecoveryDomain;
+#[cfg(test)]
+pub(crate) use reader::TransitionProbes;
 #[allow(unused_imports)]
 pub(crate) use reader::{
     GuardedReaderAuthority, InProcessReaderProbe, LocalReaderTarget, ReaderAuthority, ReaderConfig,
