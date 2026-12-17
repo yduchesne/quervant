@@ -120,6 +120,8 @@ use crate::control::{
 };
 
 pub(crate) use reader::RecoveryDomain;
+#[cfg(test)]
+pub(crate) use reader::TransitionProbes;
 #[allow(unused_imports)]
 pub(crate) use reader::{
     GuardedReaderAuthority, InProcessReaderProbe, LocalReaderTarget, ReaderAuthority, ReaderConfig,

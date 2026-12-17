@@ -1229,6 +1229,10 @@ pub(crate) struct ReaderLifecycle<S: ObjectStore + 'static> {
     fail_cleanups: Arc<std::sync::atomic::AtomicU32>,
     #[cfg(test)]
     probes: Mutex<TransitionProbes>,
+    #[cfg(test)]
+    failures: Mutex<Vec<(Assignment, u64, ReaderError)>>,
+    #[cfg(test)]
+    failure_sequence: AtomicU64,
 }
 
 /// Test-only deterministic interleaving seams for the transition boundary.
@@ -1323,6 +1327,10 @@ impl<S: ObjectStore + 'static> ReaderLifecycle<S> {
             fail_cleanups: Arc::new(std::sync::atomic::AtomicU32::new(0)),
             #[cfg(test)]
             probes: Mutex::new(TransitionProbes::default()),
+            #[cfg(test)]
+            failures: Mutex::new(Vec::new()),
+            #[cfg(test)]
+            failure_sequence: AtomicU64::new(0),
         }
     }
 
@@ -1757,6 +1765,51 @@ impl<S: ObjectStore + 'static> ReaderLifecycle<S> {
     /// installed exact reader and its pins untouched, and an observed failure of
     /// the exact assignment closes new acquisition for it.
     pub(crate) async fn reconcile(
+        &self,
+        assignment: Assignment,
+    ) -> Result<ReaderObservation, ReaderError> {
+        let result = self.reconcile_inner(assignment).await;
+        #[cfg(test)]
+        if let Err(error) = &result {
+            self.record_failure_for_test(assignment, *error);
+        }
+        result
+    }
+
+    #[cfg(test)]
+    fn record_failure_for_test(&self, assignment: Assignment, error: ReaderError) {
+        const MAX_TEST_FAILURES: usize = 32;
+        let sequence = self.failure_sequence.fetch_add(1, Ordering::SeqCst) + 1;
+        let mut records = self.failures.lock().expect("reader failures lock");
+        if let Some(entry) = records
+            .iter_mut()
+            .find(|(observed, _, _)| *observed == assignment)
+        {
+            *entry = (assignment, sequence, error);
+            return;
+        }
+        if records.len() >= MAX_TEST_FAILURES {
+            records.remove(0);
+        }
+        records.push((assignment, sequence, error));
+    }
+
+    /// Latest bounded test-only typed reconcile failure for one exact
+    /// assignment. It performs no I/O and never alters lifecycle state.
+    #[cfg(test)]
+    pub(crate) fn last_failure_for_test(
+        &self,
+        assignment: Assignment,
+    ) -> Option<(u64, ReaderError)> {
+        self.failures
+            .lock()
+            .expect("reader failures lock")
+            .iter()
+            .find(|(observed, _, _)| *observed == assignment)
+            .map(|(_, sequence, error)| (*sequence, *error))
+    }
+
+    async fn reconcile_inner(
         &self,
         assignment: Assignment,
     ) -> Result<ReaderObservation, ReaderError> {

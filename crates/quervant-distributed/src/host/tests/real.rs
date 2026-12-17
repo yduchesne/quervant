@@ -398,11 +398,15 @@ impl SelfChild {
     async fn next_prefixed_line(&mut self, prefix: &str, limit: Duration) -> String {
         let deadline = tokio::time::Instant::now() + limit;
         loop {
-            let line = tokio::time::timeout_at(deadline, self.stdout.next_line())
-                .await
-                .unwrap_or_else(|_| panic!("timed out waiting for {prefix} frame"))
-                .expect("read child stdout")
-                .expect("child stdout closed before {prefix}");
+            let line = match tokio::time::timeout_at(deadline, self.stdout.next_line()).await {
+                Ok(Ok(Some(line))) => line,
+                Ok(Ok(None)) => {
+                    let stderr = self.read_stderr().await;
+                    panic!("child stdout closed before {prefix}; stderr: {stderr}");
+                }
+                Ok(Err(error)) => panic!("read child stdout failed before {prefix}: {error}"),
+                Err(_) => panic!("timed out waiting for {prefix} frame"),
+            };
             if line.starts_with(prefix) {
                 return line;
             }

@@ -19,8 +19,9 @@ use quervant_core::contract::mutation::{
 use tokio_util::sync::CancellationToken;
 
 use crate::local::{
-    AdmitOutcome, LocalError, LocalReaderTarget, LocalWriterTarget, ReaderObservation, ReaderPin,
-    WriterError, WriterObservation, WriterOperationError, WriterOperationOutcome,
+    AdmitOutcome, LocalError, LocalReaderTarget, LocalWriterTarget, OperationOutcome, Phase,
+    ReaderError, ReaderObservation, ReaderPin, TransitionProbes, WriterError, WriterObservation,
+    WriterOperationError, WriterOperationOutcome,
 };
 
 use super::*;
@@ -28,6 +29,7 @@ use crate::host::test_support;
 use crate::local::ScopedObjectStore;
 
 const INTEGRATION_SELF_MODE: &str = "integration-i";
+const INTEGRATION_COORDINATOR_SELF_MODE: &str = "integration-i-coordinator";
 
 const R01_FULL_CASE: &str =
     "host::tests_real::integration_i::integration_i_real_r01_enrollment_empty_committed_active";
@@ -43,6 +45,59 @@ const R06_FULL_CASE: &str =
 
 fn integration_child_requested() -> bool {
     std::env::var("QUERVANT_HOST_SELF_CHILD").ok().as_deref() == Some(INTEGRATION_SELF_MODE)
+}
+
+fn integration_coordinator_child_requested() -> bool {
+    std::env::var("QUERVANT_HOST_SELF_CHILD").ok().as_deref()
+        == Some(INTEGRATION_COORDINATOR_SELF_MODE)
+}
+
+fn integration_phase_token(phase: Phase) -> &'static str {
+    match phase {
+        Phase::Queued => "QUEUED",
+        Phase::Opening => "OPENING",
+        Phase::Active => "ACTIVE",
+        Phase::Retiring => "RETIRING",
+    }
+}
+
+fn integration_operation_outcome_token(outcome: Option<OperationOutcome>) -> &'static str {
+    match outcome {
+        None => "NONE",
+        Some(OperationOutcome::Installed) => "INSTALLED",
+        Some(OperationOutcome::Cancelled) => "CANCELLED",
+        Some(OperationOutcome::Deadline) => "DEADLINE",
+        Some(OperationOutcome::ProofRejected) => "PROOF_REJECTED",
+        Some(OperationOutcome::OpenFailed) => "OPEN_FAILED",
+        Some(OperationOutcome::CleanupPending) => "CLEANUP_PENDING",
+    }
+}
+
+fn integration_reader_error_token(error: ReaderError) -> &'static str {
+    match error {
+        ReaderError::NotReader => "NOT_READER",
+        ReaderError::Proof(_) => "READER_PROOF",
+        ReaderError::AuthorityUnavailable => "READER_AUTHORITY_UNAVAILABLE",
+        ReaderError::PointerMissing => "READER_POINTER_MISSING",
+        ReaderError::PointerMalformed => "READER_POINTER_MALFORMED",
+        ReaderError::PointerOversized => "READER_POINTER_OVERSIZED",
+        ReaderError::Recovering => "READER_RECOVERING",
+        ReaderError::EnrollmentUnavailable => "READER_ENROLLMENT_UNAVAILABLE",
+        ReaderError::BindingMismatch => "READER_BINDING_MISMATCH",
+        ReaderError::DivergentEqualGeneration => "READER_DIVERGENT_GENERATION",
+        ReaderError::TargetRegression => "READER_TARGET_REGRESSION",
+        ReaderError::NotReady => "READER_NOT_READY",
+        ReaderError::OpenFailed => "OPEN_FAILED",
+        ReaderError::Unavailable => "READER_UNAVAILABLE",
+        ReaderError::Cancelled => "READER_CANCELLED",
+        ReaderError::Deadline => "READER_DEADLINE",
+        ReaderError::Capacity => "READER_CAPACITY",
+        ReaderError::CleanupPending => "READER_CLEANUP_PENDING",
+        ReaderError::InvalidConfiguration => "READER_INVALID_CONFIGURATION",
+        ReaderError::StaleCompletion => "READER_STALE_COMPLETION",
+        ReaderError::WorkspaceResidue => "READER_WORKSPACE_RESIDUE",
+        ReaderError::Report(_) => "READER_REPORT",
+    }
 }
 
 fn integration_insert_batch(key: &str, body: &str) -> MutationBatch {
@@ -567,21 +622,141 @@ async fn integration_command_loop(
                 test_support::set_integration_reconcile_paused(paused);
                 write_integration_frame(&format!("QVI\t{id}\tPAUSE_RECONCILE\tOK"));
             }
+            Some("OPS") => {
+                let role = parts.get(2).copied().unwrap_or("");
+                let parsed = integration_assignment_args(&parts, 3);
+                let frame = (|| -> Option<String> {
+                    let (shard, node_value, incarnation, revision) = parsed?;
+                    let assignment = integration_assignment(
+                        if role == "writer" {
+                            AssignmentRole::WriterIntent
+                        } else {
+                            AssignmentRole::Reader
+                        },
+                        shard,
+                        node_value,
+                        incarnation,
+                        revision,
+                    )?;
+                    let (owner, _reader, _writer, _store) =
+                        test_support::take_integration_runtime_snapshot()?;
+                    let mut operations = owner.assignment_operations(assignment);
+                    operations.sort_by_key(|operation| operation.generation());
+                    let rendered: Vec<String> = operations
+                        .into_iter()
+                        .filter_map(|operation| {
+                            let snapshot = owner.operation(operation)?;
+                            Some(format!(
+                                "{}:{}:{}:{}:{}",
+                                snapshot.generation,
+                                integration_phase_token(snapshot.phase),
+                                u8::from(snapshot.settled),
+                                integration_operation_outcome_token(snapshot.outcome),
+                                snapshot.pins
+                            ))
+                        })
+                        .collect();
+                    Some(format!(
+                        "QVI\t{id}\tOPS\tOK\t{}\t{}",
+                        rendered.len(),
+                        rendered.join(",")
+                    ))
+                })()
+                .unwrap_or_else(|| format!("QVI\t{id}\tOPS\tERR\tINVALID"));
+                write_integration_frame(&frame);
+            }
+            Some("READ_FAILURE") => {
+                let role = parts.get(2).copied().unwrap_or("");
+                let parsed = integration_assignment_args(&parts, 3);
+                let frame = (|| -> Option<String> {
+                    let (shard, node_value, incarnation, revision) = parsed?;
+                    let assignment = integration_assignment(
+                        if role == "writer" {
+                            AssignmentRole::WriterIntent
+                        } else {
+                            AssignmentRole::Reader
+                        },
+                        shard,
+                        node_value,
+                        incarnation,
+                        revision,
+                    )?;
+                    let (_owner, reader, _writer, _store) =
+                        test_support::take_integration_runtime_snapshot()?;
+                    Some(match reader.last_failure_for_test(assignment) {
+                        Some((sequence, error)) => format!(
+                            "QVI\t{id}\tREAD_FAILURE\tOK\t{sequence}\t{}",
+                            integration_reader_error_token(error)
+                        ),
+                        None => format!("QVI\t{id}\tREAD_FAILURE\tNONE"),
+                    })
+                })()
+                .unwrap_or_else(|| format!("QVI\t{id}\tREAD_FAILURE\tERR\tINVALID"));
+                write_integration_frame(&frame);
+            }
+            Some("HOSTOBS") => {
+                let observation = test_support::integration_host_observation();
+                write_integration_frame(&format!(
+                    "QVI\t{id}\tHOSTOBS\tOK\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                    u8::from(observation.paused),
+                    u8::from(observation.gate_engaged),
+                    observation.control_view_attempts,
+                    observation.control_view_completions,
+                    observation.control_connect_attempts,
+                    observation.control_physical_dials,
+                    observation.reconcile_attempts,
+                    observation.reconcile_completions,
+                    observation.authority_channels,
+                    observation.cycles,
+                    observation.report_attempts,
+                ));
+            }
+            Some("ARM_BEFORE_DISPATCH") => {
+                let marker = parts.get(2).copied().unwrap_or("").to_owned();
+                let release = parts.get(3).copied().unwrap_or("").to_owned();
+                let frame = if let Some((_owner, reader, _writer, _store)) =
+                    test_support::take_integration_runtime_snapshot()
+                {
+                    if marker.is_empty() || release.is_empty() {
+                        format!("QVI\t{id}\tARM_BEFORE_DISPATCH\tERR\tINVALID")
+                    } else {
+                        let marker = PathBuf::from(marker);
+                        let release = PathBuf::from(release);
+                        reader.set_transition_probes(TransitionProbes {
+                            before_dispatch: Some(Box::new(move || {
+                                std::fs::write(&marker, b"reached")
+                                    .expect("write before-dispatch marker");
+                                while !release.exists() {
+                                    std::thread::sleep(Duration::from_millis(10));
+                                }
+                            })),
+                            ..TransitionProbes::default()
+                        });
+                        format!("QVI\t{id}\tARM_BEFORE_DISPATCH\tOK")
+                    }
+                } else {
+                    format!("QVI\t{id}\tARM_BEFORE_DISPATCH\tERR\tNO_RUNTIME")
+                };
+                write_integration_frame(&frame);
+            }
             Some("ADMIT_PROVISIONAL") => {
-                let parsed = integration_assignment_args(&parts, 2);
+                let role = parts.get(2).copied().unwrap_or("");
+                let parsed = integration_assignment_args(&parts, 3);
                 let frame = if let Some((shard, node_value, incarnation, revision)) = parsed {
                     if let Some(assignment) = integration_assignment(
-                        AssignmentRole::Reader,
+                        if role == "writer" {
+                            AssignmentRole::WriterIntent
+                        } else {
+                            AssignmentRole::Reader
+                        },
                         shard,
                         node_value,
                         incarnation,
                         revision,
                     ) {
-                        if let Some((owner, reader, _writer, _store)) =
+                        if let Some((owner, _reader, _writer, _store)) =
                             test_support::take_integration_runtime_snapshot()
                         {
-                            reader.refresh_proof_for_test(assignment).await;
-                            test_support::record_integration_admitted_assignment(assignment);
                             match owner.admit_provisional_operation(assignment) {
                                 Ok(AdmitOutcome::Admitted(operation)) => format!(
                                     "QVI\t{id}\tADMIT\tOK\tADMITTED\t{}",
@@ -618,12 +793,6 @@ async fn run_integration_i_child_host() {
     let block = std::env::var("QUERVANT_HOST_INTEGRATION_BLOCK_RECONCILE")
         .ok()
         .map(PathBuf::from);
-    test_support::set_integration_owner_reconcile(
-        std::env::var("QUERVANT_HOST_INTEGRATION_OWNER_RECONCILE")
-            .ok()
-            .as_deref()
-            == Some("1"),
-    );
     let hooks = Arc::new(test_support::HostTestHooks::new(None, block));
     test_support::install(Arc::clone(&hooks));
     let mut updates = hooks.subscribe();
@@ -658,8 +827,57 @@ async fn run_integration_i_child_host() {
     std::process::exit(0);
 }
 
+async fn run_integration_i_child_coordinator() {
+    let raw_config =
+        std::env::var("QUERVANT_HOST_SELF_CONFIG").expect("coordinator child config path");
+    let config = PathBuf::from(raw_config);
+    // The test-only activation domain accounting is thread-local. Run the
+    // in-process coordinator on one dedicated runtime thread so its futures
+    // never migrate between worker threads while the real activation path runs.
+    let result = tokio::task::spawn_blocking(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("coordinator child runtime");
+        runtime.block_on(async move {
+            let hooks = Arc::new(test_support::HostTestHooks::new(None, None));
+            test_support::install(Arc::clone(&hooks));
+            let monitor = tokio::spawn(async move {
+                loop {
+                    let frame = test_support::next_instruction_frame().await;
+                    write_integration_frame(&frame);
+                }
+            });
+            let shutdown = CancellationToken::new();
+            let signal_shutdown = shutdown.clone();
+            tokio::spawn(async move {
+                crate::host::wait_for_shutdown_signal(signal_shutdown).await;
+            });
+            let result = crate::host::run_coordinator(&config, shutdown).await;
+            test_support::clear();
+            monitor.abort();
+            result
+        })
+    })
+    .await
+    .expect("coordinator child runtime join");
+    match result {
+        Ok(()) => write_integration_frame("QVDONE\tOK"),
+        Err(error) => write_integration_frame(&format!("QVDONE\t{}", error.code())),
+    }
+    assert!(
+        result.is_ok(),
+        "integration child coordinator shutdown failed: {result:?}"
+    );
+    std::process::exit(0);
+}
+
 fn spawn_integration_node(full_case: &str, config: &Path, extra_env: &[(&str, &str)]) -> SelfChild {
     SelfChild::spawn(full_case, INTEGRATION_SELF_MODE, config, extra_env)
+}
+
+fn spawn_integration_coordinator(full_case: &str, config: &Path) -> SelfChild {
+    SelfChild::spawn(full_case, INTEGRATION_COORDINATOR_SELF_MODE, config, &[])
 }
 
 async fn integration_command(child: &mut SelfChild, id: u64, command: &str) -> Vec<String> {
@@ -830,6 +1048,133 @@ fn parse_stat(fields: &[String]) -> IntegrationStat {
 async fn integration_stat(child: &mut SelfChild, id: u64) -> IntegrationStat {
     let fields = integration_command(child, id, "STAT").await;
     parse_stat(&fields)
+}
+
+#[derive(Clone, Debug)]
+struct IntegrationOperation {
+    generation: u64,
+    phase: String,
+    settled: bool,
+    outcome: String,
+    pins: u32,
+}
+
+async fn integration_ops(
+    child: &mut SelfChild,
+    id: u64,
+    role: &str,
+    assignment: Assignment,
+) -> Vec<IntegrationOperation> {
+    let fields = integration_command(
+        child,
+        id,
+        &format!(
+            "OPS\t{role}\t{}\t{}\t{}\t{}",
+            assignment.shard().shard(),
+            assignment.node_id().get(),
+            assignment.incarnation().get(),
+            assignment.assignment_revision().get(),
+        ),
+    )
+    .await;
+    assert_eq!(fields.get(2).map(String::as_str), Some("OPS"), "{fields:?}");
+    assert_eq!(fields.get(3).map(String::as_str), Some("OK"), "{fields:?}");
+    let count: usize = fields[4].parse().expect("operation count");
+    let raw = fields.get(5).map(String::as_str).unwrap_or("");
+    let operations: Vec<IntegrationOperation> = if raw.is_empty() {
+        Vec::new()
+    } else {
+        raw.split(',')
+            .map(|token| {
+                let parts: Vec<&str> = token.split(':').collect();
+                assert_eq!(parts.len(), 5, "operation token {token:?}");
+                IntegrationOperation {
+                    generation: parts[0].parse().expect("operation generation"),
+                    phase: parts[1].to_owned(),
+                    settled: match parts[2] {
+                        "0" => false,
+                        "1" => true,
+                        other => panic!("invalid settled token {other:?}"),
+                    },
+                    outcome: parts[3].to_owned(),
+                    pins: parts[4].parse().expect("operation pins"),
+                }
+            })
+            .collect()
+    };
+    assert_eq!(operations.len(), count, "{fields:?}");
+    operations
+}
+
+async fn integration_read_failure(
+    child: &mut SelfChild,
+    id: u64,
+    assignment: Assignment,
+) -> Option<(u64, String)> {
+    let fields = integration_command(
+        child,
+        id,
+        &format!(
+            "READ_FAILURE\treader\t{}\t{}\t{}\t{}",
+            assignment.shard().shard(),
+            assignment.node_id().get(),
+            assignment.incarnation().get(),
+            assignment.assignment_revision().get(),
+        ),
+    )
+    .await;
+    assert_eq!(
+        fields.get(2).map(String::as_str),
+        Some("READ_FAILURE"),
+        "{fields:?}"
+    );
+    if fields.get(3).map(String::as_str) == Some("NONE") {
+        return None;
+    }
+    assert_eq!(fields.get(3).map(String::as_str), Some("OK"), "{fields:?}");
+    Some((
+        fields[4].parse().expect("failure sequence"),
+        fields[5].clone(),
+    ))
+}
+
+#[derive(Clone, Copy, Debug)]
+struct IntegrationHostObs {
+    paused: bool,
+    gate_engaged: bool,
+    control_view_attempts: u64,
+    control_view_completions: u64,
+    control_connect_attempts: u64,
+    control_physical_dials: u64,
+    reconcile_attempts: u64,
+    reconcile_completions: u64,
+    authority_channels: u64,
+    cycles: u64,
+    report_attempts: u64,
+}
+
+async fn integration_host_obs(child: &mut SelfChild, id: u64) -> IntegrationHostObs {
+    let fields = integration_command(child, id, "HOSTOBS").await;
+    assert_eq!(
+        fields.get(2).map(String::as_str),
+        Some("HOSTOBS"),
+        "{fields:?}"
+    );
+    assert_eq!(fields.get(3).map(String::as_str), Some("OK"), "{fields:?}");
+    let n = |index: usize| -> u64 { fields[index].parse().expect("host observation integer") };
+    IntegrationHostObs {
+        paused: n(4) != 0,
+        gate_engaged: n(5) != 0,
+        control_view_attempts: n(6),
+        control_view_completions: n(7),
+        control_connect_attempts: n(8),
+        control_physical_dials: n(9),
+        reconcile_attempts: n(10),
+        reconcile_completions: n(11),
+        authority_channels: n(12),
+        cycles: n(13),
+        report_attempts: n(14),
+    }
 }
 
 async fn wait_cycle_after(child: &mut SelfChild, minimum: u64) -> test_support::HostCycleSnapshot {
@@ -3669,6 +4014,10 @@ fn write_r04_coordinator_config(
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires owned three-member etcd and pinned RustFS; run tests/distributed/run-publication.sh"]
 async fn integration_i_real_r04_failover_node_loss_restart() {
+    if integration_coordinator_child_requested() {
+        run_integration_i_child_coordinator().await;
+        return;
+    }
     if integration_child_requested() {
         run_integration_i_child_host().await;
         return;
@@ -3811,16 +4160,77 @@ async fn integration_i_real_r04_failover_node_loss_restart() {
             "activation_operation": activation_operation().to_string(),
         }]),
     );
-    let refusing_coord = spawn_coordinator(&activation_config);
-    wait_leader(&rig, CoordinatorId::new(1).unwrap()).await;
-    let attempt_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-    while refusing.accepted() == 0 {
+    let mut refusing_coord = spawn_integration_coordinator(R04_FULL_CASE, &activation_config);
+    let expected_activation = activation_operation().to_string();
+    let attempt_deadline = tokio::time::Instant::now() + Duration::from_secs(45);
+    let mut accepted_at_previous_result = refusing.accepted();
+    let mut started: HashMap<u64, (String, u64)> = HashMap::new();
+    let matched_attempt = loop {
         assert!(
             tokio::time::Instant::now() < attempt_deadline,
-            "fresh Coordinator made no lifecycle probe attempt during activation"
+            "fresh Coordinator did not complete a refused activation probe attempt"
         );
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+        let line = refusing_coord
+            .next_prefixed_line("QVINS\t", Duration::from_secs(30))
+            .await;
+        let fields: Vec<&str> = line.split('\t').collect();
+        assert_eq!(fields.first().copied(), Some("QVINS"), "{fields:?}");
+        match fields.get(1).copied() {
+            Some("START") => {
+                let attempt: u64 = fields[2].parse().expect("instruction attempt");
+                let operation = fields[3].to_owned();
+                started.insert(attempt, (operation, refusing.accepted()));
+            }
+            Some("RESULT") => {
+                let attempt: u64 = fields[2].parse().expect("instruction attempt");
+                let operation = fields[3];
+                let outcome = fields[4];
+                let detail = fields[5];
+                let advanced = match fields[6] {
+                    "0" => false,
+                    "1" => true,
+                    other => panic!("invalid instruction advanced token {other:?}"),
+                };
+                let accepted = refusing.accepted();
+                let observed_start = started.get(&attempt).cloned();
+                if operation == expected_activation
+                    && observed_start.is_some()
+                    && accepted > accepted_at_previous_result
+                {
+                    assert_eq!(
+                        outcome, "WAIT_FOR_EVIDENCE",
+                        "refused activation must complete as typed non-success: {fields:?}"
+                    );
+                    assert_eq!(
+                        detail, "STALE_ASSIGNMENT",
+                        "refused activation must be a probe-related non-success: {fields:?}"
+                    );
+                    assert!(
+                        !advanced,
+                        "refused activation must not advance the instruction: {fields:?}"
+                    );
+                    break attempt;
+                }
+                if operation == expected_activation {
+                    assert_ne!(
+                        outcome, "COMPLETED",
+                        "stale leased report authorized activation: {fields:?}"
+                    );
+                    if observed_start.is_some() && accepted > accepted_at_previous_result {
+                        panic!(
+                            "unexpected refused activation outcome: started={observed_start:?} fields={fields:?}"
+                        );
+                    }
+                }
+                accepted_at_previous_result = accepted;
+            }
+            other => panic!("unexpected instruction frame tag {other:?}"),
+        }
+    };
+    assert!(
+        matched_attempt > 0,
+        "matched activation attempt identity is nonzero"
+    );
     let raw_during_refusal = rig.raw(b"/quervant/v1/").await;
     let observed_stale = raw_during_refusal
         .get(&stale_live_key)
@@ -3872,7 +4282,11 @@ async fn integration_i_real_r04_failover_node_loss_restart() {
     assert_eq!(rig.fixture.list_keys(), objects_before_refusal);
     assert_eq!(rig.fixture.list_keys(), objects_one);
 
-    stop_coordinator(refusing_coord).await;
+    let refusing_status = refusing_coord.stop_graceful().await;
+    assert!(
+        refusing_status.success(),
+        "refusing coordinator child shutdown failed"
+    );
     refusing.stop().await;
 
     // The old incarnation lease expires; its obsolete listener/incarnation is
@@ -4356,18 +4770,24 @@ async fn integration_i_real_r05_stale_reports_assignment_and_recovery() {
     // Park the old assignment-revision bootstrap at a real provider GET, then
     // race the desired assignment revision to a new identity.
     let release = Arc::new(tokio::sync::Notify::new());
-    proxy.add_rule(objectstore_proxy::Rule {
-        method: "GET".to_owned(),
-        key_contains: "data/index".to_owned(),
-        nth: 1,
-        fault: objectstore_proxy::Fault::DelayUntil(Arc::clone(&release)),
-    });
-    let baseline_gets = proxy.observed("GET", "data/index");
+    proxy.add_rule_with_header(
+        objectstore_proxy::Rule {
+            method: "GET".to_owned(),
+            key_contains: "data/index".to_owned(),
+            nth: 1,
+            fault: objectstore_proxy::Fault::ForwardThenHold {
+                checkpoint: "r05-old-assignment-held".to_owned(),
+                release: Arc::clone(&release),
+            },
+        },
+        "authorization",
+        &rig.fixture.reader.access,
+    );
     let pointer_two =
         publish_document_shard(&rig, &mut coord, 0, grant_one, inc1, "r05-g2", "beta", 0xa2).await;
     let committed_two = pointer_two.committed().expect("G2 committed");
     let park_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-    while proxy.observed("GET", "data/index") <= baseline_gets {
+    while !proxy.checkpoint_hit("r05-old-assignment-held") {
         assert!(
             tokio::time::Instant::now() < park_deadline,
             "old reader bootstrap did not reach provider GET"
@@ -4376,10 +4796,120 @@ async fn integration_i_real_r05_stale_reports_assignment_and_recovery() {
     }
     let qpub_g2 = capture_activation_qpub(&rig);
     let publication_before_race = rig.raw(b"/quervant/v1/publication/").await;
+    let objects_after_g2 = rig.fixture.list_keys();
     let old_rev = reader0.assignment_revision().get();
+    let held_operations = integration_ops(&mut node_host, 670, "reader", reader0).await;
+    let held_unsettled: Vec<&IntegrationOperation> = held_operations
+        .iter()
+        .filter(|operation| !operation.settled && operation.phase == "OPENING")
+        .collect();
+    assert_eq!(
+        held_unsettled.len(),
+        1,
+        "old assignment must own one unsettled opening operation while GET is held: {held_operations:?}"
+    );
+    let old_operation = held_unsettled[0].generation;
+    assert_eq!(
+        held_unsettled[0].outcome, "NONE",
+        "held operation is not terminal: {held_operations:?}"
+    );
+    assert_eq!(
+        integration_command(&mut node_host, 671, "PAUSE_RECONCILE\t1").await[3],
+        "OK"
+    );
     let (_, new_rev) = raw_set_reader_row(&mut rig, 0, Some(old_rev + 1), None).await;
     let new_reader = current_shard_reader(&rig, 0, node_id(1), inc1).await;
     assert_eq!(new_reader.assignment_revision().get(), new_rev);
+    let raw_before_release = rig.raw(b"/quervant/v1/").await;
+    let live_before_release = decode_live_record(&rig, &raw_before_release, node_id(1));
+    let observation_before_release = integration_host_obs(&mut node_host, 672).await;
+    assert!(
+        observation_before_release.paused,
+        "reconcile loop is paused before release"
+    );
+    release.notify_one();
+    let settle_deadline = tokio::time::Instant::now() + Duration::from_secs(35);
+    loop {
+        let operations = integration_ops(&mut node_host, 673, "reader", reader0).await;
+        let settled = operations
+            .iter()
+            .find(|operation| operation.generation == old_operation)
+            .is_none_or(|operation| operation.settled || operation.phase == "RETIRING");
+        let observation = integration_host_obs(&mut node_host, 674).await;
+        if settled
+            && observation.cycles > observation_before_release.cycles
+            && observation.gate_engaged
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < settle_deadline,
+            "released old operation did not settle with its host cycle: operations={operations:?} observation={observation:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let raw_after_release = rig.raw(b"/quervant/v1/").await;
+    let live_after_release = decode_live_record(&rig, &raw_after_release, node_id(1));
+    assert_eq!(
+        live_after_release.report_seq, live_before_release.report_seq,
+        "parked old completion cannot publish a stale report"
+    );
+    assert_eq!(
+        live_after_release.reports, live_before_release.reports,
+        "parked old completion leaves reports unchanged"
+    );
+    assert!(
+        !report_has_ready_for_generation(&live_after_release.reports, 0, 2),
+        "unsettled old assignment cannot report generation two ready"
+    );
+    let old_operations_after = integration_ops(&mut node_host, 675, "reader", reader0).await;
+    if let Some(operation) = old_operations_after
+        .iter()
+        .find(|operation| operation.generation == old_operation)
+    {
+        assert!(
+            operation.settled,
+            "old operation is terminal: {operation:?}"
+        );
+        assert_eq!(
+            operation.phase, "RETIRING",
+            "old completion must retire without installation: {operation:?}"
+        );
+        assert_eq!(
+            operation.outcome, "CANCELLED",
+            "old completion is terminally cancelled: {operation:?}"
+        );
+    }
+    assert_eq!(
+        raw_after_release
+            .iter()
+            .filter(|(key, _)| key.starts_with(b"/quervant/v1/publication/"))
+            .map(|(key, record)| (key.clone(), record.clone()))
+            .collect::<BTreeMap<_, _>>(),
+        publication_before_race
+    );
+    assert_activation_qpub_unchanged(&rig, &qpub_g2);
+    assert_eq!(rig.fixture.list_keys(), objects_after_g2);
+    let old_status = integration_status(&mut node_host, 676, "reader", reader0).await;
+    assert!(
+        !matches!(
+            old_status.get(4).map(String::as_str),
+            Some("READY") | Some("EMPTY") | Some("RELEASED")
+        ),
+        "old revision cannot install readiness: {old_status:?}"
+    );
+    assert_eq!(
+        integration_search(&mut node_host, 677, "prev", "alpha")
+            .await
+            .last()
+            .map(String::as_str),
+        Some("r05-g1"),
+        "held G1 pin remains readable after the old completion retires"
+    );
+    assert_eq!(
+        integration_command(&mut node_host, 678, "PAUSE_RECONCILE\t0").await[3],
+        "OK"
+    );
     wait_reader_report_shard(
         &rig,
         shard_id(0),
@@ -4408,35 +4938,9 @@ async fn integration_i_real_r05_stale_reports_assignment_and_recovery() {
     let raw_after_race = rig.raw(b"/quervant/v1/").await;
     let live_race = decode_live_record(&rig, &raw_after_race, node_id(1));
     assert_activation_qpub_unchanged(&rig, &qpub_g2);
-    release.notify_waiters();
-    let cycles = observed_cycles(&mut node_host).await;
-    let _ = wait_cycle_after(&mut node_host, cycles + 2).await;
-    let raw_after_release = rig.raw(b"/quervant/v1/").await;
-    let live_after_release = decode_live_record(&rig, &raw_after_release, node_id(1));
-    assert_eq!(
-        live_after_release.report_seq, live_race.report_seq,
-        "parked old completion cannot publish a stale report"
-    );
     assert!(
-        report_has_ready_for_generation(&live_after_release.reports, 0, 2),
+        report_has_ready_for_generation(&live_race.reports, 0, 2),
         "fresh rev2 report remains ready"
-    );
-    assert_eq!(
-        raw_after_release
-            .iter()
-            .filter(|(key, _)| key.starts_with(b"/quervant/v1/publication/"))
-            .map(|(key, record)| (key.clone(), record.clone()))
-            .collect::<BTreeMap<_, _>>(),
-        publication_before_race
-    );
-    assert_activation_qpub_unchanged(&rig, &qpub_g2);
-    let old_status = integration_status(&mut node_host, 71, "reader", reader0).await;
-    assert!(
-        !matches!(
-            old_status.get(4).map(String::as_str),
-            Some("READY") | Some("EMPTY")
-        ),
-        "old revision cannot install readiness: {old_status:?}"
     );
     let new_status = integration_status(&mut node_host, 72, "reader", new_reader).await;
     assert_eq!(
@@ -4445,6 +4949,24 @@ async fn integration_i_real_r05_stale_reports_assignment_and_recovery() {
         "{new_status:?}"
     );
     assert_eq!(new_status.get(6).map(String::as_str), Some("COMMITTED:2"));
+    let new_pin = integration_pin(&mut node_host, 7301, "next", new_reader).await;
+    assert_eq!(
+        new_pin.get(4).map(String::as_str),
+        Some("COMMITTED:2"),
+        "{new_pin:?}"
+    );
+    assert_eq!(
+        integration_search(&mut node_host, 7302, "next", "beta")
+            .await
+            .last()
+            .map(String::as_str),
+        Some("r05-g2"),
+        "fresh revision-2 reader opens generation two"
+    );
+    assert_eq!(
+        integration_unpin(&mut node_host, 7303, "next").await[3],
+        "OK"
+    );
     assert_eq!(
         integration_search(&mut node_host, 73, "prev", "alpha")
             .await
@@ -4947,15 +5469,19 @@ async fn integration_i_real_r06_outages_cancellation_cleanup() {
     stop_coordinator(coord_child).await;
     acquire(&mut coord).await;
     let release_materialization = Arc::new(tokio::sync::Notify::new());
-    storage_proxy.add_rule(objectstore_proxy::Rule {
-        method: "GET".to_owned(),
-        key_contains: "manifests/g-0000000000000002".to_owned(),
-        nth: 1,
-        fault: objectstore_proxy::Fault::ForwardThenHold {
-            checkpoint: "r06-g2-manifest-held".to_owned(),
-            release: Arc::clone(&release_materialization),
+    storage_proxy.add_rule_with_header(
+        objectstore_proxy::Rule {
+            method: "GET".to_owned(),
+            key_contains: "manifests/g-0000000000000002".to_owned(),
+            nth: 1,
+            fault: objectstore_proxy::Fault::ForwardThenHold {
+                checkpoint: "r06-g2-manifest-held".to_owned(),
+                release: Arc::clone(&release_materialization),
+            },
         },
-    });
+        "authorization",
+        &rig.fixture.reader.access,
+    );
     let baseline_manifest_status =
         storage_proxy.upstream_observed_status("GET", "manifests/g-0000000000000002", 200);
     let baseline_gets = storage_proxy.observed("GET", "manifests/g-0000000000000002");
@@ -5225,40 +5751,119 @@ async fn integration_i_real_r06_outages_cancellation_cleanup() {
     let qpub_after_drain = capture_activation_qpub(&rig);
     assert_activation_qpub_unchanged(&rig, &qpub_after_drain);
 
-    // Storage temporarily unavailable: one real materialization receives 503,
-    // produces no false ready/Released, then the same service opens G3.
+    // Storage temporarily unavailable: one real materialization receives a
+    // completed local 503, records the typed exact-assignment failure, and its
+    // next real manifest retry is held before delivery. No false readiness is
+    // visible while that retry is held; release then completes G3.
     ensure_coordinator_leader(&mut coord).await;
-    storage_proxy.add_rule(objectstore_proxy::Rule {
-        method: "GET".to_owned(),
-        key_contains: "manifests/g-0000000000000003".to_owned(),
-        nth: 1,
-        fault: objectstore_proxy::Fault::Return503,
-    });
-    let outage_gets = storage_proxy.observed("GET", "manifests/g-0000000000000003");
+    let raw_before_g3 = rig.raw(b"/quervant/v1/").await;
+    let live_before_g3 = decode_live_record(&rig, &raw_before_g3, node());
+    let stat_before_storage = integration_stat(&mut node_host, 5200).await;
+    let failure_before_storage = integration_read_failure(&mut node_host, 5201, restored).await;
+    let baseline_local_503 =
+        storage_proxy.locally_observed_status("GET", "manifests/g-0000000000000003", 503);
+    let baseline_manifest_200 =
+        storage_proxy.upstream_observed_status("GET", "manifests/g-0000000000000003", 200);
+    // The bounded Core transfer retries a transient 503 twice (three attempts
+    // total) inside one reader materialization; each failing attempt consumes
+    // one completed local 503 before the host admits its next fresh reader
+    // retry, which is the held real manifest GET below.
+    for _ in 0..3 {
+        storage_proxy.add_rule_with_header(
+            objectstore_proxy::Rule {
+                method: "GET".to_owned(),
+                key_contains: "manifests/g-0000000000000003".to_owned(),
+                nth: 1,
+                fault: objectstore_proxy::Fault::Return503,
+            },
+            "authorization",
+            &rig.fixture.reader.access,
+        );
+    }
+    let release_g3_retry = Arc::new(tokio::sync::Notify::new());
+    storage_proxy.add_rule_with_header(
+        objectstore_proxy::Rule {
+            method: "GET".to_owned(),
+            key_contains: "manifests/g-0000000000000003".to_owned(),
+            nth: 1,
+            fault: objectstore_proxy::Fault::ForwardThenHold {
+                checkpoint: "r06-g3-retry-held".to_owned(),
+                release: Arc::clone(&release_g3_retry),
+            },
+        },
+        "authorization",
+        &rig.fixture.reader.access,
+    );
     let pointer3 =
         publish_document_shard(&rig, &mut coord, 0, grant0, inc1, "r06-g3", "gamma", 0xb3).await;
     assert_eq!(pointer3.committed().unwrap().generation().get(), 3);
-    let storage_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-    while storage_proxy.observed("GET", "manifests/g-0000000000000003") <= outage_gets {
+    let (qpub_g3_bytes, qpub_g3_etag, _) = read_qpub_at(&rig, 0);
+    let storage_deadline = tokio::time::Instant::now() + Duration::from_secs(35);
+    loop {
+        let completed_503 =
+            storage_proxy.locally_observed_status("GET", "manifests/g-0000000000000003", 503)
+                >= baseline_local_503 + 3;
+        let typed_failure = integration_read_failure(&mut node_host, 5202, restored).await;
+        let typed_failure_ok = typed_failure.as_ref().is_some_and(|(sequence, token)| {
+            failure_before_storage
+                .as_ref()
+                .is_none_or(|(before, _)| sequence > before)
+                && token == "OPEN_FAILED"
+        });
+        let held_retry = storage_proxy.checkpoint_hit("r06-g3-retry-held")
+            && storage_proxy.upstream_observed_status("GET", "manifests/g-0000000000000003", 200)
+                > baseline_manifest_200;
+        if completed_503 && typed_failure_ok && held_retry {
+            break;
+        }
         assert!(
             tokio::time::Instant::now() < storage_deadline,
-            "storage outage request not observed"
+            "storage outage boundary not observed: completed_503={completed_503} failure={typed_failure:?} held_retry={held_retry}"
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     let raw_outage = rig.raw(b"/quervant/v1/").await;
     let live_outage = decode_live_record(&rig, &raw_outage, node());
+    assert_eq!(
+        live_outage.report_seq, live_before_g3.report_seq,
+        "held storage retry cannot publish a stale report sequence"
+    );
+    assert_eq!(
+        live_outage.reports, live_before_g3.reports,
+        "held storage retry leaves the live report unchanged"
+    );
     assert!(!report_has_ready_for_generation(&live_outage.reports, 0, 3));
     assert!(!report_has_released(&live_outage.reports, 0));
-    assert_eq!(
-        read_qpub_at(&rig, 0)
-            .2
-            .committed()
-            .unwrap()
-            .generation()
-            .get(),
-        3
+    let status_held_g3 = integration_status(&mut node_host, 5203, "reader", restored).await;
+    assert!(
+        !matches!(
+            status_held_g3.get(4).map(String::as_str),
+            Some("READY") | Some("EMPTY") | Some("RELEASED")
+        ),
+        "held storage retry must not fabricate reader readiness: {status_held_g3:?}"
     );
+    let stat_held_g3 = integration_stat(&mut node_host, 5204).await;
+    let held_g3_ops = integration_ops(&mut node_host, 5210, "reader", restored).await;
+    assert!(
+        held_g3_ops
+            .iter()
+            .any(|operation| operation.phase == "OPENING" && !operation.settled),
+        "held G3 retry owns one unsettled opening operation: {held_g3_ops:?}"
+    );
+    assert_eq!(
+        stat_held_g3.reader_core_opens,
+        stat_before_storage.reader_core_opens + 2,
+        "failed materialization and held retry each performed one bounded open: before={stat_before_storage:?} held={stat_held_g3:?}"
+    );
+    assert!(
+        stat_held_g3.unsettled >= 1 && stat_held_g3.held_reader_slots >= 1,
+        "held G3 retry retains its operation and reader charge: {stat_held_g3:?}"
+    );
+    let (qpub_held_bytes, qpub_held_etag, pointer_held) = read_qpub_at(&rig, 0);
+    assert_eq!(qpub_held_bytes, qpub_g3_bytes);
+    assert_eq!(qpub_held_etag, qpub_g3_etag);
+    assert_eq!(pointer_held.committed().unwrap().generation().get(), 3);
+    release_g3_retry.notify_one();
     wait_reader_report_shard(
         &rig,
         shard_id(0),
@@ -5270,6 +5875,11 @@ async fn integration_i_real_r06_outages_cancellation_cleanup() {
         "r06 G3 opens after temporary storage outage",
     )
     .await;
+    let stat_after_storage = integration_stat(&mut node_host, 5205).await;
+    assert_eq!(
+        stat_after_storage.reader_core_opens, stat_held_g3.reader_core_opens,
+        "releasing the held materialization reuses its already opened Core attempt"
+    );
     let fresh3 = open_fresh_reader_shard(&rig, 0, &pointer3).await;
     assert_eq!(
         search_keys(fresh3.reader.snapshot().as_ref(), "gamma"),
@@ -5278,8 +5888,10 @@ async fn integration_i_real_r06_outages_cancellation_cleanup() {
     drop(fresh3.reader);
     fresh3.workspace.close().unwrap();
 
-    // Control temporarily unavailable: node cannot publish or fabricate
-    // readiness; restore reconciles exact authority and commits G4.
+    // Control temporarily unavailable: pause and prove the background
+    // reconcile gate is engaged before partitioning node etcd. The real
+    // mutation must attempt fresh writer control evidence and fail with the
+    // exact typed WRITER_PROOF without Core or publication effects.
     ensure_coordinator_leader(&mut coord).await;
     coord
         .resign()
@@ -5300,10 +5912,32 @@ async fn integration_i_real_r06_outages_cancellation_cleanup() {
     let coord_child = spawn_coordinator(&coord_config);
     wait_leader(&rig, CoordinatorId::new(1).unwrap()).await;
     wait_tcp_listener(authority_port).await;
+    assert_eq!(
+        integration_command(&mut node_host, 5300, "PAUSE_RECONCILE\t1").await[3],
+        "OK"
+    );
+    let gate_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let observation = integration_host_obs(&mut node_host, 5301).await;
+        if observation.paused
+            && observation.gate_engaged
+            && observation.reconcile_attempts == observation.reconcile_completions
+            && observation.control_view_attempts == observation.control_view_completions
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < gate_deadline,
+            "background reconcile gate did not engage before partition: {observation:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     let before_outage = rig.raw(b"/quervant/v1/").await;
     let live_before_outage = decode_live_record(&rig, &before_outage, node());
     let qpub_before_outage = capture_activation_qpub(&rig);
     let objects_before_outage = rig.fixture.list_keys();
+    let stat_before_control = integration_stat(&mut node_host, 5302).await;
+    let observation_before_partition = integration_host_obs(&mut node_host, 5303).await;
     let proxy_bytes_before =
         etcd_proxy.client_bytes_forwarded() + etcd_proxy.server_bytes_forwarded();
     etcd_proxy.partition().await.expect("partition node etcd");
@@ -5314,6 +5948,35 @@ async fn integration_i_real_r06_outages_cancellation_cleanup() {
         Some("ERR"),
         "control outage must refuse node publication: {control_refusal:?}"
     );
+    assert_eq!(
+        control_refusal.get(4).map(String::as_str),
+        Some("WRITER_PROOF"),
+        "control outage must produce the exact typed writer proof refusal: {control_refusal:?}"
+    );
+    let stat_after_control = integration_stat(&mut node_host, 5304).await;
+    let observation_after_control = integration_host_obs(&mut node_host, 5305).await;
+    assert!(
+        stat_after_control.writer_evidence > stat_before_control.writer_evidence,
+        "control refusal must perform a fresh writer evidence observation: before={stat_before_control:?} after={stat_after_control:?}"
+    );
+    assert!(
+        observation_after_control.control_connect_attempts
+            > observation_before_partition.control_connect_attempts,
+        "control refusal must attempt fresh control access: before={observation_before_partition:?} after={observation_after_control:?}"
+    );
+    assert_eq!(
+        stat_after_control.writer_core_opens, stat_before_control.writer_core_opens,
+        "control refusal performs zero new Core writer opens"
+    );
+    assert_eq!(
+        stat_after_control.reader_core_opens, stat_before_control.reader_core_opens,
+        "paused control refusal performs zero new Core reader opens"
+    );
+    assert_eq!(
+        etcd_proxy.client_bytes_forwarded() + etcd_proxy.server_bytes_forwarded(),
+        proxy_bytes_before,
+        "no control bytes traversed the partitioned relay during the refusal"
+    );
     assert_activation_qpub_unchanged(&rig, &qpub_before_outage);
     assert_eq!(rig.fixture.list_keys(), objects_before_outage);
     let raw_during_outage = rig.raw(b"/quervant/v1/").await;
@@ -5322,8 +5985,16 @@ async fn integration_i_real_r06_outages_cancellation_cleanup() {
         live_during_outage.report_seq, live_before_outage.report_seq,
         "control outage fabricates no report sequence"
     );
+    assert_eq!(
+        live_during_outage.reports, live_before_outage.reports,
+        "control outage fabricates no report"
+    );
     assert!(!report_has_released(&live_during_outage.reports, 0));
     etcd_proxy.restore().await.expect("restore node etcd");
+    assert_eq!(
+        integration_command(&mut node_host, 5306, "PAUSE_RECONCILE\t0").await[3],
+        "OK"
+    );
     let restore_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     loop {
         let bytes = etcd_proxy.client_bytes_forwarded() + etcd_proxy.server_bytes_forwarded();
@@ -5454,6 +6125,36 @@ async fn raw_remove_node_assignments(
         .expect("raw revoked state write");
 }
 
+async fn raw_remove_reader_row(
+    rig: &mut ParentRig,
+    ordinal: u32,
+    node_id_value: NodeId,
+    incarnation: Incarnation,
+) {
+    let state_key = b"/quervant/v1/control/state";
+    let pair = rig
+        .cluster_mut()
+        .root()
+        .try_exact(state_key)
+        .await
+        .expect("raw state read")
+        .expect("control state exists");
+    let mut state =
+        crate::control::decode_state(&pair.value, cid().as_bytes(), rig.cluster().native())
+            .expect("decode control state");
+    state.state_rev = state.state_rev.saturating_add(1);
+    let shard = &mut state.managed[0].shards[ordinal as usize];
+    shard
+        .readers
+        .retain(|reader| !(reader.node_id == node_id_value && reader.incarnation == incarnation));
+    let encoded = crate::control::encode_state(cid().as_bytes(), rig.cluster().native(), &state);
+    rig.cluster_mut()
+        .root()
+        .try_put(state_key, &encoded)
+        .await
+        .expect("raw removed reader state write");
+}
+
 async fn raw_restore_reader_assignment(
     rig: &mut ParentRig,
     ordinal: u32,
@@ -5512,10 +6213,7 @@ async fn run_r06_queue_saturation() {
     let mut node_child = spawn_integration_node(
         R06_FULL_CASE,
         &node_config,
-        &[
-            ("QUERVANT_HOST_INTEGRATION_BLOCK_RECONCILE", block.as_str()),
-            ("QUERVANT_HOST_INTEGRATION_OWNER_RECONCILE", "1"),
-        ],
+        &[("QUERVANT_HOST_INTEGRATION_BLOCK_RECONCILE", block.as_str())],
     );
     wait_node_live(&rig, inc1).await;
     enrol_live_node(&rig, &mut coord, inc1).await;
@@ -5536,107 +6234,310 @@ async fn run_r06_queue_saturation() {
     let qpub_before = capture_activation_qpub(&rig);
     let assignment_a = assignments[0].1;
     let assignment_b = assignments[1].1;
+    let writer_b = assignments[1].0;
     assert_ne!(assignment_a, assignment_b);
     assert_eq!(assignment_a.node_id(), node());
     assert_eq!(assignment_b.node_id(), node());
     assert_eq!(assignment_a.incarnation(), inc1);
     assert_eq!(assignment_b.incarnation(), inc1);
-    let stat_before = integration_stat(&mut node_child, 1).await;
 
-    let admission_frame = |assignment: Assignment| {
-        format!(
-            "ADMIT_PROVISIONAL\t{}\t{}\t{}\t{}",
-            assignment.shard().shard(),
-            assignment.node_id().get(),
-            assignment.incarnation().get(),
-            assignment.assignment_revision().get()
-        )
-    };
-    let first = integration_command(&mut node_child, 2, &admission_frame(assignment_a)).await;
-    assert_eq!(first.get(2).map(String::as_str), Some("ADMIT"), "{first:?}");
-    assert_eq!(first.get(3).map(String::as_str), Some("OK"), "{first:?}");
+    // Keep B out of the desired set while the host starts and establishes a
+    // genuinely host-owned, pinned reader A for generation one.
+    raw_remove_reader_row(&mut rig, 1, node(), inc1).await;
+    std::fs::write(&block_path, b"release").expect("release reconciliation start barrier");
+    wait_reader_report_shard(
+        &rig,
+        shard_id(0),
+        false,
+        node(),
+        inc1,
+        Some(assignment_a.assignment_revision().get()),
+        |o| matches!(o, ObservedReader::ReportedReady { generation: 1, .. }),
+        "r06q host-owned A ready",
+    )
+    .await;
+    let pin_a = integration_pin(&mut node_child, 101, "a", assignment_a).await;
     assert_eq!(
-        first.get(4).map(String::as_str),
-        Some("ADMITTED"),
-        "{first:?}"
-    );
-    let stat_full = integration_stat(&mut node_child, 3).await;
-    assert_eq!(stat_full.queued, 1, "one-item queue holds the admission");
-    assert_eq!(stat_full.records, 1);
-    assert_eq!(stat_full.unsettled, 0);
-    assert_eq!(
-        stat_full.tasks_started, stat_before.tasks_started,
-        "queued admission starts no task"
+        pin_a.get(4).map(String::as_str),
+        Some("COMMITTED:1"),
+        "{pin_a:?}"
     );
     assert_eq!(
-        stat_full.reader_core_opens, stat_before.reader_core_opens,
-        "queued admission opens no Core reader"
+        integration_search(&mut node_child, 102, "a", "omega")
+            .await
+            .last()
+            .map(String::as_str),
+        Some("r06q-doc")
     );
-    assert_eq!(stat_full.held_reader_slots, 0);
-    assert_eq!(stat_full.held_materialization_slots, 0);
-    assert!(stat_full.peak_reader_slots <= 2);
-    assert!(stat_full.peak_writer_slots <= 2);
-    assert!(stat_full.peak_materialization_slots <= 2);
-    assert!(stat_full.peak_memory_mib <= 4096);
-    assert!(stat_full.peak_workspace_mib <= 8192);
-    let second = integration_command(&mut node_child, 4, &admission_frame(assignment_b)).await;
+    let stat_before_b = integration_stat(&mut node_child, 103).await;
+    assert_eq!(stat_before_b.pins, 1);
+    let ops_a_before = integration_ops(&mut node_child, 104, "reader", assignment_a).await;
+    let a_generation = ops_a_before
+        .iter()
+        .find(|operation| operation.phase == "ACTIVE" && operation.settled)
+        .expect("host-owned A installed operation")
+        .generation;
+
+    // Arm the real reader before-dispatch witness, then add B to desired state.
+    // The normal host reconcile loop must admit B into the one-item queue and
+    // stop before dispatch, with no B task or Core open.
+    let barrier_dir = rig.fresh_dir("i06q-barrier");
+    let marker_path = barrier_dir.join("reached");
+    let barrier_release = barrier_dir.join("release");
+    let arm = integration_command(
+        &mut node_child,
+        105,
+        &format!(
+            "ARM_BEFORE_DISPATCH\t{}\t{}",
+            marker_path.display(),
+            barrier_release.display()
+        ),
+    )
+    .await;
+    assert_eq!(arm.get(3).map(String::as_str), Some("OK"), "{arm:?}");
+    raw_restore_reader_assignment(
+        &mut rig,
+        1,
+        node(),
+        inc1,
+        assignment_b.assignment_revision().get(),
+    )
+    .await;
+    let marker_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    while !marker_path.exists() {
+        assert!(
+            tokio::time::Instant::now() < marker_deadline,
+            "host B admission did not reach pre-dispatch barrier"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let ops_b_queued = integration_ops(&mut node_child, 106, "reader", assignment_b).await;
     assert_eq!(
-        second.get(2).map(String::as_str),
+        ops_b_queued.len(),
+        1,
+        "host-admitted B owns one queued operation: {ops_b_queued:?}"
+    );
+    assert_eq!(ops_b_queued[0].phase, "QUEUED");
+    assert!(!ops_b_queued[0].settled);
+    assert_eq!(ops_b_queued[0].outcome, "NONE");
+    let b_generation = ops_b_queued[0].generation;
+    let stat_saturated = integration_stat(&mut node_child, 107).await;
+    assert_eq!(stat_saturated.queued, 1, "one-item queue holds host B");
+    assert_eq!(stat_saturated.pins, 1, "A's pin remains charged");
+    assert_eq!(
+        stat_saturated.tasks_started, stat_before_b.tasks_started,
+        "queued B starts no task before dispatch"
+    );
+    assert_eq!(
+        stat_saturated.reader_core_opens, stat_before_b.reader_core_opens,
+        "queued B opens no Core reader before dispatch"
+    );
+    assert_eq!(
+        integration_search(&mut node_child, 108, "a", "omega")
+            .await
+            .last()
+            .map(String::as_str),
+        Some("r06q-doc"),
+        "A remains readable while B is queued"
+    );
+
+    // Separate direct-owner one-over control: a distinct desired writer
+    // assignment cannot occupy the saturated queue and creates no record/task.
+    let ops_writer_b = integration_ops(&mut node_child, 109, "writer", writer_b).await;
+    assert!(
+        ops_writer_b.is_empty(),
+        "writer overflow target has no retained record before the probe: {ops_writer_b:?}"
+    );
+    let overflow = integration_command(
+        &mut node_child,
+        110,
+        &format!(
+            "ADMIT_PROVISIONAL\twriter\t{}\t{}\t{}\t{}",
+            writer_b.shard().shard(),
+            writer_b.node_id().get(),
+            writer_b.incarnation().get(),
+            writer_b.assignment_revision().get(),
+        ),
+    )
+    .await;
+    assert_eq!(
+        overflow.get(2).map(String::as_str),
         Some("ADMIT"),
-        "{second:?}"
+        "{overflow:?}"
     );
-    assert_eq!(second.get(3).map(String::as_str), Some("ERR"), "{second:?}");
     assert_eq!(
-        second.get(4).map(String::as_str),
+        overflow.get(3).map(String::as_str),
+        Some("ERR"),
+        "{overflow:?}"
+    );
+    assert_eq!(
+        overflow.get(4).map(String::as_str),
         Some("QUEUE_FULL"),
-        "{second:?}"
+        "direct-owner one-over admission is QUEUE_FULL: {overflow:?}"
     );
-    let stat_full_again = integration_stat(&mut node_child, 5).await;
-    assert_eq!(stat_full_again.queued, 1);
-    assert_eq!(stat_full_again.records, 1);
-    assert_eq!(stat_full_again.tasks_started, stat_before.tasks_started);
+    let stat_overflow = integration_stat(&mut node_child, 111).await;
+    assert_eq!(stat_overflow.queued, 1);
+    assert_eq!(stat_overflow.pins, 1);
     assert_eq!(
-        stat_full_again.reader_core_opens,
-        stat_before.reader_core_opens
+        stat_overflow.tasks_started, stat_saturated.tasks_started,
+        "rejected owner overflow starts no task"
+    );
+    assert_eq!(
+        stat_overflow.reader_core_opens,
+        stat_saturated.reader_core_opens
+    );
+    assert_eq!(
+        stat_overflow.writer_core_opens,
+        stat_saturated.writer_core_opens
+    );
+    let ops_b_after_overflow = integration_ops(&mut node_child, 112, "reader", assignment_b).await;
+    assert_eq!(
+        ops_b_after_overflow.len(),
+        1,
+        "direct overflow probe leaves queued B untouched: {ops_b_after_overflow:?}"
+    );
+    assert_eq!(ops_b_after_overflow[0].generation, b_generation);
+    assert_eq!(ops_b_after_overflow[0].phase, "QUEUED");
+    let ops_writer_after = integration_ops(&mut node_child, 113, "writer", writer_b).await;
+    assert!(
+        ops_writer_after.is_empty(),
+        "rejected owner overflow creates no record: {ops_writer_after:?}"
     );
 
-    raw_remove_node_assignments(&mut rig, node(), inc1).await;
-    std::fs::write(&block_path, b"release").expect("release reconciliation barrier");
-    let revoke_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-    let stat_revoked = loop {
-        let stat = integration_stat(&mut node_child, 6).await;
-        if stat.queued == 0 && stat.records == 0 {
-            break stat;
+    // Remove both reader assignments from raw desired state while the host
+    // call for B is still held in its pre-dispatch window.
+    let raw_before_removal = rig.raw(b"/quervant/v1/").await;
+    let live_before_removal = decode_live_record(&rig, &raw_before_removal, node());
+    raw_remove_reader_row(&mut rig, 0, node(), inc1).await;
+    raw_remove_reader_row(&mut rig, 1, node(), inc1).await;
+    let obs_before_release = integration_host_obs(&mut node_child, 114).await;
+    std::fs::write(&barrier_release, b"release").expect("release before-dispatch barrier");
+    let retirement_deadline = tokio::time::Instant::now() + Duration::from_secs(35);
+    loop {
+        let ops_b = integration_ops(&mut node_child, 115, "reader", assignment_b).await;
+        let ops_a = integration_ops(&mut node_child, 116, "reader", assignment_a).await;
+        let observation = integration_host_obs(&mut node_child, 117).await;
+        let b_terminal = ops_b.is_empty()
+            || ops_b
+                .iter()
+                .all(|operation| operation.settled || operation.phase == "RETIRING");
+        let a_retired = ops_a.iter().any(|operation| {
+            operation.generation == a_generation
+                && operation.phase == "RETIRING"
+                && operation.settled
+                && operation.pins == 1
+                && operation.outcome == "CANCELLED"
+        });
+        if b_terminal && a_retired && observation.cycles >= obs_before_release.cycles + 2 {
+            break;
         }
         assert!(
-            tokio::time::Instant::now() < revoke_deadline,
-            "revoked queued admission was not drained: queued={} records={}",
-            stat.queued,
-            stat.records
+            tokio::time::Instant::now() < retirement_deadline,
+            "normal host stale retirement did not complete: ops_b={ops_b:?} ops_a={ops_a:?} observation={observation:?}"
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
-    };
-    assert_eq!(stat_revoked.tasks_started, stat_before.tasks_started);
+    }
+    let ops_b_retired = integration_ops(&mut node_child, 118, "reader", assignment_b).await;
+    if let Some(operation) = ops_b_retired
+        .iter()
+        .find(|op| op.generation == b_generation)
+    {
+        assert!(
+            operation.settled,
+            "retired B operation is settled: {operation:?}"
+        );
+        assert_eq!(
+            operation.phase, "RETIRING",
+            "released B must not install readiness: {operation:?}"
+        );
+        assert_eq!(operation.outcome, "CANCELLED");
+    }
+    let stat_retired = integration_stat(&mut node_child, 119).await;
+    assert_eq!(stat_retired.queued, 0, "host retirement drains the queue");
     assert_eq!(
-        stat_revoked.reader_core_opens,
-        stat_before.reader_core_opens
+        stat_retired.pins, 1,
+        "A's old pin is preserved until explicit unpin"
     );
-    let revoked_status = integration_status(&mut node_child, 7, "reader", assignment_a).await;
     assert_eq!(
-        revoked_status.get(4).map(String::as_str),
-        Some("UNAVAILABLE"),
-        "revoked queued assignment admission is closed: {revoked_status:?}"
+        stat_retired.reader_core_opens, stat_saturated.reader_core_opens,
+        "B retirement performs no unauthorized Core open"
     );
-    let raw_revoked = rig.raw(b"/quervant/v1/").await;
-    let live_revoked = decode_live_record(&rig, &raw_revoked, node());
-    assert!(!report_has_ready_for_generation(
-        &live_revoked.reports,
-        0,
-        1
-    ));
-    assert!(!report_has_released(&live_revoked.reports, 0));
-    assert_activation_qpub_unchanged(&rig, &qpub_before);
+    let raw_retired = rig.raw(b"/quervant/v1/").await;
+    let live_retired = decode_live_record(&rig, &raw_retired, node());
+    assert_eq!(
+        live_retired.report_seq, live_before_removal.report_seq,
+        "host stale retirement fabricates no report sequence"
+    );
+    assert_eq!(
+        live_retired.reports, live_before_removal.reports,
+        "host stale retirement fabricates no report"
+    );
+    assert!(!report_has_released(&live_retired.reports, 0));
+    let retired_status_a = integration_status(&mut node_child, 120, "reader", assignment_a).await;
+    assert!(
+        !matches!(
+            retired_status_a.get(4).map(String::as_str),
+            Some("READY") | Some("EMPTY") | Some("RELEASED")
+        ),
+        "retired A cannot keep local readiness while pinned: {retired_status_a:?}"
+    );
+    let transport = integration_transport(
+        &rig,
+        &pki.coord_a,
+        pki.nodes[0].fingerprint,
+        node(),
+        inc1,
+        node_port,
+    );
+    let retired_probe = transport
+        .reader_slot_probe()
+        .probe(
+            &SlotProbeRequest::new(rig.cluster().native(), assignment_a, None)
+                .expect("retired A probe request"),
+        )
+        .await;
+    assert!(
+        matches!(retired_probe, SlotProbeResult::Unavailable),
+        "retired A must not report a positive lifecycle probe: {retired_probe:?}"
+    );
+    assert_eq!(
+        integration_search(&mut node_child, 121, "a", "omega")
+            .await
+            .last()
+            .map(String::as_str),
+        Some("r06q-doc"),
+        "A's old pin remains readable after host retirement"
+    );
 
+    // Explicit unpin drives exact owned release of the retired A identity.
+    assert_eq!(integration_unpin(&mut node_child, 122, "a").await[3], "OK");
+    let release_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let stat = integration_stat(&mut node_child, 123).await;
+        let ops_a = integration_ops(&mut node_child, 124, "reader", assignment_a).await;
+        if ops_a.is_empty()
+            && stat.pins == 0
+            && stat.queued == 0
+            && stat.unsettled == 0
+            && !stat.cleanup_pending
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < release_deadline,
+            "retired A did not release after unpin: stat={stat:?} ops_a={ops_a:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let released_status_a = integration_status(&mut node_child, 125, "reader", assignment_a).await;
+    assert_eq!(
+        released_status_a.get(4).map(String::as_str),
+        Some("RELEASED"),
+        "retired A is exactly released after unpin: {released_status_a:?}"
+    );
+
+    // Restore a fresh assignment revision and prove its report, probe, pin and
+    // document while authority/QPUB remain exact.
     let restored_rev = assignment_a.assignment_revision().get() + 1;
     raw_restore_reader_assignment(&mut rig, 0, node(), inc1, restored_rev).await;
     let restored = integration_assignment(
@@ -5658,14 +6559,6 @@ async fn run_r06_queue_saturation() {
         "r06q restored document ready",
     )
     .await;
-    let transport = integration_transport(
-        &rig,
-        &pki.coord_a,
-        pki.nodes[0].fingerprint,
-        node(),
-        inc1,
-        node_port,
-    );
     wait_probe_reader(
         &rig,
         &transport,
@@ -5680,21 +6573,166 @@ async fn run_r06_queue_saturation() {
         "r06q restored document probe",
     )
     .await;
-    let pin = integration_pin(&mut node_child, 8, "q", restored).await;
+    let pin = integration_pin(&mut node_child, 126, "q", restored).await;
     assert_eq!(
         pin.get(4).map(String::as_str),
         Some("COMMITTED:1"),
         "{pin:?}"
     );
     assert_eq!(
-        integration_search(&mut node_child, 9, "q", "omega")
+        integration_search(&mut node_child, 127, "q", "omega")
             .await
             .last()
             .map(String::as_str),
         Some("r06q-doc")
     );
-    assert_eq!(integration_unpin(&mut node_child, 10, "q").await[3], "OK");
+    assert_eq!(integration_unpin(&mut node_child, 128, "q").await[3], "OK");
     assert_activation_qpub_unchanged(&rig, &qpub_before);
+    let stat_end = integration_stat(&mut node_child, 129).await;
+    assert!(!stat_end.cleanup_pending);
+    assert!(stat_end.peak_reader_slots <= 2);
+    assert!(stat_end.peak_writer_slots <= 2);
+    assert!(stat_end.peak_materialization_slots <= 2);
+    assert!(stat_end.peak_memory_mib <= 8192);
+    assert!(stat_end.peak_workspace_mib <= 8192);
     stop_node(node_child).await;
     rig.finish().await;
+}
+
+async fn spawn_fake_http_upstream() -> (u16, tokio::task::JoinHandle<()>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("bind fake upstream");
+    let port = listener.local_addr().expect("fake upstream addr").port();
+    let task = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            let mut buffer = [0u8; 8192];
+            let _ = stream.read(&mut buffer).await;
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .await;
+            let _ = stream.flush().await;
+        }
+    });
+    (port, task)
+}
+
+#[tokio::test]
+async fn integration_proxy_completed_503_and_retained_delay_permit() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (upstream_port, upstream) = spawn_fake_http_upstream().await;
+    let proxy = objectstore_proxy::Proxy::start("127.0.0.1", upstream_port).await;
+    let endpoint = proxy
+        .endpoint
+        .strip_prefix("http://")
+        .expect("proxy endpoint")
+        .to_owned();
+    proxy.add_rule(objectstore_proxy::Rule {
+        method: "GET".to_owned(),
+        key_contains: "manifest-503".to_owned(),
+        nth: 1,
+        fault: objectstore_proxy::Fault::Return503,
+    });
+    let mut stream = tokio::net::TcpStream::connect(&endpoint)
+        .await
+        .expect("connect proxy");
+    stream
+        .write_all(b"GET /manifest-503 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .await
+        .expect("write 503 request");
+    let mut response = Vec::new();
+    stream
+        .read_to_end(&mut response)
+        .await
+        .expect("read 503 response");
+    assert!(
+        String::from_utf8_lossy(&response).starts_with("HTTP/1.1 503"),
+        "local 503 response delivered"
+    );
+    assert_eq!(proxy.observed("GET", "manifest-503"), 1);
+    assert_eq!(
+        proxy.locally_observed_status("GET", "manifest-503", 503),
+        1,
+        "completed local 503 write is counted"
+    );
+    assert_eq!(
+        proxy.upstream_observed_status("GET", "manifest-503", 200),
+        0,
+        "local fault never reached upstream"
+    );
+
+    let release = Arc::new(tokio::sync::Notify::new());
+    proxy.add_rule(objectstore_proxy::Rule {
+        method: "GET".to_owned(),
+        key_contains: "manifest-held".to_owned(),
+        nth: 1,
+        fault: objectstore_proxy::Fault::DelayUntil(Arc::clone(&release)),
+    });
+    release.notify_one();
+    let mut stream = tokio::net::TcpStream::connect(&endpoint)
+        .await
+        .expect("connect proxy held");
+    stream
+        .write_all(b"GET /manifest-held HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .await
+        .expect("write held request");
+    let mut response = Vec::new();
+    tokio::time::timeout(Duration::from_secs(3), stream.read_to_end(&mut response))
+        .await
+        .expect("retained release permit must not block")
+        .expect("read held response");
+    assert!(String::from_utf8_lossy(&response).starts_with("HTTP/1.1 200"));
+    assert_eq!(
+        proxy.upstream_observed_status("GET", "manifest-held", 200),
+        1
+    );
+
+    proxy.add_rule_with_header(
+        objectstore_proxy::Rule {
+            method: "GET".to_owned(),
+            key_contains: "manifest-filtered".to_owned(),
+            nth: 1,
+            fault: objectstore_proxy::Fault::Return503,
+        },
+        "authorization",
+        "reader-key",
+    );
+    for (authorization, expected) in [
+        ("writer-key", "HTTP/1.1 200"),
+        ("reader-key", "HTTP/1.1 503"),
+    ] {
+        let mut stream = tokio::net::TcpStream::connect(&endpoint)
+            .await
+            .expect("connect proxy filtered");
+        stream
+            .write_all(
+                format!(
+                    "GET /manifest-filtered HTTP/1.1\r\nHost: localhost\r\nAuthorization: {authorization}\r\nConnection: close\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .expect("write filtered request");
+        let mut response = Vec::new();
+        stream
+            .read_to_end(&mut response)
+            .await
+            .expect("read filtered response");
+        assert!(
+            String::from_utf8_lossy(&response).starts_with(expected),
+            "authorization {authorization} expected {expected}"
+        );
+    }
+    assert_eq!(
+        proxy.locally_observed_status("GET", "manifest-filtered", 503),
+        1
+    );
+    assert_eq!(proxy.observed("GET", "manifest-filtered"), 2);
+    proxy.stop().await;
+    upstream.abort();
+    let _ = upstream.await;
 }

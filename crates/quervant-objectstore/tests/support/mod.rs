@@ -34,7 +34,9 @@ pub enum Fault {
     RemoveHeader(String),
     /// Replace a response header value (or add it if absent).
     SetHeader(String, String),
-    /// Block before forwarding until the notifier is released.
+    /// Block before forwarding until the notifier is released. A
+    /// `Notify::notify_one` release retains its permit, so an early release is
+    /// never lost.
     DelayUntil(Arc<Notify>),
     /// Answer `503 Service Unavailable` without forwarding.
     Return503,
@@ -70,8 +72,10 @@ pub struct Rule {
 #[derive(Default)]
 struct State {
     rules: Vec<Rule>,
+    headers: Vec<Option<(String, String)>>,
     seen: Vec<usize>,
     observed: HashMap<String, usize>,
+    local_statuses: HashMap<String, usize>,
     upstream_statuses: HashMap<String, usize>,
     checkpoints: HashMap<String, usize>,
 }
@@ -80,6 +84,13 @@ impl State {
     fn record_upstream(&mut self, method: &str, path: &str, status: u16) {
         *self
             .upstream_statuses
+            .entry(format!("{method} {status} {path}"))
+            .or_insert(0) += 1;
+    }
+
+    fn record_local(&mut self, method: &str, path: &str, status: u16) {
+        *self
+            .local_statuses
             .entry(format!("{method} {status} {path}"))
             .or_insert(0) += 1;
     }
@@ -135,8 +146,23 @@ impl Proxy {
 
     /// Install a rule. Rules are matched in insertion order.
     pub fn add_rule(&self, rule: Rule) {
+        self.add_rule_inner(rule, None);
+    }
+
+    /// Install a rule that also requires one request header to contain the
+    /// given case-insensitive value. Non-matching requests never consume the
+    /// rule's `nth` slot.
+    pub fn add_rule_with_header(&self, rule: Rule, header_name: &str, header_value_contains: &str) {
+        self.add_rule_inner(
+            rule,
+            Some((header_name.to_owned(), header_value_contains.to_owned())),
+        );
+    }
+
+    fn add_rule_inner(&self, rule: Rule, header: Option<(String, String)>) {
         let mut state = self.state.lock().expect("proxy state");
         state.rules.push(rule);
+        state.headers.push(header);
         state.seen.push(0);
     }
 
@@ -163,6 +189,33 @@ impl Proxy {
         let state = self.state.lock().expect("proxy state");
         let mut total = 0;
         for (name, count) in &state.upstream_statuses {
+            let mut parts = name.splitn(3, ' ');
+            let Some(recorded_method) = parts.next() else {
+                continue;
+            };
+            let Some(recorded_status) = parts.next() else {
+                continue;
+            };
+            let Some(path) = parts.next() else {
+                continue;
+            };
+            if recorded_method.eq_ignore_ascii_case(method)
+                && recorded_status.parse::<u16>().ok() == Some(status)
+                && path.contains(key)
+            {
+                total += count;
+            }
+        }
+        total
+    }
+
+    /// Number of locally manufactured fault responses with `method`, path
+    /// containing `key` and exact status whose complete response write
+    /// succeeded. Request arrival alone is never counted here.
+    pub fn locally_observed_status(&self, method: &str, key: &str, status: u16) -> usize {
+        let state = self.state.lock().expect("proxy state");
+        let mut total = 0;
+        for (name, count) in &state.local_statuses {
             let mut parts = name.splitn(3, ' ');
             let Some(recorded_method) = parts.next() else {
                 continue;
@@ -258,7 +311,7 @@ async fn handle_connection(
         buf.drain(..head_len + body_len);
 
         record_observed(state, &request.method, &request.path);
-        let fault = match_fault(state, &request.method, &request.path);
+        let fault = match_fault(state, &request.method, &request.path, &request.headers);
 
         match fault {
             Some(Fault::Return503) => {
@@ -267,6 +320,7 @@ async fn handle_connection(
                     b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
                 )
                 .await?;
+                record_local_status(state, &request.method, &request.path, 503);
                 return Ok(());
             }
             Some(Fault::ReturnStatus(status)) => {
@@ -274,6 +328,7 @@ async fn handle_connection(
                     "HTTP/1.1 {status} Fault\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                 );
                 send_all(&mut client, response.as_bytes()).await?;
+                record_local_status(state, &request.method, &request.path, status);
                 return Ok(());
             }
             Some(Fault::BlockBeforeCheckpoint(name)) => {
@@ -397,20 +452,38 @@ fn record_observed(state: &Arc<Mutex<State>>, method: &str, path: &str) {
         .or_insert(0) += 1;
 }
 
-fn match_fault(state: &Arc<Mutex<State>>, method: &str, path: &str) -> Option<Fault> {
+fn record_local_status(state: &Arc<Mutex<State>>, method: &str, path: &str, status: u16) {
+    let mut state = state.lock().expect("proxy state");
+    state.record_local(method, path, status);
+}
+
+fn match_fault(
+    state: &Arc<Mutex<State>>,
+    method: &str,
+    path: &str,
+    headers: &[(String, String)],
+) -> Option<Fault> {
     let mut state = state.lock().expect("proxy state");
     let count = state.rules.len();
     for index in 0..count {
-        let (rule_method, rule_key, rule_nth, fault) = {
+        let (rule_method, rule_key, rule_nth, fault, header_filter) = {
             let rule = &state.rules[index];
             (
                 rule.method.clone(),
                 rule.key_contains.clone(),
                 rule.nth,
                 rule.fault.clone(),
+                state.headers[index].clone(),
             )
         };
         if !rule_method.eq_ignore_ascii_case(method) || !path.contains(&rule_key) {
+            continue;
+        }
+        if let Some((header_name, header_value)) = header_filter
+            && !headers.iter().any(|(name, value)| {
+                name.eq_ignore_ascii_case(&header_name) && value.contains(&header_value)
+            })
+        {
             continue;
         }
         state.seen[index] += 1;

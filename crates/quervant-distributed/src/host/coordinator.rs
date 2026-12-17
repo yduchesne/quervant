@@ -134,6 +134,49 @@ impl InstructionState {
     }
 }
 
+#[cfg(test)]
+fn instruction_outcome_token(outcome: InstructionPhaseOutcome) -> &'static str {
+    match outcome {
+        InstructionPhaseOutcome::Completed => "COMPLETED",
+        InstructionPhaseOutcome::Progressed => "PROGRESSED",
+        InstructionPhaseOutcome::WaitForEvidence => "WAIT_FOR_EVIDENCE",
+        InstructionPhaseOutcome::Retryable => "RETRYABLE",
+        InstructionPhaseOutcome::Fatal => "FATAL",
+    }
+}
+
+#[cfg(test)]
+fn instruction_error_token(error: ControlError) -> &'static str {
+    match error {
+        ControlError::InvalidInput => "INVALID_INPUT",
+        ControlError::LimitExceeded => "LIMIT_EXCEEDED",
+        ControlError::NotInitialized => "NOT_INITIALIZED",
+        ControlError::AlreadyInitialized => "ALREADY_INITIALIZED",
+        ControlError::WrongCluster => "WRONG_CLUSTER",
+        ControlError::UnsupportedFormat => "UNSUPPORTED_FORMAT",
+        ControlError::CorruptMetadata => "CORRUPT_METADATA",
+        ControlError::Unavailable => "UNAVAILABLE",
+        ControlError::Deadline => "DEADLINE",
+        ControlError::PermissionDenied => "PERMISSION_DENIED",
+        ControlError::SnapshotExpired => "SNAPSHOT_EXPIRED",
+        ControlError::Conflict => "CONFLICT",
+        ControlError::AmbiguousWrite => "AMBIGUOUS_WRITE",
+        ControlError::LeaseUncertain => "LEASE_UNCERTAIN",
+        ControlError::LeaseLost => "LEASE_LOST",
+        ControlError::NotLeader => "NOT_LEADER",
+        ControlError::NodeBusy => "NODE_BUSY",
+        ControlError::NotFound => "NOT_FOUND",
+        ControlError::InvalidLifecycle => "INVALID_LIFECYCLE",
+        ControlError::StaleAssignment => "STALE_ASSIGNMENT",
+        ControlError::InvalidTransition => "INVALID_TRANSITION",
+        ControlError::StaleEntry => "STALE_ENTRY",
+        ControlError::OperationConflict => "OPERATION_CONFLICT",
+        ControlError::MissingAuthority => "MISSING_AUTHORITY",
+        ControlError::InvalidAuthority => "INVALID_AUTHORITY",
+        ControlError::Revoked => "REVOKED",
+    }
+}
+
 /// Execute at most one configured instruction phase under one exclusive
 /// Coordinator turn.
 pub(crate) async fn instruction_phase<C: Connector, S: ConditionalObjectStore + 'static>(
@@ -227,13 +270,47 @@ pub(crate) async fn instruction_phase<C: Connector, S: ConditionalObjectStore + 
         } => {
             let request =
                 ActivationRequest::new(index, provisioning_operation, activation_operation);
+            #[cfg(test)]
+            let observed_attempt =
+                crate::host::test_support::begin_instruction_attempt(activation_operation);
             match service.trusted_activate_index(request).await {
                 TrustedOutcome::Completed(_) => {
+                    #[cfg(test)]
+                    let before = state.next;
                     state.complete_instruction();
+                    #[cfg(test)]
+                    crate::host::test_support::finish_instruction_attempt(
+                        observed_attempt,
+                        activation_operation,
+                        instruction_outcome_token(InstructionPhaseOutcome::Completed),
+                        "NONE",
+                        state.next != before,
+                    );
                     InstructionPhaseOutcome::Completed
                 }
-                TrustedOutcome::Deferred => InstructionPhaseOutcome::WaitForEvidence,
-                TrustedOutcome::Failed(error) => classify(error),
+                TrustedOutcome::Deferred => {
+                    #[cfg(test)]
+                    crate::host::test_support::finish_instruction_attempt(
+                        observed_attempt,
+                        activation_operation,
+                        instruction_outcome_token(InstructionPhaseOutcome::WaitForEvidence),
+                        "DEFERRED",
+                        false,
+                    );
+                    InstructionPhaseOutcome::WaitForEvidence
+                }
+                TrustedOutcome::Failed(error) => {
+                    let classified = classify(error);
+                    #[cfg(test)]
+                    crate::host::test_support::finish_instruction_attempt(
+                        observed_attempt,
+                        activation_operation,
+                        instruction_outcome_token(classified),
+                        instruction_error_token(error),
+                        false,
+                    );
+                    classified
+                }
             }
         }
     }
