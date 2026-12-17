@@ -33,6 +33,7 @@
 #   tests/rustfs/run-d04.sh --lifecycle-smoke   D05-G real lifecycle RPC smoke
 #   tests/rustfs/run-d04.sh --host-smoke        D05-G2 focused host supervisor/lease/resource and stalled control-channel recovery smoke
 #   tests/rustfs/run-d04.sh --active-smoke      D05-H focused format-1 Active publication and reader/writer smoke
+#   tests/rustfs/run-d04.sh --activation-evidence-smoke D05-H2 focused real R1 activation evidence smoke
 set -euo pipefail
 
 readonly SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -98,6 +99,12 @@ readonly -a HOST_REAL_LIB_TESTS=(
   host::tests_real::host_real_r10_supervisor_worker_completion_and_panic
   control::tests::etcd_channel_real::etcd_channel_real_stalled_transport_invalidates_cached_generation
 )
+readonly -a ACTIVATION_EVIDENCE_REAL_LIB_TESTS=(
+  host::tests_real::activation_real_r1_two_shards_empty_and_committed_real_probes
+  host::tests_real::activation_real_r2_degraded_reader_and_missing_role_exact_work
+  host::tests_real::activation_real_r3_parked_probe_and_real_denial_refuses
+)
+readonly ACTIVATION_EVIDENCE_SMOKE_TEST="host::tests_real::activation_real_r1_two_shards_empty_and_committed_real_probes"
 readonly -a HOST_SMOKE_TESTS=(
   host::tests_real::host_real_r05_stable_cycles_and_coordinator_disconnection
   host::tests_real::host_real_r05_extra_dial_control_rejected_after_retry
@@ -667,7 +674,7 @@ mode="full"
 mode_selected=0
 child_artifact_arg=""
 usage_error=0
-usage_text="usage: $0 [--artifact-dir DIR] [--credential-smoke|--credential-boundary-smoke|--core-preparation-smoke|--metadata-smoke|--standalone-counter-regression|--publication|--publication-smoke|--authority-smoke|--authority-rpc-smoke|--reader-smoke|--writer-smoke|--writer-f2-smoke|--lifecycle-smoke|--host-smoke|--active-smoke]"
+usage_text="usage: $0 [--artifact-dir DIR] [--credential-smoke|--credential-boundary-smoke|--core-preparation-smoke|--metadata-smoke|--standalone-counter-regression|--publication|--publication-smoke|--authority-smoke|--authority-rpc-smoke|--reader-smoke|--writer-smoke|--writer-f2-smoke|--lifecycle-smoke|--host-smoke|--active-smoke|--activation-evidence-smoke]"
 while [[ "$#" -gt 0 ]]; do
   case "$1" in
     --artifact-dir)
@@ -727,6 +734,9 @@ while [[ "$#" -gt 0 ]]; do
       shift ;;
     --active-smoke)
       if [[ "$mode_selected" -eq 0 ]]; then mode="active-smoke"; mode_selected=1; else usage_error=1; fi
+      shift ;;
+    --activation-evidence-smoke)
+      if [[ "$mode_selected" -eq 0 ]]; then mode="activation-evidence-smoke"; mode_selected=1; else usage_error=1; fi
       shift ;;
     *)
       usage_error=1
@@ -1219,7 +1229,7 @@ run_distributed_target_proof() {
   validate_successful_test_proof "$label" "$expected"
 }
 
-if [[ "$mode" == "publication" || "$mode" == "publication-smoke" || "$mode" == "authority-smoke" || "$mode" == "authority-rpc-smoke" || "$mode" == "reader-smoke" || "$mode" == "writer-smoke" || "$mode" == "writer-f2-smoke" || "$mode" == "lifecycle-smoke" || "$mode" == "host-smoke" || "$mode" == "active-smoke" ]]; then
+if [[ "$mode" == "publication" || "$mode" == "publication-smoke" || "$mode" == "authority-smoke" || "$mode" == "authority-rpc-smoke" || "$mode" == "reader-smoke" || "$mode" == "writer-smoke" || "$mode" == "writer-f2-smoke" || "$mode" == "lifecycle-smoke" || "$mode" == "host-smoke" || "$mode" == "active-smoke" || "$mode" == "activation-evidence-smoke" ]]; then
   # The combined owned-etcd + real-provider target polls a large orchestration
   # future; keep a bounded, explicit test-thread stack rather than relying on
   # the harness default.
@@ -1255,7 +1265,23 @@ if [[ "$mode" == "publication" || "$mode" == "publication-smoke" || "$mode" == "
       fi
     done
   fi
-  if [[ "$mode" == "publication" || "$mode" == "host-smoke" ]]; then
+  if [[ "$mode" == "publication" || "$mode" == "activation-evidence-smoke" ]]; then
+    if [[ "$(printf '%s\n' "${ACTIVATION_EVIDENCE_REAL_LIB_TESTS[@]}" | sort | uniq -d)" != "" ]]; then
+      test_fail INVALID_CASE_SELECTION "D05-H2 activation evidence selection contains duplicate case names"
+    fi
+    if [[ "${#ACTIVATION_EVIDENCE_REAL_LIB_TESTS[@]}" -eq 0 ]]; then
+      test_fail INVALID_CASE_SELECTION "D05-H2 activation evidence selection is empty"
+    fi
+    for name in "${ACTIVATION_EVIDENCE_REAL_LIB_TESTS[@]}"; do
+      if [[ "$(grep -Fxc "${name}: test" <<< "$g2_list")" != "1" ]]; then
+        test_fail MISSING_OR_DUPLICATE_CASE "D05-H2 lib target is missing or duplicating executable test ${name}"
+      fi
+    done
+    if [[ "$(grep -Fxc "${ACTIVATION_EVIDENCE_SMOKE_TEST}: test" <<< "$g2_list")" != "1" ]]; then
+      test_fail MISSING_OR_DUPLICATE_CASE "D05-H2 lib target is missing or duplicating smoke case ${ACTIVATION_EVIDENCE_SMOKE_TEST}"
+    fi
+  fi
+  if [[ "$mode" == "publication" || "$mode" == "host-smoke" || "$mode" == "activation-evidence-smoke" ]]; then
     if [[ "$(printf '%s\n' "${HOST_REAL_LIB_TESTS[@]}" | sort | uniq -d)" != "" ]]; then
       test_fail INVALID_CASE_SELECTION "D05-G2 host selection contains duplicate case names"
     fi
@@ -1312,6 +1338,12 @@ if [[ "$mode" == "publication" || "$mode" == "publication-smoke" || "$mode" == "
         test_fail MISSING_OR_DUPLICATE_CASE "D05-H lib target is missing or duplicating executable test ${name}"
       fi
     done
+  fi
+  if [[ "$mode" == "activation-evidence-smoke" ]]; then
+    log "running the D05-H2 activation evidence smoke case serially"
+    run_distributed_lib_exact "D05-H2 activation evidence smoke" "$ACTIVATION_EVIDENCE_SMOKE_TEST" || exit $?
+    log "D05-H2 activation evidence smoke passed"
+    pass_exit "ACTIVATION_EVIDENCE_SMOKE_PASSED"
   fi
   if [[ "$mode" == "active-smoke" ]]; then
     log "running the D05-H Active publication target case serially"
@@ -1549,6 +1581,10 @@ if [[ "$mode" == "publication" || "$mode" == "publication-smoke" || "$mode" == "
   log "running the D05-H Active lib cases serially against ${QUERVANT_RUSTFS_ENDPOINT}"
   for name in "${ACTIVE_REAL_LIB_TESTS[@]}"; do
     run_distributed_lib_exact "D05-H Active" "$name" || exit $?
+  done
+  log "running the D05-H2 activation evidence real cases serially against ${QUERVANT_RUSTFS_ENDPOINT}"
+  for name in "${ACTIVATION_EVIDENCE_REAL_LIB_TESTS[@]}"; do
+    run_distributed_lib_exact "D05-H2 activation evidence" "$name" || exit $?
   done
   log "D04-P2/D04-D/D04-E/D04-G2/D04-I/D05-C/D05-E/D05-F publication and writer acceptance passed"
   log "D05-G lifecycle RPC acceptance passed"

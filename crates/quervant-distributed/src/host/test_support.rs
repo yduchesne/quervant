@@ -685,13 +685,20 @@ impl HostCaptureSnapshot {
         }
         let mut consecutive = 0u32;
         for (index, attempt) in attempts.iter().enumerate() {
-            if attempt.started_us < restore_begin
+            // A request already in flight when the relay is restored may
+            // legally complete successfully after the restore-begin marker.
+            // Only an unresolved outage attempt or a success completed at or
+            // before that marker contradicts the partition.
+            let unexpected_outage_success = attempt.started_us < restore_begin
                 && index > first_failure_index
-                && matches!(
-                    attempt.class,
-                    LoopResultClass::Success | LoopResultClass::Pending
-                )
-            {
+                && match attempt.class {
+                    LoopResultClass::Pending => true,
+                    LoopResultClass::Success => attempt
+                        .completed_us
+                        .is_none_or(|completed_us| completed_us <= restore_begin),
+                    _ => false,
+                };
+            if unexpected_outage_success {
                 return Err(CaptureCheckError::UnexpectedSuccessDuringOutage {
                     kind,
                     id: attempt.id,
@@ -1781,14 +1788,13 @@ pub(crate) fn block_if_configured(point: BlockPoint) {
 mod capture_tests {
     use super::*;
 
-    async fn record_attempt(
+    async fn record_attributed_io(
         hooks: &HostTestHooks,
         kind: LoopKind,
-        class: LoopResultClass,
+        id: u64,
         connects: usize,
         physical_dials: usize,
     ) {
-        let id = hooks.begin_loop_attempt(kind);
         CAPTURE_ATTRIBUTION
             .scope(CaptureAttribution { kind, id }, async {
                 for _ in 0..connects {
@@ -1799,7 +1805,70 @@ mod capture_tests {
                 }
             })
             .await;
+    }
+
+    async fn record_attempt(
+        hooks: &HostTestHooks,
+        kind: LoopKind,
+        class: LoopResultClass,
+        connects: usize,
+        physical_dials: usize,
+    ) {
+        let id = hooks.begin_loop_attempt(kind);
+        record_attributed_io(hooks, kind, id, connects, physical_dials).await;
         hooks.complete_loop_attempt(kind, id, class);
+    }
+
+    async fn spanning_phase_snapshot(
+        complete_trigger_before_restore: bool,
+        extra_trigger_dial: bool,
+    ) -> (HostCaptureSnapshot, u64) {
+        let hooks = HostTestHooks::new(None, None);
+        hooks.arm_capture();
+        record_attempt(
+            &hooks,
+            LoopKind::Membership,
+            LoopResultClass::Recoverable,
+            1,
+            1,
+        )
+        .await;
+        record_attempt(&hooks, LoopKind::View, LoopResultClass::Recoverable, 1, 1).await;
+        tokio::time::advance(Duration::from_secs(1)).await;
+        record_attempt(
+            &hooks,
+            LoopKind::Membership,
+            LoopResultClass::Recoverable,
+            1,
+            1,
+        )
+        .await;
+        record_attempt(&hooks, LoopKind::View, LoopResultClass::Recoverable, 1, 1).await;
+        tokio::time::advance(Duration::from_secs(2)).await;
+        let trigger_id = hooks.begin_loop_attempt(LoopKind::View);
+        record_attributed_io(
+            &hooks,
+            LoopKind::View,
+            trigger_id,
+            1,
+            if extra_trigger_dial { 2 } else { 1 },
+        )
+        .await;
+        if complete_trigger_before_restore {
+            hooks.complete_loop_attempt(LoopKind::View, trigger_id, LoopResultClass::Success);
+        }
+        tokio::time::advance(Duration::from_millis(100)).await;
+        let _ = hooks.mark_restore_begin();
+        tokio::time::advance(Duration::from_millis(100)).await;
+        let _ = hooks.mark_restore_end();
+        if !complete_trigger_before_restore {
+            hooks.complete_loop_attempt(LoopKind::View, trigger_id, LoopResultClass::Success);
+        }
+        tokio::time::advance(Duration::from_millis(500)).await;
+        record_attempt(&hooks, LoopKind::View, LoopResultClass::Success, 1, 1).await;
+        tokio::time::advance(Duration::from_secs(2)).await;
+        record_attempt(&hooks, LoopKind::Membership, LoopResultClass::Success, 1, 1).await;
+        (hooks.capture_snapshot(), trigger_id)
     }
 
     async fn phase_snapshot(
@@ -1918,6 +1987,65 @@ mod capture_tests {
                 other: 0,
                 total: 7,
             })
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn capture_phase_accepts_spanning_success_and_keeps_outage_controls() {
+        let (spanning, trigger_id) = spanning_phase_snapshot(false, false).await;
+        assert_eq!(spanning.validate_phase(), Ok(()));
+
+        let (completed_before, before_id) = spanning_phase_snapshot(true, false).await;
+        assert_eq!(
+            completed_before.validate_phase(),
+            Err(CaptureCheckError::UnexpectedSuccessDuringOutage {
+                kind: LoopKind::View,
+                id: before_id,
+            }),
+            "a success completed at/before restore begin remains an outage success"
+        );
+
+        let (extra_dial, extra_id) = spanning_phase_snapshot(false, true).await;
+        assert_eq!(
+            extra_dial.validate_phase(),
+            Err(CaptureCheckError::PhysicalDialCount {
+                kind: LoopKind::View,
+                id: extra_id,
+                physical_dials: 2,
+            }),
+            "the extra dial remains attributed to the spanning trigger attempt"
+        );
+        let mut repaired = extra_dial.clone();
+        let trigger = repaired
+            .view
+            .attempts
+            .iter_mut()
+            .find(|attempt| attempt.id == extra_id)
+            .expect("trigger attempt");
+        trigger.physical_dials = 1;
+        repaired.physical_dials = repaired.physical_dials.saturating_sub(1);
+        assert_eq!(
+            repaired.validate_phase(),
+            Ok(()),
+            "removing only the injected extra dial restores the phase oracle"
+        );
+
+        let mut pending = spanning.clone();
+        let trigger = pending
+            .view
+            .attempts
+            .iter_mut()
+            .find(|attempt| attempt.id == trigger_id)
+            .expect("trigger attempt");
+        trigger.class = LoopResultClass::Pending;
+        trigger.completed_us = None;
+        assert_eq!(
+            pending.validate_phase(),
+            Err(CaptureCheckError::UnexpectedSuccessDuringOutage {
+                kind: LoopKind::View,
+                id: trigger_id,
+            }),
+            "an unresolved pending attempt started during the outage remains rejected"
         );
     }
 

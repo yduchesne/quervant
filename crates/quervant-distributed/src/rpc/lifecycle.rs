@@ -850,6 +850,29 @@ impl LifecycleTransport {
         self.observe(request, timeout, cancel).await
     }
 
+    /// Explicit typed reader observation call for D05-H2 activation evidence.
+    ///
+    /// Uses the same authenticated transport, fresh enrolment lookup, shared
+    /// four-call permits and channel pool as every other lifecycle probe.
+    ///
+    /// # Errors
+    ///
+    /// Returns a local validation error for a wrong role/invalid timeout or any
+    /// transport/protocol error from the observation call.
+    pub(crate) async fn observe_reader(
+        &self,
+        request: &LifecycleRequest,
+        timeout: Duration,
+        cancel: &CancellationToken,
+    ) -> Result<LifecycleResult, CallError> {
+        if request.assignment.role() != crate::control::AssignmentRole::Reader {
+            return Err(CallError::LocalValidation(ServiceError::early(
+                ErrorCode::InvalidRequest,
+            )));
+        }
+        self.observe(request, timeout, cancel).await
+    }
+
     async fn observe(
         &self,
         request: &LifecycleRequest,
@@ -1178,6 +1201,30 @@ where
                 }
             }
         }
+    }
+}
+
+impl crate::control::activation::ActivationProbe for LifecycleTransport {
+    fn observe<'a>(
+        &'a self,
+        request: &'a LifecycleRequest,
+        timeout: Duration,
+        cancel: &'a CancellationToken,
+    ) -> Pin<Box<dyn Future<Output = LifecycleResult> + Send + 'a>> {
+        Box::pin(async move {
+            let result = match request.assignment.role() {
+                crate::control::AssignmentRole::WriterIntent => {
+                    self.observe_writer(request, timeout, cancel).await
+                }
+                crate::control::AssignmentRole::Reader => {
+                    self.observe_reader(request, timeout, cancel).await
+                }
+            };
+            match result {
+                Ok(result) => result,
+                Err(_) => LifecycleResult::Unavailable,
+            }
+        })
     }
 }
 

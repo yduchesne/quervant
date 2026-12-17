@@ -212,7 +212,7 @@ async fn ensure_initial_pointer<S: ConditionalObjectStore>(
     }
 }
 
-fn operation_deadline() -> ControlResult<Instant> {
+pub(crate) fn operation_deadline() -> ControlResult<Instant> {
     Instant::now()
         .checked_add(OPERATION_BUDGET)
         .ok_or(ControlError::Deadline)
@@ -231,7 +231,7 @@ fn checked_renewal_until(start: Instant, ttl: i64, deadline: Instant) -> Control
     Ok(until)
 }
 
-fn bounded(deadline: Instant, valid_until: Instant) -> Instant {
+pub(crate) fn bounded(deadline: Instant, valid_until: Instant) -> Instant {
     if valid_until < deadline {
         valid_until
     } else {
@@ -266,7 +266,7 @@ fn lease_valid_until(start: Instant, ttl: i64) -> ControlResult<Instant> {
     Ok(valid)
 }
 
-async fn connect_store<C: Connector>(
+pub(crate) async fn connect_store<C: Connector>(
     connector: &C,
     index: usize,
     deadline: Instant,
@@ -417,7 +417,9 @@ fn keep_enrollment(error: ControlError) -> bool {
 }
 
 /// Convert a persisted high-water mark through the checked control newtype.
-fn allocation_high_epoch(allocation: &GrantAllocation) -> ControlResult<Option<OwnerEpoch>> {
+pub(crate) fn allocation_high_epoch(
+    allocation: &GrantAllocation,
+) -> ControlResult<Option<OwnerEpoch>> {
     match allocation.highest_epoch {
         None => Ok(None),
         Some(raw) => Ok(Some(
@@ -433,7 +435,7 @@ fn allocation_high_epoch(allocation: &GrantAllocation) -> ControlResult<Option<O
 /// pair is a definitive refusal before any ordinary write. The initial
 /// generation-1 record must have no operation; every later generation retains
 /// the exact completed operation whose target is that generation.
-fn normal_recovery_gate(
+pub(crate) fn normal_recovery_gate(
     shard: LogicalShardId,
     generation: RecoveryGeneration,
     allocation: &GrantAllocation,
@@ -619,7 +621,7 @@ fn build_recovery_txn(
 }
 
 /// Convert and validate one persisted numeric grant through current newtypes.
-fn stored_writer_grant(
+pub(crate) fn stored_writer_grant(
     shard: LogicalShardId,
     recovery_generation: RecoveryGeneration,
     epoch: OwnerEpoch,
@@ -1062,12 +1064,12 @@ pub(crate) async fn lookup_enrollment_fresh<C: Connector>(
 // ---------------------------------------------------------------------------
 
 #[derive(Clone)]
-struct CoordinatorSession {
+pub(crate) struct CoordinatorSession {
     term: LeadershipTerm,
     lease_id: i64,
     leader_bytes: Vec<u8>,
     leader_mod: i64,
-    valid_until: Instant,
+    pub(crate) valid_until: Instant,
 }
 
 enum AdminOutcome {
@@ -1076,11 +1078,11 @@ enum AdminOutcome {
 }
 
 pub(crate) struct CoordinatorDriver<C: Connector> {
-    connector: C,
-    selector: usize,
+    pub(crate) connector: C,
+    pub(crate) selector: usize,
     id: CoordinatorId,
-    session: Option<CoordinatorSession>,
-    roster: Option<EnrollmentRoster>,
+    pub(crate) session: Option<CoordinatorSession>,
+    pub(crate) roster: Option<EnrollmentRoster>,
     guarded: Option<GuardedPlacement>,
 }
 
@@ -1164,7 +1166,7 @@ impl<C: Connector> CoordinatorDriver<C> {
         }
     }
 
-    fn validate_leader(
+    pub(crate) fn validate_leader(
         &self,
         snapshot: &Snapshot,
         session: &CoordinatorSession,
@@ -2252,9 +2254,31 @@ impl<C: Connector> CoordinatorDriver<C> {
         }
     }
 
+    // -- activation evidence (D05-H2) --------------------------------------
+
+    /// Collect one read-only, operation-bound activation evidence value.
+    ///
+    /// The caller supplies only the external observation boundary (QPUB
+    /// pointer reader and authenticated lifecycle probe). Every internal read
+    /// uses this held leader session's fresh pinned snapshots and domains; no
+    /// catalog, control or ObjectStore mutation is performed.
+    #[allow(dead_code)]
+    pub(crate) async fn collect_activation_evidence(
+        &mut self,
+        request: super::activation::ActivationRequest,
+        pointer: &dyn PointerReader,
+        probe: &dyn super::activation::ActivationProbe,
+    ) -> ControlResult<super::activation::ActivationEvidence> {
+        let deadline = operation_deadline()?;
+        let Some(session) = self.session.as_ref().cloned() else {
+            return Err(ControlError::NotLeader);
+        };
+        super::activation::collect(self, &session, deadline, request, pointer, probe).await
+    }
+
     // -- admin operations ---------------------------------------------------
 
-    async fn prepare_admin(
+    pub(crate) async fn prepare_admin(
         &self,
         session: &CoordinatorSession,
         deadline: Instant,
@@ -4549,7 +4573,7 @@ impl<C: Connector> CoordinatorDriver<C> {
 
     // -- D05 durable incarnation enrolment --------------------------------
 
-    fn roster(&self) -> ControlResult<&EnrollmentRoster> {
+    pub(crate) fn roster(&self) -> ControlResult<&EnrollmentRoster> {
         self.roster.as_ref().ok_or(ControlError::NotInitialized)
     }
 
