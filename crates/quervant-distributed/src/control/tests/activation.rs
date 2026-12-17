@@ -3961,3 +3961,568 @@ async fn activation_h3_txn_route_rejects_foreign_duplicate_and_malformed_shapes(
         ControlError::LimitExceeded
     );
 }
+
+// ===========================================================================
+// D05-H3 review-3 negative controls (pre-fix acceptance and post-fix refusal).
+// ===========================================================================
+
+#[tokio::test]
+async fn activation_h3_review3_f1_leader_absence_substitution() {
+    let mut fixture = ActivationFixture::new(1, 1, 1, vec![SlotTarget::Empty]).await;
+    let evidence = fixture.collect().await.expect("H2 leader evidence");
+    let anchor = evidence.anchor_revision();
+    let canonical = build_activation_txn(evidence).expect("canonical txn");
+    canonical.validate().expect("canonical positive control");
+
+    let leader = leader_key();
+    let mut weakened = canonical.clone();
+    weakened
+        .compares
+        .retain(|compare| activation_compare_key(compare) != leader.as_slice());
+    weakened
+        .compares
+        .push(ControlCompare::VersionEq(leader.clone(), 0));
+    assert_eq!(
+        weakened.validate().unwrap_err(),
+        ControlError::CorruptMetadata,
+        "repaired validator rejects absent-leader substitution"
+    );
+
+    let lease = fixture
+        .model
+        .lock()
+        .unwrap()
+        .current(&leader)
+        .expect("leader present")
+        .lease;
+    assert!(lease > 0);
+    fixture.model.lock().unwrap().expire(lease);
+    let before = fixture.model_image();
+    {
+        let model = fixture.model.lock().unwrap();
+        for compare in &canonical.compares {
+            if activation_compare_key(compare) == leader.as_slice() {
+                assert!(
+                    !model.compare_holds(compare),
+                    "leader guard must fail after exact lease loss: {compare:?}"
+                );
+            } else {
+                assert!(
+                    model.compare_holds(compare),
+                    "unaffected guard must hold after leader lease loss: {compare:?}"
+                );
+            }
+        }
+    }
+    let mut canonical_model = fixture.model.lock().unwrap().clone();
+    let reply = canonical_model.txn(&activation_wire(&canonical)).unwrap();
+    assert!(
+        !reply.succeeded,
+        "canonical leader guard must reject lease loss"
+    );
+    assert_eq!(model_image(&canonical_model), before);
+
+    let mut weakened_model = fixture.model.lock().unwrap().clone();
+    let reply = weakened_model.txn(&activation_wire(&weakened)).unwrap();
+    assert!(
+        reply.succeeded,
+        "PRE-FIX: absence substitution must commit the three catalog writes"
+    );
+    let after = model_image(&weakened_model);
+    assert_three_write_activation(
+        &before,
+        &after,
+        id1(),
+        fixture.provisioning,
+        fixture.activation,
+    );
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let backend = fixture.connector.connect(0, deadline).await.unwrap();
+    let mut store = Store::new(backend, cid(), NATIVE);
+    let calls_before = fixture.activation_txn_calls();
+    let result = store.submit_activation(deadline, weakened, anchor).await;
+    assert_eq!(
+        result.unwrap_err(),
+        ControlError::CorruptMetadata,
+        "repaired typed route refuses absent-leader substitution before submission"
+    );
+    assert_eq!(fixture.activation_txn_calls(), calls_before);
+    assert_eq!(fixture.model_image(), before);
+}
+
+#[tokio::test]
+async fn activation_h3_review3_f2_configured_node_guard_omission() {
+    // Node 1 holds writer and reader roles; configured node 2 is a
+    // nonparticipant so profile-set omission is isolated from participants.
+    let mut fixture = ActivationFixture::new(1, 2, 1, vec![SlotTarget::Empty]).await;
+    let evidence = fixture.collect().await.expect("H2 evidence");
+    assert_eq!(
+        evidence.participants(),
+        &[(node_id(1), Incarnation::new(1).unwrap())],
+        "node 2 must be configured but outside the participant set"
+    );
+    let anchor = evidence.anchor_revision();
+    let canonical = build_activation_txn(evidence).expect("canonical txn");
+    canonical.validate().expect("canonical positive control");
+
+    let node2 = node_id(2);
+    let node2_epoch = epoch_key(node2);
+    let node2_live = live_key(node2);
+    let mut weakened = canonical.clone();
+    weakened.compares.retain(|compare| {
+        let key = activation_compare_key(compare);
+        key != node2_epoch.as_slice() && key != node2_live.as_slice()
+    });
+    assert!(
+        weakened.compares.len() < canonical.compares.len(),
+        "node 2 guard family must be removed"
+    );
+    assert_eq!(
+        weakened.validate().unwrap_err(),
+        ControlError::CorruptMetadata,
+        "repaired validator rejects omitted configured nonparticipant guards"
+    );
+
+    let lease = fixture
+        .model
+        .lock()
+        .unwrap()
+        .current(&node2_live)
+        .expect("node 2 live record")
+        .lease;
+    assert!(lease > 0);
+    fixture.model.lock().unwrap().expire(lease);
+    let before = fixture.model_image();
+    {
+        let model = fixture.model.lock().unwrap();
+        for compare in &canonical.compares {
+            let key = activation_compare_key(compare);
+            if key == node2_live.as_slice() {
+                assert!(
+                    !model.compare_holds(compare),
+                    "node 2 live guard must fail after live-key loss: {compare:?}"
+                );
+            } else if key == node2_epoch.as_slice() {
+                assert!(
+                    model.compare_holds(compare),
+                    "node 2 epoch guard is unaffected by live-key loss"
+                );
+            } else {
+                assert!(
+                    model.compare_holds(compare),
+                    "unaffected guard must hold after node live-key loss: {compare:?}"
+                );
+            }
+        }
+    }
+    let mut canonical_model = fixture.model.lock().unwrap().clone();
+    let reply = canonical_model.txn(&activation_wire(&canonical)).unwrap();
+    assert!(
+        !reply.succeeded,
+        "canonical node guard must reject live-key loss"
+    );
+    assert_eq!(model_image(&canonical_model), before);
+
+    let mut weakened_model = fixture.model.lock().unwrap().clone();
+    let reply = weakened_model.txn(&activation_wire(&weakened)).unwrap();
+    assert!(
+        reply.succeeded,
+        "PRE-FIX: omitting the configured node guard family must commit three writes"
+    );
+    let after = model_image(&weakened_model);
+    assert_three_write_activation(
+        &before,
+        &after,
+        id1(),
+        fixture.provisioning,
+        fixture.activation,
+    );
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let backend = fixture.connector.connect(0, deadline).await.unwrap();
+    let mut store = Store::new(backend, cid(), NATIVE);
+    let calls_before = fixture.activation_txn_calls();
+    let result = store.submit_activation(deadline, weakened, anchor).await;
+    assert_eq!(
+        result.unwrap_err(),
+        ControlError::CorruptMetadata,
+        "repaired typed route refuses omitted configured node guards"
+    );
+    assert_eq!(fixture.activation_txn_calls(), calls_before);
+    assert_eq!(fixture.model_image(), before);
+}
+
+#[tokio::test]
+async fn activation_h3_review3_f3_participant_denial_omission() {
+    for (readers, label) in [
+        (&[(2u64, ReaderMode::Assign)][..], "sole selected reader"),
+        (
+            &[(2u64, ReaderMode::Assign), (3u64, ReaderMode::Assign)][..],
+            "selected reader alongside another Assign reader",
+        ),
+    ] {
+        let mut fixture = fixture_with_readers(readers).await;
+        let evidence = fixture.collect().await.expect("H2 evidence");
+        let selected = evidence.shards()[0].reader_assignment();
+        assert_eq!(selected.node_id(), node_id(2), "{label}");
+        let anchor = evidence.anchor_revision();
+        let canonical = build_activation_txn(evidence).expect("canonical txn");
+        canonical.validate().expect("canonical positive control");
+
+        let cluster = *cid().as_bytes();
+        let incarnation = Incarnation::new(1).unwrap();
+        let denial = denial_key(&cluster, node_id(2), incarnation);
+        let mut weakened = canonical.clone();
+        weakened
+            .participants
+            .retain(|(node, _)| *node != node_id(2));
+        weakened.compares.retain(|compare| {
+            !matches!(
+                compare,
+                ControlCompare::VersionEq(key, 0) if key.as_slice() == denial.as_slice()
+            )
+        });
+        assert_eq!(
+            weakened.validate().unwrap_err(),
+            ControlError::CorruptMetadata,
+            "repaired validator rejects removed participant and denial guard ({label})"
+        );
+
+        inject_denial(&fixture.model, node_id(2), incarnation);
+        let before = fixture.model_image();
+        {
+            let model = fixture.model.lock().unwrap();
+            for compare in &canonical.compares {
+                if activation_compare_key(compare) == denial.as_slice() {
+                    assert!(
+                        !model.compare_holds(compare),
+                        "{label}: denial guard must fail after denial insertion"
+                    );
+                } else {
+                    assert!(
+                        model.compare_holds(compare),
+                        "{label}: unaffected guard must hold after denial insertion: {compare:?}"
+                    );
+                }
+            }
+        }
+        let mut canonical_model = fixture.model.lock().unwrap().clone();
+        let reply = canonical_model.txn(&activation_wire(&canonical)).unwrap();
+        assert!(
+            !reply.succeeded,
+            "{label}: canonical denial guard must fail"
+        );
+        assert_eq!(model_image(&canonical_model), before);
+
+        let mut weakened_model = fixture.model.lock().unwrap().clone();
+        let reply = weakened_model.txn(&activation_wire(&weakened)).unwrap();
+        assert!(
+            reply.succeeded,
+            "PRE-FIX ({label}): removing selected reader and denial guard commits three writes"
+        );
+        let after = model_image(&weakened_model);
+        assert_three_write_activation(
+            &before,
+            &after,
+            id1(),
+            fixture.provisioning,
+            fixture.activation,
+        );
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let backend = fixture.connector.connect(0, deadline).await.unwrap();
+        let mut store = Store::new(backend, cid(), NATIVE);
+        let calls_before = fixture.activation_txn_calls();
+        let result = store.submit_activation(deadline, weakened, anchor).await;
+        assert_eq!(
+            result.unwrap_err(),
+            ControlError::CorruptMetadata,
+            "repaired typed route refuses participant-plus-denial omission ({label})"
+        );
+        assert_eq!(fixture.activation_txn_calls(), calls_before);
+        assert_eq!(fixture.model_image(), before);
+    }
+}
+
+fn activation_value(txn: &crate::control::backend::ActivationTxn, key: &[u8]) -> Vec<u8> {
+    txn.compares
+        .iter()
+        .find_map(|compare| match compare {
+            ControlCompare::ValueEq(candidate, value) if candidate.as_slice() == key => {
+                Some(value.clone())
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("missing ValueEq compare for {key:?}"))
+}
+
+fn replace_activation_value(
+    txn: &mut crate::control::backend::ActivationTxn,
+    key: &[u8],
+    value: Vec<u8>,
+) {
+    let mut found = false;
+    for compare in &mut txn.compares {
+        if let ControlCompare::ValueEq(candidate, bytes) = compare
+            && candidate.as_slice() == key
+        {
+            *bytes = value.clone();
+            found = true;
+        }
+    }
+    assert!(found, "missing ValueEq compare to replace for {key:?}");
+}
+
+#[tokio::test]
+async fn activation_h3_review3_validator_binding_and_witness_negatives() {
+    use crate::control::types::TermRecord;
+
+    let mut fixture =
+        fixture_with_readers(&[(2, ReaderMode::Assign), (3, ReaderMode::Assign)]).await;
+    let evidence = fixture.collect().await.expect("H2 evidence");
+    let anchor = evidence.anchor_revision();
+    let valid = build_activation_txn(evidence).expect("valid txn");
+    valid.validate().expect("positive control");
+    assert_eq!(valid.selected_readers.len(), 1);
+    assert_eq!(valid.selected_readers[0].node, node_id(2));
+
+    let state_key = state_key();
+    let term_key = term_key();
+    let leader_key = leader_key();
+    let leader_lease = valid
+        .compares
+        .iter()
+        .find_map(|compare| match compare {
+            ControlCompare::LeaseEq(key, expected) if key.as_slice() == leader_key.as_slice() => {
+                Some(*expected)
+            }
+            _ => None,
+        })
+        .expect("leader lease guard");
+    let leader_record =
+        codec::decode_leader(&activation_value(&valid, &leader_key), &CID_BYTES, NATIVE)
+            .expect("leader record");
+    let original_state =
+        codec::decode_state(&activation_value(&valid, &state_key), &CID_BYTES, NATIVE)
+            .expect("state record");
+
+    let mut candidates: Vec<(&str, crate::control::backend::ActivationTxn)> = Vec::new();
+
+    // Malformed term and leader values.
+    let mut malformed_term = valid.clone();
+    replace_activation_value(&mut malformed_term, &term_key, b"malformed-term".to_vec());
+    candidates.push(("malformed term", malformed_term));
+
+    let mut malformed_leader = valid.clone();
+    replace_activation_value(
+        &mut malformed_leader,
+        &leader_key,
+        b"malformed-leader".to_vec(),
+    );
+    candidates.push(("malformed leader", malformed_leader));
+
+    // Valid canonical encodings whose term or lease disagrees.
+    let mut mismatched_term = valid.clone();
+    replace_activation_value(
+        &mut mismatched_term,
+        &term_key,
+        codec::encode_term(
+            &CID_BYTES,
+            NATIVE,
+            TermRecord {
+                term: leader_record.term.get() + 1,
+            },
+        ),
+    );
+    candidates.push(("mismatched decoded term", mismatched_term));
+
+    let mut mismatched_lease = valid.clone();
+    for compare in &mut mismatched_lease.compares {
+        if let ControlCompare::LeaseEq(key, expected) = compare
+            && key.as_slice() == leader_key.as_slice()
+        {
+            *expected = leader_lease + 1;
+        }
+    }
+    candidates.push(("mismatched encoded leader lease", mismatched_lease));
+
+    // Malformed state bytes and mismatched target managed identity.
+    let mut malformed_state = valid.clone();
+    let mut corrupt_state_bytes = activation_value(&valid, &state_key);
+    corrupt_state_bytes[0] ^= 0xff;
+    replace_activation_value(&mut malformed_state, &state_key, corrupt_state_bytes);
+    candidates.push(("malformed state", malformed_state));
+
+    let mut wrong_binding = valid.clone();
+    let mut mismatched_state = original_state.clone();
+    mismatched_state.managed[0].schema_sha[0] ^= 0xff;
+    replace_activation_value(
+        &mut wrong_binding,
+        &state_key,
+        codec::encode_state(&CID_BYTES, NATIVE, &mismatched_state),
+    );
+    candidates.push(("wrong managed schema binding", wrong_binding));
+
+    // Missing, duplicate, out-of-range and mismatched reader witnesses.
+    let mut missing_witness = valid.clone();
+    missing_witness.selected_readers.clear();
+    candidates.push(("missing reader witness", missing_witness));
+
+    let mut duplicate_witness = valid.clone();
+    duplicate_witness
+        .selected_readers
+        .push(valid.selected_readers[0]);
+    candidates.push(("duplicate reader witness", duplicate_witness));
+
+    let mut wrong_ordinal = valid.clone();
+    wrong_ordinal.selected_readers[0].shard = 1;
+    candidates.push(("out-of-range witness ordinal", wrong_ordinal));
+
+    let mut wrong_node = valid.clone();
+    wrong_node.selected_readers[0].node = node_id(1);
+    candidates.push(("wrong witness node", wrong_node));
+
+    let mut wrong_incarnation = valid.clone();
+    wrong_incarnation.selected_readers[0].incarnation = Incarnation::new(2).unwrap();
+    candidates.push(("wrong witness incarnation", wrong_incarnation));
+
+    let mut wrong_revision = valid.clone();
+    wrong_revision.selected_readers[0].assignment_revision =
+        AssignmentRevision::new(valid.selected_readers[0].assignment_revision.get() + 1).unwrap();
+    candidates.push(("wrong witness assignment revision", wrong_revision));
+
+    let mut drain_state = original_state.clone();
+    drain_state.managed[0].shards[0]
+        .readers
+        .iter_mut()
+        .find(|reader| reader.node_id == node_id(2))
+        .expect("selected reader row")
+        .mode = ReaderMode::Drain;
+    let mut drain_witness = valid.clone();
+    replace_activation_value(
+        &mut drain_witness,
+        &state_key,
+        codec::encode_state(&CID_BYTES, NATIVE, &drain_state),
+    );
+    candidates.push(("witness points at Drain row", drain_witness));
+
+    // Extra node guard identity outside the decoded profile set.
+    let mut extra_guard = valid.clone();
+    let extra_node = node_id(9);
+    extra_guard
+        .compares
+        .push(ControlCompare::VersionEq(epoch_key(extra_node), 0));
+    extra_guard
+        .compares
+        .push(ControlCompare::VersionEq(live_key(extra_node), 0));
+    candidates.push(("extra node guard identity", extra_guard));
+
+    // Duplicate node with a different incarnation and a wrong-incarnation
+    // participant/denial pair.
+    let mut duplicate_node = valid.clone();
+    duplicate_node
+        .participants
+        .push((node_id(2), Incarnation::new(2).unwrap()));
+    candidates.push(("duplicate participant node", duplicate_node));
+
+    let cluster = *cid().as_bytes();
+    let mut wrong_participant_incarnation = valid.clone();
+    for (node, incarnation) in &mut wrong_participant_incarnation.participants {
+        if *node == node_id(2) {
+            *incarnation = Incarnation::new(2).unwrap();
+        }
+    }
+    for compare in &mut wrong_participant_incarnation.compares {
+        if let ControlCompare::VersionEq(key, 0) = compare
+            && key.as_slice()
+                == denial_key(&cluster, node_id(2), Incarnation::new(1).unwrap()).as_slice()
+        {
+            *key = denial_key(&cluster, node_id(2), Incarnation::new(2).unwrap());
+        }
+    }
+    candidates.push((
+        "wrong participant incarnation",
+        wrong_participant_incarnation,
+    ));
+
+    // Omit the writer participant and its denial guard while keeping the
+    // selected reader witness and participant.
+    let writer_denial = denial_key(&cluster, node_id(1), Incarnation::new(1).unwrap());
+    let mut omitted_writer = valid.clone();
+    omitted_writer
+        .participants
+        .retain(|(node, _)| *node != node_id(1));
+    omitted_writer.compares.retain(|compare| {
+        !matches!(
+            compare,
+            ControlCompare::VersionEq(key, 0) if key.as_slice() == writer_denial.as_slice()
+        )
+    });
+    candidates.push(("omitted writer participant", omitted_writer));
+
+    let before = fixture.model_image();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let backend = fixture.connector.connect(0, deadline).await.unwrap();
+    let mut store = Store::new(backend, cid(), NATIVE);
+    for (label, candidate) in candidates {
+        assert_eq!(
+            candidate.validate().unwrap_err(),
+            ControlError::CorruptMetadata,
+            "direct validator must reject {label}"
+        );
+        let calls_before = fixture.activation_txn_calls();
+        let result = store.submit_activation(deadline, candidate, anchor).await;
+        assert_eq!(
+            result.unwrap_err(),
+            ControlError::CorruptMetadata,
+            "typed submission must refuse {label}"
+        );
+        assert_eq!(
+            fixture.activation_txn_calls(),
+            calls_before,
+            "{label} must not reach backend"
+        );
+        assert_eq!(
+            fixture.model_image(),
+            before,
+            "{label} must leave the raw map unchanged"
+        );
+    }
+
+    // Unrelated participant identity: a configured nonparticipant node with
+    // positive epoch/live guards and a denial guard remains rejected.
+    let mut unrelated = ActivationFixture::new(1, 2, 1, vec![SlotTarget::Empty]).await;
+    let evidence = unrelated.collect().await.expect("H2 evidence");
+    let unrelated_anchor = evidence.anchor_revision();
+    let mut candidate = build_activation_txn(evidence).expect("valid nonparticipant txn");
+    candidate
+        .validate()
+        .expect("positive nonparticipant control");
+    let node2 = node_id(2);
+    let incarnation = Incarnation::new(1).unwrap();
+    candidate.participants.push((node2, incarnation));
+    candidate.compares.push(ControlCompare::VersionEq(
+        denial_key(&cluster, node2, incarnation),
+        0,
+    ));
+    assert_eq!(
+        candidate.validate().unwrap_err(),
+        ControlError::CorruptMetadata,
+        "unrelated participant identity must be rejected"
+    );
+    let before = unrelated.model_image();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let backend = unrelated.connector.connect(0, deadline).await.unwrap();
+    let mut store = Store::new(backend, cid(), NATIVE);
+    let calls_before = unrelated.activation_txn_calls();
+    assert_eq!(
+        store
+            .submit_activation(deadline, candidate, unrelated_anchor)
+            .await
+            .unwrap_err(),
+        ControlError::CorruptMetadata
+    );
+    assert_eq!(unrelated.activation_txn_calls(), calls_before);
+    assert_eq!(unrelated.model_image(), before);
+}

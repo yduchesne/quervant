@@ -28,7 +28,10 @@ use crate::enrollment::{
 };
 use crate::publication::RecoveryOperationId;
 
-use super::types::{ControlError, ControlResult, Incarnation, MAX_NODES, NodeId};
+use super::types::{
+    AssignmentRevision, ControlError, ControlResult, Incarnation, MAX_NODES, MAX_TOTAL_SHARDS,
+    NodeId, ReaderMode,
+};
 
 /// The absolute per-operation budget.
 pub(crate) const OPERATION_BUDGET: Duration = Duration::from_secs(10);
@@ -2092,6 +2095,17 @@ fn op_key_index(key: &[u8]) -> ControlResult<OperationId> {
     OperationId::parse(text).map_err(|_| ControlError::CorruptMetadata)
 }
 
+/// One compact H2-selected reader assignment witness. It is derived only from
+/// consumed H2 evidence and binds one canonical shard ordinal to the exact
+/// Assign reader identity observed ready by the trusted producer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SelectedReaderWitness {
+    pub(crate) shard: u32,
+    pub(crate) node: NodeId,
+    pub(crate) incarnation: Incarnation,
+    pub(crate) assignment_revision: AssignmentRevision,
+}
+
 /// One validated D05-H3 activation transaction. This route is deliberately
 /// distinct from the ordinary control, provisioning, grant and recovery routes:
 /// it admits only the exact activation compare/denial/range guards and the
@@ -2105,6 +2119,7 @@ pub(crate) struct ActivationTxn {
     pub(crate) provisioning_operation: ProvisioningOperationId,
     pub(crate) anchor_revision: i64,
     pub(crate) participants: Vec<(NodeId, Incarnation)>,
+    pub(crate) selected_readers: Vec<SelectedReaderWitness>,
     pub(crate) compares: Vec<ControlCompare>,
     pub(crate) writes: Vec<ControlWrite>,
 }
@@ -2119,6 +2134,7 @@ impl ActivationTxn {
             || self.compares.len() > MAX_CONTROL_COMPARES
             || self.writes.len() != MAX_CONTROL_WRITES
             || self.participants.len() > MAX_NODES
+            || self.selected_readers.len() > usize::try_from(MAX_TOTAL_SHARDS).unwrap_or(usize::MAX)
         {
             return Err(ControlError::CorruptMetadata);
         }
@@ -2129,11 +2145,12 @@ impl ActivationTxn {
             .anchor_revision
             .checked_add(1)
             .ok_or(ControlError::LimitExceeded)?;
-        let mut participants = self.participants.clone();
-        participants.sort_unstable();
-        participants.dedup();
-        if participants.len() != self.participants.len() {
-            return Err(ControlError::CorruptMetadata);
+        let mut participant_map: std::collections::BTreeMap<NodeId, Incarnation> =
+            std::collections::BTreeMap::new();
+        for (node, incarnation) in &self.participants {
+            if participant_map.insert(*node, *incarnation).is_some() {
+                return Err(ControlError::CorruptMetadata);
+            }
         }
 
         // Decode and cross-check the three exact writes first so comparison key
@@ -2225,10 +2242,9 @@ impl ActivationTxn {
         let mut term_value: Option<&[u8]> = None;
         let mut state_mod = false;
         let mut state_value: Option<&[u8]> = None;
-        let mut leader_absent = false;
         let mut leader_mod = false;
-        let mut leader_value = false;
-        let mut leader_lease = false;
+        let mut leader_value: Option<&[u8]> = None;
+        let mut leader_lease: Option<i64> = None;
         let mut index_mod = false;
         let mut name_mod = false;
         let mut schema_mod = false;
@@ -2236,7 +2252,7 @@ impl ActivationTxn {
         let mut operation_zero = false;
         let mut grant_range = false;
         let mut recovery_range = false;
-        let mut denial_seen = vec![false; participants.len()];
+        let mut denial_seen: std::collections::BTreeSet<NodeId> = std::collections::BTreeSet::new();
         let mut node_classes: std::collections::BTreeMap<NodeId, NodeGuard> =
             std::collections::BTreeMap::new();
         let mut seen: Vec<(u8, Vec<u8>)> = Vec::with_capacity(self.compares.len());
@@ -2293,15 +2309,6 @@ impl ActivationTxn {
                             }
                             operation_zero = true;
                         }
-                        ActivationKey::Leader
-                            if *expected == 0
-                                && !leader_mod
-                                && !leader_value
-                                && !leader_lease
-                                && !leader_absent =>
-                        {
-                            leader_absent = true;
-                        }
                         ActivationKey::Epoch(node) if *expected == 0 => {
                             let entry = node_classes.entry(node).or_default();
                             if entry.epoch_absent || entry.epoch_mod {
@@ -2317,17 +2324,13 @@ impl ActivationTxn {
                             entry.live_absent = true;
                         }
                         ActivationKey::Denial(node, incarnation) if *expected == 0 => {
-                            let position = participants
-                                .binary_search_by_key(&node, |(candidate, _)| *candidate)
-                                .ok()
-                                .filter(|position| participants[*position].1 == incarnation)
-                                .ok_or(ControlError::CorruptMetadata)?;
-                            if denial_seen[position]
+                            if participant_map.get(&node).copied() != Some(incarnation)
+                                || denial_seen.contains(&node)
                                 || key != denial_key(&self.cluster, node, incarnation).as_slice()
                             {
                                 return Err(ControlError::CorruptMetadata);
                             }
-                            denial_seen[position] = true;
+                            denial_seen.insert(node);
                         }
                         _ => return Err(ControlError::CorruptMetadata),
                     }
@@ -2340,7 +2343,7 @@ impl ActivationTxn {
                         ActivationKey::Meta if !meta_mod => meta_mod = true,
                         ActivationKey::Term if !term_mod => term_mod = true,
                         ActivationKey::State if !state_mod => state_mod = true,
-                        ActivationKey::Leader if !leader_absent && !leader_mod => leader_mod = true,
+                        ActivationKey::Leader if !leader_mod => leader_mod = true,
                         ActivationKey::Epoch(node) => {
                             let entry = node_classes.entry(node).or_default();
                             if entry.epoch_absent || entry.epoch_mod {
@@ -2350,7 +2353,7 @@ impl ActivationTxn {
                         }
                         ActivationKey::Live(node) => {
                             let entry = node_classes.entry(node).or_default();
-                            if entry.live_absent || entry.live_mod || entry.live_lease {
+                            if entry.live_absent || entry.live_mod {
                                 return Err(ControlError::CorruptMetadata);
                             }
                             entry.live_mod = true;
@@ -2399,8 +2402,8 @@ impl ActivationTxn {
                                 return Err(ControlError::CorruptMetadata);
                             }
                         }
-                        ActivationKey::Leader if !leader_absent && !leader_value => {
-                            leader_value = true;
+                        ActivationKey::Leader if leader_value.is_none() => {
+                            leader_value = Some(value.as_slice());
                         }
                         _ => return Err(ControlError::CorruptMetadata),
                     }
@@ -2410,8 +2413,8 @@ impl ActivationTxn {
                         return Err(ControlError::CorruptMetadata);
                     }
                     match class {
-                        ActivationKey::Leader if !leader_absent && !leader_lease => {
-                            leader_lease = true;
+                        ActivationKey::Leader if leader_lease.is_none() => {
+                            leader_lease = Some(*expected);
                         }
                         ActivationKey::Live(node) => {
                             let entry = node_classes.entry(node).or_default();
@@ -2429,20 +2432,15 @@ impl ActivationTxn {
             }
         }
 
-        let nodes_valid = node_classes.values().all(|entry| {
-            let epoch_ok = entry.epoch_absent ^ entry.epoch_mod;
-            let live_ok = entry.live_absent ^ (entry.live_mod && entry.live_lease);
-            (entry.epoch_absent || entry.epoch_mod)
-                && (entry.live_absent || entry.live_mod || entry.live_lease)
-                && epoch_ok
-                && live_ok
-        });
         if !meta_mod
             || meta_value.is_none()
             || !term_mod
             || term_value.is_none()
             || !state_mod
             || state_value.is_none()
+            || !leader_mod
+            || leader_value.is_none()
+            || leader_lease.is_none()
             || !index_mod
             || !name_mod
             || !schema_mod
@@ -2450,13 +2448,139 @@ impl ActivationTxn {
             || !operation_zero
             || !grant_range
             || !recovery_range
-            || denial_seen.iter().any(|seen| !seen)
-            || (leader_absent && (leader_mod || leader_value || leader_lease))
-            || (!leader_absent && !(leader_mod && leader_value && leader_lease))
-            || node_classes.len() > MAX_NODES
-            || !nodes_valid
+            || denial_seen.len() != participant_map.len()
+            || participant_map
+                .keys()
+                .any(|node| !denial_seen.contains(node))
         {
             return Err(ControlError::CorruptMetadata);
+        }
+
+        let term_bytes = term_value.ok_or(ControlError::CorruptMetadata)?;
+        let term = super::codec::decode_term(term_bytes, &self.cluster, self.native)
+            .map_err(|_| ControlError::CorruptMetadata)?;
+        if term.term == 0 {
+            return Err(ControlError::CorruptMetadata);
+        }
+        let leader_bytes = leader_value.ok_or(ControlError::CorruptMetadata)?;
+        let leader = super::codec::decode_leader(leader_bytes, &self.cluster, self.native)
+            .map_err(|_| ControlError::CorruptMetadata)?;
+        let expected_leader_lease = leader_lease.ok_or(ControlError::CorruptMetadata)?;
+        if leader.term.get() != term.term || leader.lease_id != expected_leader_lease {
+            return Err(ControlError::CorruptMetadata);
+        }
+
+        let state = super::codec::decode_state(
+            state_value.ok_or(ControlError::CorruptMetadata)?,
+            &self.cluster,
+            self.native,
+        )
+        .map_err(|_| ControlError::CorruptMetadata)?;
+        let target_managed = state
+            .managed(self.index)
+            .ok_or(ControlError::CorruptMetadata)?;
+        if target_managed.index_id != self.index
+            || target_managed.index_id != index.index_id
+            || target_managed.schema_version != index.schema_version
+            || target_managed.schema_sha != index.schema_sha
+            || target_managed
+                .routing()
+                .map_err(|_| ControlError::CorruptMetadata)?
+                != index.routing
+        {
+            return Err(ControlError::CorruptMetadata);
+        }
+
+        if node_classes.len() != state.profiles.len()
+            || node_classes
+                .keys()
+                .zip(state.profiles.iter().map(|record| record.profile.node_id()))
+                .any(|(guard_node, profile_node)| *guard_node != profile_node)
+        {
+            return Err(ControlError::CorruptMetadata);
+        }
+        for profile in &state.profiles {
+            let node = profile.profile.node_id();
+            let entry = node_classes
+                .get(&node)
+                .ok_or(ControlError::CorruptMetadata)?;
+            let epoch_ok = entry.epoch_absent != entry.epoch_mod;
+            let live_ok = if entry.live_absent {
+                !entry.live_mod && !entry.live_lease
+            } else {
+                entry.live_mod && entry.live_lease
+            };
+            if !epoch_ok || !live_ok {
+                return Err(ControlError::CorruptMetadata);
+            }
+        }
+
+        let mut writers: std::collections::BTreeSet<(NodeId, Incarnation)> =
+            std::collections::BTreeSet::new();
+        let mut assign_readers: std::collections::BTreeSet<(NodeId, Incarnation)> =
+            std::collections::BTreeSet::new();
+        for shard in &target_managed.shards {
+            if let Some(writer) = &shard.writer {
+                writers.insert((writer.node_id, writer.incarnation));
+            }
+            for reader in &shard.readers {
+                if reader.mode == ReaderMode::Assign {
+                    assign_readers.insert((reader.node_id, reader.incarnation));
+                }
+            }
+        }
+        for (node, incarnation) in &participant_map {
+            if !writers.contains(&(*node, *incarnation))
+                && !assign_readers.contains(&(*node, *incarnation))
+            {
+                return Err(ControlError::CorruptMetadata);
+            }
+            let entry = node_classes
+                .get(node)
+                .ok_or(ControlError::CorruptMetadata)?;
+            let positive = entry.epoch_mod
+                && !entry.epoch_absent
+                && entry.live_mod
+                && !entry.live_absent
+                && entry.live_lease;
+            if !positive {
+                return Err(ControlError::CorruptMetadata);
+            }
+        }
+
+        let shard_count = usize::try_from(target_managed.shard_count)
+            .map_err(|_| ControlError::CorruptMetadata)?;
+        if self.selected_readers.len() != shard_count {
+            return Err(ControlError::CorruptMetadata);
+        }
+        let mut witnesses: Vec<Option<&SelectedReaderWitness>> = vec![None; shard_count];
+        for witness in &self.selected_readers {
+            let ordinal =
+                usize::try_from(witness.shard).map_err(|_| ControlError::CorruptMetadata)?;
+            if ordinal >= shard_count || witnesses[ordinal].replace(witness).is_some() {
+                return Err(ControlError::CorruptMetadata);
+            }
+        }
+        for (ordinal, shard) in target_managed.shards.iter().enumerate() {
+            if usize::try_from(shard.shard_number).ok() != Some(ordinal) {
+                return Err(ControlError::CorruptMetadata);
+            }
+            let writer = shard.writer.as_ref().ok_or(ControlError::CorruptMetadata)?;
+            if participant_map.get(&writer.node_id).copied() != Some(writer.incarnation) {
+                return Err(ControlError::CorruptMetadata);
+            }
+            let witness = witnesses[ordinal].ok_or(ControlError::CorruptMetadata)?;
+            if !shard.readers.iter().any(|reader| {
+                reader.node_id == witness.node
+                    && reader.incarnation == witness.incarnation
+                    && reader.assignment_rev == witness.assignment_revision
+                    && reader.mode == ReaderMode::Assign
+            }) {
+                return Err(ControlError::CorruptMetadata);
+            }
+            if participant_map.get(&witness.node).copied() != Some(witness.incarnation) {
+                return Err(ControlError::CorruptMetadata);
+            }
         }
         let old_meta_bytes = meta_value.ok_or(ControlError::CorruptMetadata)?;
         let old_meta =

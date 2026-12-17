@@ -36,7 +36,7 @@ use crate::publication::{
 
 use super::backend::{
     ActivationTxn, CATALOG_META_KEY, Connector, ControlBackend, ControlCompare, ControlWrite,
-    MAX_CONTROL_COMPARES, MAX_CONTROL_WRITES,
+    MAX_CONTROL_COMPARES, MAX_CONTROL_WRITES, SelectedReaderWitness,
 };
 use super::driver::{
     CoordinatorDriver, CoordinatorSession, allocation_high_epoch, bounded, normal_recovery_gate,
@@ -743,7 +743,7 @@ pub(crate) fn build_activation_txn(evidence: ActivationEvidence) -> ControlResul
         desired_guards,
         denial_keys,
         participants,
-        shards: _,
+        shards,
         guard_summary,
     } = evidence;
     if anchor.revision <= 0 {
@@ -753,6 +753,35 @@ pub(crate) fn build_activation_txn(evidence: ActivationEvidence) -> ControlResul
         .revision
         .checked_add(1)
         .ok_or(ControlError::LimitExceeded)?;
+    let expected_shard_count = usize::try_from(catalog.binding.routing.shard_count())
+        .map_err(|_| ControlError::CorruptMetadata)?;
+    if shards.len() != expected_shard_count {
+        return Err(ControlError::CorruptMetadata);
+    }
+    let mut selected_readers = Vec::with_capacity(shards.len());
+    for (ordinal, shard) in shards.iter().enumerate() {
+        let shard_number = u32::try_from(ordinal).map_err(|_| ControlError::CorruptMetadata)?;
+        let expected_shard = catalog
+            .binding
+            .shard(catalog.index.cluster_id, shard_number)
+            .map_err(|_| ControlError::CorruptMetadata)?;
+        let writer = shard.writer_assignment();
+        let reader = shard.reader_assignment();
+        if shard.shard() != expected_shard
+            || writer.shard() != expected_shard
+            || writer.role() != AssignmentRole::WriterIntent
+            || reader.shard() != expected_shard
+            || reader.role() != AssignmentRole::Reader
+        {
+            return Err(ControlError::CorruptMetadata);
+        }
+        selected_readers.push(SelectedReaderWitness {
+            shard: shard_number,
+            node: reader.node_id(),
+            incarnation: reader.incarnation(),
+            assignment_revision: reader.assignment_revision(),
+        });
+    }
     let desired_count = desired_guards.len();
     if desired_count != guard_summary.desired_guards
         || denial_keys.len() != guard_summary.denial_guards
@@ -828,6 +857,7 @@ pub(crate) fn build_activation_txn(evidence: ActivationEvidence) -> ControlResul
         provisioning_operation,
         anchor_revision: anchor.revision,
         participants,
+        selected_readers,
         compares,
         writes,
     };
