@@ -5758,7 +5758,7 @@ struct ParkingProbe {
     inner: Arc<LifecycleTransport>,
     barrier: StdMutex<
         Option<(
-            tokio::sync::oneshot::Sender<()>,
+            tokio::sync::oneshot::Sender<LifecycleResult>,
             tokio::sync::oneshot::Receiver<()>,
         )>,
     >,
@@ -5774,7 +5774,7 @@ impl ParkingProbe {
     fn arm(
         &self,
     ) -> (
-        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Receiver<LifecycleResult>,
         tokio::sync::oneshot::Sender<()>,
     ) {
         let (arrived_tx, arrived_rx) = tokio::sync::oneshot::channel();
@@ -5801,7 +5801,7 @@ impl ActivationProbe for ParkingProbe {
             let result = result.unwrap_or(LifecycleResult::Unavailable);
             let barrier = self.barrier.lock().unwrap().take();
             if let Some((arrived, release)) = barrier {
-                let _ = arrived.send(());
+                let _ = arrived.send(result.clone());
                 let _ = release.await;
             }
             result
@@ -6509,6 +6509,13 @@ async fn activation_real_r1_two_shards_empty_and_committed_real_probes() {
 #[ignore = "requires owned three-member etcd and pinned RustFS; run tests/distributed/run-publication.sh"]
 async fn activation_real_r3_parked_probe_and_real_denial_refuses() {
     let mut activation = setup_activation_single_node("h2r3", false).await;
+    assert!(
+        activation
+            .targets
+            .iter()
+            .all(|target| matches!(target, SlotTarget::Empty)),
+        "R3 fixture starts with valid empty shard handles"
+    );
     let mut driver = acquire_activation_driver(&activation.rig).await;
     let transport = activation_transport(
         &activation.rig,
@@ -6533,8 +6540,43 @@ async fn activation_real_r3_parked_probe_and_real_denial_refuses() {
     let cluster_bytes = *cid().as_bytes();
     let native = activation.rig.cluster().native();
     let rig = &mut activation.rig;
+    let node_child = &mut activation.node_child;
+    let probe_transport = Arc::clone(&transport);
     let mutation = async move {
-        arrived.await.unwrap();
+        let probe_result = arrived.await.unwrap();
+        assert!(
+            probe_result.is_positive(),
+            "parked probe must observe a valid pre-denial handle over the real transport"
+        );
+        assert!(
+            probe_transport.call_count() >= 1,
+            "parked probe must cross the real authenticated transport before denial"
+        );
+        assert!(
+            node_child
+                .child
+                .try_wait()
+                .expect("pre-denial child status")
+                .is_none(),
+            "activation node child must still be live before the durable denial"
+        );
+        let qpub_before = capture_activation_qpub(rig);
+        let objects_before = rig.fixture.list_keys();
+        let catalog_before = rig.raw(b"/quervant/v1/catalog/").await;
+        let index_before = catalog_before
+            .get(&catalog_index_key(index_id()))
+            .expect("R3 index record");
+        assert_eq!(
+            crate::catalog::codec::IndexRecord::decode(&index_before.value)
+                .expect("R3 index decode")
+                .lifecycle,
+            crate::catalog::IndexLifecycle::Provisioned,
+            "R3 index must not be Active before denial"
+        );
+        assert!(
+            !catalog_before.contains_key(&crate::catalog::store::op_key(activation_operation())),
+            "R3 must have no activation receipt before denial"
+        );
         let cluster_hex: String = cluster_bytes
             .iter()
             .map(|byte| format!("{byte:02x}"))
@@ -6564,8 +6606,9 @@ async fn activation_real_r3_parked_probe_and_real_denial_refuses() {
             .await
             .expect("fixture-only real denial write");
         let _ = release.send(());
+        (qpub_before, objects_before, catalog_before)
     };
-    let (result, ()) = tokio::join!(eval, mutation);
+    let (result, (qpub_before, objects_before, catalog_before)) = tokio::join!(eval, mutation);
     assert!(matches!(
         result.unwrap_err(),
         ControlError::Revoked | ControlError::StaleAssignment
@@ -6576,7 +6619,56 @@ async fn activation_real_r3_parked_probe_and_real_denial_refuses() {
         "authenticated probe really ran"
     );
     let _ = driver.resign().await;
-    stop_activation_node_and_finish(activation).await;
+    let status = activation
+        .node_child
+        .wait_timeout(Duration::from_secs(20))
+        .await
+        .expect("activation node child did not self-exit after the durable denial");
+    assert_eq!(
+        status.code(),
+        Some(1),
+        "activation node child exit code after denial"
+    );
+    let stderr = activation.node_child.read_stderr().await;
+    let exact_fatal_line = stderr.lines().eq(std::iter::once("HOST_CONTROL_FATAL"));
+    assert!(
+        exact_fatal_line,
+        "activation node child stderr must be exactly the allowlisted HOST_CONTROL_FATAL line"
+    );
+    let catalog_after = activation.rig.raw(b"/quervant/v1/catalog/").await;
+    assert_catalog_unchanged(&catalog_before, &catalog_after, activation_operation());
+    assert!(
+        !catalog_after.contains_key(&crate::catalog::store::op_key(activation_operation())),
+        "denial must not create an activation receipt"
+    );
+    let index_after = catalog_after
+        .get(&catalog_index_key(index_id()))
+        .expect("R3 index record after denial");
+    assert_eq!(
+        crate::catalog::codec::IndexRecord::decode(&index_after.value)
+            .expect("R3 index decode after denial")
+            .lifecycle,
+        crate::catalog::IndexLifecycle::Provisioned,
+        "denial must not activate the index"
+    );
+    assert_activation_qpub_unchanged(&activation.rig, &qpub_before);
+    assert_eq!(
+        activation.rig.fixture.list_keys(),
+        objects_before,
+        "denial must not add immutable ObjectStore objects or documents"
+    );
+    assert_eq!(
+        directory_entry_count(&activation.workspace.join("reader")),
+        0,
+        "activation reader workspace must be clean after fatal exit"
+    );
+    assert_eq!(
+        directory_entry_count(&activation.workspace.join("writer")),
+        0,
+        "activation writer workspace must be clean after fatal exit"
+    );
+    assert_released_lock(&activation.workspace).await;
+    activation.rig.finish().await;
 }
 
 // ---------------------------------------------------------------------------

@@ -27,8 +27,11 @@ const RELAY_CHUNK_BYTES: usize = 16 * 1024;
 enum HoldPhase {
     Idle,
     Armed,
+    ArmedBuffered,
+    Buffering,
     Engaged,
     Released,
+    Dropped,
 }
 
 #[derive(Default)]
@@ -41,7 +44,9 @@ enum Command {
     Partition { ack: oneshot::Sender<()> },
     Restore { ack: oneshot::Sender<()> },
     Hold { ack: oneshot::Sender<()> },
+    HoldBuffered { ack: oneshot::Sender<()> },
     ReleaseHold { ack: oneshot::Sender<()> },
+    DropHold { ack: oneshot::Sender<()> },
     Stop { ack: oneshot::Sender<()> },
 }
 
@@ -133,10 +138,25 @@ impl Proxy {
         self.send(|ack| Command::Hold { ack }).await
     }
 
+    /// Arm one one-shot hold that buffers the complete downstream burst before
+    /// reporting engagement, so a held real response can be delivered intact
+    /// after the upstream peer is stopped.
+    #[allow(dead_code)]
+    pub async fn hold_buffered(&self) -> io::Result<()> {
+        self.send(|ack| Command::HoldBuffered { ack }).await
+    }
+
     /// Release the armed/engaged one-shot hold and disarm it.
     #[allow(dead_code)]
     pub async fn release_hold(&self) -> io::Result<()> {
         self.send(|ack| Command::ReleaseHold { ack }).await
+    }
+
+    /// Drop the held downstream bytes and close the relay instead of
+    /// delivering the response.
+    #[allow(dead_code)]
+    pub async fn drop_hold(&self) -> io::Result<()> {
+        self.send(|ack| Command::DropHold { ack }).await
     }
 
     /// Wait until a relay has read downstream bytes and is holding them.
@@ -147,10 +167,13 @@ impl Proxy {
             loop {
                 match *receiver.borrow_and_update() {
                     HoldPhase::Engaged => return Ok(()),
-                    HoldPhase::Released => {
+                    HoldPhase::Released | HoldPhase::Dropped => {
                         return Err(io::Error::other("hold released before engagement"));
                     }
-                    HoldPhase::Idle | HoldPhase::Armed => {}
+                    HoldPhase::Idle
+                    | HoldPhase::Armed
+                    | HoldPhase::ArmedBuffered
+                    | HoldPhase::Buffering => {}
                 }
                 if receiver.changed().await.is_err() {
                     return Err(io::Error::other("proxy stopped before hold engagement"));
@@ -304,12 +327,36 @@ async fn handle(
             let _ = ack.send(());
             true
         }
+        Some(Command::HoldBuffered { ack }) => {
+            hold.send_if_modified(|phase| {
+                if matches!(*phase, HoldPhase::Idle | HoldPhase::Released) {
+                    *phase = HoldPhase::ArmedBuffered;
+                    true
+                } else {
+                    false
+                }
+            });
+            let _ = ack.send(());
+            true
+        }
         Some(Command::ReleaseHold { ack }) => {
             hold.send_if_modified(|phase| {
-                if *phase == HoldPhase::Released {
+                if matches!(*phase, HoldPhase::Released | HoldPhase::Dropped) {
                     false
                 } else {
                     *phase = HoldPhase::Released;
+                    true
+                }
+            });
+            let _ = ack.send(());
+            true
+        }
+        Some(Command::DropHold { ack }) => {
+            hold.send_if_modified(|phase| {
+                if matches!(*phase, HoldPhase::Released | HoldPhase::Dropped) {
+                    false
+                } else {
+                    *phase = HoldPhase::Dropped;
                     true
                 }
             });
@@ -379,11 +426,44 @@ async fn relay(
         &metrics,
     );
     if close_on_half_close {
+        let mut client_to_server = Box::pin(client_to_server);
+        let mut server_to_client = Box::pin(server_to_client);
+        let mut preserve_held = false;
         tokio::select! {
             biased;
-            _ = token.cancelled() => {}
-            _ = client_to_server => {}
-            _ = server_to_client => {}
+            _ = token.cancelled() => return Ok(()),
+            _ = &mut client_to_server => {
+                preserve_held = matches!(
+                    *hold.borrow(),
+                    HoldPhase::Buffering | HoldPhase::Engaged
+                );
+            }
+            _ = &mut server_to_client => {}
+        }
+        drop(client_to_server);
+        if preserve_held {
+            tokio::select! {
+                biased;
+                _ = token.cancelled() => {}
+                _ = &mut server_to_client => {}
+            }
+        }
+        if !matches!(*hold.borrow(), HoldPhase::Idle) {
+            // Drain unread client bytes before dropping the connection so the
+            // delivered held response is not discarded by a reset from a
+            // non-empty receive queue.
+            let mut scratch = [0u8; 1024];
+            loop {
+                match tokio::time::timeout(
+                    Duration::from_millis(50),
+                    inbound_read.read(&mut scratch),
+                )
+                .await
+                {
+                    Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
+                    Ok(Ok(_)) => continue,
+                }
+            }
         }
         return Ok(());
     }
@@ -453,20 +533,53 @@ async fn pump_server_to_client(
             }
             Ok(count) => count,
         };
-        let mut engaged_here = false;
-        hold.send_if_modified(|phase| {
-            if *phase == HoldPhase::Armed {
+        let mut mode = None;
+        hold.send_if_modified(|phase| match *phase {
+            HoldPhase::Armed => {
                 *phase = HoldPhase::Engaged;
-                engaged_here = true;
+                mode = Some(false);
                 true
-            } else {
-                false
             }
+            HoldPhase::ArmedBuffered => {
+                *phase = HoldPhase::Buffering;
+                mode = Some(true);
+                true
+            }
+            _ => false,
         });
-        if engaged_here {
+        if let Some(buffered_mode) = mode {
+            let mut held = Vec::new();
+            if buffered_mode {
+                held.extend_from_slice(&buffer[..count]);
+                const MAX_HELD_BYTES: usize = 64 * 1024;
+                while held.len() < MAX_HELD_BYTES {
+                    let next = tokio::select! {
+                        biased;
+                        _ = token.cancelled() => return,
+                        next = tokio::time::timeout(
+                            Duration::from_millis(300),
+                            outbound_read.read(&mut buffer),
+                        ) => next,
+                    };
+                    match next {
+                        Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
+                        Ok(Ok(read)) => held.extend_from_slice(&buffer[..read]),
+                    }
+                }
+                hold.send_if_modified(|phase| {
+                    if *phase == HoldPhase::Buffering {
+                        *phase = HoldPhase::Engaged;
+                        true
+                    } else {
+                        false
+                    }
+                });
+            }
             loop {
-                if *receiver.borrow_and_update() == HoldPhase::Released {
-                    break;
+                match *receiver.borrow_and_update() {
+                    HoldPhase::Released => break,
+                    HoldPhase::Dropped => return,
+                    _ => {}
                 }
                 tokio::select! {
                     biased;
@@ -478,17 +591,38 @@ async fn pump_server_to_client(
                     }
                 }
             }
+            let write = if buffered_mode {
+                tokio::select! {
+                    biased;
+                    _ = token.cancelled() => return,
+                    result = inbound_write.write_all(&held) => result,
+                }
+            } else {
+                tokio::select! {
+                    biased;
+                    _ = token.cancelled() => return,
+                    result = inbound_write.write_all(&buffer[..count]) => result,
+                }
+            };
+            if write.is_err() {
+                return;
+            }
+            let forwarded = if buffered_mode { held.len() } else { count };
+            metrics
+                .server_to_client_bytes
+                .fetch_add(forwarded as u64, Ordering::SeqCst);
+        } else {
+            let write = tokio::select! {
+                biased;
+                _ = token.cancelled() => return,
+                result = inbound_write.write_all(&buffer[..count]) => result,
+            };
+            if write.is_err() {
+                return;
+            }
+            metrics
+                .server_to_client_bytes
+                .fetch_add(count as u64, Ordering::SeqCst);
         }
-        let write = tokio::select! {
-            biased;
-            _ = token.cancelled() => return,
-            result = inbound_write.write_all(&buffer[..count]) => result,
-        };
-        if write.is_err() {
-            return;
-        }
-        metrics
-            .server_to_client_bytes
-            .fetch_add(count as u64, Ordering::SeqCst);
     }
 }

@@ -1226,6 +1226,8 @@ pub(crate) struct ReaderLifecycle<S: ObjectStore + 'static> {
     fail_cleanup: Arc<AtomicBool>,
     fail_workspace_removal: Arc<AtomicBool>,
     #[cfg(test)]
+    fail_cleanups: Arc<std::sync::atomic::AtomicU32>,
+    #[cfg(test)]
     probes: Mutex<TransitionProbes>,
 }
 
@@ -1317,6 +1319,8 @@ impl<S: ObjectStore + 'static> ReaderLifecycle<S> {
             workspace_residue: !scan.is_clean(),
             fail_cleanup: Arc::new(AtomicBool::new(false)),
             fail_workspace_removal: Arc::new(AtomicBool::new(false)),
+            #[cfg(test)]
+            fail_cleanups: Arc::new(std::sync::atomic::AtomicU32::new(0)),
             #[cfg(test)]
             probes: Mutex::new(TransitionProbes::default()),
         }
@@ -1503,6 +1507,25 @@ impl<S: ObjectStore + 'static> ReaderLifecycle<S> {
     #[cfg(test)]
     pub(crate) fn fail_next_cleanup(&self) {
         self.fail_cleanup.store(true, Ordering::SeqCst);
+    }
+
+    /// Force the next `count` owned cleanup attempts to fail.
+    #[cfg(test)]
+    pub(crate) fn fail_next_cleanups(&self, count: u32) {
+        self.fail_cleanups.store(count, Ordering::SeqCst);
+    }
+
+    /// Clear any remaining forced cleanup failures for an explicit retry.
+    #[cfg(test)]
+    pub(crate) fn clear_cleanup_failures(&self) {
+        self.fail_cleanups.store(0, Ordering::SeqCst);
+        self.fail_cleanup.store(false, Ordering::SeqCst);
+    }
+
+    /// Refresh the cached guarded proof without admitting or dispatching work.
+    #[cfg(test)]
+    pub(crate) async fn refresh_proof_for_test(&self, assignment: Assignment) {
+        let _ = self.observe_evidence(assignment).await;
     }
 
     /// Force the next exact private-workspace removal to be refused once.
@@ -2586,10 +2609,27 @@ impl<S: ObjectStore + 'static> ReaderLifecycle<S> {
             });
         let fail = Arc::clone(&self.fail_cleanup);
         let refuse_removal = Arc::clone(&self.fail_workspace_removal);
+        #[cfg(test)]
+        let fail_cleanups = Arc::clone(&self.fail_cleanups);
         let cleanup_cell = Arc::clone(&cell);
         let cleanup = Box::new(move || {
             // A failed cleanup is retained as a real quarantine; a retry runs
             // the same owned callback and releases only after verified success.
+            #[cfg(test)]
+            {
+                let mut current = fail_cleanups.load(Ordering::SeqCst);
+                while current > 0 {
+                    match fail_cleanups.compare_exchange_weak(
+                        current,
+                        current - 1,
+                        Ordering::SeqCst,
+                        Ordering::SeqCst,
+                    ) {
+                        Ok(_) => return Err(CleanupFailure),
+                        Err(next) => current = next,
+                    }
+                }
+            }
             if fail.swap(false, Ordering::SeqCst) {
                 return Err(CleanupFailure);
             }

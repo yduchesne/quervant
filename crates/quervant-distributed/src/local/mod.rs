@@ -75,7 +75,9 @@ mod store;
 mod writer;
 
 #[cfg(test)]
-pub(crate) use writer::{LocalWriterTarget, WriterOperationOutcome};
+pub(crate) use writer::{
+    CoreStage, LocalWriterTarget, WriterOperationError, WriterOperationOutcome,
+};
 
 #[cfg(test)]
 #[path = "../../tests/support/reader_real.rs"]

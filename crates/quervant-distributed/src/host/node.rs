@@ -290,6 +290,13 @@ struct NodeRuntime<S: quervant_objectstore::ObjectStore + 'static, R: NodeReport
 
 impl<S: quervant_objectstore::ObjectStore + 'static, R: NodeReportAuthority> NodeRuntime<S, R> {
     async fn reconcile_cycle(&mut self, view: &ControlView) -> Result<(), HostError> {
+        #[cfg(test)]
+        if super::test_support::integration_owner_reconcile()
+            && let Some(assignment) = super::test_support::integration_reconcile_assignment()
+        {
+            self.reader.refresh_proof_for_test(assignment).await;
+            let _ = self.reader.owner().reconcile();
+        }
         let work = collect_desired_work(view, self.node, self.incarnation)?;
         self.reconcile_work(work).await?;
         self.cycles = self.cycles.saturating_add(1);
@@ -609,6 +616,8 @@ async fn reconcile_loop<V: ReconcileViewSource, T: ReconcileCycle + ?Sized>(
         if cancel.is_cancelled() {
             return;
         }
+        #[cfg(test)]
+        super::test_support::integration_reconcile_gate(&cancel).await;
         #[cfg(test)]
         let (view, attempt_id) = {
             super::test_support::record_reconcile_attempt();
@@ -989,6 +998,8 @@ pub async fn run_search_node(
         observer,
     )
     .map_err(|_| HostError::InvalidConfig)?;
+    #[cfg(test)]
+    super::test_support::install_lifecycle_service(Arc::clone(&service));
     let server_tls = config.take_lifecycle_tls()?;
     let server =
         LifecycleServer::new(server_tls, Arc::clone(&service)).map_err(|_| HostError::TlsConfig)?;

@@ -6,7 +6,7 @@
 //! blocking fronts for shutdown/abort regression cases.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -1512,9 +1512,61 @@ pub(crate) struct HostRuntimeAccess {
 }
 
 static RUNTIME_ACCESS: Mutex<Option<HostRuntimeAccess>> = Mutex::new(None);
+static LIFECYCLE_SERVICE: Mutex<Option<Arc<crate::service::lifecycle::LifecycleService>>> =
+    Mutex::new(None);
+static INTEGRATION_OWNER_RECONCILE: AtomicBool = AtomicBool::new(false);
+static INTEGRATION_RECONCILE_PAUSED: AtomicBool = AtomicBool::new(false);
+static INTEGRATION_RECONCILE_ASSIGNMENT: Mutex<Option<crate::control::Assignment>> =
+    Mutex::new(None);
 
 pub(crate) fn install_runtime(access: HostRuntimeAccess) {
     *RUNTIME_ACCESS.lock().expect("runtime access lock") = Some(access);
+}
+
+pub(crate) fn install_lifecycle_service(service: Arc<crate::service::lifecycle::LifecycleService>) {
+    *LIFECYCLE_SERVICE.lock().expect("lifecycle service lock") = Some(service);
+}
+
+pub(crate) fn lifecycle_stats() -> Option<crate::service::lifecycle::LifecycleStatsSnapshot> {
+    LIFECYCLE_SERVICE
+        .lock()
+        .expect("lifecycle service lock")
+        .as_ref()
+        .map(|service| service.stats())
+}
+
+pub(crate) fn set_integration_owner_reconcile(enabled: bool) {
+    INTEGRATION_OWNER_RECONCILE.store(enabled, Ordering::SeqCst);
+}
+
+pub(crate) fn integration_owner_reconcile() -> bool {
+    INTEGRATION_OWNER_RECONCILE.load(Ordering::SeqCst)
+}
+
+pub(crate) fn set_integration_reconcile_paused(paused: bool) {
+    INTEGRATION_RECONCILE_PAUSED.store(paused, Ordering::SeqCst);
+}
+
+pub(crate) async fn integration_reconcile_gate(cancel: &tokio_util::sync::CancellationToken) {
+    while INTEGRATION_RECONCILE_PAUSED.load(Ordering::SeqCst) && !cancel.is_cancelled() {
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => return,
+            () = tokio::time::sleep(Duration::from_millis(10)) => {}
+        }
+    }
+}
+
+pub(crate) fn record_integration_admitted_assignment(assignment: crate::control::Assignment) {
+    *INTEGRATION_RECONCILE_ASSIGNMENT
+        .lock()
+        .expect("integration reconcile assignment lock") = Some(assignment);
+}
+
+pub(crate) fn integration_reconcile_assignment() -> Option<crate::control::Assignment> {
+    *INTEGRATION_RECONCILE_ASSIGNMENT
+        .lock()
+        .expect("integration reconcile assignment lock")
 }
 
 pub(crate) type HostRuntimeSnapshot = (
@@ -1560,6 +1612,12 @@ pub(crate) fn install(hooks: Arc<HostTestHooks>) {
 pub(crate) fn clear() {
     *ACTIVE.lock().expect("host test hooks lock") = None;
     *RUNTIME_ACCESS.lock().expect("runtime access lock") = None;
+    *LIFECYCLE_SERVICE.lock().expect("lifecycle service lock") = None;
+    INTEGRATION_OWNER_RECONCILE.store(false, Ordering::SeqCst);
+    INTEGRATION_RECONCILE_PAUSED.store(false, Ordering::SeqCst);
+    *INTEGRATION_RECONCILE_ASSIGNMENT
+        .lock()
+        .expect("integration reconcile assignment lock") = None;
 }
 
 pub(crate) fn active() -> Option<Arc<HostTestHooks>> {

@@ -40,6 +40,12 @@ pub enum Fault {
     Return503,
     /// Answer an arbitrary status without forwarding.
     ReturnStatus(u16),
+    /// Forward fully, read the real response, record the named checkpoint, hold
+    /// delivery until the notifier is signalled, then deliver the real response.
+    ForwardThenHold {
+        checkpoint: String,
+        release: Arc<Notify>,
+    },
     /// Forward fully, read the real response, then close without delivering it.
     ForwardThenDrop,
     /// Forward the request fully, record the named checkpoint, then block.
@@ -304,6 +310,20 @@ async fn handle_connection(
         }
 
         match fault {
+            Some(Fault::ForwardThenHold {
+                checkpoint,
+                release,
+            }) => {
+                mark_checkpoint(state, &checkpoint);
+                release.notified().await;
+                client.write_all(&response.raw_head).await?;
+                client.write_all(&response.body).await?;
+                client.flush().await?;
+                if response.close_after {
+                    return Ok(());
+                }
+                continue;
+            }
             Some(Fault::ForwardThenDrop) => {
                 // The upstream applied the request; drop the client connection
                 // without delivering the response.
