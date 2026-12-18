@@ -3450,6 +3450,50 @@ async fn integration_confirmed_mutate(
     }
 }
 
+async fn drain_r03_writer(rig: &ParentRig, coord: &mut Coordinator, writer: Assignment) {
+    let id = writer.node_id();
+    let cluster = rig.cluster();
+    let mut observer = ControlReader::new(cluster.endpoints(&cluster.pki.observer));
+    let before = observer.view().await.expect("observe before drain");
+    let leader = before.leader().expect("successor leader before drain");
+
+    // Live reader reports can change a guarded revision between the pinned
+    // snapshot and the drain CAS. Conflict guarantees no write was applied.
+    // Each new call takes a fresh snapshot under the same leadership session.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let mut conflicts = 0;
+    loop {
+        match coord.set_node_mode(id, NodeMode::Draining).await {
+            Ok(ChangeOutcome::Changed) => break,
+            Ok(ChangeOutcome::Unchanged) => panic!("old writer was already draining"),
+            Err(ControlError::Conflict) => {
+                conflicts += 1;
+                assert!(conflicts < 8, "repeated drain conflicts");
+                assert!(tokio::time::Instant::now() < deadline, "drain timeout");
+            }
+            Err(ControlError::AmbiguousWrite) => panic!("ambiguous drain"),
+            Err(ControlError::NotLeader) => panic!("lost leadership before drain"),
+            Err(ControlError::LeaseLost) => panic!("lost drain lease"),
+            Err(ControlError::Deadline) => panic!("drain operation expired"),
+            Err(error) => panic!("drain old writer: {error:?}"),
+        }
+    }
+
+    // No scheduler tick or new grant until the observer sees exactly one
+    // desired-state transition in this term on the original live incarnation.
+    let after = observer.view().await.expect("observe after drain");
+    assert_eq!(after.leader(), Some(leader));
+    assert_eq!(after.state_revision(), before.state_revision() + 1);
+    assert_eq!(after.last_writing_term(), after.term());
+    let drained = after
+        .nodes()
+        .iter()
+        .find(|node| node.profile().node_id() == id)
+        .expect("old writer profile");
+    assert_eq!(drained.live_incarnation(), Some(writer.incarnation()));
+    assert_eq!(drained.mode(), NodeMode::Draining);
+}
+
 async fn run_r03_interleaving(label: &str, drop_ack: bool) {
     let (mut rig, mut coord) = prepare_two_node_both_rig(label).await;
     let pki = rig.cluster().pki.clone();
@@ -3687,10 +3731,7 @@ async fn run_r03_interleaving(label: &str, drop_ack: bool) {
         !killed.success(),
         "parked Authority host kill must not report success"
     );
-    coord
-        .set_node_mode(node_id(1), NodeMode::Draining)
-        .await
-        .expect("drain old node");
+    drain_r03_writer(&rig, &mut coord, writer_old).await;
     let (writer_new, _) = wait_shard0_assignment(&rig, &mut coord, Some(node_id(2))).await;
     assert_eq!(writer_new.node_id(), node_id(2));
     let grant_two = allocate_writer_grant_ready(&rig, &mut coord, shard_id(0), label).await;
