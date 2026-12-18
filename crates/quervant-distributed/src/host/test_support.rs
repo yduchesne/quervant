@@ -5,6 +5,7 @@
 //! cycle snapshot (a watch channel, not an event queue) and deterministic
 //! blocking fronts for shutdown/abort regression cases.
 
+use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -1064,6 +1065,7 @@ pub(crate) struct HostTestHooks {
     instruction_notify: Notify,
     emit_quarantine_frames: bool,
     emit_assignment_frames: bool,
+    reader_probe_witness: Option<Arc<ReaderProbeWitness>>,
 }
 
 const MAX_INSTRUCTION_EVENTS: usize = 64;
@@ -1103,6 +1105,7 @@ impl HostTestHooks {
             instruction_notify: Notify::new(),
             emit_quarantine_frames: false,
             emit_assignment_frames: false,
+            reader_probe_witness: None,
         }
     }
 
@@ -1114,6 +1117,15 @@ impl HostTestHooks {
     pub(crate) fn with_assignment_frames(mut self) -> Self {
         self.emit_assignment_frames = true;
         self
+    }
+
+    pub(crate) fn with_reader_probe_witness(mut self, witness: Arc<ReaderProbeWitness>) -> Self {
+        self.reader_probe_witness = Some(witness);
+        self
+    }
+
+    fn reader_probe_witness(&self) -> Option<Arc<ReaderProbeWitness>> {
+        self.reader_probe_witness.clone()
     }
 
     pub(crate) fn with_server_trigger(mut self) -> Self {
@@ -2017,6 +2029,267 @@ pub(crate) fn block_if_configured(point: BlockPoint) {
     }
 }
 
+/// One absolute real-clock deadline that also works while Tokio virtual time
+/// is paused. Dropping it cancels its watchdog thread.
+pub(crate) struct RealDeadline {
+    expired: tokio::sync::oneshot::Receiver<()>,
+    cancel: Option<std::sync::mpsc::Sender<()>>,
+}
+
+impl RealDeadline {
+    pub(crate) fn new(limit: Duration) -> Self {
+        let deadline = std::time::Instant::now() + limit;
+        let (expired_tx, expired) = tokio::sync::oneshot::channel();
+        let (cancel_tx, cancel_rx) = std::sync::mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if cancel_rx.recv_timeout(remaining).is_err() {
+                let _ = expired_tx.send(());
+            }
+        });
+        Self {
+            expired,
+            cancel: Some(cancel_tx),
+        }
+    }
+
+    pub(crate) async fn expired(&mut self) {
+        let _ = (&mut self.expired).await;
+    }
+}
+
+impl Drop for RealDeadline {
+    fn drop(&mut self) {
+        if let Some(cancel) = self.cancel.take() {
+            let _ = cancel.send(());
+        }
+    }
+}
+
+/// One bounded reader-slot probe result witness for the fresh R04
+/// Coordinator process. It records exactly the first forwarded result for the
+/// configured old reader assignment after the real probe future resolves.
+struct ReaderProbeWitnessState {
+    frame: Option<String>,
+    probes: u64,
+    last_assignment: Option<crate::control::Assignment>,
+    last_result: Option<&'static str>,
+}
+
+pub(crate) struct ReaderProbeWitness {
+    expected: crate::control::Assignment,
+    native: u64,
+    state: Mutex<ReaderProbeWitnessState>,
+    notify: Notify,
+}
+
+impl ReaderProbeWitness {
+    pub(crate) fn new(expected: crate::control::Assignment, native: u64) -> Arc<Self> {
+        Arc::new(Self {
+            expected,
+            native,
+            state: Mutex::new(ReaderProbeWitnessState {
+                frame: None,
+                probes: 0,
+                last_assignment: None,
+                last_result: None,
+            }),
+            notify: Notify::new(),
+        })
+    }
+
+    fn probe_result_token(result: &crate::control::placement::SlotProbeResult) -> &'static str {
+        use crate::control::placement::SlotProbeResult;
+        match result {
+            SlotProbeResult::Empty(_) => "EMPTY",
+            SlotProbeResult::Ready(_) => "READY",
+            SlotProbeResult::Released { .. } => "RELEASED",
+            SlotProbeResult::Unavailable => "UNAVAILABLE",
+        }
+    }
+
+    fn observe(
+        &self,
+        request: &crate::control::placement::SlotProbeRequest,
+        result: &crate::control::placement::SlotProbeResult,
+    ) {
+        let token = Self::probe_result_token(result);
+        let mut state = self.state.lock().expect("reader probe witness lock");
+        state.probes = state.probes.saturating_add(1);
+        state.last_assignment = Some(request.assignment);
+        state.last_result = Some(token);
+        let exact = request.cluster == self.expected.shard().cluster()
+            && request.native == self.native
+            && request.assignment == self.expected;
+        if exact && state.frame.is_none() {
+            let operation = request.operation.map_or_else(
+                || "0".to_owned(),
+                |operation| operation.generation().to_string(),
+            );
+            let assignment = request.assignment;
+            state.frame = Some(format!(
+                "QVPROBE\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                request.cluster,
+                request.native,
+                assignment.shard().index().get(),
+                assignment.shard().shard(),
+                assignment.node_id().get(),
+                assignment.incarnation().get(),
+                assignment.assignment_revision().get(),
+                operation,
+                token,
+            ));
+        }
+        drop(state);
+        self.notify.notify_waiters();
+    }
+
+    pub(crate) async fn wait_frame(&self, limit: Duration) -> Result<String, String> {
+        let mut deadline = RealDeadline::new(limit);
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let state = self.state.lock().expect("reader probe witness lock");
+                if let Some(frame) = &state.frame {
+                    return Ok(frame.clone());
+                }
+            }
+            tokio::select! {
+                () = notified => {}
+                () = deadline.expired() => {
+                    let state = self.state.lock().expect("reader probe witness lock");
+                    return Err(format!(
+                        "reader probe witness timed out after {limit:?}: operation=reader_probe_witness expected={:?} probes={} emitted={} last_assignment={:?} last_result={:?}",
+                        self.expected,
+                        state.probes,
+                        state.frame.is_some(),
+                        state.last_assignment,
+                        state.last_result,
+                    ));
+                }
+            }
+        }
+    }
+}
+
+struct WitnessedReaderSlotProbe {
+    inner: Arc<dyn crate::control::placement::ReaderSlotProbe>,
+    witness: Arc<ReaderProbeWitness>,
+}
+
+impl crate::control::placement::ReaderSlotProbe for WitnessedReaderSlotProbe {
+    fn probe<'a>(
+        &'a self,
+        request: &'a crate::control::placement::SlotProbeRequest,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = crate::control::placement::SlotProbeResult>
+                + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(async move {
+            let result = self.inner.probe(request).await;
+            self.witness.observe(request, &result);
+            result
+        })
+    }
+}
+
+pub(crate) fn wrap_witnessed_reader_slot_probe(
+    inner: Arc<dyn crate::control::placement::ReaderSlotProbe>,
+    witness: Arc<ReaderProbeWitness>,
+) -> Arc<dyn crate::control::placement::ReaderSlotProbe> {
+    Arc::new(WitnessedReaderSlotProbe { inner, witness })
+}
+
+pub(crate) fn wrap_reader_slot_probe(
+    inner: Arc<dyn crate::control::placement::ReaderSlotProbe>,
+) -> Arc<dyn crate::control::placement::ReaderSlotProbe> {
+    match active().and_then(|hooks| hooks.reader_probe_witness()) {
+        Some(witness) => wrap_witnessed_reader_slot_probe(inner, witness),
+        None => inner,
+    }
+}
+
+struct InstructionScheduleState {
+    events: Mutex<VecDeque<(tokio::time::Instant, Duration)>>,
+    notify: Notify,
+}
+
+thread_local! {
+    static INSTRUCTION_SCHEDULE_WITNESS: RefCell<Option<Arc<InstructionScheduleState>>> =
+        const { RefCell::new(None) };
+}
+
+pub(crate) struct InstructionScheduleWitnessGuard;
+
+impl Drop for InstructionScheduleWitnessGuard {
+    fn drop(&mut self) {
+        INSTRUCTION_SCHEDULE_WITNESS.with(|cell| {
+            *cell.borrow_mut() = None;
+        });
+    }
+}
+
+pub(crate) fn arm_instruction_schedule_witness() -> InstructionScheduleWitnessGuard {
+    INSTRUCTION_SCHEDULE_WITNESS.with(|cell| {
+        *cell.borrow_mut() = Some(Arc::new(InstructionScheduleState {
+            events: Mutex::new(VecDeque::new()),
+            notify: Notify::new(),
+        }));
+    });
+    InstructionScheduleWitnessGuard
+}
+
+pub(crate) fn record_instruction_retry_schedule(delay: Duration) {
+    let state = INSTRUCTION_SCHEDULE_WITNESS.with(|cell| cell.borrow().as_ref().map(Arc::clone));
+    if let Some(state) = state {
+        state
+            .events
+            .lock()
+            .expect("instruction schedule lock")
+            .push_back((tokio::time::Instant::now(), delay));
+        state.notify.notify_waiters();
+    }
+}
+
+pub(crate) async fn wait_instruction_retry_schedule(
+    count: usize,
+    limit: Duration,
+) -> Result<(tokio::time::Instant, Duration), String> {
+    let state = INSTRUCTION_SCHEDULE_WITNESS
+        .with(|cell| cell.borrow().as_ref().map(Arc::clone))
+        .ok_or_else(|| "instruction schedule witness is not armed".to_owned())?;
+    let mut deadline = RealDeadline::new(limit);
+    loop {
+        let notified = state.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        {
+            let events = state.events.lock().expect("instruction schedule lock");
+            if count > 0
+                && let Some((at, delay)) = events.get(count - 1).copied()
+            {
+                return Ok((at, delay));
+            }
+        }
+        tokio::select! {
+            () = notified => {}
+            () = deadline.expired() => {
+                let events = state.events.lock().expect("instruction schedule lock");
+                return Err(format!(
+                    "wait_instruction_retry_schedule timed out after {limit:?}: operation=instruction_retry_schedule expected_count={count} observed={} events={:?}",
+                    events.len(),
+                    events.iter().copied().collect::<Vec<_>>(),
+                ));
+            }
+        }
+    }
+}
+
 /// Result of one test-only stage gate wait.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum StageGateError {
@@ -2031,11 +2304,41 @@ pub(crate) async fn await_stage_release(
     release: tokio::sync::oneshot::Receiver<()>,
     expiry: Duration,
 ) -> Result<(), StageGateError> {
+    await_stage_release_with_expiry_trigger(arrived, release, expiry, None).await
+}
+
+/// Stage gate with an optional test-only expiry trigger. The trigger still
+/// enters the real timeout branch against the still-pending release receiver.
+pub(crate) async fn await_stage_release_with_expiry_trigger(
+    arrived: tokio::sync::oneshot::Sender<()>,
+    mut release: tokio::sync::oneshot::Receiver<()>,
+    expiry: Duration,
+    expiry_trigger: Option<tokio::sync::oneshot::Receiver<()>>,
+) -> Result<(), StageGateError> {
     let _ = arrived.send(());
-    match tokio::time::timeout(expiry, release).await {
-        Ok(Ok(())) => Ok(()),
-        Ok(Err(_)) => Err(StageGateError::SenderLost),
-        Err(_) => Err(StageGateError::Expired),
+    let Some(mut trigger) = expiry_trigger else {
+        return match tokio::time::timeout(expiry, &mut release).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(_)) => Err(StageGateError::SenderLost),
+            Err(_) => Err(StageGateError::Expired),
+        };
+    };
+    let timeout = tokio::time::sleep(expiry);
+    tokio::pin!(timeout);
+    tokio::select! {
+        biased;
+        result = &mut release => match result {
+            Ok(()) => Ok(()),
+            Err(_) => Err(StageGateError::SenderLost),
+        },
+        _ = &mut timeout => Err(StageGateError::Expired),
+        _ = &mut trigger => {
+            match tokio::time::timeout(Duration::ZERO, &mut release).await {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(_)) => Err(StageGateError::SenderLost),
+                Err(_) => Err(StageGateError::Expired),
+            }
+        }
     }
 }
 
@@ -2074,8 +2377,15 @@ pub(crate) fn record_quarantine_decision(decision: QuarantineDecision) {
 }
 
 /// Wait for one exact quarantine decision after `after`, registering the
-/// notification before rechecking the bounded observation log.
-pub(crate) async fn wait_quarantine_decision(after: u64, expected: QuarantineDecision) -> u64 {
+/// notification before rechecking the bounded observation log. The wait is
+/// bounded by one absolute real-clock deadline and reports the last sequence
+/// and retained decisions on expiry.
+pub(crate) async fn wait_quarantine_decision(
+    after: u64,
+    expected: QuarantineDecision,
+    limit: Duration,
+) -> Result<u64, String> {
+    let mut deadline = RealDeadline::new(limit);
     loop {
         let notified = QUARANTINE_NOTIFY.notified();
         tokio::pin!(notified);
@@ -2089,10 +2399,27 @@ pub(crate) async fn wait_quarantine_decision(after: u64, expected: QuarantineDec
                 .iter()
                 .find(|(sequence, decision)| *sequence > after && *decision == expected)
             {
-                return *sequence;
+                return Ok(*sequence);
             }
         }
-        notified.await;
+        tokio::select! {
+            () = notified => {}
+            () = deadline.expired() => {
+                let log = QUARANTINE_OBSERVATIONS
+                    .lock()
+                    .expect("quarantine observation lock");
+                let decisions: Vec<(u64, &'static str)> = log
+                    .events
+                    .iter()
+                    .map(|(sequence, decision)| (*sequence, decision.tag()))
+                    .collect();
+                return Err(format!(
+                    "wait_quarantine_decision timed out after {limit:?}: operation=quarantine_decision after={after} expected={} last_sequence={} decisions={decisions:?}",
+                    expected.tag(),
+                    log.next_sequence,
+                ));
+            }
+        }
     }
 }
 
@@ -2508,5 +2835,190 @@ mod stage_gate_tests {
         assert!(!waiter.is_finished(), "no expiry before the deadline");
         tokio::time::advance(Duration::from_millis(1)).await;
         assert_eq!(waiter.await.unwrap(), Err(StageGateError::Expired));
+    }
+
+    #[tokio::test]
+    async fn stage_gate_trigger_expires_pending_receiver_without_sender_loss() {
+        let (arrived_tx, arrived_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let (trigger_tx, trigger_rx) = tokio::sync::oneshot::channel();
+        let waiter = tokio::spawn(await_stage_release_with_expiry_trigger(
+            arrived_tx,
+            release_rx,
+            Duration::from_secs(30),
+            Some(trigger_rx),
+        ));
+        arrived_rx.await.expect("arrival");
+        tokio::task::yield_now().await;
+        assert!(
+            !waiter.is_finished(),
+            "no expiry before the explicit trigger"
+        );
+        trigger_tx.send(()).expect("expiry trigger");
+        assert_eq!(waiter.await.unwrap(), Err(StageGateError::Expired));
+        drop(release_tx);
+    }
+}
+
+#[cfg(test)]
+mod synchronized_wait_tests {
+    use super::*;
+    use crate::catalog::{ClusterId, IndexId, RoutingTopology};
+    use crate::control::placement::{ReaderSlotProbe, SlotProbeRequest, SlotProbeResult};
+    use crate::control::{Assignment, AssignmentRevision, AssignmentRole, Incarnation, NodeId};
+
+    fn witness_assignment(revision: u64) -> Assignment {
+        let shard = RoutingTopology::new(2)
+            .unwrap()
+            .shard(
+                ClusterId::from_bytes([0x21; 16]).unwrap(),
+                IndexId::new(1).unwrap(),
+                0,
+            )
+            .unwrap();
+        Assignment::new(
+            shard,
+            AssignmentRole::Reader,
+            NodeId::new(1).unwrap(),
+            Incarnation::new(1).unwrap(),
+            AssignmentRevision::new(revision).unwrap(),
+        )
+        .unwrap()
+    }
+
+    struct PendingProbe {
+        result: Mutex<Option<tokio::sync::oneshot::Receiver<SlotProbeResult>>>,
+    }
+
+    impl ReaderSlotProbe for PendingProbe {
+        fn probe<'a>(
+            &'a self,
+            _request: &'a SlotProbeRequest,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = SlotProbeResult> + Send + 'a>>
+        {
+            Box::pin(async move {
+                let result = self
+                    .result
+                    .lock()
+                    .expect("pending probe lock")
+                    .take()
+                    .expect("one pending probe");
+                result.await.expect("probe result sender")
+            })
+        }
+    }
+
+    struct ImmediateProbe(SlotProbeResult);
+
+    impl ReaderSlotProbe for ImmediateProbe {
+        fn probe<'a>(
+            &'a self,
+            _request: &'a SlotProbeRequest,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = SlotProbeResult> + Send + 'a>>
+        {
+            let result = self.0.clone();
+            Box::pin(async move { result })
+        }
+    }
+
+    #[tokio::test]
+    async fn quarantine_wait_withheld_decision_reports_last_sequence_and_log() {
+        let error = wait_quarantine_decision(
+            u64::MAX,
+            QuarantineDecision::Retained,
+            Duration::from_millis(50),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            error.contains("wait_quarantine_decision")
+                && error.contains("operation=quarantine_decision")
+                && error.contains("after=18446744073709551615")
+                && error.contains("expected=RETAINED")
+                && error.contains("last_sequence=")
+                && error.contains("decisions="),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn reader_probe_witness_withholds_until_resolution_and_surfaces_wrong_result() {
+        let expected = witness_assignment(3);
+        let witness = ReaderProbeWitness::new(expected, 42);
+        let request = SlotProbeRequest::new(42, expected, None).unwrap();
+        let (result_tx, result_rx) = tokio::sync::oneshot::channel();
+        let inner = Arc::new(PendingProbe {
+            result: Mutex::new(Some(result_rx)),
+        });
+        let wrapped = wrap_witnessed_reader_slot_probe(inner, Arc::clone(&witness));
+        let task = tokio::spawn(async move { wrapped.probe(&request).await });
+
+        let error = witness
+            .wait_frame(Duration::from_millis(50))
+            .await
+            .unwrap_err();
+        assert!(
+            error.contains("reader probe witness")
+                && error.contains("operation=reader_probe_witness")
+                && error.contains("probes=0")
+                && error.contains("emitted=false")
+                && error.contains("last_result=None"),
+            "{error}"
+        );
+
+        result_tx
+            .send(SlotProbeResult::Released {
+                assignment: expected,
+            })
+            .expect("resolve pending probe");
+        let returned = task.await.expect("wrapped probe join");
+        assert_eq!(
+            returned,
+            SlotProbeResult::Released {
+                assignment: expected
+            },
+            "the witness returns the forwarded result unaltered"
+        );
+        let frame = witness
+            .wait_frame(Duration::from_secs(1))
+            .await
+            .expect("resolved probe frame");
+        let fields: Vec<&str> = frame.split('\t').collect();
+        assert_eq!(fields.len(), 10, "{frame}");
+        assert_eq!(fields[0], "QVPROBE");
+        assert_eq!(fields[1], "21212121212121212121212121212121");
+        assert_eq!(fields[2], "42");
+        assert_eq!(fields[3], "1");
+        assert_eq!(fields[4], "0");
+        assert_eq!(fields[5], "1");
+        assert_eq!(fields[6], "1");
+        assert_eq!(fields[7], "3");
+        assert_eq!(fields[8], "0");
+        assert_eq!(fields[9], "RELEASED");
+        assert_ne!(
+            fields[9], "UNAVAILABLE",
+            "a wrong result is surfaced rather than hidden"
+        );
+
+        // Positive control: exact assignment Unavailable emits its exact frame
+        // once and remains bounded on later probes.
+        let positive_witness = ReaderProbeWitness::new(expected, 42);
+        let wrapped = wrap_witnessed_reader_slot_probe(
+            Arc::new(ImmediateProbe(SlotProbeResult::Unavailable)),
+            Arc::clone(&positive_witness),
+        );
+        let first = wrapped.probe(&request).await;
+        assert_eq!(first, SlotProbeResult::Unavailable);
+        let frame = positive_witness
+            .wait_frame(Duration::from_secs(1))
+            .await
+            .expect("unavailable frame");
+        assert!(frame.ends_with("\tUNAVAILABLE"), "{frame}");
+        let _ = wrapped.probe(&request).await;
+        let repeated = positive_witness
+            .wait_frame(Duration::from_secs(1))
+            .await
+            .expect("bounded one-shot frame remains");
+        assert_eq!(repeated, frame);
     }
 }

@@ -1030,39 +1030,33 @@ fn workspace_names(workspace: &std::path::Path) -> Vec<String> {
 }
 
 async fn wait_records(world: &World, expected: usize) {
-    loop {
-        let settled = world.lifecycle.owner().inner.settled.notified();
-        let released = world.lifecycle.owner().inner.released.notified();
-        tokio::pin!(settled);
-        tokio::pin!(released);
-        settled.as_mut().enable();
-        released.as_mut().enable();
-        if world.lifecycle.owner().snapshot().records == expected {
-            return;
-        }
-        tokio::select! {
-            () = settled => {}
-            () = released => {}
-        }
-    }
+    super::test_wait::wait_records(
+        world.lifecycle.owner(),
+        expected,
+        super::test_wait::LOCAL_WAIT_BOUND,
+    )
+    .await
+    .unwrap_or_else(|error| panic!("{error}"));
 }
 
 async fn owner_wait_settled(world: &World, operation: super::LocalOperationId) {
-    world
-        .lifecycle
-        .owner()
-        .wait_settled(operation)
-        .await
-        .unwrap();
+    super::test_wait::wait_settled(
+        world.lifecycle.owner(),
+        operation,
+        super::test_wait::LOCAL_WAIT_BOUND,
+    )
+    .await
+    .unwrap_or_else(|error| panic!("{error}"));
 }
 
 async fn owner_wait_released(world: &World, operation: super::LocalOperationId) {
-    world
-        .lifecycle
-        .owner()
-        .wait_released(operation)
-        .await
-        .unwrap();
+    super::test_wait::wait_released(
+        world.lifecycle.owner(),
+        operation,
+        super::test_wait::LOCAL_WAIT_BOUND,
+    )
+    .await
+    .unwrap_or_else(|error| panic!("{error}"));
 }
 
 /// One deterministic witness of the admission/drain transition boundary.

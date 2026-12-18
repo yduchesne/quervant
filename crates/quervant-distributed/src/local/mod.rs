@@ -92,6 +92,184 @@ mod writer_real;
 #[cfg(test)]
 mod writer_tests;
 
+#[cfg(test)]
+pub(crate) mod test_wait {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    use super::{LocalOperationId, LocalOwner};
+
+    pub(crate) const LOCAL_WAIT_BOUND: Duration = Duration::from_secs(10);
+
+    /// One absolute real-clock deadline that also wakes under paused Tokio
+    /// time. Dropping it cancels the watchdog thread before its deadline.
+    pub(crate) struct Deadline {
+        expired: tokio::sync::oneshot::Receiver<()>,
+        cancel: Option<mpsc::Sender<()>>,
+    }
+
+    impl Deadline {
+        pub(crate) fn new(limit: Duration) -> Self {
+            let deadline = std::time::Instant::now() + limit;
+            let (expired_tx, expired) = tokio::sync::oneshot::channel();
+            let (cancel_tx, cancel_rx) = mpsc::channel::<()>();
+            std::thread::spawn(move || {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if cancel_rx.recv_timeout(remaining).is_err() {
+                    let _ = expired_tx.send(());
+                }
+            });
+            Self {
+                expired,
+                cancel: Some(cancel_tx),
+            }
+        }
+
+        pub(crate) async fn expired(&mut self) {
+            let _ = (&mut self.expired).await;
+        }
+    }
+
+    impl Drop for Deadline {
+        fn drop(&mut self) {
+            if let Some(cancel) = self.cancel.take() {
+                let _ = cancel.send(());
+            }
+        }
+    }
+
+    pub(crate) async fn wait_settled(
+        owner: &LocalOwner,
+        id: LocalOperationId,
+        limit: Duration,
+    ) -> Result<(), String> {
+        wait_settled_with(owner, id, limit, || {}).await
+    }
+
+    pub(crate) async fn wait_settled_hooked<F: FnOnce()>(
+        owner: &LocalOwner,
+        id: LocalOperationId,
+        limit: Duration,
+        before_await: F,
+    ) -> Result<(), String> {
+        wait_settled_with(owner, id, limit, before_await).await
+    }
+
+    async fn wait_settled_with<F: FnOnce()>(
+        owner: &LocalOwner,
+        id: LocalOperationId,
+        limit: Duration,
+        before_await: F,
+    ) -> Result<(), String> {
+        let mut before_await = Some(before_await);
+        let mut deadline = Deadline::new(limit);
+        loop {
+            let notified = owner.inner.settled.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            match owner.operation(id) {
+                None => return Ok(()),
+                Some(record) if record.settled => return Ok(()),
+                Some(_) => {}
+            }
+            if let Some(hook) = before_await.take() {
+                hook();
+            }
+            tokio::select! {
+                () = notified => {}
+                () = deadline.expired() => {
+                    let record = owner.operation(id);
+                    let snapshot = owner.snapshot();
+                    return Err(format!(
+                        "wait_settled timed out after {limit:?}: operation={id:?} expected=settled last_record={record:?} last_owner_snapshot={snapshot:?}"
+                    ));
+                }
+            }
+        }
+    }
+
+    pub(crate) async fn wait_released(
+        owner: &LocalOwner,
+        id: LocalOperationId,
+        limit: Duration,
+    ) -> Result<(), String> {
+        let mut deadline = Deadline::new(limit);
+        loop {
+            let notified = owner.inner.released.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if owner.operation(id).is_none() {
+                return Ok(());
+            }
+            tokio::select! {
+                () = notified => {}
+                () = deadline.expired() => {
+                    let record = owner.operation(id);
+                    let snapshot = owner.snapshot();
+                    return Err(format!(
+                        "wait_released timed out after {limit:?}: operation={id:?} expected=released last_record={record:?} last_owner_snapshot={snapshot:?}"
+                    ));
+                }
+            }
+        }
+    }
+
+    pub(crate) async fn wait_records(
+        owner: &LocalOwner,
+        expected: usize,
+        limit: Duration,
+    ) -> Result<(), String> {
+        let mut deadline = Deadline::new(limit);
+        loop {
+            let settled = owner.inner.settled.notified();
+            let released = owner.inner.released.notified();
+            tokio::pin!(settled);
+            tokio::pin!(released);
+            settled.as_mut().enable();
+            released.as_mut().enable();
+            let snapshot = owner.snapshot();
+            if snapshot.records == expected {
+                return Ok(());
+            }
+            tokio::select! {
+                () = settled => {}
+                () = released => {}
+                () = deadline.expired() => {
+                    return Err(format!(
+                        "wait_records timed out after {limit:?}: operation=records expected={expected} last_owner_snapshot={snapshot:?}"
+                    ));
+                }
+            }
+        }
+    }
+
+    pub(crate) async fn wait_uncertain(
+        owner: &LocalOwner,
+        id: LocalOperationId,
+        limit: Duration,
+    ) -> Result<(), String> {
+        let mut deadline = Deadline::new(limit);
+        loop {
+            let settled = owner.inner.settled.notified();
+            tokio::pin!(settled);
+            settled.as_mut().enable();
+            let record = owner.operation(id);
+            if record.is_some_and(|record| record.uncertain) {
+                return Ok(());
+            }
+            tokio::select! {
+                () = settled => {}
+                () = deadline.expired() => {
+                    let snapshot = owner.snapshot();
+                    return Err(format!(
+                        "wait_operation_uncertain timed out after {limit:?}: operation={id:?} expected=uncertain last_record={record:?} last_owner_snapshot={snapshot:?}"
+                    ));
+                }
+            }
+        }
+    }
+}
+
 use std::collections::VecDeque;
 use std::fmt;
 use std::future::Future;

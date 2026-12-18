@@ -4207,11 +4207,85 @@ async fn host_trusted_turn_rechecks_due_renewal_after_acquiring_the_guard() {
     }
 }
 
+async fn enrollment_pre_due_absence(
+    connector: &FakeConnector,
+    expected_count: usize,
+    pre_due: tokio::time::Instant,
+    label: &str,
+) -> Result<(), String> {
+    let notified = connector.enrollment_wait_notify().notified();
+    tokio::pin!(notified);
+    notified.as_mut().enable();
+    tokio::select! {
+        biased;
+        () = &mut notified => {
+            let attempts = connector.enrollment_attempt_instants();
+            Err(format!(
+                "{label}: early enrollment attempt before pre-due {pre_due:?}: expected_count={expected_count} observed={} last_attempt={:?}",
+                attempts.len(),
+                attempts.last(),
+            ))
+        }
+        () = tokio::time::sleep_until(pre_due) => {
+            let attempts = connector.enrollment_attempt_instants();
+            if attempts.len() != expected_count {
+                Err(format!(
+                    "{label}: enrollment attempt count changed before pre-due {pre_due:?}: expected_count={expected_count} observed={} last_attempt={:?}",
+                    attempts.len(),
+                    attempts.last(),
+                ))
+            } else {
+                Ok(())
+            }
+        }
+    }
+}
+
+async fn enrollment_attempt_at_due(
+    connector: &FakeConnector,
+    expected_count: usize,
+    due: tokio::time::Instant,
+    label: &str,
+) -> Result<Vec<tokio::time::Instant>, String> {
+    let notified = connector.enrollment_wait_notify().notified();
+    tokio::pin!(notified);
+    notified.as_mut().enable();
+    tokio::select! {
+        biased;
+        () = &mut notified => {
+            let attempts = connector.enrollment_attempt_instants();
+            if attempts.len() < expected_count {
+                return Err(format!(
+                    "{label}: notification without expected attempts: expected_count={expected_count} observed={} last_attempt={:?}",
+                    attempts.len(),
+                    attempts.last(),
+                ));
+            }
+            let instant = attempts[expected_count - 1];
+            if instant != due {
+                return Err(format!(
+                    "{label}: attempt at {instant:?} did not match due {due:?}; attempts={attempts:?}"
+                ));
+            }
+            Ok(attempts)
+        }
+        () = tokio::time::sleep_until(due + Duration::from_millis(1)) => {
+            let attempts = connector.enrollment_attempt_instants();
+            Err(format!(
+                "{label}: no enrollment attempt by due {due:?}: expected_count={expected_count} observed={} last_attempt={:?}",
+                attempts.len(),
+                attempts.last(),
+            ))
+        }
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn host_instruction_worker_retries_1_2_4_5_without_resetting_on_successful_renewal() {
     use crate::host::LocalInstruction;
     use crate::host::coordinator::instruction_loop;
 
+    let _schedule = crate::host::test_support::arm_instruction_schedule_witness();
     let mut rig = NativeRig::ready("host-instruction-backoff").await;
     let node = NodeId::new(1).unwrap();
     let incarnation = Incarnation::new(1).unwrap();
@@ -4256,7 +4330,11 @@ async fn host_instruction_worker_retries_1_2_4_5_without_resetting_on_successful
         )
         .await;
     });
-    let attempts = rig.connector.wait_enrollment_attempts(before + 1).await;
+    let attempts = rig
+        .connector
+        .wait_enrollment_attempts(before + 1, Duration::from_secs(2))
+        .await
+        .expect("initial scripted enrollment attempt");
     let origin = attempts[before];
     assert_eq!(
         origin.duration_since(tokio::time::Instant::now()),
@@ -4264,19 +4342,47 @@ async fn host_instruction_worker_retries_1_2_4_5_without_resetting_on_successful
         "first scripted enrollment attempt occurs at the initial instant"
     );
     let mut count = 1usize;
+    let mut schedule_count = 0usize;
     for (delay, cumulative) in [(1u64, 1u64), (2, 3), (4, 7), (5, 12)] {
-        tokio::time::advance(Duration::from_secs(delay) - Duration::from_millis(1)).await;
-        for _ in 0..8 {
-            tokio::task::yield_now().await;
-        }
+        schedule_count += 1;
+        let (scheduled_at, actual_delay) =
+            crate::host::test_support::wait_instruction_retry_schedule(
+                schedule_count,
+                Duration::from_secs(2),
+            )
+            .await
+            .expect("worker schedules exact retry backoff");
         assert_eq!(
-            rig.connector.enrollment_attempt_instants().len(),
-            before + count,
-            "no enrollment attempt {delay}ms before the due instant"
+            actual_delay,
+            Duration::from_secs(delay),
+            "retry {schedule_count} schedules the exact delay"
         );
+        assert_eq!(
+            scheduled_at,
+            origin + Duration::from_secs(cumulative - delay),
+            "retry {schedule_count} starts from the preceding attempt instant"
+        );
+        let due = scheduled_at + actual_delay;
+        assert_eq!(
+            due,
+            origin + Duration::from_secs(cumulative),
+            "retry {schedule_count} due instant"
+        );
+        let pre_due = due - Duration::from_millis(1);
+        enrollment_pre_due_absence(
+            &rig.connector,
+            before + count,
+            pre_due,
+            &format!("retry {schedule_count}"),
+        )
+        .await
+        .expect("no attempt before the due backoff instant");
         if delay == 4 {
             // A successful renewal during the backoff sequence refreshes the
             // local proof without resetting the consecutive failure schedule.
+            let notified = rig.connector.enrollment_wait_notify().notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             assert!(matches!(
                 rig.service.renew().await,
                 RenewalOutcome::Renewed(_)
@@ -4287,14 +4393,16 @@ async fn host_instruction_worker_retries_1_2_4_5_without_resetting_on_successful
                 "renewal itself submits no enrollment attempt"
             );
         }
-        tokio::time::advance(Duration::from_millis(1)).await;
-        let attempts = rig
-            .connector
-            .wait_enrollment_attempts(before + count + 1)
-            .await;
-        let instant = attempts[before + count];
+        let attempts = enrollment_attempt_at_due(
+            &rig.connector,
+            before + count + 1,
+            due,
+            &format!("retry {schedule_count}"),
+        )
+        .await
+        .expect("attempt occurs at exact due instant");
         assert_eq!(
-            instant.duration_since(origin),
+            attempts[before + count].duration_since(origin),
             Duration::from_secs(cumulative),
             "attempt {count} occurs at the exact cumulative backoff instant"
         );
@@ -4303,30 +4411,55 @@ async fn host_instruction_worker_retries_1_2_4_5_without_resetting_on_successful
     // Instruction one completed at 12 seconds and reset the backoff. The
     // second distinct instruction immediately reaches one more enrollment
     // transaction, fails once, and retries after exactly one second.
-    let attempts = rig
-        .connector
-        .wait_enrollment_attempts(before + count + 1)
-        .await;
+    let immediate = enrollment_attempt_at_due(
+        &rig.connector,
+        before + count + 1,
+        origin + Duration::from_secs(12),
+        "second instruction immediate attempt",
+    )
+    .await
+    .expect("second instruction begins without inherited delay");
     assert_eq!(
-        attempts[before + count].duration_since(origin),
+        immediate[before + count].duration_since(origin),
         Duration::from_secs(12),
-        "second instruction begins without inherited delay"
+        "second instruction begins at the completion instant"
     );
     count += 1;
-    tokio::time::advance(Duration::from_millis(999)).await;
-    for _ in 0..8 {
-        tokio::task::yield_now().await;
-    }
+    schedule_count += 1;
+    let (scheduled_at, actual_delay) = crate::host::test_support::wait_instruction_retry_schedule(
+        schedule_count,
+        Duration::from_secs(2),
+    )
+    .await
+    .expect("second instruction schedules reset retry backoff");
     assert_eq!(
-        rig.connector.enrollment_attempt_instants().len(),
-        before + count,
-        "second instruction waits its reset one-second delay"
+        actual_delay,
+        Duration::from_secs(1),
+        "second instruction resets to one second"
     );
-    tokio::time::advance(Duration::from_millis(1)).await;
-    let attempts = rig
-        .connector
-        .wait_enrollment_attempts(before + count + 1)
-        .await;
+    let due = scheduled_at + actual_delay;
+    assert_eq!(
+        scheduled_at,
+        origin + Duration::from_secs(12),
+        "reset delay starts at the second instruction failure instant"
+    );
+    assert_eq!(due, origin + Duration::from_secs(13));
+    enrollment_pre_due_absence(
+        &rig.connector,
+        before + count,
+        due - Duration::from_millis(1),
+        "second instruction reset retry",
+    )
+    .await
+    .expect("second instruction waits its reset one-second delay");
+    let attempts = enrollment_attempt_at_due(
+        &rig.connector,
+        before + count + 1,
+        due,
+        "second instruction reset retry",
+    )
+    .await
+    .expect("second instruction retry occurs at due instant");
     assert_eq!(
         attempts[before + count].duration_since(origin),
         Duration::from_secs(13),
@@ -4337,9 +4470,6 @@ async fn host_instruction_worker_retries_1_2_4_5_without_resetting_on_successful
         rig.connector.enrollment_attempt_instants().len(),
         before + count
     );
-    for _ in 0..16 {
-        tokio::task::yield_now().await;
-    }
     assert!(
         fatal_rx.try_recv().is_err(),
         "no fatal instruction worker result"
@@ -4350,6 +4480,102 @@ async fn host_instruction_worker_retries_1_2_4_5_without_resetting_on_successful
         .expect("instruction worker joins")
         .expect("instruction task");
     rig.connector.script().assert_done();
+}
+
+#[tokio::test(start_paused = true)]
+async fn host_instruction_retry_pre_due_oracle_rejects_scripted_early_attempt() {
+    let _schedule = crate::host::test_support::arm_instruction_schedule_witness();
+    let connector = FakeConnector::new(Arc::new(Mutex::new(Model::new())));
+    let withheld = connector
+        .wait_enrollment_attempts(1, Duration::from_millis(25))
+        .await
+        .unwrap_err();
+    assert!(
+        withheld.contains("wait_enrollment_attempts")
+            && withheld.contains("operation=enrollment_attempts")
+            && withheld.contains("expected=1")
+            && withheld.contains("observed=0"),
+        "{withheld}"
+    );
+
+    let origin = tokio::time::Instant::now();
+    crate::host::test_support::record_instruction_retry_schedule(Duration::from_secs(1));
+    let (scheduled_at, delay) =
+        crate::host::test_support::wait_instruction_retry_schedule(1, Duration::from_secs(1))
+            .await
+            .expect("synthetic schedule entry");
+    assert_eq!(scheduled_at, origin);
+    assert_eq!(delay, Duration::from_secs(1));
+    let due = scheduled_at + delay;
+    let early_connector = connector.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep_until(origin + Duration::from_millis(500)).await;
+        early_connector.record_synthetic_enrollment_attempt_at(tokio::time::Instant::now());
+    });
+    let error = enrollment_pre_due_absence(
+        &connector,
+        0,
+        due - Duration::from_millis(1),
+        "scripted early-attempt control",
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        error.contains("early enrollment attempt")
+            && error.contains("scripted early-attempt control")
+            && error.contains("expected_count=0")
+            && error.contains("observed=1"),
+        "{error}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn enrollment_attempt_timestamp_records_poll_not_construction() {
+    use crate::control::Connector as _;
+    use crate::control::backend::ControlBackend as _;
+
+    let rig = NativeRig::ready("enrollment-recorder-boundary").await;
+    let spec = rig
+        .connector
+        .calls()
+        .into_iter()
+        .find_map(|call| match call {
+            Call::EnrollmentTxn(spec) => Some(spec),
+            _ => None,
+        })
+        .expect("setup recorded a valid enrollment transaction");
+    let mut backend = rig
+        .connector
+        .connect(0, deadline())
+        .await
+        .expect("connect recorder boundary");
+    let before_attempts = rig.connector.enrollment_attempt_instants().len();
+    let before_constructions = rig.connector.enrollment_construction_instants().len();
+    let origin = tokio::time::Instant::now();
+    let future = backend.enrollment_txn(spec);
+    assert_eq!(
+        rig.connector.enrollment_attempt_instants().len(),
+        before_attempts,
+        "constructing the future must not record an attempt"
+    );
+    assert_eq!(
+        rig.connector.enrollment_construction_instants().len(),
+        before_constructions + 1,
+        "future construction remains recorded separately"
+    );
+    tokio::time::advance(Duration::from_secs(2)).await;
+    let _ = future.await;
+    let attempts = rig.connector.enrollment_attempt_instants();
+    assert_eq!(
+        attempts.len(),
+        before_attempts + 1,
+        "polling records exactly one polled backend attempt"
+    );
+    assert_eq!(
+        attempts[before_attempts].duration_since(origin),
+        Duration::from_secs(2),
+        "attempt timestamp is taken at poll time, not construction time"
+    );
 }
 
 #[tokio::test]

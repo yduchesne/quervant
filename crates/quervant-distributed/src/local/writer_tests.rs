@@ -1500,39 +1500,33 @@ fn workspace_names(workspace: &std::path::Path) -> Vec<String> {
 }
 
 async fn wait_records(world: &World, expected: usize) {
-    loop {
-        let settled = world.lifecycle.owner().inner.settled.notified();
-        let released = world.lifecycle.owner().inner.released.notified();
-        tokio::pin!(settled);
-        tokio::pin!(released);
-        settled.as_mut().enable();
-        released.as_mut().enable();
-        if world.lifecycle.owner().snapshot().records == expected {
-            return;
-        }
-        tokio::select! {
-            () = settled => {}
-            () = released => {}
-        }
-    }
+    super::test_wait::wait_records(
+        world.lifecycle.owner(),
+        expected,
+        super::test_wait::LOCAL_WAIT_BOUND,
+    )
+    .await
+    .unwrap_or_else(|error| panic!("{error}"));
 }
 
 async fn owner_wait_settled(world: &World, operation: super::LocalOperationId) {
-    world
-        .lifecycle
-        .owner()
-        .wait_settled(operation)
-        .await
-        .unwrap();
+    super::test_wait::wait_settled(
+        world.lifecycle.owner(),
+        operation,
+        super::test_wait::LOCAL_WAIT_BOUND,
+    )
+    .await
+    .unwrap_or_else(|error| panic!("{error}"));
 }
 
 async fn owner_wait_released(world: &World, operation: super::LocalOperationId) {
-    world
-        .lifecycle
-        .owner()
-        .wait_released(operation)
-        .await
-        .unwrap();
+    super::test_wait::wait_released(
+        world.lifecycle.owner(),
+        operation,
+        super::test_wait::LOCAL_WAIT_BOUND,
+    )
+    .await
+    .unwrap_or_else(|error| panic!("{error}"));
 }
 
 async fn wait_assignment_released(world: &World, assignment: Assignment) {
@@ -1785,13 +1779,26 @@ fn install_replacement_b(
     target_b
 }
 
-async fn wait_cleanup_barrier(rx: &std::sync::mpsc::Receiver<()>) {
+async fn wait_cleanup_barrier(
+    rx: &std::sync::mpsc::Receiver<()>,
+    limit: std::time::Duration,
+) -> Result<(), String> {
+    let deadline = std::time::Instant::now() + limit;
     loop {
         match rx.try_recv() {
-            Ok(()) => return,
-            Err(std::sync::mpsc::TryRecvError::Empty) => tokio::task::yield_now().await,
+            Ok(()) => return Ok(()),
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                panic!("cleanup pause disconnected before arriving")
+                return Err(format!(
+                    "wait_cleanup_barrier timed out: operation=cleanup_barrier stage=pause channel=disconnected last_limit={limit:?}"
+                ));
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                if std::time::Instant::now() >= deadline {
+                    return Err(format!(
+                        "wait_cleanup_barrier timed out after {limit:?}: operation=cleanup_barrier stage=pause channel=empty"
+                    ));
+                }
+                tokio::task::yield_now().await;
             }
         }
     }
@@ -4163,7 +4170,13 @@ async fn writer_f1_older_desired_view_preserves_released_floor() {
         store.reset();
         let installed_reject = lifecycle.reconcile(target_b).await;
         for b_operation in lifecycle.owner().assignment_operations(target_b) {
-            lifecycle.owner().wait_released(b_operation).await.unwrap();
+            super::test_wait::wait_released(
+                lifecycle.owner(),
+                b_operation,
+                super::test_wait::LOCAL_WAIT_BOUND,
+            )
+            .await
+            .unwrap();
         }
         assert!(lifecycle.owner().assignment_operations(target_b).is_empty());
         let reject_opens = lifecycle.core_opens();
@@ -5303,12 +5316,9 @@ async fn writer_f1_cleanup_pause_allows_unrelated_bookkeeping_and_keeps_charge()
     world.store.reset();
     let lifecycle_b = Arc::clone(&world.lifecycle);
     let b_task = tokio::spawn(async move { lifecycle_b.reconcile(new_assignment).await });
-    tokio::time::timeout(
-        Duration::from_secs(30),
-        wait_cleanup_barrier(&cleanup_arrived),
-    )
-    .await
-    .expect("A cleanup reaches its bounded pause");
+    wait_cleanup_barrier(&cleanup_arrived, Duration::from_secs(10))
+        .await
+        .unwrap_or_else(|error| panic!("{error}"));
 
     let paused = world.lifecycle.owner().operation(old_operation).unwrap();
     assert_eq!(paused.phase, super::Phase::Retiring);
@@ -9058,12 +9068,9 @@ async fn writer_probe_slot_revalidates_during_replacement_cleanup_pause() {
     world.store.reset();
     let lifecycle_b = Arc::clone(&world.lifecycle);
     let b_task = tokio::spawn(async move { lifecycle_b.reconcile(new_assignment).await });
-    tokio::time::timeout(
-        Duration::from_secs(30),
-        wait_cleanup_barrier(&cleanup_arrived),
-    )
-    .await
-    .expect("A cleanup reaches its bounded pause");
+    wait_cleanup_barrier(&cleanup_arrived, Duration::from_secs(10))
+        .await
+        .unwrap_or_else(|error| panic!("{error}"));
 
     // The old operation is retiring and cleanup-pending. Neither a probe of
     // the retiring assignment nor one of the not-yet-installed successor can
@@ -9231,4 +9238,27 @@ async fn writer_100_completed_stable_cycles_reuse_one_open_and_workspace() {
         .map(|entry| entry.unwrap().file_name())
         .collect::<Vec<_>>();
     assert_eq!(entries_after, entries_before);
+}
+
+#[tokio::test]
+async fn writer_f1_cleanup_barrier_withheld_event_fails_with_channel_state() {
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    let error = wait_cleanup_barrier(&rx, Duration::from_millis(50))
+        .await
+        .unwrap_err();
+    assert!(
+        error.contains("wait_cleanup_barrier")
+            && error.contains("operation=cleanup_barrier")
+            && error.contains("channel=empty"),
+        "{error}"
+    );
+    tx.send(()).expect("send cleanup arrival");
+    wait_cleanup_barrier(&rx, Duration::from_millis(500))
+        .await
+        .expect("arrived cleanup barrier succeeds");
+    drop(tx);
+    let error = wait_cleanup_barrier(&rx, Duration::from_millis(50))
+        .await
+        .unwrap_err();
+    assert!(error.contains("channel=disconnected"), "{error}");
 }

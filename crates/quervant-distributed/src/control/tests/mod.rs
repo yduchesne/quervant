@@ -618,6 +618,7 @@ pub(super) struct FakeBackend {
     invocations: Arc<Mutex<Vec<ScriptInvocation>>>,
     race: Arc<Mutex<Option<RaceWitness>>>,
     enrollment_attempts: Arc<Mutex<Vec<tokio::time::Instant>>>,
+    enrollment_constructions: Arc<Mutex<Vec<tokio::time::Instant>>>,
     enrollment_notify: Arc<tokio::sync::Notify>,
 }
 
@@ -965,16 +966,21 @@ impl ControlBackend for FakeBackend {
             .lock()
             .unwrap()
             .push(ScriptInvocation::EnrollmentTxn(spec.clone()));
-        self.enrollment_attempts
+        self.enrollment_constructions
             .lock()
             .unwrap()
             .push(tokio::time::Instant::now());
-        self.enrollment_notify.notify_waiters();
         let wire = ControlTxn {
             compares: spec.compares.clone(),
             writes: spec.writes.clone(),
         };
-        self.run_txn(wire, TxnRoute::Enrollment(spec))
+        let attempts = Arc::clone(&self.enrollment_attempts);
+        let notify = Arc::clone(&self.enrollment_notify);
+        Box::pin(async move {
+            attempts.lock().unwrap().push(tokio::time::Instant::now());
+            notify.notify_waiters();
+            self.run_txn(wire, TxnRoute::Enrollment(spec)).await
+        })
     }
 
     fn grant_lease<'a>(
@@ -1070,6 +1076,7 @@ pub(super) struct FakeConnector {
     invocations: Arc<Mutex<Vec<ScriptInvocation>>>,
     race: Arc<Mutex<Option<RaceWitness>>>,
     enrollment_attempts: Arc<Mutex<Vec<tokio::time::Instant>>>,
+    enrollment_constructions: Arc<Mutex<Vec<tokio::time::Instant>>>,
     enrollment_notify: Arc<tokio::sync::Notify>,
 }
 
@@ -1087,6 +1094,7 @@ impl FakeConnector {
             invocations: Arc::new(Mutex::new(Vec::new())),
             race: Arc::new(Mutex::new(None)),
             enrollment_attempts: Arc::new(Mutex::new(Vec::new())),
+            enrollment_constructions: Arc::new(Mutex::new(Vec::new())),
             enrollment_notify: Arc::new(tokio::sync::Notify::new()),
         }
     }
@@ -1095,16 +1103,43 @@ impl FakeConnector {
         self.enrollment_attempts.lock().unwrap().clone()
     }
 
-    async fn wait_enrollment_attempts(&self, count: usize) -> Vec<tokio::time::Instant> {
+    fn enrollment_construction_instants(&self) -> Vec<tokio::time::Instant> {
+        self.enrollment_constructions.lock().unwrap().clone()
+    }
+
+    fn enrollment_wait_notify(&self) -> &tokio::sync::Notify {
+        &self.enrollment_notify
+    }
+
+    fn record_synthetic_enrollment_attempt_at(&self, instant: tokio::time::Instant) {
+        self.enrollment_attempts.lock().unwrap().push(instant);
+        self.enrollment_notify.notify_waiters();
+    }
+
+    async fn wait_enrollment_attempts(
+        &self,
+        count: usize,
+        limit: Duration,
+    ) -> Result<Vec<tokio::time::Instant>, String> {
+        let mut deadline = crate::host::test_support::RealDeadline::new(limit);
         loop {
             let notified = self.enrollment_notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
             let attempts = self.enrollment_attempt_instants();
             if attempts.len() >= count {
-                return attempts;
+                return Ok(attempts);
             }
-            notified.await;
+            tokio::select! {
+                () = notified => {}
+                () = deadline.expired() => {
+                    return Err(format!(
+                        "wait_enrollment_attempts timed out after {limit:?}: operation=enrollment_attempts expected={count} observed={} last_attempt={:?}",
+                        attempts.len(),
+                        attempts.last(),
+                    ));
+                }
+            }
         }
     }
 
@@ -1220,6 +1255,7 @@ impl Connector for FakeConnector {
                 invocations: self.invocations.clone(),
                 race: self.race.clone(),
                 enrollment_attempts: self.enrollment_attempts.clone(),
+                enrollment_constructions: self.enrollment_constructions.clone(),
                 enrollment_notify: self.enrollment_notify.clone(),
             })
         })

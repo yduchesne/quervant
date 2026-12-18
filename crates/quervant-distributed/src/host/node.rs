@@ -1812,16 +1812,20 @@ mod tests {
                 crate::host::test_support::wait_quarantine_decision(
                     baseline,
                     crate::host::test_support::QuarantineDecision::EarlyDrop,
+                    Duration::from_secs(2),
                 )
                 .await
+                .expect("early-drop quarantine decision")
             } else {
                 baseline
             };
             crate::host::test_support::wait_quarantine_decision(
                 after_early,
                 crate::host::test_support::QuarantineDecision::Retained,
+                Duration::from_secs(2),
             )
-            .await;
+            .await
+            .expect("retained quarantine decision");
             let contested = NodeRootLock::acquire(path.clone());
             quarantine.abort();
             let _ = quarantine.await;

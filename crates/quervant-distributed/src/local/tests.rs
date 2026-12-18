@@ -559,7 +559,9 @@ async fn run_immediate(
         .dispatch_next(immediate_work(log, outcome))
         .expect("dispatch admitted")
         .expect("queued operation present");
-    owner.wait_settled(id).await.expect("settled");
+    super::test_wait::wait_settled(owner, id, super::test_wait::LOCAL_WAIT_BOUND)
+        .await
+        .expect("settled");
     id
 }
 
@@ -890,7 +892,9 @@ async fn t02_duplicate_and_stale_generations_never_install_or_release() {
     assert!(cancelled.charged());
     assert!(task_log.started.load(Ordering::SeqCst) > 0);
     release.send(()).unwrap();
-    owner.wait_settled(id).await.unwrap();
+    super::test_wait::wait_settled(&owner, id, super::test_wait::LOCAL_WAIT_BOUND)
+        .await
+        .unwrap();
     assert_eq!(log.cleanups.load(Ordering::SeqCst), 1);
     assert!(
         owner.operation(id).is_none(),
@@ -980,7 +984,9 @@ async fn t03_proof_boundaries_never_activate_and_clean_only_owned_attempts() {
         Instant::now() - Duration::from_secs(1),
     )));
     release.send(()).unwrap();
-    owner.wait_settled(id).await.unwrap();
+    super::test_wait::wait_settled(&owner, id, super::test_wait::LOCAL_WAIT_BOUND)
+        .await
+        .unwrap();
     let rejected = owner.operation(id).unwrap();
     assert_eq!(rejected.phase, Phase::Retiring);
     assert_eq!(rejected.outcome, Some(OperationOutcome::ProofRejected));
@@ -1024,7 +1030,9 @@ async fn t03_proof_boundaries_never_activate_and_clean_only_owned_attempts() {
     let failed_pin = failed_owner.pin(id).unwrap();
     failed_world.proof.set_fail(true);
     release.send(()).unwrap();
-    failed_owner.wait_settled(id).await.unwrap();
+    super::test_wait::wait_settled(&failed_owner, id, super::test_wait::LOCAL_WAIT_BOUND)
+        .await
+        .unwrap();
     let failed = failed_owner.operation(id).unwrap();
     assert_eq!(failed.phase, Phase::Retiring);
     assert_eq!(failed.outcome, Some(OperationOutcome::ProofRejected));
@@ -1142,7 +1150,9 @@ async fn t04_overlap_peaks_slots_gates_and_queue_bounds() {
     // Settling the retired writer cannot make the queued reader start before
     // its own capacity is actually released.
     writer_release.send(()).unwrap();
-    owner.wait_settled(writer).await.unwrap();
+    super::test_wait::wait_settled(&owner, writer, super::test_wait::LOCAL_WAIT_BOUND)
+        .await
+        .unwrap();
     assert!(owner.operation(writer).is_none());
     assert_eq!(owner.snapshot().held.writer_slots(), 0);
     assert_eq!(owner.snapshot().held.materialization_slots(), 1);
@@ -1158,7 +1168,9 @@ async fn t04_overlap_peaks_slots_gates_and_queue_bounds() {
 
     // Completing and retiring the second reader releases its exact slot.
     opening_release.send(()).unwrap();
-    owner.wait_settled(opening).await.unwrap();
+    super::test_wait::wait_settled(&owner, opening, super::test_wait::LOCAL_WAIT_BOUND)
+        .await
+        .unwrap();
     assert_eq!(owner.operation(opening).unwrap().phase, Phase::Active);
     owner.retire(opening).unwrap();
     assert!(owner.operation(opening).is_none());
@@ -1282,7 +1294,9 @@ async fn t05_cancellation_pins_deadline_and_cleanup_release_once() {
 
     // A late completion cannot install or clean while the pin is retained.
     release.send(()).unwrap();
-    owner.wait_settled(id).await.unwrap();
+    super::test_wait::wait_settled(&owner, id, super::test_wait::LOCAL_WAIT_BOUND)
+        .await
+        .unwrap();
     let settled = owner.operation(id).unwrap();
     assert_eq!(settled.phase, Phase::Retiring);
     assert_eq!(settled.outcome, Some(OperationOutcome::Cancelled));
@@ -1366,7 +1380,9 @@ async fn t05_cancellation_pins_deadline_and_cleanup_release_once() {
     // Retrying the same owned cleanup succeeds and releases exactly once.
     failing_log.fail_cleanup.store(false, Ordering::SeqCst);
     failing_owner.retry_cleanup(active).unwrap();
-    failing_owner.wait_released(active).await.unwrap();
+    super::test_wait::wait_released(&failing_owner, active, super::test_wait::LOCAL_WAIT_BOUND)
+        .await
+        .unwrap();
     assert_eq!(failing_owner.pending_cleanup(world.reader), None);
     assert!(failing_owner.operation(active).is_none());
     assert_eq!(failing_log.cleanups.load(Ordering::SeqCst), 3);
@@ -1399,7 +1415,13 @@ async fn t05_cancellation_pins_deadline_and_cleanup_release_once() {
     assert!(!pending.settled);
     assert_eq!(deadline_owner.snapshot().held.memory_mib(), 1024);
     deadline_release.send(()).unwrap();
-    deadline_owner.wait_settled(deadline_id).await.unwrap();
+    super::test_wait::wait_settled(
+        &deadline_owner,
+        deadline_id,
+        super::test_wait::LOCAL_WAIT_BOUND,
+    )
+    .await
+    .unwrap();
     assert!(deadline_owner.operation(deadline_id).is_none());
     assert_eq!(deadline_log.cleanups.load(Ordering::SeqCst), 1);
     assert_eq!(deadline_owner.snapshot().released, 1);
@@ -1613,7 +1635,9 @@ async fn t08_empty_queue_bounds_and_event_order_are_bounded() {
             }
         }
         release.send(()).unwrap();
-        owner.wait_settled(id).await.unwrap();
+        super::test_wait::wait_settled(&owner, id, super::test_wait::LOCAL_WAIT_BOUND)
+            .await
+            .unwrap();
         owner.reconcile();
         assert!(owner.operation(id).is_none(), "order {order:?} released");
         assert_eq!(log.cleanups.load(Ordering::SeqCst), 1, "order {order:?}");
@@ -1694,14 +1718,40 @@ impl RecordingStore {
     }
 
     async fn wait_until(&self, mut predicate: impl FnMut(&Self) -> bool) {
+        self.try_wait_until(super::test_wait::LOCAL_WAIT_BOUND, &mut predicate)
+            .await
+            .unwrap_or_else(|error| panic!("{error}"));
+    }
+
+    async fn try_wait_until(
+        &self,
+        limit: std::time::Duration,
+        predicate: &mut impl FnMut(&Self) -> bool,
+    ) -> Result<(), String> {
+        let mut deadline = super::test_wait::Deadline::new(limit);
         loop {
             let changed = self.changed.notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
             if predicate(self) {
-                return;
+                return Ok(());
             }
-            changed.await;
+            tokio::select! {
+                () = changed => {}
+                () = deadline.expired() => {
+                    return Err(format!(
+                        "RecordingStore::wait_until timed out after {limit:?}: operation=store_condition last_state={{entered={}, active={}, peak={}, get_bytes={}, put_entries={}, get_entries={}, head_entries={}, delete_entries={}}}",
+                        self.entered(),
+                        self.active(),
+                        self.peak(),
+                        self.get_bytes(),
+                        self.put_entries.load(Ordering::SeqCst),
+                        self.get_entries.load(Ordering::SeqCst),
+                        self.head_entries.load(Ordering::SeqCst),
+                        self.delete_entries.load(Ordering::SeqCst),
+                    ));
+                }
+            }
         }
     }
 
@@ -1825,15 +1875,9 @@ fn limits(bytes: u64) -> TransferLimits {
 }
 
 async fn wait_operation_uncertain(owner: &LocalOwner, id: LocalOperationId) {
-    loop {
-        let settled = owner.inner.settled.notified();
-        tokio::pin!(settled);
-        settled.as_mut().enable();
-        if owner.operation(id).is_some_and(|record| record.uncertain) {
-            return;
-        }
-        settled.await;
-    }
+    super::test_wait::wait_uncertain(owner, id, super::test_wait::LOCAL_WAIT_BOUND)
+        .await
+        .unwrap_or_else(|error| panic!("{error}"));
 }
 
 async fn poll_until(condition: impl Fn() -> bool) {
@@ -2391,7 +2435,9 @@ async fn t10_owner_boundaries_scope_accessors_and_close_paths() {
     assert!(deadline > Instant::now());
     assert!(!token_cancelled);
     assert!(owner_alive);
-    owner.wait_settled(id).await.unwrap();
+    super::test_wait::wait_settled(&owner, id, super::test_wait::LOCAL_WAIT_BOUND)
+        .await
+        .unwrap();
     assert!(format!("{owner:?}").contains("LocalOwner"));
     let pin = owner.pin(id).unwrap();
     assert_eq!(pin.id(), id);
@@ -2444,7 +2490,9 @@ async fn t10_owner_boundaries_scope_accessors_and_close_paths() {
     // Drain does not cancel admitted work before grace expiry.
     assert_eq!(owner.operation(id).unwrap().phase, Phase::Active);
     tokio::time::advance(DRAIN_INTERVAL).await;
-    owner.wait_released(id).await.unwrap();
+    super::test_wait::wait_released(&owner, id, super::test_wait::LOCAL_WAIT_BOUND)
+        .await
+        .unwrap();
     assert!(owner.operation(id).is_none());
     assert_eq!(owner.begin_drain(), DrainOutcome::Complete);
 
@@ -2456,7 +2504,9 @@ async fn t10_owner_boundaries_scope_accessors_and_close_paths() {
     let (failed_id, failed_release, _) = parked.start(&failed_owner).await;
     let failed_pin = failed_owner.pin(failed_id).unwrap();
     failed_release.send(()).unwrap();
-    failed_owner.wait_settled(failed_id).await.unwrap();
+    super::test_wait::wait_settled(&failed_owner, failed_id, super::test_wait::LOCAL_WAIT_BOUND)
+        .await
+        .unwrap();
     let failed_state = failed_owner.operation(failed_id).unwrap();
     assert_eq!(failed_state.phase, Phase::Retiring);
     assert_eq!(failed_state.outcome, Some(OperationOutcome::OpenFailed));
@@ -2482,7 +2532,13 @@ async fn t10_owner_boundaries_scope_accessors_and_close_paths() {
         LocalError::Cancelled(retiring_id)
     );
     retiring_release.send(()).unwrap();
-    retiring_owner.wait_settled(retiring_id).await.unwrap();
+    super::test_wait::wait_settled(
+        &retiring_owner,
+        retiring_id,
+        super::test_wait::LOCAL_WAIT_BOUND,
+    )
+    .await
+    .unwrap();
     assert!(retiring_owner.operation(retiring_id).is_none());
 
     // Desired removal retires an already active operation.
@@ -2520,7 +2576,9 @@ async fn t10_owner_boundaries_scope_accessors_and_close_paths() {
         LocalError::AdmissionClosed
     );
     lost_release.send(()).unwrap();
-    lost_owner.wait_settled(lost_id).await.unwrap();
+    super::test_wait::wait_settled(&lost_owner, lost_id, super::test_wait::LOCAL_WAIT_BOUND)
+        .await
+        .unwrap();
     assert_eq!(lost_log.cleanups.load(Ordering::SeqCst), 0);
     drop(lost_pin);
     assert!(lost_owner.operation(lost_id).is_none());
@@ -2563,7 +2621,13 @@ async fn t10_owner_boundaries_scope_accessors_and_close_paths() {
     }
     pending_log.fail_cleanup.store(false, Ordering::SeqCst);
     pending_owner.retry_cleanup(pending_id).unwrap();
-    pending_owner.wait_released(pending_id).await.unwrap();
+    super::test_wait::wait_released(
+        &pending_owner,
+        pending_id,
+        super::test_wait::LOCAL_WAIT_BOUND,
+    )
+    .await
+    .unwrap();
     assert_eq!(pending_owner.pending_cleanup(pending_world.reader), None);
     assert_eq!(pending_owner.shutdown(), DrainOutcome::Complete);
 }
@@ -2670,7 +2734,9 @@ async fn t13_in_flight_cleanup_cannot_be_released_by_a_concurrent_retry() {
     );
     admitted(&owner, world.writer);
     let reentrant_id = owner.dispatch_next(work).unwrap().unwrap();
-    owner.wait_settled(reentrant_id).await.unwrap();
+    super::test_wait::wait_settled(&owner, reentrant_id, super::test_wait::LOCAL_WAIT_BOUND)
+        .await
+        .unwrap();
     *slot.lock().unwrap() = Some((Arc::clone(&owner), reentrant_id, Arc::clone(&observed)));
     owner.retire(reentrant_id).unwrap();
     assert_eq!(
@@ -2747,7 +2813,9 @@ async fn n01_incarnation_rollover_refuses_the_old_assignment_everywhere() {
     let pin = install_owner.pin(opening).unwrap();
     advertise_incarnation(&install_world, inc(2));
     release.send(()).unwrap();
-    install_owner.wait_settled(opening).await.unwrap();
+    super::test_wait::wait_settled(&install_owner, opening, super::test_wait::LOCAL_WAIT_BOUND)
+        .await
+        .unwrap();
     let rejected = install_owner.operation(opening).unwrap();
     assert_eq!(rejected.phase, Phase::Retiring);
     assert_eq!(rejected.outcome, Some(OperationOutcome::ProofRejected));
@@ -2918,7 +2986,9 @@ async fn n02_replay_requires_open_admission_and_an_eligible_record() {
         LocalError::Cancelled(retiring_id)
     );
     release.send(()).unwrap();
-    retiring.wait_settled(retiring_id).await.unwrap();
+    super::test_wait::wait_settled(&retiring, retiring_id, super::test_wait::LOCAL_WAIT_BOUND)
+        .await
+        .unwrap();
     // The next admission after actual release is monotone.
     let replacement = admitted(&retiring, world.reader);
     assert_eq!(replacement.generation(), retiring_id.generation() + 1);
@@ -3019,7 +3089,9 @@ async fn n03_each_scoped_call_retains_its_operation_until_provider_settlement() 
             call.await.unwrap(),
             Err(ObjectStoreError::Cancelled)
         ));
-        owner.wait_released(id).await.unwrap();
+        super::test_wait::wait_released(&owner, id, super::test_wait::LOCAL_WAIT_BOUND)
+            .await
+            .unwrap();
         assert!(owner.operation(id).is_none());
         assert_eq!(log.cleanups.load(Ordering::SeqCst), 1, "{method:?}");
         assert_eq!(owner.snapshot().released, 1, "{method:?}");
@@ -3207,7 +3279,9 @@ async fn n04_delayed_timer_cannot_dispatch_after_drain_grace() {
             assert_eq!(log.cleanups.load(Ordering::SeqCst), 0);
             if let Some(release) = release {
                 release.send(()).unwrap();
-                owner.wait_settled(id).await.unwrap();
+                super::test_wait::wait_settled(&owner, id, super::test_wait::LOCAL_WAIT_BOUND)
+                    .await
+                    .unwrap();
             }
             drop(pin);
             assert!(owner.operation(id).is_none());
@@ -3268,7 +3342,9 @@ async fn n04_reconcile_rechecks_phase_boundary_after_record_scan() {
         assert_eq!(repeat.deadlines, 0);
         if let Some(release) = release {
             release.send(()).unwrap();
-            owner.wait_settled(id).await.unwrap();
+            super::test_wait::wait_settled(&owner, id, super::test_wait::LOCAL_WAIT_BOUND)
+                .await
+                .unwrap();
         }
         drop(pin);
         assert!(owner.operation(id).is_none());
@@ -3369,7 +3445,9 @@ async fn n04_phase_deadlines_and_graceful_drain_are_independent() {
     assert_eq!(timer_owner.snapshot().held.memory_mib(), 1024);
     assert_eq!(timer_log.cleanups.load(Ordering::SeqCst), 0);
     timer_release.send(()).unwrap();
-    timer_owner.wait_settled(timer_id).await.unwrap();
+    super::test_wait::wait_settled(&timer_owner, timer_id, super::test_wait::LOCAL_WAIT_BOUND)
+        .await
+        .unwrap();
     assert!(timer_owner.operation(timer_id).is_none());
     assert_eq!(timer_log.cleanups.load(Ordering::SeqCst), 1);
 
@@ -3486,7 +3564,13 @@ async fn n04_phase_deadlines_and_graceful_drain_are_independent() {
     let install_pin = install_owner.pin(install_id).unwrap();
     let _ = install_owner.begin_drain();
     install_release.send(()).unwrap();
-    install_owner.wait_settled(install_id).await.unwrap();
+    super::test_wait::wait_settled(
+        &install_owner,
+        install_id,
+        super::test_wait::LOCAL_WAIT_BOUND,
+    )
+    .await
+    .unwrap();
     let install_state = install_owner.operation(install_id).unwrap();
     assert_eq!(install_state.phase, Phase::Retiring);
     assert_ne!(install_state.outcome, Some(OperationOutcome::Installed));
@@ -3508,7 +3592,9 @@ async fn n05_settlement_notification_is_registered_before_the_state_check() {
     admitted(&settled_owner, world.reader);
     let settled_log = Arc::new(TaskLog::default());
     let settled = run_immediate(&settled_owner, &settled_log, OpenOutcome::Opened).await;
-    settled_owner.wait_settled(settled).await.unwrap();
+    super::test_wait::wait_settled(&settled_owner, settled, super::test_wait::LOCAL_WAIT_BOUND)
+        .await
+        .unwrap();
 
     // Forced interleaving: settlement happens after the waiter checked the
     // unsettled record and before it awaits, which the pre-fix registration
@@ -3519,12 +3605,16 @@ async fn n05_settlement_notification_is_registered_before_the_state_check() {
     let hooked_parked = parked_work(&hooked_log, OpenOutcome::Opened);
     let (hooked_id, hooked_release, _) = hooked_parked.start(&hooked_owner).await;
     let owner_ref = &hooked_owner;
-    hooked_owner
-        .wait_settled_hooked(hooked_id, move || {
+    super::test_wait::wait_settled_hooked(
+        &hooked_owner,
+        hooked_id,
+        super::test_wait::LOCAL_WAIT_BOUND,
+        move || {
             owner_ref.settle_for_test(hooked_id, OpenOutcome::Opened);
-        })
-        .await
-        .unwrap();
+        },
+    )
+    .await
+    .unwrap();
     assert!(hooked_owner.operation(hooked_id).unwrap().settled);
     hooked_release.send(()).unwrap();
 
@@ -3536,7 +3626,10 @@ async fn n05_settlement_notification_is_registered_before_the_state_check() {
     let (pending_id, pending_release, _) = pending_parked.start(&pending_owner).await;
     let waiter = tokio::spawn({
         let owner = Arc::new(pending_owner);
-        async move { owner.wait_settled(pending_id).await }
+        async move {
+            super::test_wait::wait_settled(&owner, pending_id, super::test_wait::LOCAL_WAIT_BOUND)
+                .await
+        }
     });
     for _ in 0..8 {
         tokio::task::yield_now().await;
@@ -3566,7 +3659,13 @@ async fn n06_opening_and_cleanup_unwinds_retain_owned_ownership() {
         .unwrap()
         .unwrap();
     let construct_pin = construct_owner.pin(construct_id).unwrap();
-    construct_owner.wait_settled(construct_id).await.unwrap();
+    super::test_wait::wait_settled(
+        &construct_owner,
+        construct_id,
+        super::test_wait::LOCAL_WAIT_BOUND,
+    )
+    .await
+    .unwrap();
     let constructed = construct_owner.operation(construct_id).unwrap();
     assert_eq!(constructed.phase, Phase::Retiring);
     assert_eq!(constructed.outcome, Some(OperationOutcome::OpenFailed));
@@ -3586,7 +3685,9 @@ async fn n06_opening_and_cleanup_unwinds_retain_owned_ownership() {
     );
     let poll_id = poll_owner.dispatch_next(poll_work).unwrap().unwrap();
     let poll_pin = poll_owner.pin(poll_id).unwrap();
-    poll_owner.wait_settled(poll_id).await.unwrap();
+    super::test_wait::wait_settled(&poll_owner, poll_id, super::test_wait::LOCAL_WAIT_BOUND)
+        .await
+        .unwrap();
     let polled = poll_owner.operation(poll_id).unwrap();
     assert_eq!(polled.phase, Phase::Retiring);
     assert_eq!(polled.outcome, Some(OperationOutcome::OpenFailed));
@@ -3606,7 +3707,9 @@ async fn n06_opening_and_cleanup_unwinds_retain_owned_ownership() {
         Box::new(|| panic!("cleanup panic")),
     );
     let panic_id = panic_owner.dispatch_next(panic_work).unwrap().unwrap();
-    panic_owner.wait_settled(panic_id).await.unwrap();
+    super::test_wait::wait_settled(&panic_owner, panic_id, super::test_wait::LOCAL_WAIT_BOUND)
+        .await
+        .unwrap();
     let queued = admitted(&panic_owner, world.writer);
     assert_eq!(
         panic_owner.retire(panic_id).unwrap_err(),
@@ -3912,7 +4015,9 @@ async fn n08_new_acquisitions_require_open_admission_and_current_proof() {
     // The late success cannot install. The task and pin retain the charge until
     // actual settlement, then one cleanup releases exactly once.
     release.send(()).unwrap();
-    owner.wait_settled(id).await.unwrap();
+    super::test_wait::wait_settled(&owner, id, super::test_wait::LOCAL_WAIT_BOUND)
+        .await
+        .unwrap();
     let settled = owner.operation(id).unwrap();
     assert_eq!(settled.phase, Phase::Retiring);
     assert_ne!(settled.outcome, Some(OperationOutcome::Installed));
@@ -4083,7 +4188,9 @@ async fn n09_opening_scopes_never_outlive_the_observed_lease() {
     assert_eq!(owner.snapshot().held.memory_mib(), 1024);
     assert_eq!(log.cleanups.load(Ordering::SeqCst), 0);
     release.send(()).unwrap();
-    owner.wait_settled(id).await.unwrap();
+    super::test_wait::wait_settled(&owner, id, super::test_wait::LOCAL_WAIT_BOUND)
+        .await
+        .unwrap();
     let settled = owner.operation(id).unwrap();
     assert_eq!(settled.phase, Phase::Retiring);
     assert_eq!(settled.outcome, Some(OperationOutcome::ProofRejected));
@@ -4131,7 +4238,9 @@ async fn n09_opening_scopes_never_outlive_the_observed_lease() {
         "an expired credit waiter never debited the bucket"
     );
     credit_release.send(()).unwrap();
-    credit_owner.wait_settled(credit_id).await.unwrap();
+    super::test_wait::wait_settled(&credit_owner, credit_id, super::test_wait::LOCAL_WAIT_BOUND)
+        .await
+        .unwrap();
     assert!(credit_owner.operation(credit_id).is_none());
     assert_eq!(credit_log.cleanups.load(Ordering::SeqCst), 1);
 
@@ -4187,7 +4296,9 @@ async fn n09_opening_scopes_never_outlive_the_observed_lease() {
     assert_eq!(permit_inner.entry(CallMethod::Get), 0);
     assert_eq!(permit_owner.available_get_credit(), units_before);
     permit_release.send(()).unwrap();
-    permit_owner.wait_settled(permit_id).await.unwrap();
+    super::test_wait::wait_settled(&permit_owner, permit_id, super::test_wait::LOCAL_WAIT_BOUND)
+        .await
+        .unwrap();
     assert!(permit_owner.operation(permit_id).is_none());
     assert_eq!(permit_log.cleanups.load(Ordering::SeqCst), 1);
 
@@ -4246,7 +4357,13 @@ async fn n10_opening_and_grace_deadlines_are_strictly_ordered() {
     assert_eq!(opening_log.cleanups.load(Ordering::SeqCst), 0);
     // The late Opened cannot install while grace still has ten seconds left.
     opening_release.send(()).unwrap();
-    opening_owner.wait_settled(opening_id).await.unwrap();
+    super::test_wait::wait_settled(
+        &opening_owner,
+        opening_id,
+        super::test_wait::LOCAL_WAIT_BOUND,
+    )
+    .await
+    .unwrap();
     let opening_settled = opening_owner.operation(opening_id).unwrap();
     assert_eq!(opening_settled.phase, Phase::Retiring);
     assert_ne!(opening_settled.outcome, Some(OperationOutcome::Installed));
@@ -4300,7 +4417,9 @@ async fn n10_opening_and_grace_deadlines_are_strictly_ordered() {
         Phase::Retiring
     );
     grace_release.send(()).unwrap();
-    grace_owner.wait_settled(grace_id).await.unwrap();
+    super::test_wait::wait_settled(&grace_owner, grace_id, super::test_wait::LOCAL_WAIT_BOUND)
+        .await
+        .unwrap();
     let grace_settled = grace_owner.operation(grace_id).unwrap();
     assert_ne!(grace_settled.outcome, Some(OperationOutcome::Installed));
     assert_eq!(grace_log.cleanups.load(Ordering::SeqCst), 0);
@@ -4401,7 +4520,9 @@ async fn n08c_expired_opening_refuses_acquisition_before_the_timer_runs() {
     assert_eq!(owner.snapshot().held.memory_mib(), 1024);
 
     release.send(()).unwrap();
-    owner.wait_settled(id).await.unwrap();
+    super::test_wait::wait_settled(&owner, id, super::test_wait::LOCAL_WAIT_BOUND)
+        .await
+        .unwrap();
     assert_eq!(owner.operation(id).unwrap().pins, 1);
     assert_eq!(log.cleanups.load(Ordering::SeqCst), 0);
     drop(retained);
@@ -4445,7 +4566,9 @@ async fn n08e_acquisition_and_replay_crossing_proof_retire_the_owned_opening() {
         assert_eq!(owner.pin(id).unwrap_err(), LocalError::Cancelled(id));
         assert_eq!(log.cleanups.load(Ordering::SeqCst), 0);
         release.send(()).unwrap();
-        owner.wait_settled(id).await.unwrap();
+        super::test_wait::wait_settled(&owner, id, super::test_wait::LOCAL_WAIT_BOUND)
+            .await
+            .unwrap();
         assert_eq!(log.cleanups.load(Ordering::SeqCst), 0);
         drop(retained);
         assert!(owner.operation(id).is_none());
@@ -4490,7 +4613,9 @@ async fn n08f_delayed_timer_replay_and_repeated_drain_fence_exact_work() {
     assert_eq!(repeated.cancelled, 0);
     assert_eq!(repeated.deadlines, 0);
     release.send(()).unwrap();
-    owner.wait_settled(id).await.unwrap();
+    super::test_wait::wait_settled(&owner, id, super::test_wait::LOCAL_WAIT_BOUND)
+        .await
+        .unwrap();
     assert_eq!(log.cleanups.load(Ordering::SeqCst), 0);
     drop(retained);
     assert!(owner.operation(id).is_none());
@@ -4562,7 +4687,9 @@ async fn n08f_delayed_timer_replay_and_repeated_drain_fence_exact_work() {
     assert!(scope.is_cancelled());
     assert_eq!(owner.snapshot().held, before.held);
     release.send(()).unwrap();
-    owner.wait_settled(id).await.unwrap();
+    super::test_wait::wait_settled(&owner, id, super::test_wait::LOCAL_WAIT_BOUND)
+        .await
+        .unwrap();
     assert_eq!(log.cleanups.load(Ordering::SeqCst), 0);
     drop(pin);
     assert!(owner.operation(id).is_none());
@@ -5071,7 +5198,9 @@ async fn assert_node_loss_fences(
                 .expect("one release channel")
                 .send(())
                 .unwrap();
-            owner.wait_settled(opening).await.unwrap();
+            super::test_wait::wait_settled(&owner, opening, super::test_wait::LOCAL_WAIT_BOUND)
+                .await
+                .unwrap();
         }
     }
 
@@ -5161,7 +5290,9 @@ async fn assert_node_loss_fences(
     // their own charge until they actually finish, then one cleanup each.
     if let Some(release) = release.take() {
         release.send(()).unwrap();
-        owner.wait_settled(opening).await.unwrap();
+        super::test_wait::wait_settled(&owner, opening, super::test_wait::LOCAL_WAIT_BOUND)
+            .await
+            .unwrap();
     }
     assert_eq!(opening_log.cleanups.load(Ordering::SeqCst), 1);
     assert!(owner.operation(opening).is_none());
@@ -5622,7 +5753,9 @@ async fn f04_reconcile_fences_lease_crossings_before_unlock() {
         assert_eq!(opening_log.cleanups.load(Ordering::SeqCst), 0);
 
         release.send(()).unwrap();
-        owner.wait_settled(opening).await.unwrap();
+        super::test_wait::wait_settled(&owner, opening, super::test_wait::LOCAL_WAIT_BOUND)
+            .await
+            .unwrap();
         assert_eq!(opening_log.cleanups.load(Ordering::SeqCst), 1);
         assert_eq!(active_log.cleanups.load(Ordering::SeqCst), 0);
         drop(pin);
@@ -5925,4 +6058,110 @@ async fn f03b_uncertain_call_and_cleanup_failure_quarantine_in_either_order() {
         assert_eq!(uncertain_log.cleanups.load(Ordering::SeqCst), 0);
         assert_eq!(failing_log.cleanups.load(Ordering::SeqCst), 2);
     }
+}
+
+// ---------------------------------------------------------------------------
+// F1 (review F1): withheld settlement/release/record waits fail with state.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn n07_withheld_local_waits_fail_bounded_with_last_state() {
+    let world = world();
+    let owner = world.owner();
+    admitted(&owner, world.reader);
+    let log = Arc::new(TaskLog::default());
+    let parked = parked_work(&log, OpenOutcome::Opened);
+    let (id, release, _) = parked.start(&owner).await;
+    let pin = owner.pin(id).unwrap();
+
+    let error = super::test_wait::wait_settled(&owner, id, Duration::from_millis(50))
+        .await
+        .unwrap_err();
+    assert!(
+        error.contains("wait_settled")
+            && error.contains("expected=settled")
+            && error.contains("last_record=Some")
+            && error.contains("settled: false")
+            && error.contains("last_owner_snapshot"),
+        "{error}"
+    );
+    assert!(!owner.operation(id).unwrap().settled);
+    assert_eq!(log.cleanups.load(Ordering::SeqCst), 0);
+    assert_eq!(owner.snapshot().records, 1);
+
+    let error = super::test_wait::wait_records(&owner, 0, Duration::from_millis(50))
+        .await
+        .unwrap_err();
+    assert!(
+        error.contains("wait_records")
+            && error.contains("expected=0")
+            && error.contains("records: 1")
+            && error.contains("last_owner_snapshot"),
+        "{error}"
+    );
+    assert_eq!(owner.snapshot().records, 1);
+    super::test_wait::wait_records(&owner, 1, Duration::from_millis(50))
+        .await
+        .expect("matching record count settles immediately");
+
+    let error = super::test_wait::wait_uncertain(&owner, id, Duration::from_millis(50))
+        .await
+        .unwrap_err();
+    assert!(
+        error.contains("wait_operation_uncertain")
+            && error.contains("expected=uncertain")
+            && error.contains("last_record=Some")
+            && error.contains("uncertain: false")
+            && error.contains("last_owner_snapshot"),
+        "{error}"
+    );
+    assert!(!owner.operation(id).unwrap().uncertain);
+
+    owner.cancel(id).unwrap();
+    release.send(()).unwrap();
+    super::test_wait::wait_settled(&owner, id, Duration::from_millis(500))
+        .await
+        .expect("released task settles");
+    assert!(owner.operation(id).unwrap().pins >= 1);
+
+    let error = super::test_wait::wait_released(&owner, id, Duration::from_millis(50))
+        .await
+        .unwrap_err();
+    assert!(
+        error.contains("wait_released")
+            && error.contains("expected=released")
+            && error.contains("last_record=Some")
+            && error.contains("pins: 1")
+            && error.contains("last_owner_snapshot"),
+        "{error}"
+    );
+    assert!(owner.operation(id).is_some());
+    assert_eq!(log.cleanups.load(Ordering::SeqCst), 0);
+
+    drop(pin);
+    super::test_wait::wait_released(&owner, id, Duration::from_millis(500))
+        .await
+        .expect("actual pin release releases record");
+    assert!(owner.operation(id).is_none());
+    assert_eq!(log.cleanups.load(Ordering::SeqCst), 1);
+
+    let store = RecordingStore::new(ObjectStoreCapabilities::IMMUTABLE_BASELINE);
+    let mut never = |store: &RecordingStore| store.entered() == 1;
+    let error = store
+        .try_wait_until(Duration::from_millis(50), &mut never)
+        .await
+        .unwrap_err();
+    assert!(
+        error.contains("RecordingStore::wait_until")
+            && error.contains("operation=store_condition")
+            && error.contains("entered=0")
+            && error.contains("active=0")
+            && error.contains("put_entries=0"),
+        "{error}"
+    );
+    let mut reached = |store: &RecordingStore| store.entered() == 0;
+    store
+        .try_wait_until(Duration::from_millis(50), &mut reached)
+        .await
+        .expect("positive store condition observes current state");
 }

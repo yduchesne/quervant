@@ -396,20 +396,42 @@ impl SelfChild {
     }
 
     async fn next_prefixed_line(&mut self, prefix: &str, limit: Duration) -> String {
+        self.next_prefixed_line_result(prefix, limit)
+            .await
+            .unwrap_or_else(|error| panic!("{error}"))
+    }
+
+    async fn next_prefixed_line_result(
+        &mut self,
+        prefix: &str,
+        limit: Duration,
+    ) -> Result<String, String> {
         let deadline = tokio::time::Instant::now() + limit;
+        let mut skipped = 0usize;
         loop {
             let line = match tokio::time::timeout_at(deadline, self.stdout.next_line()).await {
                 Ok(Ok(Some(line))) => line,
                 Ok(Ok(None)) => {
                     let stderr = self.read_stderr().await;
-                    panic!("child stdout closed before {prefix}; stderr: {stderr}");
+                    return Err(format!(
+                        "child stdout closed before {prefix} after {skipped} skipped lines; stderr: {stderr}"
+                    ));
                 }
-                Ok(Err(error)) => panic!("read child stdout failed before {prefix}: {error}"),
-                Err(_) => panic!("timed out waiting for {prefix} frame"),
+                Ok(Err(error)) => {
+                    return Err(format!(
+                        "read child stdout failed before {prefix} after {skipped} skipped lines: {error}"
+                    ));
+                }
+                Err(_) => {
+                    return Err(format!(
+                        "timed out waiting for {prefix} frame after {skipped} skipped lines"
+                    ));
+                }
             };
             if line.starts_with(prefix) {
-                return line;
+                return Ok(line);
             }
+            skipped = skipped.saturating_add(1);
         }
     }
 
@@ -1647,9 +1669,279 @@ async fn raw_mark_reader_drain(rig: &mut ParentRig) {
         .expect("raw drain state write");
 }
 
+const R04_FULL_CASE: &str =
+    "host::tests_real::host_real_r04_coordinator_restart_requires_fresh_probes";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProbeListenerEvent {
+    Idle,
+    Accepted(usize),
+    Completed(usize),
+    AcceptFailed,
+    Panicked,
+    Stopped,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct ProbeListenerOptions {
+    panic_on_accept: bool,
+    cancel_delay: Option<Duration>,
+}
+
+struct ProbeRefusalListener {
+    port: u16,
+    accepted: std::sync::Arc<AtomicUsize>,
+    last_event: std::sync::Arc<StdMutex<ProbeListenerEvent>>,
+    stop: tokio_util::sync::CancellationToken,
+    task: tokio::task::JoinHandle<Result<(), String>>,
+}
+
+impl ProbeRefusalListener {
+    async fn start(port: u16) -> Self {
+        Self::start_with_options(port, ProbeListenerOptions::default()).await
+    }
+
+    async fn start_with_options(port: u16, options: ProbeListenerOptions) -> Self {
+        let listener = {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                match tokio::net::TcpListener::bind(("127.0.0.1", port)).await {
+                    Ok(listener) => break listener,
+                    Err(_) if tokio::time::Instant::now() < deadline => {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                    Err(error) => panic!("bind dead node probe listener: {error}"),
+                }
+            }
+        };
+        let accepted = std::sync::Arc::new(AtomicUsize::new(0));
+        let last_event = std::sync::Arc::new(StdMutex::new(ProbeListenerEvent::Idle));
+        let stop = tokio_util::sync::CancellationToken::new();
+        let task_accepted = std::sync::Arc::clone(&accepted);
+        let task_event = std::sync::Arc::clone(&last_event);
+        let task_stop = stop.clone();
+        let task = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    () = task_stop.cancelled() => break,
+                    accepted = listener.accept() => {
+                        match accepted {
+                            Ok((mut stream, _)) => {
+                                let index = task_accepted.fetch_add(1, AtomicOrdering::SeqCst) + 1;
+                                *task_event.lock().expect("probe listener event lock") =
+                                    ProbeListenerEvent::Accepted(index);
+                                if options.panic_on_accept {
+                                    *task_event.lock().expect("probe listener event lock") =
+                                        ProbeListenerEvent::Panicked;
+                                    panic!("scripted probe listener accept panic");
+                                }
+                                let mut byte = [0u8; 1];
+                                let _ = tokio::time::timeout(
+                                    Duration::from_millis(250),
+                                    AsyncReadExt::read(&mut stream, &mut byte),
+                                )
+                                .await;
+                                drop(stream);
+                                *task_event.lock().expect("probe listener event lock") =
+                                    ProbeListenerEvent::Completed(index);
+                            }
+                            Err(error) => {
+                                *task_event.lock().expect("probe listener event lock") =
+                                    ProbeListenerEvent::AcceptFailed;
+                                return Err(format!("probe listener accept failed: {error}"));
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(delay) = options.cancel_delay {
+                tokio::time::sleep(delay).await;
+            }
+            *task_event.lock().expect("probe listener event lock") = ProbeListenerEvent::Stopped;
+            Ok(())
+        });
+        Self {
+            port,
+            accepted,
+            last_event,
+            stop,
+            task,
+        }
+    }
+
+    fn port(&self) -> u16 {
+        self.port
+    }
+
+    fn accepted(&self) -> usize {
+        self.accepted.load(AtomicOrdering::SeqCst)
+    }
+
+    fn last_event(&self) -> ProbeListenerEvent {
+        *self.last_event.lock().expect("probe listener event lock")
+    }
+
+    async fn stop_with_timeout(mut self, limit: Duration) -> Result<(), String> {
+        self.stop.cancel();
+        match tokio::time::timeout(limit, &mut self.task).await {
+            Ok(Ok(Ok(()))) => Ok(()),
+            Ok(Ok(Err(error))) => Err(format!(
+                "probe listener failed: {error}; last_event={:?}",
+                self.last_event()
+            )),
+            Ok(Err(error)) => {
+                let event = self.last_event();
+                if error.is_panic() {
+                    Err(format!(
+                        "probe listener task panicked: {error}; last_event={event:?}"
+                    ))
+                } else {
+                    Err(format!(
+                        "probe listener task join failed: {error}; last_event={event:?}"
+                    ))
+                }
+            }
+            Err(_) => {
+                self.task.abort();
+                let _ = (&mut self.task).await;
+                let event = self.last_event();
+                Err(format!(
+                    "probe listener stop timed out after {limit:?}; retained task was aborted and reaped; last_event={event:?}"
+                ))
+            }
+        }
+    }
+}
+
+fn expected_probe_frame_fields(expected: Assignment, native: u64) -> [String; 8] {
+    [
+        "QVPROBE".to_owned(),
+        expected.shard().cluster().to_string(),
+        native.to_string(),
+        expected.shard().index().get().to_string(),
+        expected.shard().shard().to_string(),
+        expected.node_id().get().to_string(),
+        expected.incarnation().get().to_string(),
+        expected.assignment_revision().get().to_string(),
+    ]
+}
+
+fn assert_probe_witness_frame(
+    frame: &str,
+    expected: Assignment,
+    native: u64,
+) -> Result<(), String> {
+    let fields: Vec<&str> = frame.split('\t').collect();
+    if fields.len() != 10 {
+        return Err(format!(
+            "malformed reader probe witness frame: expected 10 fields, observed {}: {frame}",
+            fields.len()
+        ));
+    }
+    let expected_fields = expected_probe_frame_fields(expected, native);
+    let names = [
+        "tag",
+        "cluster",
+        "native",
+        "index",
+        "shard",
+        "node",
+        "incarnation",
+        "revision",
+    ];
+    for (index, name) in names.iter().enumerate() {
+        if fields[index] != expected_fields[index] {
+            return Err(format!(
+                "reader probe witness {name} mismatch: expected={} observed={} frame={frame}",
+                expected_fields[index], fields[index]
+            ));
+        }
+    }
+    if fields[8] != "0" {
+        return Err(format!(
+            "reader probe witness operation mismatch: expected=NONE observed={} frame={frame}",
+            fields[8]
+        ));
+    }
+    if fields[9] != "UNAVAILABLE" {
+        return Err(format!(
+            "reader probe witness result mismatch: expected=UNAVAILABLE observed={} frame={frame}",
+            fields[9]
+        ));
+    }
+    Ok(())
+}
+
+async fn run_r04_child_coordinator() {
+    use std::io::Write;
+
+    let raw_config =
+        std::env::var("QUERVANT_HOST_SELF_CONFIG").expect("coordinator child config path");
+    let config = PathBuf::from(raw_config);
+    let revision: u64 = std::env::var("QUERVANT_HOST_R04_REVISION")
+        .expect("r04 expected assignment revision")
+        .parse()
+        .expect("r04 revision parse");
+    let native: u64 = std::env::var("QUERVANT_HOST_R04_NATIVE")
+        .expect("r04 native cluster id")
+        .parse()
+        .expect("r04 native parse");
+    let assignment = Assignment::new(
+        shard_id(0),
+        AssignmentRole::Reader,
+        node(),
+        Incarnation::new(1).unwrap(),
+        AssignmentRevision::new(revision).unwrap(),
+    )
+    .unwrap();
+    let witness = crate::host::test_support::ReaderProbeWitness::new(assignment, native);
+    let hooks = std::sync::Arc::new(
+        crate::host::test_support::HostTestHooks::new(None, None)
+            .with_reader_probe_witness(std::sync::Arc::clone(&witness)),
+    );
+    crate::host::test_support::install(std::sync::Arc::clone(&hooks));
+    let probe_monitor = tokio::spawn(async move {
+        let frame = match witness.wait_frame(Duration::from_secs(25)).await {
+            Ok(frame) => frame,
+            Err(error) => format!(
+                "QVPROBE\tTIMEOUT\t{}",
+                error.replace(['\t', '\n', '\r'], " ")
+            ),
+        };
+        let mut stdout = std::io::stdout().lock();
+        let _ = writeln!(stdout, "{frame}");
+        let _ = stdout.flush();
+    });
+    let shutdown = tokio_util::sync::CancellationToken::new();
+    let signal_shutdown = shutdown.clone();
+    tokio::spawn(async move {
+        crate::host::wait_for_shutdown_signal(signal_shutdown).await;
+    });
+    let result = crate::host::run_coordinator(&config, shutdown).await;
+    crate::host::test_support::clear();
+    probe_monitor.abort();
+    let mut stdout = std::io::stdout().lock();
+    match &result {
+        Ok(()) => writeln!(stdout, "QVDONE\tOK").expect("write coordinator child done frame"),
+        Err(error) => writeln!(stdout, "QVDONE\t{}", error.code())
+            .expect("write coordinator child error frame"),
+    }
+    stdout.flush().expect("flush coordinator child frame");
+    assert!(
+        result.is_ok(),
+        "r04 child coordinator shutdown failed: {result:?}"
+    );
+    std::process::exit(0);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires owned three-member etcd and pinned RustFS; run tests/distributed/run-publication.sh"]
 async fn host_real_r04_coordinator_restart_requires_fresh_probes() {
+    if std::env::var("QUERVANT_HOST_SELF_CHILD").ok().as_deref() == Some("r04-coordinator") {
+        run_r04_child_coordinator().await;
+        return;
+    }
     let (mut rig, mut coord, _) = prepare_rig("hostr04", false).await;
     let workspace = rig.fresh_workspace("r04-node");
     let config_dir = rig.fresh_dir("r04-config");
@@ -1727,72 +2019,58 @@ async fn host_real_r04_coordinator_restart_requires_fresh_probes() {
             .any(|entry| entry.live_incarnation() == Some(Incarnation::new(1).unwrap()))
     );
     let before_revision = before.state_revision();
+    let old_reader_assignment = before
+        .managed()
+        .iter()
+        .flat_map(|managed| managed.shards())
+        .flat_map(|shard| shard.readers())
+        .find(|reader| {
+            let assignment = *reader.assignment();
+            assignment.node_id() == node()
+                && assignment.incarnation() == Incarnation::new(1).unwrap()
+        })
+        .map(|reader| *reader.assignment())
+        .expect("old drain reader assignment");
 
-    // Own the dead node endpoint with a test listener. Every accepted
+    // Own the dead node endpoint with a bounded test listener. Every accepted
     // connection is a fresh leader lifecycle probe; the listener completes a
     // deterministic refusal by closing it.
-    let listener = {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        loop {
-            match tokio::net::TcpListener::bind(("127.0.0.1", node_port)).await {
-                Ok(listener) => break listener,
-                Err(_) if tokio::time::Instant::now() < deadline => {
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                }
-                Err(error) => panic!("bind dead node probe listener: {error}"),
-            }
-        }
-    };
-    let listener_stop = tokio_util::sync::CancellationToken::new();
-    let listener_stop_task = listener_stop.clone();
-    let (probe_arrived_tx, mut probe_arrived_rx) = tokio::sync::mpsc::unbounded_channel();
-    let (probe_completed_tx, mut probe_completed_rx) = tokio::sync::mpsc::unbounded_channel();
-    let listener_task = tokio::spawn(async move {
-        loop {
-            tokio::select! {
-                biased;
-                () = listener_stop_task.cancelled() => break,
-                accepted = listener.accept() => {
-                    let Ok((mut stream, _)) = accepted else { break };
-                    let _ = probe_arrived_tx.send(());
-                    let mut byte = [0u8; 1];
-                    let _ = tokio::time::timeout(
-                        Duration::from_millis(250),
-                        AsyncReadExt::read(&mut stream, &mut byte),
-                    )
-                    .await;
-                    drop(stream);
-                    let _ = probe_completed_tx.send(());
-                }
-            }
-        }
-    });
-    let coord_child = HostChild::spawn(&coord_bin, &coord_config);
+    let listener = ProbeRefusalListener::start(node_port).await;
+    let revision_text = old_reader_assignment
+        .assignment_revision()
+        .get()
+        .to_string();
+    let native_text = rig.cluster().native().to_string();
+    let mut coord_child = SelfChild::spawn(
+        R04_FULL_CASE,
+        "r04-coordinator",
+        &coord_config,
+        &[
+            ("QUERVANT_HOST_R04_REVISION", revision_text.as_str()),
+            ("QUERVANT_HOST_R04_NATIVE", native_text.as_str()),
+        ],
+    );
     wait_leader(&rig, CoordinatorId::new(1).unwrap()).await;
-    tokio::time::timeout(Duration::from_secs(20), probe_arrived_rx.recv())
+    let frame = match coord_child
+        .next_prefixed_line_result("QVPROBE", Duration::from_secs(20))
         .await
-        .expect("fresh leader probe did not reach the dead node endpoint")
-        .expect("probe listener channel");
+    {
+        Ok(frame) => frame,
+        Err(error) => panic!("{error}; listener_last_event={:?}", listener.last_event()),
+    };
+    assert_probe_witness_frame(&frame, old_reader_assignment, rig.cluster().native())
+        .unwrap_or_else(|error| panic!("{error}; listener_last_event={:?}", listener.last_event()));
+    assert!(
+        listener.accepted() >= 1,
+        "fresh leader probe did not reach the dead node endpoint: last_event={:?}",
+        listener.last_event()
+    );
     let raw_during_probe = rig.raw(b"/quervant/v1/").await;
     let live_during_probe = raw_during_probe
         .get(&live_key)
-        .expect("old live lease remains present during fresh probe");
+        .expect("old live lease remains present after fresh probe refusal");
     assert_eq!(live_during_probe.lease, live_before_kill.lease);
     assert_eq!(live_during_probe.value, live_before_kill.value);
-    tokio::time::timeout(Duration::from_secs(5), probe_completed_rx.recv())
-        .await
-        .expect("probe refusal did not complete")
-        .expect("probe completion channel");
-    // A second fresh probe can only occur after the leader completed the
-    // intervening renewal/placement cycle and remained alive.
-    tokio::time::timeout(Duration::from_secs(20), probe_arrived_rx.recv())
-        .await
-        .expect("leader did not continue through a completed renewal cycle")
-        .expect("second probe channel");
-    tokio::time::timeout(Duration::from_secs(5), probe_completed_rx.recv())
-        .await
-        .expect("second probe refusal did not complete")
-        .expect("second probe completion channel");
     let after = ControlReader::new(rig.cluster().endpoints(&rig.cluster().pki.observer))
         .view()
         .await
@@ -1816,13 +2094,136 @@ async fn host_real_r04_coordinator_restart_requires_fresh_probes() {
             .collect::<Vec<_>>()
     };
     assert_eq!(placement_signature(&after), placement_signature(&before));
-    // Fresh leader session exists and is renewing.
+    // The fresh leader session exists; R05 separately proves renewal cycles.
     assert!(after.leader().is_some());
-    listener_stop.cancel();
-    let _ = tokio::time::timeout(Duration::from_secs(5), listener_task).await;
     let status = coord_child.stop_graceful().await;
     assert!(status.success());
+    listener
+        .stop_with_timeout(Duration::from_secs(5))
+        .await
+        .expect("probe listener normal stop");
+    let rebound = tokio::net::TcpListener::bind(("127.0.0.1", node_port))
+        .await
+        .expect("probe listener port released for reuse");
+    drop(rebound);
     rig.finish().await;
+}
+
+#[tokio::test]
+async fn r04_probe_witness_oracle_rejects_withheld_and_wrong_results() {
+    let expected = Assignment::new(
+        shard_id(0),
+        AssignmentRole::Reader,
+        node(),
+        Incarnation::new(1).unwrap(),
+        AssignmentRevision::new(3).unwrap(),
+    )
+    .unwrap();
+    let native = 7u64;
+    let good = format!(
+        "QVPROBE\t{}\t{}\t1\t0\t1\t1\t3\t0\tUNAVAILABLE",
+        cid(),
+        native
+    );
+    assert_probe_witness_frame(&good, expected, native).expect("positive witness frame");
+
+    let wrong_result = good.replace("UNAVAILABLE", "RELEASED");
+    let error = assert_probe_witness_frame(&wrong_result, expected, native).unwrap_err();
+    assert!(
+        error.contains("result mismatch")
+            && error.contains("expected=UNAVAILABLE")
+            && error.contains("observed=RELEASED"),
+        "{error}"
+    );
+
+    let wrong_assignment = good.replace("\t3\t0\t", "\t4\t0\t");
+    let error = assert_probe_witness_frame(&wrong_assignment, expected, native).unwrap_err();
+    assert!(error.contains("revision mismatch"), "{error}");
+
+    let withheld = "QVPROBE\tTIMEOUT\treader probe witness timed out after 25s";
+    let error = assert_probe_witness_frame(withheld, expected, native).unwrap_err();
+    assert!(
+        error.contains("malformed reader probe witness frame"),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+async fn r04_probe_listener_stop_propagates_panic_and_reaps_delayed_cancel() {
+    let port = free_port();
+    let listener = ProbeRefusalListener::start(port).await;
+    let stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("connect normal probe listener");
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while listener.accepted() == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("normal probe listener accepted");
+    assert!(listener.last_event() != ProbeListenerEvent::Idle);
+    listener
+        .stop_with_timeout(Duration::from_secs(5))
+        .await
+        .expect("normal probe listener stop");
+    drop(stream);
+    let rebound = tokio::net::TcpListener::bind(("127.0.0.1", port))
+        .await
+        .expect("normal probe listener port released");
+    drop(rebound);
+
+    let panic_port = free_port();
+    let panicking = ProbeRefusalListener::start_with_options(
+        panic_port,
+        ProbeListenerOptions {
+            panic_on_accept: true,
+            cancel_delay: None,
+        },
+    )
+    .await;
+    let _ = tokio::net::TcpStream::connect(("127.0.0.1", panic_port)).await;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !panicking.task.is_finished() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("probe listener panic finishes task");
+    let error = panicking
+        .stop_with_timeout(Duration::from_secs(5))
+        .await
+        .expect_err("probe listener panic propagates");
+    assert!(
+        error.contains("panic") && error.contains("last_event=Panicked"),
+        "{error}"
+    );
+    let rebound = tokio::net::TcpListener::bind(("127.0.0.1", panic_port))
+        .await
+        .expect("panicking probe listener port released");
+    drop(rebound);
+
+    let delayed_port = free_port();
+    let delayed = ProbeRefusalListener::start_with_options(
+        delayed_port,
+        ProbeListenerOptions {
+            panic_on_accept: false,
+            cancel_delay: Some(Duration::from_secs(10)),
+        },
+    )
+    .await;
+    let error = delayed
+        .stop_with_timeout(Duration::from_millis(50))
+        .await
+        .expect_err("delayed probe listener stop times out");
+    assert!(
+        error.contains("timed out") && error.contains("aborted and reaped"),
+        "{error}"
+    );
+    let rebound = tokio::net::TcpListener::bind(("127.0.0.1", delayed_port))
+        .await
+        .expect("delayed probe listener port released after reap");
+    drop(rebound);
 }
 
 fn endpoint_host_port(endpoint: &str) -> (String, u16) {
@@ -6359,10 +6760,18 @@ async fn activation_harness_driver(
     }
 }
 
-type ActivationPause = (
-    tokio::sync::oneshot::Sender<()>,
-    tokio::sync::oneshot::Receiver<()>,
-);
+struct ActivationPause {
+    arrived: tokio::sync::oneshot::Sender<()>,
+    release: tokio::sync::oneshot::Receiver<()>,
+    expiry: Duration,
+    expiry_trigger: Option<tokio::sync::oneshot::Receiver<()>>,
+}
+
+struct ActivationGateControl {
+    arrived: tokio::sync::oneshot::Receiver<()>,
+    release: tokio::sync::oneshot::Sender<()>,
+    expiry_trigger: Option<tokio::sync::oneshot::Sender<()>>,
+}
 
 async fn await_activation_gate(
     arrived: tokio::sync::oneshot::Sender<()>,
@@ -6374,6 +6783,13 @@ async fn await_activation_gate(
         .map_err(|_| crate::catalog::kv::KvFailure::Unavailable)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ActivationWrapperResult {
+    OkCommitted,
+    OkConflict,
+    ErrUnavailable,
+}
+
 #[derive(Default)]
 struct ActivationInnerObservation {
     parked_spec: Option<crate::control::ActivationTxn>,
@@ -6383,6 +6799,8 @@ struct ActivationInnerObservation {
     committed: usize,
     inner_errors: usize,
     last_reply_succeeded: Option<bool>,
+    gate_result: Option<Result<(), crate::host::test_support::StageGateError>>,
+    wrapper_result: Option<ActivationWrapperResult>,
 }
 
 #[derive(Debug)]
@@ -6393,6 +6811,8 @@ struct ActivationInnerObservationSnapshot {
     committed: usize,
     inner_errors: usize,
     last_reply_succeeded: Option<bool>,
+    gate_result: Option<Result<(), crate::host::test_support::StageGateError>>,
+    wrapper_result: Option<ActivationWrapperResult>,
 }
 
 #[derive(Clone)]
@@ -6419,12 +6839,36 @@ impl ActivationFaultConnector {
         tokio::sync::oneshot::Receiver<()>,
         tokio::sync::oneshot::Sender<()>,
     ) {
+        let control = self.arm_gate_control(Duration::from_secs(60), false);
+        (control.arrived, control.release)
+    }
+
+    fn arm_gate_control(
+        &self,
+        expiry: Duration,
+        with_expiry_trigger: bool,
+    ) -> ActivationGateControl {
         let (arrived_tx, arrived_rx) = tokio::sync::oneshot::channel();
         let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let (expiry_trigger, expiry_trigger_tx) = if with_expiry_trigger {
+            let (trigger_tx, trigger_rx) = tokio::sync::oneshot::channel();
+            (Some(trigger_rx), Some(trigger_tx))
+        } else {
+            (None, None)
+        };
         let mut slot = self.pause.lock().unwrap();
         assert!(slot.is_none(), "only one activation pause may be armed");
-        *slot = Some((arrived_tx, release_rx));
-        (arrived_rx, release_tx)
+        *slot = Some(ActivationPause {
+            arrived: arrived_tx,
+            release: release_rx,
+            expiry,
+            expiry_trigger,
+        });
+        ActivationGateControl {
+            arrived: arrived_rx,
+            release: release_tx,
+            expiry_trigger: expiry_trigger_tx,
+        }
     }
 
     fn drop_next_ack(&self) {
@@ -6444,6 +6888,8 @@ impl ActivationFaultConnector {
             committed: observation.committed,
             inner_errors: observation.inner_errors,
             last_reply_succeeded: observation.last_reply_succeeded,
+            gate_result: observation.gate_result,
+            wrapper_result: observation.wrapper_result,
         }
     }
 }
@@ -6572,8 +7018,20 @@ impl crate::control::ControlBackend for ActivationFaultBackend {
         let observation = std::sync::Arc::clone(&self.observation);
         Box::pin(async move {
             observation.lock().unwrap().parked_spec = Some(spec.clone());
-            if let Some((arrived, release)) = pause {
-                await_activation_gate(arrived, release, Duration::from_secs(60)).await?;
+            if let Some(pause) = pause {
+                let gate = crate::host::test_support::await_stage_release_with_expiry_trigger(
+                    pause.arrived,
+                    pause.release,
+                    pause.expiry,
+                    pause.expiry_trigger,
+                )
+                .await;
+                observation.lock().unwrap().gate_result = Some(gate);
+                if gate.is_err() {
+                    observation.lock().unwrap().wrapper_result =
+                        Some(ActivationWrapperResult::ErrUnavailable);
+                    return Err(crate::catalog::kv::KvFailure::Unavailable);
+                }
             }
             observation.lock().unwrap().inner_calls += 1;
             let reply = match self.inner.activation_txn(spec).await {
@@ -6589,13 +7047,22 @@ impl crate::control::ControlBackend for ActivationFaultBackend {
                     reply
                 }
                 Err(error) => {
-                    observation.lock().unwrap().inner_errors += 1;
+                    let mut observed = observation.lock().unwrap();
+                    observed.inner_errors += 1;
+                    observed.wrapper_result = Some(ActivationWrapperResult::ErrUnavailable);
                     return Err(error);
                 }
             };
             if drop_ack.swap(false, AtomicOrdering::SeqCst) {
+                observation.lock().unwrap().wrapper_result =
+                    Some(ActivationWrapperResult::ErrUnavailable);
                 return Err(crate::catalog::kv::KvFailure::Unavailable);
             }
+            observation.lock().unwrap().wrapper_result = Some(if reply.succeeded {
+                ActivationWrapperResult::OkCommitted
+            } else {
+                ActivationWrapperResult::OkConflict
+            });
             Ok(reply)
         })
     }
@@ -8202,6 +8669,177 @@ async fn activation_transition_real_r6_leader_lease_loss_blocks_activation() {
     stop_activation_node_and_finish(activation).await;
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LiveActivationGateCase {
+    Released,
+    SenderLost,
+    Expired,
+}
+
+async fn run_activation_live_gate_case(label: &str, case: LiveActivationGateCase) {
+    use crate::control::activation::ActivationOutcome;
+    use crate::host::test_support::StageGateError;
+
+    let mut activation = setup_activation_single_node(label, false).await;
+    let connector = ActivationFaultConnector::new(
+        activation
+            .rig
+            .cluster()
+            .endpoints(&activation.rig.cluster().pki.coord_a),
+    );
+    let mut driver = activation_harness_driver(&activation.rig, connector.clone()).await;
+    let request = wait_activation_precheck_ready(&driver).await;
+    let (pointer, transport) = activation_inputs(&activation).await;
+    let before_raw = activation.rig.raw(b"/quervant/v1/").await;
+    let before_catalog = activation.rig.raw(b"/quervant/v1/catalog/").await;
+    let qpub_before = capture_activation_qpub(&activation.rig);
+    let objects_before = activation.rig.fixture.list_keys();
+    let control = connector.arm_gate_control(
+        Duration::from_secs(5),
+        case == LiveActivationGateCase::Expired,
+    );
+    let ActivationGateControl {
+        arrived,
+        release,
+        expiry_trigger,
+    } = control;
+    let mut parked = Box::pin(driver.activate_index(request, &pointer, transport.as_ref()));
+    tokio::select! {
+        biased;
+        arrived = arrived => arrived.expect("activation gate arrival"),
+        result = &mut parked => panic!("activation completed before gate: {result:?}"),
+    }
+    let parked_observation = connector.observation();
+    assert_eq!(
+        parked_observation.gate_result, None,
+        "gate result exists only after the gate resolves: {parked_observation:?}"
+    );
+    assert_eq!(parked_observation.inner_calls, 0, "{parked_observation:?}");
+    assert_eq!(
+        parked_observation.inner_replies, 0,
+        "{parked_observation:?}"
+    );
+    assert_eq!(parked_observation.committed, 0, "{parked_observation:?}");
+    assert_eq!(
+        parked_observation.failed_compares, 0,
+        "{parked_observation:?}"
+    );
+    assert!(connector.parked_spec().is_some(), "gate observed exact txn");
+    assert_eq!(
+        activation.rig.raw(b"/quervant/v1/").await,
+        before_raw,
+        "parked activation performs no etcd write"
+    );
+    assert_catalog_unchanged(
+        &before_catalog,
+        &activation.rig.raw(b"/quervant/v1/catalog/").await,
+        activation_operation(),
+    );
+    assert_activation_qpub_unchanged(&activation.rig, &qpub_before);
+    assert_eq!(activation.rig.fixture.list_keys(), objects_before);
+
+    match case {
+        LiveActivationGateCase::Released => {
+            release.send(()).expect("release activation gate");
+            assert_eq!(
+                parked.await.expect("activation result"),
+                ActivationOutcome::Activated
+            );
+            let observation = connector.observation();
+            assert_eq!(observation.gate_result, Some(Ok(())), "{observation:?}");
+            assert_eq!(
+                observation.wrapper_result,
+                Some(ActivationWrapperResult::OkCommitted),
+                "{observation:?}"
+            );
+            assert_eq!(observation.inner_calls, 1, "{observation:?}");
+            assert_eq!(observation.inner_replies, 1, "{observation:?}");
+            assert_eq!(observation.committed, 1, "{observation:?}");
+            assert_eq!(observation.failed_compares, 0, "{observation:?}");
+            assert_eq!(observation.inner_errors, 0, "{observation:?}");
+            let after_raw = activation.rig.raw(b"/quervant/v1/").await;
+            assert_catalog_transition(&before_raw, &after_raw, activation_operation());
+            let receipt = after_raw
+                .get(&crate::catalog::store::op_key(activation_operation()))
+                .expect("activation receipt");
+            assert_eq!(receipt.version, 1);
+            assert_eq!(receipt.create_revision, receipt.mod_revision);
+            assert_activation_qpub_unchanged(&activation.rig, &qpub_before);
+            assert_eq!(activation.rig.fixture.list_keys(), objects_before);
+        }
+        LiveActivationGateCase::SenderLost => {
+            drop(release);
+            assert_eq!(
+                parked.await.unwrap_err(),
+                ControlError::AmbiguousWrite,
+                "pre-submit sender loss cannot become a successful acknowledgment"
+            );
+            let observation = connector.observation();
+            assert_eq!(
+                observation.gate_result,
+                Some(Err(StageGateError::SenderLost)),
+                "{observation:?}"
+            );
+            assert_eq!(
+                observation.wrapper_result,
+                Some(ActivationWrapperResult::ErrUnavailable),
+                "{observation:?}"
+            );
+            assert_eq!(observation.inner_calls, 0, "{observation:?}");
+            assert_eq!(observation.inner_replies, 0, "{observation:?}");
+            assert_eq!(observation.committed, 0, "{observation:?}");
+            assert_eq!(observation.inner_errors, 0, "{observation:?}");
+            let after_raw = activation.rig.raw(b"/quervant/v1/").await;
+            assert_eq!(after_raw, before_raw, "pre-submit loss performs no write");
+            assert_catalog_unchanged(&before_catalog, &after_raw, activation_operation());
+            assert!(
+                !after_raw.contains_key(&crate::catalog::store::op_key(activation_operation())),
+                "no receipt on pre-submit sender loss"
+            );
+            assert_activation_qpub_unchanged(&activation.rig, &qpub_before);
+            assert_eq!(activation.rig.fixture.list_keys(), objects_before);
+        }
+        LiveActivationGateCase::Expired => {
+            expiry_trigger
+                .expect("expiry trigger channel")
+                .send(())
+                .expect("trigger activation gate expiry");
+            assert_eq!(
+                parked.await.unwrap_err(),
+                ControlError::AmbiguousWrite,
+                "pre-submit expiry cannot become a successful acknowledgment"
+            );
+            let observation = connector.observation();
+            assert_eq!(
+                observation.gate_result,
+                Some(Err(StageGateError::Expired)),
+                "{observation:?}"
+            );
+            assert_eq!(
+                observation.wrapper_result,
+                Some(ActivationWrapperResult::ErrUnavailable),
+                "{observation:?}"
+            );
+            assert_eq!(observation.inner_calls, 0, "{observation:?}");
+            assert_eq!(observation.inner_replies, 0, "{observation:?}");
+            assert_eq!(observation.committed, 0, "{observation:?}");
+            assert_eq!(observation.inner_errors, 0, "{observation:?}");
+            let after_raw = activation.rig.raw(b"/quervant/v1/").await;
+            assert_eq!(after_raw, before_raw, "pre-submit expiry performs no write");
+            assert_catalog_unchanged(&before_catalog, &after_raw, activation_operation());
+            assert!(
+                !after_raw.contains_key(&crate::catalog::store::op_key(activation_operation())),
+                "no receipt on pre-submit expiry"
+            );
+            assert_activation_qpub_unchanged(&activation.rig, &qpub_before);
+            assert_eq!(activation.rig.fixture.list_keys(), objects_before);
+            drop(release);
+        }
+    }
+    let _ = driver.resign().await;
+    stop_activation_node_and_finish(activation).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires owned three-member etcd and pinned RustFS; run tests/distributed/run-publication.sh"]
 async fn activation_transition_real_r7_race_lost_ack_replay_conflict_and_noop() {
@@ -8308,6 +8946,13 @@ async fn activation_transition_real_r7_race_lost_ack_replay_conflict_and_noop() 
     assert_eq!(after_noop, active_raw);
     assert!(!after_noop.contains_key(&crate::catalog::store::op_key(different.operation)));
     stop_activation_node_and_finish(activation).await;
+
+    // Live operation-level gate controls: explicit release commits once, while
+    // pre-submit sender loss and the actual expiry branch never submit inner
+    // work or acknowledge success.
+    run_activation_live_gate_case("h3r7-live-release", LiveActivationGateCase::Released).await;
+    run_activation_live_gate_case("h3r7-live-loss", LiveActivationGateCase::SenderLost).await;
+    run_activation_live_gate_case("h3r7-live-expiry", LiveActivationGateCase::Expired).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -2464,10 +2464,18 @@ enum ReconcileFault {
     PauseAfterApply,
 }
 
-type FaultPause = (
-    tokio::sync::oneshot::Sender<()>,
-    tokio::sync::oneshot::Receiver<()>,
-);
+struct FaultPause {
+    arrived: tokio::sync::oneshot::Sender<()>,
+    release: tokio::sync::oneshot::Receiver<()>,
+    expiry: Duration,
+    expiry_trigger: Option<tokio::sync::oneshot::Receiver<()>>,
+}
+
+struct RecoveryGateControl {
+    arrived: tokio::sync::oneshot::Receiver<()>,
+    release: tokio::sync::oneshot::Sender<()>,
+    expiry_trigger: Option<tokio::sync::oneshot::Sender<()>>,
+}
 
 async fn await_recovery_gate(
     arrived: tokio::sync::oneshot::Sender<()>,
@@ -2479,12 +2487,30 @@ async fn await_recovery_gate(
         .map_err(|_| quervant_distributed::catalog::kv::KvFailure::Unavailable)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RecoveryWrapperResult {
+    OkCommitted,
+    OkConflict,
+    ErrUnavailable,
+}
+
+#[derive(Clone, Debug, Default)]
+struct ReconcileObservation {
+    reconcile_requests: u64,
+    inner_reconcile_submissions: u64,
+    inner_reconcile_applied: u64,
+    forwarded_kinds: Vec<crate::control::backend::RecoveryKind>,
+    applied_kinds: Vec<crate::control::backend::RecoveryKind>,
+    gate_result: Option<Result<(), crate::host::test_support::StageGateError>>,
+    wrapper_result: Option<RecoveryWrapperResult>,
+}
+
 #[derive(Clone)]
 struct ReconcileFaultConnector {
     inner: Arc<crate::control::etcd::EtcdFactory>,
     fault: Arc<Mutex<ReconcileFault>>,
     pause: Arc<Mutex<Option<FaultPause>>>,
-    reconciles: Arc<AtomicU64>,
+    observation: Arc<Mutex<ReconcileObservation>>,
 }
 
 impl ReconcileFaultConnector {
@@ -2493,7 +2519,7 @@ impl ReconcileFaultConnector {
             inner: Arc::new(crate::control::etcd::EtcdFactory::new(endpoints)),
             fault: Arc::new(Mutex::new(ReconcileFault::None)),
             pause: Arc::new(Mutex::new(None)),
-            reconciles: Arc::new(AtomicU64::new(0)),
+            observation: Arc::new(Mutex::new(ReconcileObservation::default())),
         }
     }
 
@@ -2507,16 +2533,40 @@ impl ReconcileFaultConnector {
         tokio::sync::oneshot::Receiver<()>,
         tokio::sync::oneshot::Sender<()>,
     ) {
+        let control = self.arm_gate_control(Duration::from_secs(60), false);
+        (control.arrived, control.release)
+    }
+
+    fn arm_gate_control(&self, expiry: Duration, with_expiry_trigger: bool) -> RecoveryGateControl {
         let (arrived, arrived_rx) = tokio::sync::oneshot::channel();
         let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let (expiry_trigger, expiry_trigger_tx) = if with_expiry_trigger {
+            let (trigger_tx, trigger_rx) = tokio::sync::oneshot::channel();
+            (Some(trigger_rx), Some(trigger_tx))
+        } else {
+            (None, None)
+        };
         let mut slot = self.pause.lock().unwrap();
         assert!(slot.is_none(), "only one recovery pause may be armed");
-        *slot = Some((arrived, release_rx));
-        (arrived_rx, release_tx)
+        *slot = Some(FaultPause {
+            arrived,
+            release: release_rx,
+            expiry,
+            expiry_trigger,
+        });
+        RecoveryGateControl {
+            arrived: arrived_rx,
+            release: release_tx,
+            expiry_trigger: expiry_trigger_tx,
+        }
     }
 
     fn reconciles(&self) -> u64 {
-        self.reconciles.load(Ordering::SeqCst)
+        self.observation.lock().unwrap().reconcile_requests
+    }
+
+    fn observation(&self) -> ReconcileObservation {
+        self.observation.lock().unwrap().clone()
     }
 }
 
@@ -2524,7 +2574,36 @@ struct ReconcileFaultBackend {
     inner: crate::control::etcd::EtcdControlBackend,
     fault: Arc<Mutex<ReconcileFault>>,
     pause: Arc<Mutex<Option<FaultPause>>>,
-    reconciles: Arc<AtomicU64>,
+    observation: Arc<Mutex<ReconcileObservation>>,
+}
+
+async fn forward_recovery_txn(
+    inner: &mut crate::control::etcd::EtcdControlBackend,
+    spec: crate::control::backend::RecoveryTxn,
+    observation: &Arc<Mutex<ReconcileObservation>>,
+) -> Result<quervant_distributed::catalog::kv::TxnReply, quervant_distributed::catalog::kv::KvFailure>
+{
+    use crate::control::backend::{ControlBackend as _, RecoveryKind};
+    let kind = spec.kind;
+    {
+        let mut observed = observation.lock().unwrap();
+        observed.forwarded_kinds.push(kind);
+        if kind == RecoveryKind::Reconcile {
+            observed.inner_reconcile_submissions =
+                observed.inner_reconcile_submissions.saturating_add(1);
+        }
+    }
+    let result = inner.recovery_txn(spec).await;
+    if let Ok(reply) = &result
+        && reply.succeeded
+    {
+        let mut observed = observation.lock().unwrap();
+        observed.applied_kinds.push(kind);
+        if kind == RecoveryKind::Reconcile {
+            observed.inner_reconcile_applied = observed.inner_reconcile_applied.saturating_add(1);
+        }
+    }
+    result
 }
 
 impl quervant_distributed::catalog::kv::Kv for ReconcileFaultBackend {
@@ -2665,36 +2744,95 @@ impl crate::control::backend::ControlBackend for ReconcileFaultBackend {
     > {
         let fault = *self.fault.lock().unwrap();
         let is_reconcile = spec.kind == crate::control::backend::RecoveryKind::Reconcile;
+        let observation = Arc::clone(&self.observation);
         if is_reconcile {
-            self.reconciles.fetch_add(1, Ordering::SeqCst);
+            let mut observed = observation.lock().unwrap();
+            observed.reconcile_requests = observed.reconcile_requests.saturating_add(1);
         }
         Box::pin(async move {
             if !is_reconcile {
-                return self.inner.recovery_txn(spec).await;
+                return forward_recovery_txn(&mut self.inner, spec, &observation).await;
             }
+            let record_wrapper = |result: &Result<
+                quervant_distributed::catalog::kv::TxnReply,
+                quervant_distributed::catalog::kv::KvFailure,
+            >| {
+                let wrapper = match result {
+                    Ok(reply) if reply.succeeded => RecoveryWrapperResult::OkCommitted,
+                    Ok(_) => RecoveryWrapperResult::OkConflict,
+                    Err(_) => RecoveryWrapperResult::ErrUnavailable,
+                };
+                observation.lock().unwrap().wrapper_result = Some(wrapper);
+            };
             match fault {
-                ReconcileFault::None => self.inner.recovery_txn(spec).await,
+                ReconcileFault::None => {
+                    let result = forward_recovery_txn(&mut self.inner, spec, &observation).await;
+                    record_wrapper(&result);
+                    result
+                }
                 ReconcileFault::BeforeSubmit => {
+                    observation.lock().unwrap().wrapper_result =
+                        Some(RecoveryWrapperResult::ErrUnavailable);
                     Err(quervant_distributed::catalog::kv::KvFailure::Unavailable)
                 }
                 ReconcileFault::AckAfterApply => {
-                    let _reply = self.inner.recovery_txn(spec).await?;
+                    let _reply = forward_recovery_txn(&mut self.inner, spec, &observation).await?;
+                    observation.lock().unwrap().wrapper_result =
+                        Some(RecoveryWrapperResult::ErrUnavailable);
                     Err(quervant_distributed::catalog::kv::KvFailure::Unavailable)
                 }
                 ReconcileFault::PauseBeforeSubmit => {
                     let pause = self.pause.lock().unwrap().take();
-                    if let Some((arrived, release)) = pause {
-                        await_recovery_gate(arrived, release, Duration::from_secs(60)).await?;
+                    if let Some(pause) = pause {
+                        let gate =
+                            crate::host::test_support::await_stage_release_with_expiry_trigger(
+                                pause.arrived,
+                                pause.release,
+                                pause.expiry,
+                                pause.expiry_trigger,
+                            )
+                            .await;
+                        let mut observed = observation.lock().unwrap();
+                        observed.gate_result = Some(gate);
+                        if gate.is_err() {
+                            observed.wrapper_result = Some(RecoveryWrapperResult::ErrUnavailable);
+                            return Err(quervant_distributed::catalog::kv::KvFailure::Unavailable);
+                        }
                     }
-                    self.inner.recovery_txn(spec).await
+                    let result = forward_recovery_txn(&mut self.inner, spec, &observation).await;
+                    record_wrapper(&result);
+                    result
                 }
                 ReconcileFault::PauseAfterApply => {
-                    let reply = self.inner.recovery_txn(spec).await?;
-                    let pause = self.pause.lock().unwrap().take();
-                    if let Some((arrived, release)) = pause {
-                        await_recovery_gate(arrived, release, Duration::from_secs(60)).await?;
-                    }
-                    Ok(reply)
+                    let result = match forward_recovery_txn(&mut self.inner, spec, &observation)
+                        .await
+                    {
+                        Ok(reply) => {
+                            let pause = self.pause.lock().unwrap().take();
+                            if let Some(pause) = pause {
+                                let gate = crate::host::test_support::await_stage_release_with_expiry_trigger(
+                                    pause.arrived,
+                                    pause.release,
+                                    pause.expiry,
+                                    pause.expiry_trigger,
+                                )
+                                .await;
+                                let mut observed = observation.lock().unwrap();
+                                observed.gate_result = Some(gate);
+                                if gate.is_err() {
+                                    observed.wrapper_result =
+                                        Some(RecoveryWrapperResult::ErrUnavailable);
+                                    return Err(
+                                        quervant_distributed::catalog::kv::KvFailure::Unavailable,
+                                    );
+                                }
+                            }
+                            Ok(reply)
+                        }
+                        Err(error) => Err(error),
+                    };
+                    record_wrapper(&result);
+                    result
                 }
             }
         })
@@ -2775,13 +2913,13 @@ impl crate::control::backend::Connector for ReconcileFaultConnector {
         let inner = crate::control::backend::Connector::connect(&*self.inner, index, deadline);
         let fault = self.fault.clone();
         let pause = self.pause.clone();
-        let reconciles = self.reconciles.clone();
+        let observation = self.observation.clone();
         Box::pin(async move {
             Ok(ReconcileFaultBackend {
                 inner: inner.await?,
                 fault,
                 pause,
-                reconciles,
+                observation,
             })
         })
     }
@@ -3493,6 +3631,351 @@ async fn publication_g2_real_r12_reconciling_requires_exact_recovering_authority
     rig.finish().await;
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RecoveryLiveGateCase {
+    Released,
+    SenderLost,
+    Expired,
+}
+
+async fn run_r10_live_reconcile_gate_case(
+    label: &str,
+    fault: ReconcileFault,
+    case: RecoveryLiveGateCase,
+) {
+    use crate::control::backend::RecoveryKind;
+    use crate::host::test_support::StageGateError;
+
+    assert!(
+        matches!(
+            fault,
+            ReconcileFault::PauseBeforeSubmit | ReconcileFault::PauseAfterApply
+        ),
+        "live recovery gate case requires a Reconcile pause"
+    );
+    let mut rig = real_rig(label).await;
+    let shard = rig.shard();
+    let prepared = rig
+        .prepare(RemoteBaseGeneration::Empty, "r10-live-doc", 1)
+        .await;
+    let attempt = rig.attempt(2, RemoteBaseGeneration::Empty, &prepared, 0xa1, 1);
+    let caller = rig.caller(1, 1);
+    assert_eq!(
+        rig.publish(&caller, attempt).await.unwrap(),
+        ReconcileOutcome::CommittedCurrent
+    );
+    let committed = rig.pointer().committed().expect("committed generation");
+    let manifest_before = rig.manifest_bytes(prepared.candidate());
+    let operation = RecoveryOperationId::from_source(recovery(1)).unwrap();
+    let gate_key = recovery_key(rig.index, 0);
+    let allocation_key = grant_key(rig.index, 0);
+    let source_allocation = rig.allocation().await;
+    let pointer_path = rig.pointer_path();
+    let connector = ReconcileFaultConnector::new(rig.cluster.endpoints(&rig.cluster.pki.coord_a));
+    connector.set_fault(fault);
+    let RecoveryGateControl {
+        arrived,
+        release,
+        expiry_trigger,
+    } = connector.arm_gate_control(
+        Duration::from_secs(5),
+        case == RecoveryLiveGateCase::Expired,
+    );
+    let mut coord = acquire_fault_driver(&mut rig, connector.clone(), 2).await;
+    let authorization = RealRig::authority();
+    let verifier = rig.verifier.clone();
+    let mut parked = Box::pin(coord.recover_generation(
+        &authorization,
+        shard,
+        operation,
+        &verifier,
+        Arc::clone(&rig.store),
+    ));
+    tokio::select! {
+        biased;
+        arrived = arrived => arrived.expect("Reconcile gate arrival"),
+        result = &mut parked => panic!("recovery completed before Reconcile gate: {result:?}"),
+    }
+    let parked_observation = connector.observation();
+    assert_eq!(
+        parked_observation.reconcile_requests, 1,
+        "{parked_observation:?}"
+    );
+    assert_eq!(
+        parked_observation.gate_result, None,
+        "{parked_observation:?}"
+    );
+    assert_eq!(
+        parked_observation.wrapper_result, None,
+        "{parked_observation:?}"
+    );
+    let records = rig.cluster.root().snapshot(b"/quervant/v1/").await.records;
+    let parked_gate_record = records.get(&gate_key).expect("parked gate").clone();
+    let parked_allocation_record = records
+        .get(&allocation_key)
+        .expect("parked allocation")
+        .clone();
+    let parked_gate =
+        crate::catalog::codec::RecoveryControl::decode(&parked_gate_record.value).unwrap();
+    let parked_allocation =
+        crate::catalog::codec::GrantAllocation::decode(&parked_allocation_record.value).unwrap();
+    let parked_pointer_response = rig.fixture.root_get(&pointer_path);
+    let parked_pointer = PublicationPointer::decode(&parked_pointer_response.body, shard)
+        .expect("canonical RECOVERING pointer");
+    assert_eq!(parked_pointer.state(), PointerState::Recovering);
+    assert_eq!(parked_pointer.recovery_generation(), recovery(2));
+    assert_eq!(parked_pointer.recovery_operation(), Some(operation));
+    assert_eq!(parked_pointer.owner(), None);
+    assert_eq!(parked_pointer.committed(), Some(committed));
+    let parked_etag = parked_pointer_response.etag();
+    match fault {
+        ReconcileFault::PauseBeforeSubmit => {
+            assert_eq!(parked_gate.phase, crate::catalog::codec::PHASE_FENCING);
+            assert_eq!(parked_gate.effective_generation, 1);
+            assert_eq!(parked_gate.operation(), Some(*operation.as_bytes()));
+            assert_eq!(parked_allocation, source_allocation);
+            assert_eq!(
+                parked_observation.inner_reconcile_submissions, 0,
+                "{parked_observation:?}"
+            );
+            assert_eq!(parked_observation.inner_reconcile_applied, 0);
+            assert!(
+                !parked_observation
+                    .forwarded_kinds
+                    .contains(&RecoveryKind::Reconcile),
+                "{parked_observation:?}"
+            );
+        }
+        ReconcileFault::PauseAfterApply => {
+            assert_eq!(parked_gate.phase, crate::catalog::codec::PHASE_RECONCILING);
+            assert_eq!(parked_gate.effective_generation, 2);
+            assert_eq!(parked_gate.operation(), Some(*operation.as_bytes()));
+            assert_eq!(parked_allocation.recovery_generation, 2);
+            assert!(parked_allocation.is_empty());
+            assert_eq!(
+                parked_gate_record.mod_revision, parked_allocation_record.mod_revision,
+                "RECONCILING gate and empty target allocation share one etcd revision"
+            );
+            assert_eq!(
+                parked_observation.inner_reconcile_submissions, 1,
+                "{parked_observation:?}"
+            );
+            assert_eq!(parked_observation.inner_reconcile_applied, 1);
+            assert_eq!(
+                parked_observation
+                    .forwarded_kinds
+                    .iter()
+                    .filter(|kind| **kind == RecoveryKind::Reconcile)
+                    .count(),
+                1,
+                "{parked_observation:?}"
+            );
+            assert_eq!(
+                parked_observation
+                    .forwarded_kinds
+                    .iter()
+                    .filter(|kind| **kind == RecoveryKind::Finishing)
+                    .count(),
+                0,
+                "{parked_observation:?}"
+            );
+            assert_eq!(
+                parked_observation
+                    .forwarded_kinds
+                    .iter()
+                    .filter(|kind| **kind == RecoveryKind::Reopen)
+                    .count(),
+                0,
+                "{parked_observation:?}"
+            );
+        }
+        _ => unreachable!(),
+    }
+
+    let expect_gate_error = match case {
+        RecoveryLiveGateCase::Released => None,
+        RecoveryLiveGateCase::SenderLost => Some(StageGateError::SenderLost),
+        RecoveryLiveGateCase::Expired => Some(StageGateError::Expired),
+    };
+    let result = match case {
+        RecoveryLiveGateCase::Released => {
+            release.send(()).expect("release Reconcile gate");
+            parked.await
+        }
+        RecoveryLiveGateCase::SenderLost => {
+            drop(release);
+            parked.await
+        }
+        RecoveryLiveGateCase::Expired => {
+            expiry_trigger
+                .expect("expiry trigger channel")
+                .send(())
+                .expect("trigger Reconcile gate expiry");
+            let result = parked.await;
+            drop(release);
+            result
+        }
+    };
+    let final_observation = connector.observation();
+    let count_kind = |kinds: &[RecoveryKind], kind: RecoveryKind| {
+        kinds.iter().filter(|entry| **entry == kind).count()
+    };
+    let expect_no_reconcile =
+        expect_gate_error.is_some() && fault == ReconcileFault::PauseBeforeSubmit;
+    let expected_reconcile_count = if expect_no_reconcile { 0u64 } else { 1u64 };
+    assert_eq!(
+        final_observation.reconcile_requests, 1,
+        "{final_observation:?}"
+    );
+    assert_eq!(
+        final_observation.inner_reconcile_applied, expected_reconcile_count,
+        "Reconcile applications match the reached boundary: {final_observation:?}"
+    );
+    assert_eq!(
+        count_kind(&final_observation.forwarded_kinds, RecoveryKind::Reconcile) as u64,
+        expected_reconcile_count,
+        "no duplicate Reconcile reset: {final_observation:?}"
+    );
+    assert_eq!(
+        count_kind(&final_observation.applied_kinds, RecoveryKind::Reconcile) as u64,
+        expected_reconcile_count,
+        "{final_observation:?}"
+    );
+    assert_eq!(
+        count_kind(&final_observation.forwarded_kinds, RecoveryKind::Close),
+        1,
+        "{final_observation:?}"
+    );
+    match expect_gate_error {
+        None => {
+            assert_eq!(
+                final_observation.gate_result,
+                Some(Ok(())),
+                "{final_observation:?}"
+            );
+            assert_eq!(
+                final_observation.wrapper_result,
+                Some(RecoveryWrapperResult::OkCommitted),
+                "{final_observation:?}"
+            );
+            assert_eq!(
+                result.expect("released recovery completes"),
+                crate::control::RecoveryOutcome::Reopened
+            );
+            assert_eq!(
+                count_kind(&final_observation.forwarded_kinds, RecoveryKind::Finishing),
+                1,
+                "{final_observation:?}"
+            );
+            assert_eq!(
+                count_kind(&final_observation.forwarded_kinds, RecoveryKind::Reopen),
+                1,
+                "{final_observation:?}"
+            );
+        }
+        Some(expected) if fault == ReconcileFault::PauseBeforeSubmit => {
+            assert_eq!(
+                final_observation.gate_result,
+                Some(Err(expected)),
+                "{final_observation:?}"
+            );
+            assert_eq!(
+                final_observation.wrapper_result,
+                Some(RecoveryWrapperResult::ErrUnavailable),
+                "gate failure returns a backend error, never a success ack: {final_observation:?}"
+            );
+            assert_eq!(
+                final_observation.inner_reconcile_submissions, 0,
+                "{final_observation:?}"
+            );
+            assert_eq!(
+                final_observation.inner_reconcile_applied, 0,
+                "{final_observation:?}"
+            );
+            assert_eq!(
+                count_kind(&final_observation.forwarded_kinds, RecoveryKind::Finishing),
+                0,
+                "{final_observation:?}"
+            );
+            assert_eq!(
+                count_kind(&final_observation.forwarded_kinds, RecoveryKind::Reopen),
+                0,
+                "{final_observation:?}"
+            );
+            assert_eq!(
+                result.unwrap_err(),
+                ControlError::AmbiguousWrite,
+                "pre-submit gate failure cannot acknowledge success"
+            );
+            let after_records = rig.cluster.root().snapshot(b"/quervant/v1/").await.records;
+            assert_eq!(
+                after_records.get(&gate_key),
+                Some(&parked_gate_record),
+                "FENCING gate remains exact"
+            );
+            assert_eq!(
+                after_records.get(&allocation_key),
+                Some(&parked_allocation_record),
+                "source allocation remains exact"
+            );
+            let after_pointer = rig.fixture.root_get(&pointer_path);
+            assert_eq!(after_pointer.body, parked_pointer_response.body);
+            assert_eq!(after_pointer.etag(), parked_etag);
+        }
+        Some(expected) => {
+            assert_eq!(
+                final_observation.gate_result,
+                Some(Err(expected)),
+                "{final_observation:?}"
+            );
+            assert_eq!(
+                final_observation.wrapper_result,
+                Some(RecoveryWrapperResult::ErrUnavailable),
+                "post-apply gate failure returns a backend error, never a success ack: {final_observation:?}"
+            );
+            assert_eq!(
+                final_observation.inner_reconcile_submissions, 1,
+                "{final_observation:?}"
+            );
+            assert_eq!(
+                result.expect("exact fresh confirmation and remaining D04-H steps reopen"),
+                crate::control::RecoveryOutcome::Reopened
+            );
+            assert_eq!(
+                count_kind(&final_observation.forwarded_kinds, RecoveryKind::Finishing),
+                1,
+                "{final_observation:?}"
+            );
+            assert_eq!(
+                count_kind(&final_observation.forwarded_kinds, RecoveryKind::Reopen),
+                1,
+                "{final_observation:?}"
+            );
+        }
+    }
+    if expect_gate_error.is_some() && fault == ReconcileFault::PauseBeforeSubmit {
+        let _ = coord;
+        rig.finish().await;
+        return;
+    }
+    let final_gate = rig.gate().await;
+    assert_eq!(final_gate.phase, crate::catalog::codec::PHASE_NORMAL);
+    assert_eq!(final_gate.effective_generation, 2);
+    assert_eq!(final_gate.operation(), Some(*operation.as_bytes()));
+    let final_allocation = rig.allocation().await;
+    assert_eq!(final_allocation.recovery_generation, 2);
+    assert!(final_allocation.is_empty());
+    let final_pointer = rig.pointer();
+    assert_eq!(final_pointer.state(), PointerState::Normal);
+    assert_eq!(final_pointer.recovery_generation(), recovery(2));
+    assert_eq!(final_pointer.recovery_operation(), Some(operation));
+    assert_eq!(final_pointer.owner(), None);
+    assert_eq!(final_pointer.committed(), Some(committed));
+    assert_eq!(rig.manifest_bytes(prepared.candidate()), manifest_before);
+    let _ = coord;
+    rig.finish().await;
+}
+
 #[tokio::test]
 #[ignore = "requires owned three-member etcd and pinned RustFS; run tests/distributed/run-publication.sh"]
 async fn publication_g2_real_r10_reconcile_acknowledgment_loss() {
@@ -3576,6 +4059,42 @@ async fn publication_g2_real_r10_reconcile_acknowledgment_loss() {
     );
     assert!(rig.allocation().await.is_empty());
     rig.finish().await;
+
+    // Live operation-level gate controls for both Reconcile boundaries.
+    for (label, fault, case) in [
+        (
+            "g2-real-r10-pre-release",
+            ReconcileFault::PauseBeforeSubmit,
+            RecoveryLiveGateCase::Released,
+        ),
+        (
+            "g2-real-r10-pre-loss",
+            ReconcileFault::PauseBeforeSubmit,
+            RecoveryLiveGateCase::SenderLost,
+        ),
+        (
+            "g2-real-r10-pre-expiry",
+            ReconcileFault::PauseBeforeSubmit,
+            RecoveryLiveGateCase::Expired,
+        ),
+        (
+            "g2-real-r10-post-release",
+            ReconcileFault::PauseAfterApply,
+            RecoveryLiveGateCase::Released,
+        ),
+        (
+            "g2-real-r10-post-loss",
+            ReconcileFault::PauseAfterApply,
+            RecoveryLiveGateCase::SenderLost,
+        ),
+        (
+            "g2-real-r10-post-expiry",
+            ReconcileFault::PauseAfterApply,
+            RecoveryLiveGateCase::Expired,
+        ),
+    ] {
+        run_r10_live_reconcile_gate_case(label, fault, case).await;
+    }
 }
 
 // ===========================================================================
