@@ -1,6 +1,6 @@
 # D05 — Search Node lifecycle
 
-**Decision record for implementation.** Merging this revision adopts the design below and selects the [D05 roadmap](D05-SEARCH-NODE-ROADMAP.md). [D04 closeout](D04-CLOSEOUT.md) and [D05-ARCH](https://github.com/yduchesne/quervant/pull/171) are merged. These are implementation requirements. Runtime delivery remains pending.
+**Decision record for implementation.** Merging this revision adopts the design below and selects the [D05 roadmap](D05-SEARCH-NODE-ROADMAP.md). [D04 closeout](D04-CLOSEOUT.md) and [D05-ARCH](https://github.com/yduchesne/quervant/pull/171) are merged. These are implementation requirements. Runtime delivery is complete; see the [D05 closeout](D05-CLOSEOUT.md). These historical design requirements remain binding for D06.
 
 ## Purpose and existing implementation
 

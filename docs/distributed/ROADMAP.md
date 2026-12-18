@@ -1,6 +1,6 @@
 # Quervant Distributed v0.2 — dependency-oriented implementation roadmap
 
-**Status:** distributed implementation roadmap. D04-ARCH and all twelve D04 implementation PRs are merged; D05 is the next work package on the distributed spine. See the [D04 closeout and D05 planning handoff](D04-CLOSEOUT.md). D01–D15 are **planning work-package IDs, not GitHub PR numbers**. Scope is the distributed lexical/typed engine **plus multi-index query foundation**, **not distributed joins/shuffle**, graph traversal, or ontology inference. This roadmap is subordinate to [distributed architecture register](README.md) and cross-release [ROADMAP.md](../ROADMAP.md).
+**Status:** distributed implementation roadmap. D01–D05 are complete, including all sixteen D05 implementation PRs. D06 is the next work package on the distributed spine; D06-ARCH selects its executable roadmap. See the [D04 closeout](D04-CLOSEOUT.md) and [D05 closeout](D05-CLOSEOUT.md). D01–D15 are **planning work-package IDs, not GitHub PR numbers**. Scope is the distributed lexical/typed engine **plus multi-index query foundation**, **not distributed joins/shuffle**, graph traversal, or ontology inference. This roadmap is subordinate to [distributed architecture register](README.md) and cross-release [ROADMAP.md](../ROADMAP.md).
 
 The [cross-subsystem integration roadmap](../INTEGRATION_ROADMAP.md) coordinates D01–D15 with standalone graph G0–G9 and future ontology work. It does **not** add graph, distributed joins or ontology to v0.2; shared manifest/IR changes require explicit ownership and requalification before overlapping PRs.
 
@@ -10,7 +10,7 @@ The [cross-subsystem integration roadmap](../INTEGRATION_ROADMAP.md) coordinates
 
 The [W0 contract review](W0-CONTRACT-REVIEW.md) identifies which v0.1 APIs D01 can rely on and which identity, publication, query and snapshot decisions belong to later packages.
 
-- Read current `main` before every implementation plan; do not infer delivered features from architecture documents or stale acceptance reports. At D04 closeout, `quervant-distributed` includes the D01–D04 control-plane and publication primitives; Search Node lifecycle, ingestion and query services are not yet delivered.
+- Read current `main` before every implementation plan; do not infer delivered features from architecture documents or stale acceptance reports. At D05 closeout, `quervant-distributed` includes D01–D04 control-plane and publication primitives and actual authenticated Search Node lifecycle. Routed ingestion and distributed query services are not yet delivered.
 - [01 placement](01-TOPOLOGY-PLACEMENT.md), [02 ingestion](02-INGESTION.md), [03 query C1–C6](03-QUERYING.md), [04 operations](04-AVAILABILITY-OPERATIONS.md), [05 storage](05-STORAGE-GC.md), [06 safety](06-SAFETY-PROTOCOLS.md), [07 C7 streaming](07-STREAMING.md), [08 B2 mutation](08-BATCH-MUTATIONS.md), [09 DS-001 protocols](09-SERVICE-PROTOCOLS.md).
 - [XJ-001 cross-index foundation](10-CROSS-INDEX-FOUNDATION.md) is the v0.2 multi-index design proposal. [QGS-005](../graph/QGS-005.md) sets higher-level relational/graph/ontology query semantics; [QGS-006](../graph/QGS-006.md) governs later graph distribution. Neither authorizes a join engine in v0.2.
 - Existing standalone [core streaming](../STREAMING_SEARCH.md), mutation contracts and core query operators remain authoritative locally.
@@ -29,7 +29,7 @@ The [W0 contract review](W0-CONTRACT-REVIEW.md) identifies which v0.1 APIs D01 c
 
 ```text
 D01 Service/RPC
- └─ D02 Catalog, identities, index topology ─┬─ D03 HA/placement ─ PRE-D04-TEST ─ D04-ARCH ─ D04 publication/fencing ─ D05 nodes ─ D06 ingestion
+ └─ D02 Catalog, identities, index topology ─┬─ D03 HA/placement ─ PRE-D04-TEST ─ D04-ARCH ─ D04 publication/fencing ─ D05 nodes ─ D06-ARCH ─ D06 ingestion
                                             │                                           └─ D07 distributed queries
                                             └───────────────────────────────────────────────┬─ D08 cross-index contracts
                                                                                            ├─ D09 BM25
@@ -39,7 +39,7 @@ D03–D07 ─ D13 recovery/operations; D04–D07 ─ D14 retention/GC/DR
 D01–D14 ─ D15 end-to-end release qualification
 ```
 
-The completed [D04 sub-PR roadmap](D04-PUBLICATION-AUTHORITY-ROADMAP.md) retains all twelve merged items. [grind.toml](../../grind.toml) selects the [D05 implementation roadmap](D05-SEARCH-NODE-ROADMAP.md), revision `d05-v3`. The [architecture](D05-SEARCH-NODE-ARCHITECTURE.md) resolves the D04 handoff decisions and the [assessment](D05-ROADMAP-ASSESSMENT.md) explains the sixteen execution units. The graph denotes **functional prerequisites**, not a mandate for a purely sequential coding schedule. D04 publication/safety, D13 recovery and D14 retention protection need design/qualification work **from the earliest cluster stages**; never defer safety design to the last two PRs. D08 and D09 can develop concurrently after D07 contracts stabilize.
+The completed [D04 roadmap](D04-PUBLICATION-AUTHORITY-ROADMAP.md) and [D05 roadmap](D05-SEARCH-NODE-ROADMAP.md) retain the merged items. [grind.toml](../../grind.toml) selects the [D06 execution roadmap](D06-INGESTION-ROADMAP.md), revision `d06-v1`. The [D06 architecture](D06-INGESTION-ARCHITECTURE.md) resolves the D05 handoff and the [assessment](D06-ROADMAP-ASSESSMENT.md) explains the thirteen execution units. The graph denotes **functional prerequisites**, not a mandate for a purely sequential coding schedule. D04 publication/safety, D13 recovery and D14 retention protection need design/qualification work **from the earliest cluster stages**; never defer safety design to the last two PRs. D08 and D09 can develop concurrently after D07 contracts stabilize.
 
 ## Implementation work packages and acceptance gates
 
@@ -52,7 +52,8 @@ The completed [D04 sub-PR roadmap](D04-PUBLICATION-AUTHORITY-ROADMAP.md) retains
 | **D04-ARCH** | Publication Authority architecture and implementation decomposition | Documentation-only design reconciliation, FP-002 contracts, provider prerequisites and bounded sub-PR roadmap. See [D04 architecture](D04-PUBLICATION-AUTHORITY.md) and [D04 sub-PRs](D04-PUBLICATION-AUTHORITY-ROADMAP.md). | D03, PRE-D04-TEST |
 | **D04** | Publication Authority and fenced writer grants | Durable catalog provisioning and shard authority initialization, FP-002 sole authoritative ObjectStore CAS pointer, ownership epoch/incarnation/recovery generation, exclusive pointer credentials, ambiguous-CAS reconciliation, stale-writer rejection; real RustFS qualification **STOP if provider semantics unproven**. Deliver in the [twelve D04 implementation PRs](D04-PUBLICATION-AUTHORITY-ROADMAP.md). | D04-ARCH, D02–03, PRE-D04-TEST |
 | **D05** | Search Node shard lifecycle | Recovery from authoritative manifest, independently activated readers, single writer/shard, cold-cache bootstrap, readiness by generation, safe activation/drain and node incarnation checks. | D03–04 |
-| **D06** | Distributed ingestion | Indexing Coordinator routes deterministic explicit-key/`Keys` atomic shard batches; stable whole-batch replay and B2 scope; ack `ACCEPTED`/`DURABLE`/`SEARCHABLE`; typed per-shard partial outcomes; failover/replay tests. | D04–05 |
+| **D06-ARCH** | Distributed ingestion architecture and decomposition | Documentation-only design reconciliation, content-bound request identity, explicit-key partition, D04/D05 acknowledgment/visibility, bounded admission, secure transport and thirteen-PR roadmap. | D05 |
+| **D06** | Distributed ingestion | Indexing Coordinator routes deterministic explicit-key/`Keys` atomic shard batches; stable whole-batch replay and B2 scope; ack `ACCEPTED`/`DURABLE`/`SEARCHABLE`; typed per-shard partial outcomes; failover/replay tests. | D04–05, D06-ARCH |
 | **D07** | Distributed query foundation | Versioned plan dispatch, shard pruning, READY replica selection, pinned generation vectors, strict vs opt-in partial completeness, global C5 work reservations and snapshot-bound retries. | D05 |
 | **D08** | Cross-index identity, catalog and logical foundation | Implement scoped index-set selection, authz, stable `(index_id,key)` identity, schema/type compatibility, typed source/binding metadata and versioned scan/union logical IR from XJ-001; `Join`/`Exchange` execution remains unsupported. | D02, D07 |
 | **D09** | Distributed lexical relevance | C2 global term expansion/statistics/BM25 parity across shards of *one index* and deterministic ranking; explicit multi-index scoring policy, reject incomparable globally mixed ranks. | D07 |
@@ -117,8 +118,9 @@ Native graph QGS-001–008 and ontology QOS-001–004 remain distinct standalone
 | PRE-D04-TEST | DONE — merged, required CI passed | Behavior-oriented Rust suites and direct fixture assertions; no qualification ledger or receipts. |
 | D04-ARCH | DONE — merged, final hosted CI passed; documentation only | [PR #153](https://github.com/yduchesne/quervant/pull/153); [architecture](D04-PUBLICATION-AUTHORITY.md), CR-1 through CR-3, and the [Codegrinder format-v2 roadmap](D04-PUBLICATION-AUTHORITY-ROADMAP.md). |
 | D04 | DONE — twelve implementation PRs merged; final hosted Rust CI passed for each | [D04 closeout](D04-CLOSEOUT.md): sole publication authority, fenced ownership, provisioning, generation preparation/verification, historical reconciliation, recovery-generation barriers and bounded real-service integration. No production Search Node activation/enrolment, destructive GC or complete disaster recovery. |
-| D05 | PLANNED — selected for implementation | [D05-ARCH](https://github.com/yduchesne/quervant/pull/171) introduced the design. The [execution roadmap](D05-SEARCH-NODE-ROADMAP.md) begins with D05-A. No Search Node runtime acceptance is claimed. |
-| D06 | PLANNED | No runtime implementation or acceptance evidence claimed by this documentation PR |
+| D05 | DONE — sixteen implementation PRs merged; final hosted Rust CI passed for each | [D05 closeout](D05-CLOSEOUT.md); actual authenticated Search Node lifecycle, fenced private writer operations, independent exact-generation readers and production host integration. No routed ingestion or query delivery. |
+| D06-ARCH | Design and execution selection (effective upon merge) | [Architecture](D06-INGESTION-ARCHITECTURE.md); [assessment](D06-ROADMAP-ASSESSMENT.md); [Codegrinder roadmap](D06-INGESTION-ROADMAP.md). |
+| D06 | PLANNED — selected for implementation upon D06-ARCH merge | Thirteen pending implementation units. No D06 runtime implementation or acceptance evidence claimed. |
 | D07 | PLANNED | No runtime implementation or acceptance evidence claimed by this documentation PR |
 | D08 | PLANNED | No runtime implementation or acceptance evidence claimed by this documentation PR |
 | D09 | PLANNED | No runtime implementation or acceptance evidence claimed by this documentation PR |

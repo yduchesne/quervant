@@ -1,6 +1,6 @@
 # D04 closeout — Publication Authority and fenced writer grants
 
-**Status: DONE (2026-12-10).** D04-ARCH and all twelve D04 implementation PRs are merged into `main`. The closeout baseline is the D04-I merge, `ab3c08921e7884a6c86c22dacd34c5cc762e0c76`. D05 remains PLANNED.
+**Status: DONE (2026-12-10).** D04-ARCH and all twelve D04 implementation PRs are merged into `main`. The closeout baseline is the D04-I merge, `ab3c08921e7884a6c86c22dacd34c5cc762e0c76`. At D04 closeout D05 was PLANNED; see the subsequent [D05 closeout](D05-CLOSEOUT.md) for current status.
 
 This is an operator-maintained implementation-status and architectural handoff, not a new safety protocol, qualification ledger, release certification, or substitute for executable tests. The binding design remains [D04 architecture](D04-PUBLICATION-AUTHORITY.md), including CR-1–CR-3, and [FP-002, GC-002 and DR-002](06-SAFETY-PROTOCOLS.md). The [execution roadmap](D04-PUBLICATION-AUTHORITY-ROADMAP.md) retains the original identifiers, dependency graph, scope, acceptance and checks; only its twelve status values are changed to DONE.
 

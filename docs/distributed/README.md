@@ -1,6 +1,6 @@
 # Distributed architecture — v0.2 design register
 
-**Status:** approved architectural direction; D01–D04 foundations are merged, including the bounded D04 publication-authority implementation and qualification. D05–D15 remain future work. These documents define the intended system and its safety requirements; implementation claims are limited to explicitly recorded completed work packages. The standalone `quervant-core` remains usable without etcd, cluster services, or distributed dependencies.
+**Status:** approved architectural direction; D01–D05 foundations are merged, including bounded D04 authority and D05 Search Node lifecycle implementation and qualification. D06–D15 remain future work. These documents define the intended system and its safety requirements; implementation claims are limited to explicitly recorded completed work packages. The standalone `quervant-core` remains usable without etcd, cluster services, or distributed dependencies.
 
 ## Documents and authority
 
@@ -17,7 +17,9 @@
 
 **Implementation roadmap:** [D01–D15 — distributed v0.2 work packages](ROADMAP.md). **D04 (DONE):** [Publication Authority architecture](D04-PUBLICATION-AUTHORITY.md) and the [completed D04 implementation roadmap](D04-PUBLICATION-AUTHORITY-ROADMAP.md) record the approved FP-002 design and its twelve merged implementation PRs. The [D04 closeout and D05 handoff](D04-CLOSEOUT.md) describe the delivered boundaries and bounded provider qualification; they do not establish universal provider behavior, complete GC/DR safety or v0.2 release acceptance. **Cross-subsystem coordination:** [Distributed / Graph / Ontology integration roadmap](../INTEGRATION_ROADMAP.md), which defines shared contract and safety gates for later graph/ontology consumers. Work-package IDs are stable planning labels, not GitHub PR numbers; see the roadmap and closeout for implementation status and evidence.
 
-**D05 implementation inputs** — [Search Node lifecycle decisions](D05-SEARCH-NODE-ARCHITECTURE.md), [complexity assessment and split rationale](D05-ROADMAP-ASSESSMENT.md) and [Codegrinder roadmap](D05-SEARCH-NODE-ROADMAP.md). The D05 decisions govern the new host, enrolment and compatibility extensions. D01–D04 documents still describe their delivered baselines. The roadmap is selected in [grind.toml](../../grind.toml). Runtime delivery remains pending.
+**D05 completed implementation inputs** — [Search Node lifecycle decisions](D05-SEARCH-NODE-ARCHITECTURE.md), [complexity assessment and split rationale](D05-ROADMAP-ASSESSMENT.md) and [Codegrinder roadmap](D05-SEARCH-NODE-ROADMAP.md). The D05 decisions govern the new host, enrolment and compatibility extensions. D01–D04 documents still describe their delivered baselines. See [D05 closeout](D05-CLOSEOUT.md) for the merged implementation and handoff.
+
+**D06 implementation inputs** — [Distributed ingestion architecture](D06-INGESTION-ARCHITECTURE.md), [complexity assessment](D06-ROADMAP-ASSESSMENT.md), and [Codegrinder roadmap](D06-INGESTION-ROADMAP.md). The new roadmap is selected in [grind.toml](../../grind.toml) on D06-ARCH merge. Runtime delivery remains pending.
 
 These files are the **normative distributed design register**. [../ARCHITECTURE.md](../ARCHITECTURE.md) is the cross-release overview; [../ROADMAP.md](../ROADMAP.md) owns release boundaries. Existing core storage, query and mutation contracts remain authoritative for shard-local behavior. Where a prior distributed overview differs, this register supersedes it. Do not modify core behavior to satisfy distributed orchestration without an explicit compatibility decision.
 

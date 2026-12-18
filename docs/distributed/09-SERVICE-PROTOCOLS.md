@@ -1,6 +1,6 @@
 # DS-001 — Service interfaces, RPC and presentation protocol architecture
 
-**Status:** proposed architectural decision, approved in principle for documentation; normative when this PR is accepted. **v0.2 design requirement, not a claim of implementation or a frozen public wire/API schema.** Depends on [03 distributed querying](03-QUERYING.md), [07 C7 streaming](07-STREAMING.md), [core streaming](../STREAMING_SEARCH.md), [02 ingestion](02-INGESTION.md), and [06 safety protocols](06-SAFETY-PROTOCOLS.md).
+**Status:** proposed architectural decision, approved in principle for documentation; normative when this PR is accepted. **v0.2 design requirement, not a claim of implementation or a frozen public wire/API schema.** The [D06 design](D06-INGESTION-ARCHITECTURE.md) specifies the new separate mutation and visibility endpoints (capabilities 6 and 7), shared public gRPC/HTTPS mutation application service, trusted index scopes and typed wire constraints. No D06 endpoint is delivered by this documentation change; D01–D05 endpoints retain their existing contracts. Depends on [03 distributed querying](03-QUERYING.md), [07 C7 streaming](07-STREAMING.md), [core streaming](../STREAMING_SEARCH.md), [02 ingestion](02-INGESTION.md), and [06 safety protocols](06-SAFETY-PROTOCOLS.md).
 
 ## DS-001-01 — Decision
 

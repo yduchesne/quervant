@@ -1,6 +1,6 @@
 # 02 — Distributed ingestion and mutation semantics
 
-**Status:** approved architecture, pending implementation and publication-protocol qualification.
+**Status:** approved architecture, pending D06 routed ingestion. D04 Publication Authority and D05 private writer lifecycle are delivered; see [D05 closeout](D05-CLOSEOUT.md). The [D06 decision record](D06-INGESTION-ARCHITECTURE.md) resolves the executable explicit-key scope, content-bound token, exact acknowledgments, authorization and bounds; it governs implementation on adoption.
 
 ## Path and ownership
 
@@ -20,7 +20,7 @@ The B2 specification makes **explicit-key batches mandatory in v0.2** and treats
 
 ## Mutation identity and ordering
 
-Each shard-local batch uses stable core-compatible whole-batch identity and canonical payload fingerprint, preserving the original command ordering and full query-selector identity where applicable. The Indexing Coordinator also tracks an overall distributed request identity; per-operation identities are not a substitute for the core batch replay protocol. Explicit-key actions include a document key, optional expected revision and stable routing key. Same ID/same canonical payload returns its original outcome; same ID/different payload is a conflict. Deduplication **precedes** expected-revision validation, so retry of an already committed conditional update does not fail due to its own revision change.
+Each shard-local batch uses stable core-compatible whole-batch identity and canonical payload fingerprint, preserving the original command ordering and full query-selector identity where applicable. The Indexing Coordinator also verifies an overall content-bound distributed request identity (D06-ID-1); per-operation identities are not a substitute for the core batch replay protocol. Explicit-key actions include a document key and optional expected revision; D06 routes by that byte-exact DocumentKey, not a separate mutable routing key. Same ID/same canonical payload returns its original outcome; same ID/different payload is a conflict. Deduplication **precedes** expected-revision validation, so retry of an already committed conditional update does not fail due to its own revision change.
 
 - Shard writer serializes mutation order and assigns monotonically increasing document revisions through delete/recreate; tombstones preserve revision history.
 - No global mutation order or cross-shard transaction.
