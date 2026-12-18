@@ -1651,10 +1651,54 @@ async fn t08_empty_queue_bounds_and_event_order_are_bounded() {
 // A bounded recording `ObjectStore` used as the real wrapper target.
 // ---------------------------------------------------------------------------
 
+#[derive(Clone, Debug)]
+struct EntryObservation {
+    method: CallMethod,
+    key: ObjectKey,
+    count: u32,
+    instant: Instant,
+}
+
+#[derive(Clone, Debug)]
+struct LastEntry {
+    key: ObjectKey,
+    count: u32,
+    instant: Instant,
+}
+
 struct KeyEntryWatch {
     method: CallMethod,
     key: Option<ObjectKey>,
-    sender: oneshot::Sender<()>,
+    sender: oneshot::Sender<EntryObservation>,
+}
+
+struct EntryWatch {
+    receiver: oneshot::Receiver<EntryObservation>,
+    seen: Option<EntryObservation>,
+}
+
+impl EntryWatch {
+    fn try_observe(&mut self) -> Option<EntryObservation> {
+        if self.seen.is_none() {
+            match self.receiver.try_recv() {
+                Ok(observation) => self.seen = Some(observation),
+                Err(oneshot::error::TryRecvError::Empty | oneshot::error::TryRecvError::Closed) => {
+                }
+            }
+        }
+        self.seen.clone()
+    }
+
+    async fn wait_observation(&mut self) -> EntryObservation {
+        if let Some(observation) = self.seen.clone() {
+            return observation;
+        }
+        let observation = (&mut self.receiver)
+            .await
+            .expect("provider entry observation sender");
+        self.seen = Some(observation.clone());
+        observation
+    }
 }
 
 struct RecordingStore {
@@ -1671,6 +1715,7 @@ struct RecordingStore {
     gate: Option<Arc<Semaphore>>,
     changed: tokio::sync::Notify,
     entry_watch: Mutex<Option<KeyEntryWatch>>,
+    last_entries: Mutex<[Option<LastEntry>; 4]>,
 }
 
 struct InFlight<'a>(&'a RecordingStore);
@@ -1698,6 +1743,7 @@ impl RecordingStore {
             gate: None,
             changed: tokio::sync::Notify::new(),
             entry_watch: Mutex::new(None),
+            last_entries: Mutex::new([None, None, None, None]),
         })
     }
 
@@ -1716,6 +1762,7 @@ impl RecordingStore {
             gate: Some(Arc::new(Semaphore::new(0))),
             changed: tokio::sync::Notify::new(),
             entry_watch: Mutex::new(None),
+            last_entries: Mutex::new([None, None, None, None]),
         })
     }
 
@@ -1728,7 +1775,7 @@ impl RecordingStore {
     }
 
     /// Arm one one-shot provider-entry witness before the exact call is polled.
-    fn watch_entry(&self, method: CallMethod, key: Option<&ObjectKey>) -> oneshot::Receiver<()> {
+    fn watch_entry(&self, method: CallMethod, key: Option<&ObjectKey>) -> EntryWatch {
         let (sender, receiver) = oneshot::channel();
         let mut slot = self.entry_watch.lock().expect("entry watch lock");
         assert!(slot.is_none(), "a one-shot entry witness is already armed");
@@ -1737,10 +1784,23 @@ impl RecordingStore {
             key: key.cloned(),
             sender,
         });
-        receiver
+        EntryWatch {
+            receiver,
+            seen: None,
+        }
     }
 
     fn observe_entry(&self, method: CallMethod, key: &ObjectKey) {
+        let instant = Instant::now();
+        let count = self.entry(method);
+        {
+            let mut latest = self.last_entries.lock().expect("entry state lock");
+            latest[method.index()] = Some(LastEntry {
+                key: key.clone(),
+                count,
+                instant,
+            });
+        }
         let sender = {
             let mut slot = self.entry_watch.lock().expect("entry watch lock");
             let matches = slot.as_ref().is_some_and(|watch| {
@@ -1753,8 +1813,31 @@ impl RecordingStore {
             }
         };
         if let Some(sender) = sender {
-            let _ = sender.send(());
+            let _ = sender.send(EntryObservation {
+                method,
+                key: key.clone(),
+                count,
+                instant,
+            });
         }
+    }
+
+    fn latest_entry(&self, method: CallMethod) -> Option<LastEntry> {
+        self.last_entries.lock().expect("entry state lock")[method.index()].clone()
+    }
+
+    fn diagnostic_state(&self) -> String {
+        format!(
+            "entered={} active={} peak={} get_bytes={} put_entries={} get_entries={} head_entries={} delete_entries={}",
+            self.entered(),
+            self.active(),
+            self.peak(),
+            self.get_bytes(),
+            self.put_entries.load(Ordering::SeqCst),
+            self.get_entries.load(Ordering::SeqCst),
+            self.head_entries.load(Ordering::SeqCst),
+            self.delete_entries.load(Ordering::SeqCst),
+        )
     }
 
     async fn wait_until(&self, mut predicate: impl FnMut(&Self) -> bool) {
@@ -1780,15 +1863,8 @@ impl RecordingStore {
                 () = changed => {}
                 () = deadline.expired() => {
                     return Err(format!(
-                        "RecordingStore::wait_until timed out after {limit:?}: operation=store_condition last_state={{entered={}, active={}, peak={}, get_bytes={}, put_entries={}, get_entries={}, head_entries={}, delete_entries={}}}",
-                        self.entered(),
-                        self.active(),
-                        self.peak(),
-                        self.get_bytes(),
-                        self.put_entries.load(Ordering::SeqCst),
-                        self.get_entries.load(Ordering::SeqCst),
-                        self.head_entries.load(Ordering::SeqCst),
-                        self.delete_entries.load(Ordering::SeqCst),
+                        "RecordingStore::wait_until timed out after {limit:?}: operation=store_condition last_state={}",
+                        self.diagnostic_state(),
                     ));
                 }
             }
@@ -1924,18 +2000,45 @@ async fn wait_operation_uncertain(owner: &LocalOwner, id: LocalOperationId) {
         .unwrap_or_else(|error| panic!("{error}"));
 }
 
-async fn poll_until(condition: impl Fn() -> bool) {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+async fn try_poll_until(
+    stage: &str,
+    operation: Option<LocalOperationId>,
+    limit: Duration,
+    mut condition: impl FnMut() -> bool,
+    mut snapshot: impl FnMut() -> String,
+) -> Result<(), String> {
+    let mut deadline = super::test_wait::Deadline::new(limit);
     loop {
         if condition() {
-            return;
+            return Ok(());
         }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "condition not reached within the bounded real-clock wait"
-        );
-        tokio::task::yield_now().await;
+        tokio::select! {
+            () = tokio::task::yield_now() => {}
+            () = deadline.expired() => {
+                return Err(format!(
+                    "poll_until timed out after {limit:?}: operation={operation:?} stage={stage} expected=predicate final_state={}",
+                    snapshot()
+                ));
+            }
+        }
     }
+}
+
+async fn poll_until(
+    stage: &str,
+    operation: Option<LocalOperationId>,
+    condition: impl FnMut() -> bool,
+    snapshot: impl FnMut() -> String,
+) {
+    try_poll_until(
+        stage,
+        operation,
+        Duration::from_secs(5),
+        condition,
+        snapshot,
+    )
+    .await
+    .unwrap_or_else(|error| panic!("{error}"));
 }
 
 fn poll_pending<F: std::future::Future>(mut future: std::pin::Pin<&mut F>, label: &str) {
@@ -1958,30 +2061,37 @@ fn poll_ready<F: std::future::Future>(mut future: std::pin::Pin<&mut F>, label: 
     }
 }
 
-async fn advance_to_due(due: Instant, stage: &str) {
+async fn advance_to_due(due: Instant, _stage: &str) {
     let now = Instant::now();
-    assert!(
-        now <= due,
-        "{stage}: virtual clock passed due instant {due:?} at {now:?}"
-    );
     if now < due {
         tokio::time::advance(due - now).await;
     }
 }
 
-async fn wait_for_method_entry_above(
-    store: &RecordingStore,
-    method: CallMethod,
-    expected_before: u32,
-) {
-    loop {
-        let changed = store.changed.notified();
-        tokio::pin!(changed);
-        changed.as_mut().enable();
-        if store.entry(method) > expected_before {
-            return;
-        }
-        changed.await;
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct EarlyTransition {
+    transition: &'static str,
+    stage: String,
+    observed_at: Instant,
+    due: Instant,
+    method: Option<CallMethod>,
+    key: Option<String>,
+    last_state: String,
+}
+
+impl std::fmt::Display for EarlyTransition {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "{} before virtual due instant: stage={} key={} method={:?} observed_at={:?} due={:?} last_state={}",
+            self.transition,
+            self.stage,
+            self.key.as_deref().unwrap_or("-"),
+            self.method,
+            self.observed_at,
+            self.due,
+            self.last_state,
+        )
     }
 }
 
@@ -2009,17 +2119,10 @@ impl<'a> StoreObserver<'a> {
 
     fn diagnostic(&self, stage: &str, expected_entries: u32, due: Option<Instant>) -> String {
         format!(
-            "key={} method={:?} stage={stage} expected_entries={expected_entries} expected_virtual_due={due:?} last_state={{entered={}, active={}, peak={}, get_bytes={}, put_entries={}, get_entries={}, head_entries={}, delete_entries={}}} owner_snapshot={:?} available_credit={} available_permits={}",
+            "key={} method={:?} stage={stage} expected_entries={expected_entries} expected_virtual_due={due:?} last_state={{{}}} owner_snapshot={:?} available_credit={} available_permits={}",
             self.key.as_str(),
             self.method,
-            self.store.entered(),
-            self.store.active(),
-            self.store.peak(),
-            self.store.get_bytes(),
-            self.store.put_entries.load(Ordering::SeqCst),
-            self.store.get_entries.load(Ordering::SeqCst),
-            self.store.head_entries.load(Ordering::SeqCst),
-            self.store.delete_entries.load(Ordering::SeqCst),
+            self.store.diagnostic_state(),
             self.owner.snapshot(),
             self.owner.available_get_credit(),
             self.owner.available_provider_calls(),
@@ -2031,6 +2134,24 @@ impl<'a> StoreObserver<'a> {
             panic!(
                 "unexpected provider entry count: {}",
                 self.diagnostic(stage, expected_entries, None)
+            );
+        }
+    }
+
+    fn assert_entry_at_or_after(&self, expected_entries: u32, due: Instant, stage: &str) {
+        self.assert_entry_count(expected_entries, stage);
+        let last = self
+            .store
+            .latest_entry(self.method)
+            .expect("recorded provider entry");
+        if last.count != expected_entries || last.instant < due {
+            panic!(
+                "provider entry before virtual due instant: observed_at={:?} due={due:?} last_entry={{key={}, count={}, instant={:?}}} {}",
+                last.instant,
+                last.key.as_str(),
+                last.count,
+                last.instant,
+                self.diagnostic(stage, expected_entries, Some(due)),
             );
         }
     }
@@ -2064,103 +2185,194 @@ impl<'a> StoreObserver<'a> {
         }
     }
 
+    fn early_entry_error(
+        &self,
+        stage: &str,
+        expected_entries: u32,
+        due: Instant,
+        observation: &EntryObservation,
+    ) -> EarlyTransition {
+        EarlyTransition {
+            transition: "provider entry",
+            stage: stage.to_owned(),
+            observed_at: observation.instant,
+            due,
+            method: Some(observation.method),
+            key: Some(observation.key.as_str().to_owned()),
+            last_state: self.diagnostic(stage, expected_entries, Some(due)),
+        }
+    }
+
+    fn check_no_early_entry(
+        &self,
+        expected_entries: u32,
+        due: Instant,
+        stage: &str,
+        watch: &mut EntryWatch,
+    ) -> Result<(), Box<EarlyTransition>> {
+        if let Some(observation) = watch.try_observe()
+            && observation.instant < due
+        {
+            return Err(Box::new(self.early_entry_error(
+                stage,
+                expected_entries,
+                due,
+                &observation,
+            )));
+        }
+        if self.store.entry(self.method) > expected_entries {
+            let last = self
+                .store
+                .latest_entry(self.method)
+                .expect("recorded provider entry");
+            if last.instant < due {
+                let observation = EntryObservation {
+                    method: self.method,
+                    key: last.key,
+                    count: last.count,
+                    instant: last.instant,
+                };
+                return Err(Box::new(self.early_entry_error(
+                    stage,
+                    expected_entries,
+                    due,
+                    &observation,
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    async fn try_no_entry_before_due(
+        &self,
+        expected_entries: u32,
+        due: Instant,
+        watch: &mut EntryWatch,
+        stage: &str,
+        mut at_checkpoint: impl FnMut(),
+    ) -> Result<(), Box<EarlyTransition>> {
+        let start = Instant::now();
+        assert!(
+            start < due,
+            "pre-due check starts at or after due: {}",
+            self.diagnostic(stage, expected_entries, Some(due))
+        );
+        self.check_no_early_entry(expected_entries, due, stage, watch)?;
+        let mut deadline = super::test_wait::Deadline::new(super::test_wait::LOCAL_WAIT_BOUND);
+        let checkpoints = [
+            due.checked_sub(Duration::from_millis(1)),
+            due.checked_sub(Duration::from_micros(500)),
+            Some(due),
+        ];
+        for checkpoint in checkpoints.into_iter().flatten() {
+            if checkpoint <= Instant::now() {
+                continue;
+            }
+            {
+                let wait = watch.wait_observation();
+                tokio::pin!(wait);
+                tokio::select! {
+                    observed = &mut wait => {
+                        if observed.instant < due {
+                            return Err(Box::new(self.early_entry_error(stage, expected_entries, due, &observed)));
+                        }
+                        return Ok(());
+                    }
+                    () = tokio::time::advance(checkpoint - Instant::now()) => {}
+                    () = deadline.expired() => {
+                        panic!(
+                            "virtual provider-entry watch timed out in real time after {:?}: {}",
+                            super::test_wait::LOCAL_WAIT_BOUND,
+                            self.diagnostic(stage, expected_entries, Some(due)),
+                        );
+                    }
+                }
+            }
+            if checkpoint < due {
+                settle_virtual_instant().await;
+                self.check_no_early_entry(expected_entries, due, stage, watch)?;
+                at_checkpoint();
+                settle_virtual_instant().await;
+                self.check_no_early_entry(expected_entries, due, stage, watch)?;
+            } else {
+                settle_virtual_due_instant().await;
+                self.check_no_early_entry(expected_entries, due, stage, watch)?;
+            }
+        }
+        self.check_no_early_entry(expected_entries, due, stage, watch)?;
+        Ok(())
+    }
+
     async fn assert_no_entry_before_due(
         &self,
         expected_entries: u32,
         due: Instant,
+        watch: &mut EntryWatch,
         stage: &str,
-        mut at_pre_due: impl FnMut(),
+        at_checkpoint: impl FnMut(),
     ) {
-        let pre_due = due
-            .checked_sub(Duration::from_millis(1))
-            .expect("pre-due instant");
-        let now = Instant::now();
-        assert!(
-            now < due,
-            "pre-due check starts at or after due: {}",
-            self.diagnostic(stage, expected_entries, Some(due))
-        );
-        if now < pre_due {
-            tokio::time::advance(pre_due - now).await;
-        }
-        at_pre_due();
-        let early = wait_for_method_entry_above(self.store, self.method, expected_entries);
-        tokio::pin!(early);
-        let premature = tokio::select! {
-            biased;
-            () = &mut early => true,
-            () = tokio::time::sleep_until(pre_due) => false,
-        };
-        if premature || self.store.entry(self.method) != expected_entries {
-            panic!(
-                "provider entry before virtual due instant: {}",
-                self.diagnostic(stage, expected_entries, Some(due))
-            );
-        }
-    }
-
-    async fn assert_no_key_entry_before_due(
-        &self,
-        expected_entries: u32,
-        due: Instant,
-        watch: &mut oneshot::Receiver<()>,
-        stage: &str,
-        mut at_pre_due: impl FnMut(),
-    ) {
-        let pre_due = due
-            .checked_sub(Duration::from_millis(1))
-            .expect("pre-due instant");
-        let now = Instant::now();
-        assert!(
-            now < due,
-            "pre-due check starts at or after due: {}",
-            self.diagnostic(stage, expected_entries, Some(due))
-        );
-        if now < pre_due {
-            tokio::time::advance(pre_due - now).await;
-        }
-        at_pre_due();
-        let premature = tokio::select! {
-            biased;
-            result = &mut *watch => Some(result),
-            () = tokio::time::sleep_until(pre_due) => None,
-        };
-        if let Some(result) = premature {
-            panic!(
-                "provider entry before virtual due instant: key_entry_signal={result:?} {}",
-                self.diagnostic(stage, expected_entries, Some(due))
-            );
-        }
-        if self.store.entry(self.method) != expected_entries {
-            panic!(
-                "provider entry count changed before virtual due instant: {}",
-                self.diagnostic(stage, expected_entries, Some(due))
-            );
-        }
+        self.try_no_entry_before_due(expected_entries, due, watch, stage, at_checkpoint)
+            .await
+            .unwrap_or_else(|error| panic!("{error}"));
     }
 
     fn assert_key_entry_observed(
         &self,
-        watch: &mut oneshot::Receiver<()>,
+        watch: &mut EntryWatch,
         expected_entries: u32,
         stage: &str,
-    ) {
-        if watch.try_recv().is_err() {
+    ) -> EntryObservation {
+        let observed = watch.try_observe().unwrap_or_else(|| {
             panic!(
                 "expected key provider entry was not observed: {}",
                 self.diagnostic(stage, expected_entries, None)
-            );
-        }
+            )
+        });
         self.assert_entry_count(expected_entries, stage);
+        observed
     }
 
-    fn assert_key_entry_not_observed(&self, watch: &mut oneshot::Receiver<()>, stage: &str) {
-        if !matches!(watch.try_recv(), Err(oneshot::error::TryRecvError::Empty)) {
+    fn assert_key_entry_observed_at_or_after(
+        &self,
+        watch: &mut EntryWatch,
+        expected_entries: u32,
+        due: Instant,
+        stage: &str,
+    ) {
+        let observed = self.assert_key_entry_observed(watch, expected_entries, stage);
+        if observed.instant < due {
             panic!(
-                "unexpected key provider entry: {}",
+                "{}",
+                self.early_entry_error(stage, expected_entries, due, &observed)
+            );
+        }
+    }
+
+    fn assert_key_entry_not_observed(&self, watch: &mut EntryWatch, stage: &str) {
+        if let Some(observation) = watch.try_observe() {
+            panic!(
+                "unexpected key provider entry at {:?}: {}",
+                observation.instant,
                 self.diagnostic(stage, self.store.entry(self.method), None)
             );
         }
+    }
+}
+
+fn cancellation_early_error(
+    stage: &str,
+    observed_at: Instant,
+    due: Instant,
+    last_state: String,
+) -> EarlyTransition {
+    EarlyTransition {
+        transition: "operation cancellation",
+        stage: stage.to_owned(),
+        observed_at,
+        due,
+        method: None,
+        key: None,
+        last_state,
     }
 }
 
@@ -2168,31 +2380,130 @@ async fn assert_not_cancelled_before_due(
     cancellation: &CancellationToken,
     due: Instant,
     stage: &str,
-    mut at_pre_due: impl FnMut(),
+    at_checkpoint: impl FnMut(),
+    last_state: impl Fn() -> String,
 ) {
-    let pre_due = due
-        .checked_sub(Duration::from_millis(1))
-        .expect("pre-due instant");
-    let now = Instant::now();
+    assert_not_cancelled_before_due_with(
+        cancellation,
+        due,
+        stage,
+        at_checkpoint,
+        last_state,
+        super::test_wait::LOCAL_WAIT_BOUND,
+    )
+    .await
+    .unwrap_or_else(|error| panic!("{error}"));
+}
+
+async fn settle_virtual_instant() {
+    for _ in 0..4 {
+        tokio::task::yield_now().await;
+    }
+}
+
+async fn settle_virtual_due_instant() {
+    // The due checkpoint is aligned to the current virtual instant here, so a
+    // zero-duration Tokio sleep processes timers due now without advancing the
+    // paused clock past `due`.
+    tokio::time::sleep(Duration::ZERO).await;
+    settle_virtual_instant().await;
+}
+
+async fn assert_not_cancelled_before_due_with(
+    cancellation: &CancellationToken,
+    due: Instant,
+    stage: &str,
+    mut at_checkpoint: impl FnMut(),
+    last_state: impl Fn() -> String,
+    limit: Duration,
+) -> Result<(), Box<EarlyTransition>> {
+    let start = Instant::now();
     assert!(
-        now < due,
+        start < due,
         "{stage}: cancellation pre-due check starts at or after due instant {due:?}"
     );
+    if cancellation.is_cancelled() {
+        return Err(Box::new(cancellation_early_error(
+            stage,
+            Instant::now(),
+            due,
+            last_state(),
+        )));
+    }
     let cancelled = cancellation.cancelled();
     tokio::pin!(cancelled);
-    if now < pre_due {
-        tokio::time::advance(pre_due - now).await;
+    let mut deadline = super::test_wait::Deadline::new(limit);
+    let checkpoints = [
+        due.checked_sub(Duration::from_millis(1)),
+        due.checked_sub(Duration::from_micros(500)),
+        Some(due),
+    ];
+    for checkpoint in checkpoints.into_iter().flatten() {
+        if checkpoint <= Instant::now() {
+            continue;
+        }
+        tokio::select! {
+            () = &mut cancelled => {
+                let observed = Instant::now();
+                if observed < due {
+                    return Err(Box::new(cancellation_early_error(stage, observed, due, last_state())));
+                }
+                return Ok(());
+            }
+            () = tokio::time::advance(checkpoint - Instant::now()) => {}
+            () = deadline.expired() => {
+                panic!(
+                    "virtual cancellation watch timed out in real time after {limit:?}: stage={stage} cancelled={} last_state={}",
+                    cancellation.is_cancelled(),
+                    last_state(),
+                );
+            }
+        }
+        if checkpoint < due {
+            settle_virtual_instant().await;
+            if cancellation.is_cancelled() {
+                let observed = Instant::now();
+                if observed < due {
+                    return Err(Box::new(cancellation_early_error(
+                        stage,
+                        observed,
+                        due,
+                        last_state(),
+                    )));
+                }
+                return Ok(());
+            }
+            at_checkpoint();
+            settle_virtual_instant().await;
+            if cancellation.is_cancelled() {
+                let observed = Instant::now();
+                if observed < due {
+                    return Err(Box::new(cancellation_early_error(
+                        stage,
+                        observed,
+                        due,
+                        last_state(),
+                    )));
+                }
+                return Ok(());
+            }
+        } else {
+            settle_virtual_due_instant().await;
+            if cancellation.is_cancelled() {
+                let observed = Instant::now();
+                if observed < due {
+                    return Err(Box::new(cancellation_early_error(
+                        stage,
+                        observed,
+                        due,
+                        last_state(),
+                    )));
+                }
+                return Ok(());
+            }
+        }
     }
-    at_pre_due();
-    let premature = tokio::select! {
-        biased;
-        () = &mut cancelled => true,
-        () = tokio::time::sleep_until(pre_due) => false,
-    };
-    assert!(
-        !premature && !cancellation.is_cancelled(),
-        "{stage}: operation cancelled before virtual due instant {due:?}"
-    );
+    Ok(())
 }
 
 async fn run_serial_budget_get(
@@ -2207,6 +2518,7 @@ async fn run_serial_budget_get(
     let observer = StoreObserver::new(owner, store, CallMethod::Get, key);
     let expected_before = store.entry(CallMethod::Get);
     let expected_after = expected_before + 1;
+    let mut watch = store.watch_entry(CallMethod::Get, Some(key));
     let mut request = Box::pin({
         let wrapped = Arc::clone(&wrapped);
         let key = key.clone();
@@ -2222,47 +2534,139 @@ async fn run_serial_budget_get(
     observer.assert_entry_count(expected_before, stage);
     let due = Instant::now() + Duration::from_secs(bytes / MIB);
     observer
-        .assert_no_entry_before_due(expected_before, due, stage, || {
+        .assert_no_entry_before_due(expected_before, due, &mut watch, stage, || {
             poll_pending(request.as_mut(), stage);
         })
         .await;
     advance_to_due(due, stage).await;
     let result = poll_ready(request.as_mut(), stage);
     observer.assert_entry_count(expected_after, stage);
+    observer.assert_key_entry_observed_at_or_after(&mut watch, expected_after, due, stage);
     assert_eq!(owner.snapshot().predispatch_calls, 0, "{stage}");
     result
 }
 
+fn release_early_error(
+    owner: &LocalOwner,
+    id: LocalOperationId,
+    stage: &str,
+    observed_at: Instant,
+    due: Instant,
+) -> EarlyTransition {
+    EarlyTransition {
+        transition: "operation release",
+        stage: stage.to_owned(),
+        observed_at,
+        due,
+        method: None,
+        key: None,
+        last_state: format!(
+            "operation={id:?} last_record={:?} last_owner_snapshot={:?} available_credit={} available_permits={}",
+            owner.operation(id),
+            owner.snapshot(),
+            owner.available_get_credit(),
+            owner.available_provider_calls(),
+        ),
+    }
+}
+
 async fn assert_no_release_before_due(
     owner: &LocalOwner,
+    id: LocalOperationId,
     due: Instant,
     stage: &str,
-    mut at_pre_due: impl FnMut(),
+    at_checkpoint: impl FnMut(),
 ) {
-    let pre_due = due
-        .checked_sub(Duration::from_millis(1))
-        .expect("pre-due instant");
-    let now = Instant::now();
+    assert_no_release_before_due_with(
+        owner,
+        id,
+        due,
+        stage,
+        at_checkpoint,
+        super::test_wait::LOCAL_WAIT_BOUND,
+    )
+    .await
+    .unwrap_or_else(|error| panic!("{error}"));
+}
+
+async fn assert_no_release_before_due_with(
+    owner: &LocalOwner,
+    id: LocalOperationId,
+    due: Instant,
+    stage: &str,
+    mut at_checkpoint: impl FnMut(),
+    limit: Duration,
+) -> Result<(), Box<EarlyTransition>> {
+    let start = Instant::now();
     assert!(
-        now < due,
+        start < due,
         "{stage}: release pre-due check starts at or after due instant {due:?}"
     );
-    let released = owner.inner.released.notified();
-    tokio::pin!(released);
-    released.as_mut().enable();
-    if now < pre_due {
-        tokio::time::advance(pre_due - now).await;
+    if owner.operation(id).is_none() {
+        return Err(Box::new(release_early_error(
+            owner,
+            id,
+            stage,
+            Instant::now(),
+            due,
+        )));
     }
-    at_pre_due();
-    let premature = tokio::select! {
-        biased;
-        () = &mut released => true,
-        () = tokio::time::sleep_until(pre_due) => false,
-    };
-    assert!(
-        !premature,
-        "{stage}: operation released before virtual boundary {due:?}"
-    );
+    let mut deadline = super::test_wait::Deadline::new(limit);
+    let checkpoints = [
+        due.checked_sub(Duration::from_millis(1)),
+        due.checked_sub(Duration::from_micros(500)),
+        Some(due),
+    ];
+    for checkpoint in checkpoints.into_iter().flatten() {
+        if checkpoint <= Instant::now() {
+            continue;
+        }
+        tokio::select! {
+            () = tokio::time::advance(checkpoint - Instant::now()) => {}
+            () = deadline.expired() => {
+                panic!(
+                    "virtual operation-release watch timed out in real time after {limit:?}: stage={stage} last_record={:?} last_owner_snapshot={:?}",
+                    owner.operation(id),
+                    owner.snapshot(),
+                );
+            }
+        }
+        if checkpoint < due {
+            settle_virtual_instant().await;
+            if owner.operation(id).is_none() {
+                let observed = Instant::now();
+                if observed < due {
+                    return Err(Box::new(release_early_error(
+                        owner, id, stage, observed, due,
+                    )));
+                }
+                return Ok(());
+            }
+            at_checkpoint();
+            settle_virtual_instant().await;
+            if owner.operation(id).is_none() {
+                let observed = Instant::now();
+                if observed < due {
+                    return Err(Box::new(release_early_error(
+                        owner, id, stage, observed, due,
+                    )));
+                }
+                return Ok(());
+            }
+        } else {
+            settle_virtual_due_instant().await;
+            if owner.operation(id).is_none() {
+                let observed = Instant::now();
+                if observed < due {
+                    return Err(Box::new(release_early_error(
+                        owner, id, stage, observed, due,
+                    )));
+                }
+                return Ok(());
+            }
+        }
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -2601,7 +3005,22 @@ async fn t07_get_budget_charges_before_dispatch_and_stays_bounded() {
             shared.get(&key(&name), None, &limits(8 * MIB)).await
         }));
     }
-    poll_until(|| concurrent_owner.snapshot().predispatch_calls == 10).await;
+    poll_until(
+        "t07 concurrent ten waiters admitted",
+        Some(concurrent_id),
+        || concurrent_owner.snapshot().predispatch_calls == 10,
+        || {
+            format!(
+                "expected=predispatch_calls==10 owner_snapshot={:?} operation={:?} store={{ {} }} available_credit={} available_permits={}",
+                concurrent_owner.snapshot(),
+                concurrent_owner.operation(concurrent_id),
+                concurrent_store.diagnostic_state(),
+                concurrent_owner.available_get_credit(),
+                concurrent_owner.available_provider_calls(),
+            )
+        },
+    )
+    .await;
     assert_eq!(
         concurrent_owner
             .operation(concurrent_id)
@@ -2613,7 +3032,7 @@ async fn t07_get_budget_charges_before_dispatch_and_stays_bounded() {
     assert_eq!(concurrent_owner.available_get_credit(), 0);
     let first_due = Instant::now() + Duration::from_secs(8);
     concurrent_observer
-        .assert_no_key_entry_before_due(
+        .assert_no_entry_before_due(
             0,
             first_due,
             &mut first_watch,
@@ -2627,19 +3046,35 @@ async fn t07_get_budget_charges_before_dispatch_and_stays_bounded() {
     concurrent_observer
         .wait_entry_count(1, first_due, "t07 concurrent first entry")
         .await;
-    concurrent_observer.assert_key_entry_observed(
+    concurrent_observer.assert_key_entry_observed_at_or_after(
         &mut first_watch,
         1,
+        first_due,
         "t07 concurrent first entry",
     );
-    poll_until(|| concurrent_owner.snapshot().predispatch_calls == 9).await;
+    poll_until(
+        "t07 concurrent first waiter settles",
+        Some(concurrent_id),
+        || concurrent_owner.snapshot().predispatch_calls == 9,
+        || {
+            format!(
+                "expected=predispatch_calls==9 owner_snapshot={:?} operation={:?} store={{ {} }} available_credit={} available_permits={}",
+                concurrent_owner.snapshot(),
+                concurrent_owner.operation(concurrent_id),
+                concurrent_store.diagnostic_state(),
+                concurrent_owner.available_get_credit(),
+                concurrent_owner.available_provider_calls(),
+            )
+        },
+    )
+    .await;
     assert_eq!(concurrent_store.get_bytes(), 8 * MIB);
     assert_eq!(concurrent_owner.available_get_credit(), 0);
 
     let second_due = first_due + Duration::from_secs(8);
     let mut second_watch = concurrent_store.watch_entry(CallMethod::Get, None);
     concurrent_observer
-        .assert_no_key_entry_before_due(
+        .assert_no_entry_before_due(
             1,
             second_due,
             &mut second_watch,
@@ -2653,16 +3088,45 @@ async fn t07_get_budget_charges_before_dispatch_and_stays_bounded() {
     concurrent_observer
         .wait_entry_count(2, second_due, "t07 concurrent second entry")
         .await;
-    concurrent_observer.assert_key_entry_observed(
+    concurrent_observer.assert_key_entry_observed_at_or_after(
         &mut second_watch,
         2,
+        second_due,
         "t07 concurrent second entry",
     );
-    poll_until(|| concurrent_owner.snapshot().predispatch_calls == 8).await;
+    poll_until(
+        "t07 concurrent second waiter settles",
+        Some(concurrent_id),
+        || concurrent_owner.snapshot().predispatch_calls == 8,
+        || {
+            format!(
+                "expected=predispatch_calls==8 owner_snapshot={:?} operation={:?} store={{ {} }} available_credit={} available_permits={}",
+                concurrent_owner.snapshot(),
+                concurrent_owner.operation(concurrent_id),
+                concurrent_store.diagnostic_state(),
+                concurrent_owner.available_get_credit(),
+                concurrent_owner.available_provider_calls(),
+            )
+        },
+    )
+    .await;
     assert_eq!(concurrent_store.get_bytes(), 16 * MIB);
     assert_eq!(concurrent_owner.available_get_credit(), 0);
 
-    tokio::time::advance(Duration::from_secs(4)).await;
+    let no_third_due = Instant::now() + Duration::from_secs(4);
+    let mut third_watch = concurrent_store.watch_entry(CallMethod::Get, None);
+    concurrent_observer
+        .assert_no_entry_before_due(
+            2,
+            no_third_due,
+            &mut third_watch,
+            "t07 concurrent four-second no-third-dispatch",
+            || {
+                assert_eq!(concurrent_owner.snapshot().predispatch_calls, 8);
+                assert_eq!(concurrent_store.entry(CallMethod::Get), 2);
+            },
+        )
+        .await;
     assert_eq!(concurrent_store.entry(CallMethod::Get), 2);
     assert_eq!(concurrent_store.get_bytes(), 16 * MIB);
     let elapsed_mib = 20;
@@ -2749,18 +3213,20 @@ async fn t07_get_budget_charges_before_dispatch_and_stays_bounded() {
                 .await
         }
     });
+    let mut deadline_watch = deadline_store.watch_entry(CallMethod::Get, Some(&deadline_key));
     poll_pending(deadline_wait.as_mut(), "t07 deadline GET waits for credit");
     assert_eq!(owner.snapshot().predispatch_calls, 1);
     assert_eq!(owner.operation(id).unwrap().calls_waiting, 1);
     assert_eq!(deadline_store.entered(), 0);
     deadline_observer
-        .assert_no_entry_before_due(0, deadline, "t07 deadline GET", || {
+        .assert_no_entry_before_due(0, deadline, &mut deadline_watch, "t07 deadline GET", || {
             poll_pending(deadline_wait.as_mut(), "t07 deadline GET pre-due");
         })
         .await;
     advance_to_due(deadline, "t07 deadline GET").await;
     let deadline_result = poll_ready(deadline_wait.as_mut(), "t07 deadline GET");
     assert!(matches!(deadline_result, Err(ObjectStoreError::Timeout)));
+    deadline_observer.assert_key_entry_not_observed(&mut deadline_watch, "t07 deadline GET");
     assert!(matches!(
         deadline_head.head(&key("h/head")).await,
         Err(ObjectStoreError::Timeout)
@@ -2772,7 +3238,6 @@ async fn t07_get_budget_charges_before_dispatch_and_stays_bounded() {
 }
 
 #[tokio::test(start_paused = true)]
-#[should_panic(expected = "provider entry before virtual due instant")]
 async fn t07_pre_due_oracle_rejects_injected_early_provider_entry() {
     let world = world_with(profile_both(4, 2, 2), share(1, 8, 32), policy_min(), 4);
     let owner = world.owner();
@@ -2795,21 +3260,89 @@ async fn t07_pre_due_oracle_rejects_injected_early_provider_entry() {
     assert_eq!(owner.operation(id).unwrap().calls_waiting, 1);
     assert_eq!(store.entry(CallMethod::Get), 0);
     let due = Instant::now() + Duration::from_secs(1);
+    let inject_at = due - Duration::from_micros(500);
+    let inject_store = Arc::clone(&store);
+    let inject_key = expected_key.clone();
+    let injector = tokio::spawn(async move {
+        while Instant::now() < inject_at {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            ObjectStore::get(inject_store.as_ref(), &inject_key, None, &limits(0))
+                .await
+                .is_ok()
+        );
+    });
 
-    // Disposable oracle validation: inject the expected key entry into the
-    // recorder before the observed virtual due instant, then require the same
-    // pre-due checker to reject it.
-    assert!(
-        ObjectStore::get(store.as_ref(), &expected_key, None, &limits(0))
-            .await
-            .is_ok()
-    );
-    assert_eq!(store.entry(CallMethod::Get), 1);
-    observer
-        .assert_no_key_entry_before_due(0, due, &mut watch, "negative early provider entry", || {
+    // Disposable oracle validation: the injector enters the recorder at
+    // due - 500 us only after the real GET is confirmed waiting above. The
+    // active watcher must report the typed early transition with its exact
+    // recorded instant while leaving the real waiter pending.
+    let error = observer
+        .try_no_entry_before_due(0, due, &mut watch, "negative early provider entry", || {
             poll_pending(waiting.as_mut(), "negative control pre-due");
         })
+        .await
+        .expect_err("early provider entry at due - 500 us must be rejected");
+    injector.await.expect("early entry injector joins");
+    assert_eq!(error.transition, "provider entry");
+    assert_eq!(error.stage, "negative early provider entry");
+    assert_eq!(error.observed_at, inject_at);
+    assert_eq!(error.due, due);
+    assert_eq!(error.method, Some(CallMethod::Get));
+    assert_eq!(error.key.as_deref(), Some(expected_key.as_str()));
+    assert!(
+        error
+            .to_string()
+            .contains("provider entry before virtual due instant")
+            && error.to_string().contains("observed_at=")
+            && error.to_string().contains("due="),
+        "{error}"
+    );
+    assert_eq!(store.entry(CallMethod::Get), 1);
+    poll_pending(waiting.as_mut(), "negative control GET remains waiting");
+    assert_eq!(owner.snapshot().predispatch_calls, 1);
+    assert_eq!(owner.operation(id).unwrap().calls_waiting, 1);
+    assert_eq!(store.active(), 0);
+    assert_eq!(store.get_bytes(), 0);
+    drop(waiting);
+    assert_eq!(owner.snapshot().predispatch_calls, 0);
+    assert_eq!(owner.operation(id).unwrap().calls_waiting, 0);
+    assert_eq!(log.cleanups.load(Ordering::SeqCst), 0);
+
+    // Due-time positive control using the same watcher and real GET path.
+    let world = world_with(profile_both(4, 2, 2), share(1, 8, 32), policy_min(), 4);
+    let owner = world.owner();
+    admitted(&owner, world.reader);
+    let log = Arc::new(TaskLog::default());
+    let id = run_immediate(&owner, &log, OpenOutcome::Opened).await;
+    let scope = owner.store_scope(id).unwrap();
+    let store = RecordingStore::new(ObjectStoreCapabilities::IMMUTABLE_BASELINE);
+    let wrapped = Arc::new(scope.wrap(Arc::clone(&store)));
+    let due_key = key("positive/due-entry");
+    let observer = StoreObserver::new(&owner, &store, CallMethod::Get, &due_key);
+    let mut watch = store.watch_entry(CallMethod::Get, Some(&due_key));
+    let mut waiting = Box::pin({
+        let wrapped = Arc::clone(&wrapped);
+        let due_key = due_key.clone();
+        async move { wrapped.get(&due_key, None, &limits(MIB)).await }
+    });
+    poll_pending(waiting.as_mut(), "positive due GET credit wait");
+    let due = Instant::now() + Duration::from_secs(1);
+    observer
+        .assert_no_entry_before_due(0, due, &mut watch, "positive due GET pre-due", || {
+            poll_pending(waiting.as_mut(), "positive due GET pre-due");
+        })
         .await;
+    assert_eq!(store.entry(CallMethod::Get), 0);
+    advance_to_due(due, "positive due GET entry").await;
+    assert!(poll_ready(waiting.as_mut(), "positive due GET entry").is_ok());
+    observer.assert_key_entry_observed_at_or_after(&mut watch, 1, due, "positive due GET entry");
+    assert_eq!(store.entry(CallMethod::Get), 1);
+    assert_eq!(store.get_bytes(), MIB);
+    assert_eq!(owner.snapshot().predispatch_calls, 0);
+    owner.retire(id).unwrap();
+    assert_eq!(log.cleanups.load(Ordering::SeqCst), 1);
 }
 
 // ---------------------------------------------------------------------------
@@ -3576,6 +4109,17 @@ enum CallMethod {
     Delete,
 }
 
+impl CallMethod {
+    const fn index(self) -> usize {
+        match self {
+            Self::Put => 0,
+            Self::Get => 1,
+            Self::Head => 2,
+            Self::Delete => 3,
+        }
+    }
+}
+
 async fn invoke(
     store: &ScopedObjectStore<RecordingStore>,
     method: CallMethod,
@@ -3668,11 +4212,41 @@ async fn n03b_dropped_call_futures_fence_the_exact_lifetime() {
         let wrapped = Arc::clone(&wrapped);
         async move { wrapped.get(&key("drop/wait"), None, &limits(MIB)).await }
     });
-    poll_until(|| owner.snapshot().predispatch_calls == 1).await;
+    poll_until(
+        "n03b waiting GET admitted",
+        Some(id),
+        || owner.snapshot().predispatch_calls == 1,
+        || {
+            format!(
+                "expected=predispatch_calls==1 owner_snapshot={:?} operation={:?} store={{ {} }} available_credit={} available_permits={}",
+                owner.snapshot(),
+                owner.operation(id),
+                inner.diagnostic_state(),
+                owner.available_get_credit(),
+                owner.available_provider_calls(),
+            )
+        },
+    )
+    .await;
     assert_eq!(inner.entered(), 0);
     waiting.abort();
     let _ = waiting.await;
-    poll_until(|| owner.snapshot().predispatch_calls == 0).await;
+    poll_until(
+        "n03b dropped waiter abandoned",
+        Some(id),
+        || owner.snapshot().predispatch_calls == 0,
+        || {
+            format!(
+                "expected=predispatch_calls==0 owner_snapshot={:?} operation={:?} store={{ {} }} available_credit={} available_permits={}",
+                owner.snapshot(),
+                owner.operation(id),
+                inner.diagnostic_state(),
+                owner.available_get_credit(),
+                owner.available_provider_calls(),
+            )
+        },
+    )
+    .await;
     assert_eq!(inner.entered(), 0, "no provider call before dispatch");
     assert!(!owner.snapshot().cleanup_pending);
     assert_eq!(owner.operation(id).unwrap().calls_waiting, 0);
@@ -3938,9 +4512,40 @@ async fn n04_predispatch_waiters_recheck_grace_before_provider_entry() {
                 }
             }
         });
-        poll_until(|| owner.snapshot().predispatch_calls == 1).await;
+        poll_until(
+            "n04 predispatch waiter registered",
+            Some(id),
+            || owner.snapshot().predispatch_calls == 1,
+            || {
+                format!(
+                    "expected=predispatch_calls==1 owner_snapshot={:?} operation={:?} store={{ {} }} available_credit={} available_permits={}",
+                    owner.snapshot(),
+                    owner.operation(id),
+                    store.diagnostic_state(),
+                    owner.available_get_credit(),
+                    owner.available_provider_calls(),
+                )
+            },
+        )
+        .await;
         if method == CallMethod::Get {
-            poll_until(|| owner.available_get_credit() >= credit_units(MIB)).await;
+            poll_until(
+                "n04 credit available before grace expiry",
+                Some(id),
+                || owner.available_get_credit() >= credit_units(MIB),
+                || {
+                    format!(
+                        "expected=available_get_credit>={} owner_snapshot={:?} operation={:?} store={{ {} }} available_credit={} available_permits={}",
+                        credit_units(MIB),
+                        owner.snapshot(),
+                        owner.operation(id),
+                        store.diagnostic_state(),
+                        owner.available_get_credit(),
+                        owner.available_provider_calls(),
+                    )
+                },
+            )
+            .await;
         }
         assert_eq!(owner.operation(id).unwrap().calls_active, 1);
         assert_eq!(owner.operation(id).unwrap().calls_waiting, 1);
@@ -3989,7 +4594,22 @@ async fn n04_phase_deadlines_and_graceful_drain_are_independent() {
     let probe = probe_work(&timer_log, OpenOutcome::Opened);
     let (timer_id, timer_scope, timer_release, _) = probe.start(&timer_owner).await;
     tokio::time::advance(OPEN_DEADLINE).await;
-    poll_until(|| timer_scope.cancellation().is_cancelled()).await;
+    poll_until(
+        "n04 opening deadline cancels scope",
+        Some(timer_id),
+        || timer_scope.cancellation().is_cancelled(),
+        || {
+            format!(
+                "expected=scope_cancellation owner_snapshot={:?} operation={:?} cancelled={} available_credit={} available_permits={}",
+                timer_owner.snapshot(),
+                timer_owner.operation(timer_id),
+                timer_scope.cancellation().is_cancelled(),
+                timer_owner.available_get_credit(),
+                timer_owner.available_provider_calls(),
+            )
+        },
+    )
+    .await;
     let overdue = timer_owner.operation(timer_id).unwrap();
     assert_eq!(overdue.phase, Phase::Retiring);
     assert_eq!(overdue.outcome, Some(OperationOutcome::Deadline));
@@ -4053,26 +4673,57 @@ async fn n04_phase_deadlines_and_graceful_drain_are_independent() {
         drain_owner.store_scope(drain_id).unwrap_err(),
         LocalError::Cancelled(drain_id)
     );
-    assert_not_cancelled_before_due(
-        &issued_before.cancellation(),
-        drain_due,
-        "n4 active drain grace",
-        || {},
-    )
-    .await;
-    assert_eq!(
-        drain_owner.operation(drain_id).unwrap().phase,
-        Phase::Active
-    );
-    assert_eq!(drain_log.cleanups.load(Ordering::SeqCst), 0);
-    assert_eq!(drain_owner.snapshot().held.memory_mib(), 1024);
     // A scope issued before the drain remains usable during grace.
     let during_grace = RecordingStore::new(ObjectStoreCapabilities::IMMUTABLE_BASELINE);
     let during_wrapped = issued_before.wrap(Arc::clone(&during_grace));
     assert!(during_wrapped.delete(&key("n4/during")).await.is_ok());
     assert_eq!(during_grace.entered(), 1);
+    assert_not_cancelled_before_due(
+        &issued_before.cancellation(),
+        drain_due,
+        "n4 active drain grace",
+        || {
+            assert_eq!(
+                drain_owner.operation(drain_id).unwrap().phase,
+                Phase::Active
+            );
+            assert_eq!(drain_owner.operation(drain_id).unwrap().pins, 1);
+            assert_eq!(drain_owner.snapshot().held.memory_mib(), 1024);
+            assert_eq!(drain_log.cleanups.load(Ordering::SeqCst), 0);
+        },
+        || {
+            format!(
+                "cancelled={} owner_snapshot={:?} operation={:?} cleanups={}",
+                issued_before.cancellation().is_cancelled(),
+                drain_owner.snapshot(),
+                drain_owner.operation(drain_id),
+                drain_log.cleanups.load(Ordering::SeqCst),
+            )
+        },
+    )
+    .await;
+    assert_eq!(drain_log.cleanups.load(Ordering::SeqCst), 0);
+    assert_eq!(drain_owner.snapshot().held.memory_mib(), 1024);
     advance_to_due(drain_due, "n4 active drain grace").await;
-    poll_until(|| drain_owner.operation(drain_id).unwrap().phase == Phase::Retiring).await;
+    poll_until(
+        "n04 active drain grace retires operation",
+        Some(drain_id),
+        || {
+            drain_owner
+                .operation(drain_id)
+                .is_some_and(|record| record.phase == Phase::Retiring)
+        },
+        || {
+            format!(
+                "expected=phase==Retiring owner_snapshot={:?} operation={:?} cancelled={} cleanups={}",
+                drain_owner.snapshot(),
+                drain_owner.operation(drain_id),
+                issued_before.cancellation().is_cancelled(),
+                drain_log.cleanups.load(Ordering::SeqCst),
+            )
+        },
+    )
+    .await;
     assert_eq!(drain_owner.operation(drain_id).unwrap().pins, 1);
     assert_eq!(drain_owner.snapshot().held.memory_mib(), 1024);
     assert_eq!(drain_log.cleanups.load(Ordering::SeqCst), 0);
@@ -4096,15 +4747,46 @@ async fn n04_phase_deadlines_and_graceful_drain_are_independent() {
         &repeat_scope.cancellation(),
         repeat_due,
         "n4 repeated drain grace",
-        || {},
+        || {
+            assert_eq!(
+                repeat_owner.operation(repeat_id).unwrap().phase,
+                Phase::Active
+            );
+            assert_eq!(repeat_owner.operation(repeat_id).unwrap().pins, 1);
+            assert_eq!(repeat_owner.snapshot().held.memory_mib(), 1024);
+            assert_eq!(repeat_log.cleanups.load(Ordering::SeqCst), 0);
+        },
+        || {
+            format!(
+                "cancelled={} owner_snapshot={:?} operation={:?} cleanups={}",
+                repeat_scope.cancellation().is_cancelled(),
+                repeat_owner.snapshot(),
+                repeat_owner.operation(repeat_id),
+                repeat_log.cleanups.load(Ordering::SeqCst),
+            )
+        },
     )
     .await;
-    assert_eq!(
-        repeat_owner.operation(repeat_id).unwrap().phase,
-        Phase::Active
-    );
     advance_to_due(repeat_due, "n4 repeated drain grace").await;
-    poll_until(|| repeat_owner.operation(repeat_id).unwrap().phase == Phase::Retiring).await;
+    poll_until(
+        "n04 repeated drain grace retires operation",
+        Some(repeat_id),
+        || {
+            repeat_owner
+                .operation(repeat_id)
+                .is_some_and(|record| record.phase == Phase::Retiring)
+        },
+        || {
+            format!(
+                "expected=phase==Retiring owner_snapshot={:?} operation={:?} cancelled={} cleanups={}",
+                repeat_owner.snapshot(),
+                repeat_owner.operation(repeat_id),
+                repeat_scope.cancellation().is_cancelled(),
+                repeat_log.cleanups.load(Ordering::SeqCst),
+            )
+        },
+    )
+    .await;
     let _ = repeat_owner.shutdown();
     assert_eq!(
         repeat_owner.operation(repeat_id).unwrap().phase,
@@ -4370,7 +5052,7 @@ async fn n07_get_credit_wait_does_not_hold_a_provider_permit() {
     // Before the observed due instant GET cannot enter the provider while HEAD
     // holds the single permit.
     get_observer
-        .assert_no_key_entry_before_due(
+        .assert_no_entry_before_due(
             0,
             due,
             &mut get_watch,
@@ -4398,7 +5080,7 @@ async fn n07_get_credit_wait_does_not_hold_a_provider_permit() {
     let head_result = poll_ready(head_future.as_mut(), "n7 HEAD release");
     assert!(head_result.is_ok());
     poll_pending(get_future.as_mut(), "n7 GET enters provider gate");
-    get_observer.assert_key_entry_observed(&mut get_watch, 1, "n7 GET entry");
+    get_observer.assert_key_entry_observed_at_or_after(&mut get_watch, 1, due, "n7 GET entry");
     assert_eq!(inner.peak(), 1);
     assert_eq!(owner.available_get_credit(), 0);
     assert_eq!(owner.available_provider_calls(), 0);
@@ -4435,7 +5117,22 @@ async fn n07_get_credit_wait_does_not_hold_a_provider_permit() {
         let bounded = Arc::clone(&bounded);
         async move { bounded.get(&key("n7/second"), None, &limits(MIB)).await }
     });
-    poll_until(|| bounded_owner.snapshot().predispatch_calls == 2).await;
+    poll_until(
+        "n07 bounded waiter saturation admitted",
+        Some(bounded_id),
+        || bounded_owner.snapshot().predispatch_calls == 2,
+        || {
+            format!(
+                "expected=predispatch_calls==2 owner_snapshot={:?} operation={:?} store={{ {} }} available_credit={} available_permits={}",
+                bounded_owner.snapshot(),
+                bounded_owner.operation(bounded_id),
+                bounded_inner.diagnostic_state(),
+                bounded_owner.available_get_credit(),
+                bounded_owner.available_provider_calls(),
+            )
+        },
+    )
+    .await;
     match bounded.head(&key("n7/over")).await {
         Err(ObjectStoreError::LimitExceeded { limit, requested }) => {
             assert_eq!(limit, 2);
@@ -4831,22 +5528,51 @@ async fn n09_opening_scopes_never_outlive_the_observed_lease() {
     let (credit_id, credit_scope, credit_release, _) = credit_probe.start(&credit_owner).await;
     let credit_inner = RecordingStore::new(ObjectStoreCapabilities::IMMUTABLE_BASELINE);
     let credit_wrapped = Arc::new(credit_scope.store(Arc::clone(&credit_inner)));
+    let credit_key = key("n9/credit");
+    let credit_observer =
+        StoreObserver::new(&credit_owner, &credit_inner, CallMethod::Get, &credit_key);
+    let mut credit_watch = credit_inner.watch_entry(CallMethod::Get, Some(&credit_key));
     let credit_get = tokio::spawn({
         let wrapped = Arc::clone(&credit_wrapped);
-        async move {
-            wrapped
-                .get(&key("n9/credit"), None, &limits(20 * MIB))
-                .await
-        }
+        let credit_key = credit_key.clone();
+        async move { wrapped.get(&credit_key, None, &limits(20 * MIB)).await }
     });
-    poll_until(|| credit_owner.snapshot().predispatch_calls == 1).await;
+    poll_until(
+        "n09 expired credit waiter admitted",
+        Some(credit_id),
+        || credit_owner.snapshot().predispatch_calls == 1,
+        || {
+            format!(
+                "expected=predispatch_calls==1 owner_snapshot={:?} operation={:?} store={{ {} }} available_credit={} available_permits={}",
+                credit_owner.snapshot(),
+                credit_owner.operation(credit_id),
+                credit_inner.diagnostic_state(),
+                credit_owner.available_get_credit(),
+                credit_owner.available_provider_calls(),
+            )
+        },
+    )
+    .await;
     assert_eq!(credit_inner.entry(CallMethod::Get), 0);
-    tokio::time::advance(Duration::from_secs(10)).await;
+    credit_observer
+        .assert_no_entry_before_due(
+            0,
+            credit_lease,
+            &mut credit_watch,
+            "n09 credit GET pre-lease",
+            || {
+                assert_eq!(credit_owner.snapshot().predispatch_calls, 1);
+                assert_eq!(credit_inner.entry(CallMethod::Get), 0);
+                assert!(credit_owner.available_get_credit() < credit_units(20 * MIB));
+            },
+        )
+        .await;
     assert!(matches!(
         credit_get.await.unwrap(),
         Err(ObjectStoreError::Timeout)
     ));
     assert_eq!(credit_inner.entry(CallMethod::Get), 0);
+    credit_observer.assert_key_entry_not_observed(&mut credit_watch, "n09 credit GET expired");
     assert_eq!(credit_inner.get_bytes(), 0);
     assert!(
         credit_owner.available_get_credit() < credit_units(20 * MIB),
@@ -4892,6 +5618,7 @@ async fn n09_opening_scopes_never_outlive_the_observed_lease() {
 
     let get_key = key("n9/permit-get");
     let get_observer = StoreObserver::new(&permit_owner, &permit_inner, CallMethod::Get, &get_key);
+    let mut get_watch = permit_inner.watch_entry(CallMethod::Get, Some(&get_key));
     let mut get = Box::pin({
         let permit_wrapped = Arc::clone(&permit_wrapped);
         let get_key = get_key.clone();
@@ -4904,24 +5631,30 @@ async fn n09_opening_scopes_never_outlive_the_observed_lease() {
     assert_eq!(waiting.calls_active, 1);
     assert_eq!(permit_inner.entry(CallMethod::Get), 0);
 
-    // Accumulate enough credit for the GET while the permit stays held, and
-    // reject any provider entry before the observed lease boundary.
-    let pre_due = permit_lease - Duration::from_millis(1);
-    tokio::time::advance(pre_due - Instant::now()).await;
-    poll_pending(get.as_mut(), "n9 permit GET credit ready permit held");
-    let units_before = permit_owner.available_get_credit();
-    assert!(units_before >= credit_units(MIB));
-    assert_eq!(permit_owner.available_provider_calls(), 0);
-    assert_eq!(permit_inner.entry(CallMethod::Get), 0);
+    // Watch the full interval through the observed lease boundary without
+    // advancing first; credit and permit state are inspected at checkpoints.
+    let mut units_before = 0u128;
     get_observer
-        .assert_no_entry_before_due(0, permit_lease, "n9 permit GET pre-lease", || {
-            poll_pending(get.as_mut(), "n9 permit GET pre-lease");
-        })
+        .assert_no_entry_before_due(
+            0,
+            permit_lease,
+            &mut get_watch,
+            "n9 permit GET pre-lease",
+            || {
+                poll_pending(get.as_mut(), "n9 permit GET credit ready permit held");
+                units_before = permit_owner.available_get_credit();
+                assert!(units_before >= credit_units(MIB));
+                assert_eq!(permit_owner.available_provider_calls(), 0);
+                assert_eq!(permit_inner.entry(CallMethod::Get), 0);
+            },
+        )
         .await;
+    assert!(units_before >= credit_units(MIB));
     advance_to_due(permit_lease, "n9 permit GET lease expiry").await;
     let get_result = poll_ready(get.as_mut(), "n9 permit GET lease expiry");
     assert!(matches!(get_result, Err(ObjectStoreError::Timeout)));
     assert_eq!(permit_inner.entry(CallMethod::Get), 0);
+    get_observer.assert_key_entry_not_observed(&mut get_watch, "n09 permit GET expired");
     assert_eq!(permit_inner.get_bytes(), 0);
     assert_eq!(
         permit_owner.available_get_credit(),
@@ -4988,16 +5721,42 @@ async fn n10_opening_and_grace_deadlines_are_strictly_ordered() {
         opening_scope.cancellation(),
         opening_due,
         "n10 opening deadline over grace",
-        || {},
+        || {
+            assert_eq!(
+                opening_owner.operation(opening_id).unwrap().phase,
+                Phase::Opening
+            );
+            assert_eq!(opening_owner.operation(opening_id).unwrap().pins, 1);
+            assert_eq!(opening_owner.snapshot().held.memory_mib(), 1024);
+            assert_eq!(opening_log.cleanups.load(Ordering::SeqCst), 0);
+        },
+        || {
+            format!(
+                "cancelled={} owner_snapshot={:?} operation={:?} cleanups={}",
+                opening_scope.cancellation().is_cancelled(),
+                opening_owner.snapshot(),
+                opening_owner.operation(opening_id),
+                opening_log.cleanups.load(Ordering::SeqCst),
+            )
+        },
     )
     .await;
-    assert!(!opening_scope.cancellation().is_cancelled());
-    assert_eq!(
-        opening_owner.operation(opening_id).unwrap().phase,
-        Phase::Opening
-    );
     advance_to_due(opening_due, "n10 opening deadline over grace").await;
-    poll_until(|| opening_scope.cancellation().is_cancelled()).await;
+    poll_until(
+        "n10 opening deadline cancels opening",
+        Some(opening_id),
+        || opening_scope.cancellation().is_cancelled(),
+        || {
+            format!(
+                "expected=scope_cancellation owner_snapshot={:?} operation={:?} cancelled={} cleanups={}",
+                opening_owner.snapshot(),
+                opening_owner.operation(opening_id),
+                opening_scope.cancellation().is_cancelled(),
+                opening_log.cleanups.load(Ordering::SeqCst),
+            )
+        },
+    )
+    .await;
     let opening_state = opening_owner.operation(opening_id).unwrap();
     assert_eq!(opening_state.phase, Phase::Retiring);
     assert_eq!(opening_state.outcome, Some(OperationOutcome::Deadline));
@@ -5047,16 +5806,42 @@ async fn n10_opening_and_grace_deadlines_are_strictly_ordered() {
         grace_scope.cancellation(),
         grace_due,
         "n10 drain grace over opening",
-        || {},
+        || {
+            assert_eq!(
+                grace_owner.operation(grace_id).unwrap().phase,
+                Phase::Opening
+            );
+            assert_eq!(grace_owner.operation(grace_id).unwrap().pins, 1);
+            assert_eq!(grace_owner.snapshot().held.memory_mib(), 1024);
+            assert_eq!(grace_log.cleanups.load(Ordering::SeqCst), 0);
+        },
+        || {
+            format!(
+                "cancelled={} owner_snapshot={:?} operation={:?} cleanups={}",
+                grace_scope.cancellation().is_cancelled(),
+                grace_owner.snapshot(),
+                grace_owner.operation(grace_id),
+                grace_log.cleanups.load(Ordering::SeqCst),
+            )
+        },
     )
     .await;
-    assert!(!grace_scope.cancellation().is_cancelled());
-    assert_eq!(
-        grace_owner.operation(grace_id).unwrap().phase,
-        Phase::Opening
-    );
     advance_to_due(grace_due, "n10 drain grace over opening").await;
-    poll_until(|| grace_scope.cancellation().is_cancelled()).await;
+    poll_until(
+        "n10 drain grace cancels opening",
+        Some(grace_id),
+        || grace_scope.cancellation().is_cancelled(),
+        || {
+            format!(
+                "expected=scope_cancellation owner_snapshot={:?} operation={:?} cancelled={} cleanups={}",
+                grace_owner.snapshot(),
+                grace_owner.operation(grace_id),
+                grace_scope.cancellation().is_cancelled(),
+                grace_log.cleanups.load(Ordering::SeqCst),
+            )
+        },
+    )
+    .await;
     let grace_state = grace_owner.operation(grace_id).unwrap();
     assert_eq!(grace_state.phase, Phase::Retiring);
     assert_ne!(grace_state.outcome, Some(OperationOutcome::Installed));
@@ -5067,9 +5852,18 @@ async fn n10_opening_and_grace_deadlines_are_strictly_ordered() {
     // pin keeps the retired record from an early release before the due instant.
     assert_no_release_before_due(
         &grace_owner,
+        grace_id,
         grace_opening_due,
         "n10 grace over opening pre-due",
-        || {},
+        || {
+            let record = grace_owner
+                .operation(grace_id)
+                .expect("retained pin keeps the exact record");
+            assert_eq!(record.phase, Phase::Retiring);
+            assert_eq!(record.pins, 1);
+            assert_eq!(grace_owner.snapshot().held.memory_mib(), 1024);
+            assert_eq!(grace_log.cleanups.load(Ordering::SeqCst), 0);
+        },
     )
     .await;
     assert_eq!(
@@ -5449,7 +6243,20 @@ async fn n08g_queued_start_deadlines_fence_before_and_after_capacity_preparation
         if result.is_ok() {
             // The unfenced implementation starts the body after this seam;
             // observe that effect before checking its returned start identity.
-            poll_until(|| log.started.load(Ordering::SeqCst) > 0).await;
+            poll_until(
+                "n08g late body start observation",
+                Some(id),
+                || log.started.load(Ordering::SeqCst) > 0,
+                || {
+                    format!(
+                        "expected=started>0 started={} owner_snapshot={:?} operation={:?}",
+                        log.started.load(Ordering::SeqCst),
+                        owner.snapshot(),
+                        owner.operation(id),
+                    )
+                },
+            )
+            .await;
         }
         assert_eq!(log.started.load(Ordering::SeqCst), 0);
         assert_eq!(result, Err(LocalError::Deadline(id)));
@@ -5625,7 +6432,22 @@ async fn n09c_contended_get_resumes_its_credit_wait_without_dispatch() {
         let wrapped = Arc::clone(&wrapped);
         async move { wrapped.get(&key("n9c/first"), None, &limits(8 * MIB)).await }
     });
-    poll_until(|| owner.snapshot().predispatch_calls == 1).await;
+    poll_until(
+        "n09c first GET predispatch admission",
+        Some(id),
+        || owner.snapshot().predispatch_calls == 1,
+        || {
+            format!(
+                "expected=predispatch_calls==1 owner_snapshot={:?} operation={:?} store={{ {} }} available_credit={} available_permits={}",
+                owner.snapshot(),
+                owner.operation(id),
+                inner.diagnostic_state(),
+                owner.available_get_credit(),
+                owner.available_provider_calls(),
+            )
+        },
+    )
+    .await;
     // The second GET then observes the same still-undebited credit.
     let second = tokio::spawn({
         let wrapped = Arc::clone(&wrapped);
@@ -5635,9 +6457,40 @@ async fn n09c_contended_get_resumes_its_credit_wait_without_dispatch() {
                 .await
         }
     });
-    poll_until(|| owner.snapshot().predispatch_calls == 2).await;
+    poll_until(
+        "n09c second GET predispatch admission",
+        Some(id),
+        || owner.snapshot().predispatch_calls == 2,
+        || {
+            format!(
+                "expected=predispatch_calls==2 owner_snapshot={:?} operation={:?} store={{ {} }} available_credit={} available_permits={}",
+                owner.snapshot(),
+                owner.operation(id),
+                inner.diagnostic_state(),
+                owner.available_get_credit(),
+                owner.available_provider_calls(),
+            )
+        },
+    )
+    .await;
     tokio::time::advance(Duration::from_secs(8)).await;
-    poll_until(|| owner.available_get_credit() >= credit_units(8 * MIB)).await;
+    poll_until(
+        "n09c fresh credit available",
+        Some(id),
+        || owner.available_get_credit() >= credit_units(8 * MIB),
+        || {
+            format!(
+                "expected=available_get_credit>={} owner_snapshot={:?} operation={:?} store={{ {} }} available_credit={} available_permits={}",
+                credit_units(8 * MIB),
+                owner.snapshot(),
+                owner.operation(id),
+                inner.diagnostic_state(),
+                owner.available_get_credit(),
+                owner.available_provider_calls(),
+            )
+        },
+    )
+    .await;
     assert_eq!(inner.entry(CallMethod::Get), 0);
 
     // The holder settles: the first queued GET acquires the permit, debits and
@@ -5654,8 +6507,22 @@ async fn n09c_contended_get_resumes_its_credit_wait_without_dispatch() {
     // credit observation, debits nothing, and returns to the finite credit wait.
     inner.release(1);
     assert!(first.await.unwrap().is_ok());
-    poll_until(|| owner.snapshot().predispatch_calls == 1 && owner.available_provider_calls() == 1)
-        .await;
+    poll_until(
+        "n09c stale credit waiter resumes credit wait",
+        Some(id),
+        || owner.snapshot().predispatch_calls == 1 && owner.available_provider_calls() == 1,
+        || {
+            format!(
+                "expected=predispatch_calls==1&&available_provider_calls==1 owner_snapshot={:?} operation={:?} store={{ {} }} available_credit={} available_permits={}",
+                owner.snapshot(),
+                owner.operation(id),
+                inner.diagnostic_state(),
+                owner.available_get_credit(),
+                owner.available_provider_calls(),
+            )
+        },
+    )
+    .await;
     assert_eq!(
         inner.entry(CallMethod::Get),
         1,
@@ -6527,7 +7394,7 @@ async fn f04_credit_waiter_cannot_rewind_elapsed_credit() {
     // the key-specific witness rejects any early third entry and the direct
     // first poll plus global entry count rejects an early first entry.
     third_observer
-        .assert_no_key_entry_before_due(
+        .assert_no_entry_before_due(
             1,
             due,
             &mut third_watch,
@@ -6561,7 +7428,12 @@ async fn f04_credit_waiter_cannot_rewind_elapsed_credit() {
     advance_to_due(due, "f04 third GET due").await;
     let third_result = poll_ready(third.as_mut(), "f04 third GET due");
     assert!(third_result.is_ok());
-    third_observer.assert_key_entry_observed(&mut third_watch, 2, "f04 third GET entry");
+    third_observer.assert_key_entry_observed_at_or_after(
+        &mut third_watch,
+        2,
+        due,
+        "f04 third GET entry",
+    );
     assert_eq!(store.entry(CallMethod::Get), 2);
     assert_eq!(store.get_bytes(), 3 * MIB);
     assert_eq!(owner.available_get_credit(), 0);
@@ -6874,4 +7746,350 @@ async fn n07_withheld_local_waits_fail_bounded_with_last_state() {
         .try_wait_until(Duration::from_millis(50), &mut reached)
         .await
         .expect("positive store condition observes current state");
+}
+
+#[tokio::test(start_paused = true)]
+async fn n04_boundary_oracle_rejects_early_cancellation_and_accepts_due() {
+    let world = world_with(profile_both(4, 2, 2), share(1, 8, 32), policy_min(), 4);
+    let owner = world.owner();
+    admitted(&owner, world.reader);
+    let log = Arc::new(TaskLog::default());
+    let id = run_immediate(&owner, &log, OpenOutcome::Opened).await;
+    let scope = owner.store_scope(id).unwrap();
+    let store = RecordingStore::new(ObjectStoreCapabilities::IMMUTABLE_BASELINE);
+    let wrapped = Arc::new(scope.wrap(Arc::clone(&store)));
+    let waiting_key = key("n04/early-cancel");
+    let mut waiting = Box::pin({
+        let wrapped = Arc::clone(&wrapped);
+        let waiting_key = waiting_key.clone();
+        async move { wrapped.get(&waiting_key, None, &limits(MIB)).await }
+    });
+    poll_pending(
+        waiting.as_mut(),
+        "n04 early cancellation GET waits for credit",
+    );
+    assert_eq!(owner.snapshot().predispatch_calls, 1);
+    assert_eq!(owner.operation(id).unwrap().calls_waiting, 1);
+    assert_eq!(store.entry(CallMethod::Get), 0);
+    let due = Instant::now() + Duration::from_secs(1);
+    let cancel_at = due - Duration::from_micros(500);
+    let cancellation = scope.cancellation();
+    let inject_cancellation = cancellation.clone();
+    let injector = tokio::spawn(async move {
+        while Instant::now() < cancel_at {
+            tokio::task::yield_now().await;
+        }
+        inject_cancellation.cancel();
+    });
+    let error = assert_not_cancelled_before_due_with(
+        &cancellation,
+        due,
+        "n04 early cancellation control",
+        || {
+            poll_pending(waiting.as_mut(), "n04 early cancellation pre-due");
+        },
+        || {
+            format!(
+                "cancelled={} owner_snapshot={:?} operation={:?} store={{ {} }} available_credit={} available_permits={} cleanups={}",
+                cancellation.is_cancelled(),
+                owner.snapshot(),
+                owner.operation(id),
+                store.diagnostic_state(),
+                owner.available_get_credit(),
+                owner.available_provider_calls(),
+                log.cleanups.load(Ordering::SeqCst),
+            )
+        },
+        super::test_wait::LOCAL_WAIT_BOUND,
+    )
+    .await
+    .expect_err("early cancellation at due - 500 us must be rejected");
+    injector.await.expect("early cancellation injector joins");
+    assert_eq!(error.transition, "operation cancellation");
+    assert_eq!(error.stage, "n04 early cancellation control");
+    assert_eq!(error.observed_at, cancel_at);
+    assert_eq!(error.due, due);
+    assert!(
+        error
+            .to_string()
+            .contains("operation cancellation before virtual due instant"),
+        "{error}"
+    );
+    assert!(matches!(
+        poll_ready(waiting.as_mut(), "n04 early-cancelled GET"),
+        Err(ObjectStoreError::Cancelled)
+    ));
+    assert_eq!(store.entry(CallMethod::Get), 0);
+    assert_eq!(store.entered(), 0);
+    assert_eq!(store.get_bytes(), 0);
+    assert_eq!(log.cleanups.load(Ordering::SeqCst), 0);
+    assert_eq!(owner.snapshot().held.memory_mib(), 1024);
+    assert_eq!(owner.operation(id).unwrap().calls_waiting, 0);
+
+    // Due-time positive control: cancellation at the boundary is permitted.
+    let world = world_with(profile_both(4, 2, 2), share(1, 8, 32), policy_min(), 4);
+    let owner = world.owner();
+    admitted(&owner, world.reader);
+    let log = Arc::new(TaskLog::default());
+    let id = run_immediate(&owner, &log, OpenOutcome::Opened).await;
+    let scope = owner.store_scope(id).unwrap();
+    let store = RecordingStore::new(ObjectStoreCapabilities::IMMUTABLE_BASELINE);
+    let wrapped = Arc::new(scope.wrap(Arc::clone(&store)));
+    let waiting_key = key("n04/due-cancel");
+    let mut waiting = Box::pin({
+        let wrapped = Arc::clone(&wrapped);
+        let waiting_key = waiting_key.clone();
+        async move { wrapped.get(&waiting_key, None, &limits(MIB)).await }
+    });
+    poll_pending(
+        waiting.as_mut(),
+        "n04 due cancellation GET waits for credit",
+    );
+    let due = Instant::now() + Duration::from_secs(1);
+    let cancellation = scope.cancellation();
+    let inject_cancellation = cancellation.clone();
+    let injector = tokio::spawn(async move {
+        while Instant::now() < due {
+            tokio::task::yield_now().await;
+        }
+        inject_cancellation.cancel();
+    });
+    assert_not_cancelled_before_due(
+        &cancellation,
+        due,
+        "n04 due cancellation positive control",
+        || {
+            poll_pending(waiting.as_mut(), "n04 due cancellation pre-due");
+            assert_eq!(store.entry(CallMethod::Get), 0);
+        },
+        || {
+            format!(
+                "cancelled={} owner_snapshot={:?} operation={:?} store={{ {} }} cleanups={}",
+                cancellation.is_cancelled(),
+                owner.snapshot(),
+                owner.operation(id),
+                store.diagnostic_state(),
+                log.cleanups.load(Ordering::SeqCst),
+            )
+        },
+    )
+    .await;
+    injector.await.expect("due cancellation injector joins");
+    assert!(cancellation.is_cancelled());
+    assert!(matches!(
+        poll_ready(waiting.as_mut(), "n04 due-cancelled GET"),
+        Err(ObjectStoreError::Cancelled)
+    ));
+    assert_eq!(store.entry(CallMethod::Get), 0);
+    assert_eq!(store.entered(), 0);
+    assert_eq!(log.cleanups.load(Ordering::SeqCst), 0);
+    assert_eq!(owner.snapshot().held.memory_mib(), 1024);
+}
+
+#[tokio::test(start_paused = true)]
+async fn n10_boundary_oracle_rejects_early_release_and_ignores_unrelated() {
+    // Early exact-release inside the final millisecond while the watcher is
+    // active is rejected after the target's wait is armed.
+    let world = self::world();
+    let owner = Arc::new(world.owner());
+    admitted(&owner, world.reader);
+    let target_log = Arc::new(TaskLog::default());
+    let target = run_immediate(&owner, &target_log, OpenOutcome::Opened).await;
+    let target_pin = owner.pin(target).unwrap();
+    owner.cancel(target).unwrap();
+    assert_eq!(owner.operation(target).unwrap().phase, Phase::Retiring);
+    assert_eq!(owner.operation(target).unwrap().pins, 1);
+    assert_eq!(owner.snapshot().held.memory_mib(), 1024);
+    assert_eq!(target_log.cleanups.load(Ordering::SeqCst), 0);
+    let due = Instant::now() + Duration::from_secs(1);
+    let release_at = due - Duration::from_micros(500);
+    let inject_owner = Arc::clone(&owner);
+    let injector = tokio::spawn(async move {
+        while Instant::now() < release_at {
+            tokio::task::yield_now().await;
+        }
+        drop(target_pin);
+        assert!(inject_owner.operation(target).is_none());
+    });
+    let error = assert_no_release_before_due_with(
+        &owner,
+        target,
+        due,
+        "n10 early release control",
+        || {
+            assert_eq!(owner.operation(target).unwrap().phase, Phase::Retiring);
+            assert_eq!(owner.operation(target).unwrap().pins, 1);
+        },
+        super::test_wait::LOCAL_WAIT_BOUND,
+    )
+    .await
+    .expect_err("early exact release at due - 500 us must be rejected");
+    injector.await.expect("early release injector joins");
+    assert_eq!(error.transition, "operation release");
+    assert_eq!(error.stage, "n10 early release control");
+    assert_eq!(error.observed_at, release_at);
+    assert_eq!(error.due, due);
+    assert!(
+        error
+            .to_string()
+            .contains("operation release before virtual due instant"),
+        "{error}"
+    );
+    assert!(owner.operation(target).is_none());
+    assert_eq!(target_log.cleanups.load(Ordering::SeqCst), 1);
+    assert_eq!(owner.snapshot().released, 1);
+
+    // An unrelated operation release notification before due is ignored while
+    // the exact target record remains retained; the target releases only after
+    // its actual pin drop.
+    let world = self::world();
+    let owner = Arc::new(world.owner());
+    admitted(&owner, world.reader);
+    let target_log = Arc::new(TaskLog::default());
+    let target = run_immediate(&owner, &target_log, OpenOutcome::Opened).await;
+    let target_pin = owner.pin(target).unwrap();
+    owner.cancel(target).unwrap();
+    admitted(&owner, world.reader_b);
+    let other_log = Arc::new(TaskLog::default());
+    let other = run_immediate(&owner, &other_log, OpenOutcome::Opened).await;
+    let due = Instant::now() + Duration::from_secs(1);
+    let other_release_at = due - Duration::from_micros(500);
+    let inject_owner = Arc::clone(&owner);
+    let injector = tokio::spawn(async move {
+        while Instant::now() < other_release_at {
+            tokio::task::yield_now().await;
+        }
+        inject_owner.cancel(other).unwrap();
+        assert!(inject_owner.operation(other).is_none());
+    });
+    assert_no_release_before_due(&owner, target, due, "n10 unrelated release ignored", || {
+        let record = owner
+            .operation(target)
+            .expect("retained pin keeps the exact target record");
+        assert_eq!(record.phase, Phase::Retiring);
+        assert_eq!(record.pins, 1);
+        assert!(record.charged());
+        assert!(owner.snapshot().held.memory_mib() >= 1024);
+        assert_eq!(target_log.cleanups.load(Ordering::SeqCst), 0);
+    })
+    .await;
+    injector.await.expect("unrelated release injector joins");
+    assert!(owner.operation(other).is_none());
+    assert_eq!(other_log.cleanups.load(Ordering::SeqCst), 1);
+    assert_eq!(owner.operation(target).unwrap().phase, Phase::Retiring);
+    assert_eq!(owner.operation(target).unwrap().pins, 1);
+    assert_eq!(target_log.cleanups.load(Ordering::SeqCst), 0);
+    drop(target_pin);
+    assert!(owner.operation(target).is_none());
+    assert_eq!(target_log.cleanups.load(Ordering::SeqCst), 1);
+
+    // Due-time positive control: release at the exact due instant is allowed.
+    let world = self::world();
+    let owner = Arc::new(world.owner());
+    admitted(&owner, world.reader);
+    let target_log = Arc::new(TaskLog::default());
+    let target = run_immediate(&owner, &target_log, OpenOutcome::Opened).await;
+    let target_pin = owner.pin(target).unwrap();
+    owner.cancel(target).unwrap();
+    let due = Instant::now() + Duration::from_secs(1);
+    let inject_owner = Arc::clone(&owner);
+    let injector = tokio::spawn(async move {
+        while Instant::now() < due {
+            tokio::task::yield_now().await;
+        }
+        drop(target_pin);
+        assert!(inject_owner.operation(target).is_none());
+    });
+    assert_no_release_before_due(
+        &owner,
+        target,
+        due,
+        "n10 due release positive control",
+        || {
+            assert_eq!(owner.operation(target).unwrap().phase, Phase::Retiring);
+            assert_eq!(owner.operation(target).unwrap().pins, 1);
+        },
+    )
+    .await;
+    injector.await.expect("due release injector joins");
+    assert!(owner.operation(target).is_none());
+    assert_eq!(target_log.cleanups.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn n07_withheld_poll_until_reports_stage_operation_and_last_state() {
+    let world = world_with(profile_both(4, 2, 2), share(1, 8, 32), policy_min(), 4);
+    let owner = world.owner();
+    admitted(&owner, world.reader);
+    let log = Arc::new(TaskLog::default());
+    let id = run_immediate(&owner, &log, OpenOutcome::Opened).await;
+    let scope = owner.store_scope(id).unwrap();
+    let store = RecordingStore::new(ObjectStoreCapabilities::IMMUTABLE_BASELINE);
+    let wrapped = Arc::new(scope.wrap(Arc::clone(&store)));
+    let waiting_key = key("n07/withheld-poll");
+    let mut waiting = Box::pin({
+        let wrapped = Arc::clone(&wrapped);
+        let waiting_key = waiting_key.clone();
+        async move { wrapped.get(&waiting_key, None, &limits(MIB)).await }
+    });
+    poll_pending(waiting.as_mut(), "n07 withheld poll GET waits for credit");
+    assert_eq!(owner.snapshot().predispatch_calls, 1);
+    assert_eq!(owner.operation(id).unwrap().calls_waiting, 1);
+    assert_eq!(store.entered(), 0);
+
+    let error = try_poll_until(
+        "n07 withheld predicate",
+        Some(id),
+        Duration::from_millis(50),
+        || owner.snapshot().predispatch_calls == 0,
+        || {
+            format!(
+                "expected=predispatch_calls==0 owner_snapshot={:?} operation={:?} store={{ {} }} available_credit={} available_permits={} cleanups={}",
+                owner.snapshot(),
+                owner.operation(id),
+                store.diagnostic_state(),
+                owner.available_get_credit(),
+                owner.available_provider_calls(),
+                log.cleanups.load(Ordering::SeqCst),
+            )
+        },
+    )
+    .await
+    .expect_err("withheld predicate must time out with last state");
+    assert!(
+        error.contains("poll_until timed out")
+            && error.contains("stage=n07 withheld predicate")
+            && error.contains("expected=predicate")
+            && error.contains("owner_snapshot=")
+            && error.contains("operation=Some")
+            && error.contains("store={ entered=0")
+            && error.contains("available_credit=")
+            && error.contains("available_permits=")
+            && error.contains("cleanups=0"),
+        "{error}"
+    );
+    assert_eq!(store.entered(), 0);
+    assert_eq!(store.entry(CallMethod::Get), 0);
+    assert_eq!(store.get_bytes(), 0);
+    assert_eq!(log.cleanups.load(Ordering::SeqCst), 0);
+    assert_eq!(owner.snapshot().predispatch_calls, 1);
+    assert_eq!(owner.operation(id).unwrap().calls_waiting, 1);
+    assert_eq!(owner.snapshot().held.memory_mib(), 1024);
+
+    // Positive control observes the established waiting state.
+    try_poll_until(
+        "n07 withheld predicate positive",
+        Some(id),
+        Duration::from_millis(50),
+        || owner.snapshot().predispatch_calls == 1,
+        || "expected=predispatch_calls==1".to_owned(),
+    )
+    .await
+    .expect("matching predicate settles immediately");
+
+    drop(waiting);
+    assert_eq!(owner.snapshot().predispatch_calls, 0);
+    assert_eq!(owner.operation(id).unwrap().calls_waiting, 0);
+    assert_eq!(store.entered(), 0, "no provider entry from abandoned wait");
+    assert_eq!(log.cleanups.load(Ordering::SeqCst), 0);
 }
