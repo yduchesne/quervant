@@ -19,7 +19,7 @@
 
 **D05 completed implementation inputs** — [Search Node lifecycle decisions](D05-SEARCH-NODE-ARCHITECTURE.md), [complexity assessment and split rationale](D05-ROADMAP-ASSESSMENT.md) and [Codegrinder roadmap](D05-SEARCH-NODE-ROADMAP.md). The D05 decisions govern the new host, enrolment and compatibility extensions. D01–D04 documents still describe their delivered baselines. See [D05 closeout](D05-CLOSEOUT.md) for the merged implementation and handoff.
 
-**D06-PRE selected implementation inputs** — [Scalable control plane and resource-driven admission](D06-PRE-CONTROL-PLANE-ARCHITECTURE.md), [assessment](D06-PRE-ROADMAP-ASSESSMENT.md) and [Codegrinder roadmap](D06-PRE-CONTROL-PLANE-ROADMAP.md). [grind.toml](../../grind.toml) selects the shared test safeguards first.
+**D06-PRE selected implementation inputs** — [Scalable control plane and resource-driven admission](D06-PRE-CONTROL-PLANE-ARCHITECTURE.md), [assessment](D06-PRE-ROADMAP-ASSESSMENT.md) and [Codegrinder roadmap](D06-PRE-CONTROL-PLANE-ROADMAP.md). [grind.toml](../../grind.toml) selects D06-PRE-SYNC for distributed test synchronization first, followed by D06-PRE-A0 for fixture resource safeguards.
 
 **D06 deferred implementation inputs** — [Distributed ingestion architecture](D06-INGESTION-ARCHITECTURE.md), [complexity assessment](D06-ROADMAP-ASSESSMENT.md), and [Codegrinder roadmap](D06-INGESTION-ROADMAP.md). Select ingestion in a separate maintainer change after D06-PRE closeout. Runtime delivery remains pending.
 

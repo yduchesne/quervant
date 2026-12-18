@@ -1,7 +1,7 @@
 # D06-PRE — Scalable control plane and resource-driven admission implementation roadmap
 
 version: 2
-roadmap-revision: d06-pre-v1
+roadmap-revision: d06-pre-v2
 base-branch: main
 command-timeout-seconds: 7200
 merge-mode: auto
@@ -11,6 +11,62 @@ required-checks:
 <!--
 Start after the design is merged on main. D01–D05 are external prerequisites. See docs/distributed/D06-PRE-ROADMAP-ASSESSMENT.md. All entries require independent review and the required hosted rust check. Use existing repository-owned real runners and native assertions. No separate Codegrinder fixture declarations. Select ingestion only through a later operator closeout.
 -->
+
+## D06-PRE-SYNC: Make distributed concurrency tests prove ordering and cleanup
+
+### Status
+PENDING
+
+### Goal
+Resolve all eight findings from the distributed test synchronization review of `6c14c5b` on fresh main. Source paths in the acceptance criteria are relative to `crates/quervant-distributed/`. Limit changes to tests, test-only hooks and necessary test support. Preserve production behavior, protocols, coverage thresholds, runner selection, the D05-I guarded handoff and the Coordinator worker settlement checks.
+
+Prove each transition with an observed event or state tied to the operation under test. Bound waits and report the last observed state on failure. Allow sleeps to pace bounded predicate checks. Never use elapsed time, a fixed yield count, an unpolled task, a larger timeout or a rerun as proof of progress. Use controlled delays and negative cases to show the assertions detect the wrong ordering. Keep real clocks for external work and use virtual time for controlled retry schedules.
+
+Apply docs/TESTING.md, docs/QA_EXECUTION_POLICY.md, docs/DETAILED_PR_PLAN_AUTHORING_GUIDE.md and the existing D03–D05 contracts. PLAN and REPLAN must include AUTO-RESOLVE for necessary in-scope edits to any allowed path, exact test targets and all affected feature regimes. Preserve operator ownership of roadmaps, architecture and grind.toml. Run mandatory Checks and applicable QA gates. Repair in-scope failures and rerun affected gates. Require independent review and the hosted `rust` check. Escalate any production defect separately without weakening the tests.
+
+Use the existing authenticated etcd and scoped RustFS runners serially at their current scale and limits. Do not add clusters or scale workloads. D06-PRE-A0 owns the new fixture safeguards and combined 20,000,000,000-byte limit in docs/distributed/D06-PRE-CONTROL-PLANE-ARCHITECTURE.md §8.1. Keep SYNC independent of that monitor.
+
+### Dependencies
+- none
+
+### Acceptance
+- **F1. etcd cold misses.** In `src/control/etcd.rs`, make `cache_serializes_only_one_cold_miss_per_slot` await the first dial's release and check that the send succeeds. Poll the second acquisition future directly to `Pending` at the initialization lock while the slot is empty. Require exactly one dial before and after release, identical clients and the same generation. Detect early completion and an independent second dial.
+- **F2. Writer and store contention.** In `src/local/writer_tests.rs` T3 and `tests/support/writer_real.rs` R13, hold the first publication and prove the second `operate_write` reaches the held same-shard lane. Poll the pinned operation directly or observe contention at the lock. Verify no additional open, upload or publication before release, then finish the same operation and verify generations 1 and 2. In `src/local/tests.rs` T06 prove the third request reaches the two-permit limit before releasing a permit and verify the peak stays at two. Detect bypass in each case.
+- **F3. Quarantine and lock ownership.** In `src/host/tests/real.rs` R08 and `src/host/test_support.rs`, acknowledge entry into blocked reconciliation before TERM. Preserve the initial busy check. After release observe settlement and probe `NodeRootLock` directly as in R10. Accept release while the owner is alive only after verified clean settlement. For retained ownership require `LockBusy`, terminate and reap the owner, then prove acquisition. Child startup delays or timeout cannot prove acquisition. Preserve etcd and successor checks. Drive the `src/host/node.rs` quarantine control through its early-drop decision before checking both lock outcomes.
+- **F4. Publication and activation gates.** In `src/control/tests/allocation.rs`, `src/control/tests/publication_g2.rs`, `src/control/tests/publication_g2_real.rs` and `src/host/tests/real.rs`, require explicit release at live create, compare-and-swap, recovery and activation gates. Test normal release, sender loss and expiry. Surface failures at the exact stage. Before submission require zero forwarded calls on gate failure. When a gate fails after apply, preserve exactly one committed effect and withhold ordinary success. Preserve deliberate cancellation by dropping the operation first.
+- **F5. Host lifecycle.** Replace fixed waits in `src/host/tests/real.rs` with evidence for the exact cycle. R04 must observe the fresh leader's probe and outcome while the old incarnation is still live, unchanged placement and revision, and any claimed renewal. R05 must observe successful renewal of the original lease during Coordinator absence with unchanged epoch and identity. R06 must observe the successor processing the assignment and refusing readiness due to the dirty workspace. Preserve residue, authority, object and shutdown checks. Withholding each cycle must prevent success.
+- **F6. Cleanup and release.** Replace yield budgets in `src/local/reader_tests.rs`, `src/local/writer_tests.rs` and `src/local/tests.rs`. Use `wait_settled` or `wait_released` for the exact operation as appropriate, or register for notification and recheck the required predicate. Cover delayed cleanup, a retained pin preventing release and injected refusal retaining the exact pending cleanup record.
+- **F7. Retry timing and startup.** In `src/control/tests/publication_service_native.rs` observe scheduled retries and actual attempt times. Assert no early retry and delays of 1, 2, 4 and 5 seconds across renewal. Complete the first instruction, then induce a retry on a second instruction and verify the delay resets to one second. In `src/host/node.rs` bound startup and signal pending membership tick entry before cancellation. In `src/rpc/server.rs` observe `ProbeEvent::Start` before dropping the shutdown guard. Check task joins, cancellation and drain. Detect missing starts, premature retries, incorrect resets and worker failure.
+- **F8. Listener shutdown.** In `src/host/tests/integration_i.rs` retain and await the `CountingForwardRelay` and `RefusingTcpListener` join handles by mutable reference. Propagate panic and timeout, abort and reap on timeout, and verify child cleanup and listener release before reuse. Exercise normal exit, panic and delayed cancellation. No detached tasks or silent shutdown failure.
+- Use native assertions under the default test configuration and all-feature coverage. Run the full applicable service suites, including real writer R13 and host R04–R06 and R08. Require missing cases and failed prerequisites to fail verification. Preserve existing runner registration and independent state checks. No smoke-only substitution, log-based acceptance or new evidence files.
+
+### Allowed Paths
+- crates/**
+- tests/**
+- benchmarks/**
+- scripts/**
+- .github/workflows/**
+- .github/actions/**
+- Cargo.toml
+- Cargo.lock
+- .cargo/config.toml
+- rust-toolchain.toml
+- install.sh
+- disk-cleanup.sh
+- disk-cleanup-schedule.sh
+- docs/TESTING.md
+- docs/QA_EXECUTION_POLICY.md
+- docs/distributed/[0-9][0-9]-*.md
+
+### Checks
+- cargo fmt --all -- --check
+- cargo fetch --locked && PROTOC="$(python3 tests/etcd/protoc-path.py)" && export PROTOC && cargo clippy --locked -p quervant-distributed --all-targets --all-features -- -D warnings
+- cargo fetch --locked && PROTOC="$(python3 tests/etcd/protoc-path.py)" && export PROTOC && cargo llvm-cov --locked -p quervant-distributed --all-targets --all-features --no-cfg-coverage --fail-under-lines 85
+- cargo fetch --locked && PROTOC="$(python3 tests/etcd/protoc-path.py)" && export PROTOC && RUSTDOCFLAGS="-D warnings" cargo doc --locked -p quervant-distributed --all-features --no-deps
+- git diff --check
+- bash tests/etcd/run.sh
+- bash tests/distributed/run-publication.sh
+- python3 -m unittest discover -s tests/qa -p 'test_*.py'
 
 ## D06-PRE-A0: Enforce real fixture resource limits and verify owned cleanup
 
@@ -23,7 +79,7 @@ Implement §8 and docs/distributed/D06-INGESTION-ARCHITECTURE.md §9 in test sup
 Apply docs/distributed/D06-PRE-CONTROL-PLANE-ARCHITECTURE.md, docs/distributed/D03-COORDINATOR-PLACEMENT.md, docs/distributed/D04-PUBLICATION-AUTHORITY.md, docs/distributed/D05-SEARCH-NODE-ARCHITECTURE.md, docs/HIGH_PERFORMANCE_ENGINEERING_GUIDE.md, docs/QA_EXECUTION_POLICY.md and docs/DETAILED_PR_PLAN_AUTHORING_GUIDE.md against fresh main after the design and dependencies merge. Preserve standalone Core, legacy behavior, existing QA, independent review and required hosted rust. Roadmaps, architecture decisions and grind.toml are operator-owned. PLAN and REPLAN must include AUTO-RESOLVE for necessary in-scope edits to any allowed path, including files absent from the first map. Specify exact design, work bounds, commands and feature regimes for every affected crate. Run mandatory Checks and additional QA gates. Own real runner registration and CI selection when behavior first becomes executable. Follow §8 for every test, including the shared 20,000,000,000-byte storage limit for the real fixture. High counts use compact metadata and zero shard engines. Repair in-scope failures and rerun affected gates. Escalate evidenced blockers or architectural conflicts. Codegrinder owns verification, review, publication, hosted CI and merge.
 
 ### Dependencies
-- none
+- D06-PRE-SYNC
 
 ### Acceptance
 - Keep D06-PRE and D06 real cases serial on one small cluster using at most two real data shards and bounded documents, versions, caches and output. Explicitly budget the temporary files, etcd, local provider, concurrent processes and workspace overlap. Never create real or memory-backed engines for high-count routing tests.
