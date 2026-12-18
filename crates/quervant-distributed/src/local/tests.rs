@@ -26,6 +26,7 @@ use quervant_objectstore::{
 };
 use tokio::sync::{Semaphore, oneshot};
 use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
 
 use super::store::{CreditWaitHook, MAX_GET_BYTES};
 use super::*;
@@ -1650,6 +1651,12 @@ async fn t08_empty_queue_bounds_and_event_order_are_bounded() {
 // A bounded recording `ObjectStore` used as the real wrapper target.
 // ---------------------------------------------------------------------------
 
+struct KeyEntryWatch {
+    method: CallMethod,
+    key: Option<ObjectKey>,
+    sender: oneshot::Sender<()>,
+}
+
 struct RecordingStore {
     capabilities: ObjectStoreCapabilities,
     entered: AtomicU32,
@@ -1663,6 +1670,7 @@ struct RecordingStore {
     fail_next: AtomicBool,
     gate: Option<Arc<Semaphore>>,
     changed: tokio::sync::Notify,
+    entry_watch: Mutex<Option<KeyEntryWatch>>,
 }
 
 struct InFlight<'a>(&'a RecordingStore);
@@ -1689,6 +1697,7 @@ impl RecordingStore {
             fail_next: AtomicBool::new(false),
             gate: None,
             changed: tokio::sync::Notify::new(),
+            entry_watch: Mutex::new(None),
         })
     }
 
@@ -1706,6 +1715,7 @@ impl RecordingStore {
             fail_next: AtomicBool::new(false),
             gate: Some(Arc::new(Semaphore::new(0))),
             changed: tokio::sync::Notify::new(),
+            entry_watch: Mutex::new(None),
         })
     }
 
@@ -1715,6 +1725,36 @@ impl RecordingStore {
         self.entered.fetch_add(1, Ordering::SeqCst);
         self.changed.notify_waiters();
         InFlight(self)
+    }
+
+    /// Arm one one-shot provider-entry witness before the exact call is polled.
+    fn watch_entry(&self, method: CallMethod, key: Option<&ObjectKey>) -> oneshot::Receiver<()> {
+        let (sender, receiver) = oneshot::channel();
+        let mut slot = self.entry_watch.lock().expect("entry watch lock");
+        assert!(slot.is_none(), "a one-shot entry witness is already armed");
+        *slot = Some(KeyEntryWatch {
+            method,
+            key: key.cloned(),
+            sender,
+        });
+        receiver
+    }
+
+    fn observe_entry(&self, method: CallMethod, key: &ObjectKey) {
+        let sender = {
+            let mut slot = self.entry_watch.lock().expect("entry watch lock");
+            let matches = slot.as_ref().is_some_and(|watch| {
+                watch.method == method && watch.key.as_ref().is_none_or(|expected| expected == key)
+            });
+            if matches {
+                Some(slot.take().expect("matching entry watch").sender)
+            } else {
+                None
+            }
+        };
+        if let Some(sender) = sender {
+            let _ = sender.send(());
+        }
     }
 
     async fn wait_until(&self, mut predicate: impl FnMut(&Self) -> bool) {
@@ -1819,7 +1859,7 @@ impl ObjectStore for RecordingStore {
 
     async fn put(
         &self,
-        _key: &ObjectKey,
+        key: &ObjectKey,
         _expected: &ContentDescriptor,
         _body: &[u8],
         _precondition: PutPrecondition,
@@ -1827,6 +1867,7 @@ impl ObjectStore for RecordingStore {
     ) -> Result<PutOutcome, ObjectStoreError> {
         self.put_entries.fetch_add(1, Ordering::SeqCst);
         let _guard = self.enter();
+        self.observe_entry(CallMethod::Put, key);
         self.park().await;
         self.maybe_fail()?;
         Ok(PutOutcome::Created)
@@ -1834,12 +1875,13 @@ impl ObjectStore for RecordingStore {
 
     async fn get(
         &self,
-        _key: &ObjectKey,
+        key: &ObjectKey,
         _range: Option<ByteRange>,
         limits: &TransferLimits,
     ) -> Result<Vec<u8>, ObjectStoreError> {
         self.get_entries.fetch_add(1, Ordering::SeqCst);
         let _guard = self.enter();
+        self.observe_entry(CallMethod::Get, key);
         self.park().await;
         self.get_bytes.fetch_add(limits.max_bytes, Ordering::SeqCst);
         self.maybe_fail()?;
@@ -1849,6 +1891,7 @@ impl ObjectStore for RecordingStore {
     async fn head(&self, key: &ObjectKey) -> Result<ObjectMetadata, ObjectStoreError> {
         self.head_entries.fetch_add(1, Ordering::SeqCst);
         let _guard = self.enter();
+        self.observe_entry(CallMethod::Head, key);
         self.park().await;
         self.maybe_fail()?;
         Ok(ObjectMetadata::new(
@@ -1858,9 +1901,10 @@ impl ObjectStore for RecordingStore {
         ))
     }
 
-    async fn delete(&self, _key: &ObjectKey) -> Result<(), ObjectStoreError> {
+    async fn delete(&self, key: &ObjectKey) -> Result<(), ObjectStoreError> {
         self.delete_entries.fetch_add(1, Ordering::SeqCst);
         let _guard = self.enter();
+        self.observe_entry(CallMethod::Delete, key);
         self.park().await;
         self.maybe_fail()
     }
@@ -1892,6 +1936,333 @@ async fn poll_until(condition: impl Fn() -> bool) {
         );
         tokio::task::yield_now().await;
     }
+}
+
+fn poll_pending<F: std::future::Future>(mut future: std::pin::Pin<&mut F>, label: &str) {
+    let waker = std::task::Waker::noop();
+    let mut context = std::task::Context::from_waker(waker);
+    assert!(
+        matches!(future.as_mut().poll(&mut context), std::task::Poll::Pending),
+        "{label}: expected Pending at its synchronization boundary, but it was Ready"
+    );
+}
+
+fn poll_ready<F: std::future::Future>(mut future: std::pin::Pin<&mut F>, label: &str) -> F::Output {
+    let waker = std::task::Waker::noop();
+    let mut context = std::task::Context::from_waker(waker);
+    match future.as_mut().poll(&mut context) {
+        std::task::Poll::Ready(output) => output,
+        std::task::Poll::Pending => panic!(
+            "{label}: expected Ready at its synchronization boundary, but it remained Pending"
+        ),
+    }
+}
+
+async fn advance_to_due(due: Instant, stage: &str) {
+    let now = Instant::now();
+    assert!(
+        now <= due,
+        "{stage}: virtual clock passed due instant {due:?} at {now:?}"
+    );
+    if now < due {
+        tokio::time::advance(due - now).await;
+    }
+}
+
+async fn wait_for_method_entry_above(
+    store: &RecordingStore,
+    method: CallMethod,
+    expected_before: u32,
+) {
+    loop {
+        let changed = store.changed.notified();
+        tokio::pin!(changed);
+        changed.as_mut().enable();
+        if store.entry(method) > expected_before {
+            return;
+        }
+        changed.await;
+    }
+}
+
+struct StoreObserver<'a> {
+    owner: &'a LocalOwner,
+    store: &'a RecordingStore,
+    method: CallMethod,
+    key: &'a ObjectKey,
+}
+
+impl<'a> StoreObserver<'a> {
+    fn new(
+        owner: &'a LocalOwner,
+        store: &'a RecordingStore,
+        method: CallMethod,
+        key: &'a ObjectKey,
+    ) -> Self {
+        Self {
+            owner,
+            store,
+            method,
+            key,
+        }
+    }
+
+    fn diagnostic(&self, stage: &str, expected_entries: u32, due: Option<Instant>) -> String {
+        format!(
+            "key={} method={:?} stage={stage} expected_entries={expected_entries} expected_virtual_due={due:?} last_state={{entered={}, active={}, peak={}, get_bytes={}, put_entries={}, get_entries={}, head_entries={}, delete_entries={}}} owner_snapshot={:?} available_credit={} available_permits={}",
+            self.key.as_str(),
+            self.method,
+            self.store.entered(),
+            self.store.active(),
+            self.store.peak(),
+            self.store.get_bytes(),
+            self.store.put_entries.load(Ordering::SeqCst),
+            self.store.get_entries.load(Ordering::SeqCst),
+            self.store.head_entries.load(Ordering::SeqCst),
+            self.store.delete_entries.load(Ordering::SeqCst),
+            self.owner.snapshot(),
+            self.owner.available_get_credit(),
+            self.owner.available_provider_calls(),
+        )
+    }
+
+    fn assert_entry_count(&self, expected_entries: u32, stage: &str) {
+        if self.store.entry(self.method) != expected_entries {
+            panic!(
+                "unexpected provider entry count: {}",
+                self.diagnostic(stage, expected_entries, None)
+            );
+        }
+    }
+
+    async fn wait_entry_count(&self, expected_entries: u32, due: Instant, stage: &str) {
+        let mut deadline = super::test_wait::Deadline::new(super::test_wait::LOCAL_WAIT_BOUND);
+        loop {
+            let changed = self.store.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            let actual = self.store.entry(self.method);
+            if actual == expected_entries {
+                return;
+            }
+            if actual > expected_entries {
+                panic!(
+                    "provider entered more times than expected: {}",
+                    self.diagnostic(stage, expected_entries, Some(due))
+                );
+            }
+            tokio::select! {
+                () = changed => {}
+                () = deadline.expired() => {
+                    panic!(
+                        "provider entry not observed within {:?}: {}",
+                        super::test_wait::LOCAL_WAIT_BOUND,
+                        self.diagnostic(stage, expected_entries, Some(due))
+                    );
+                }
+            }
+        }
+    }
+
+    async fn assert_no_entry_before_due(
+        &self,
+        expected_entries: u32,
+        due: Instant,
+        stage: &str,
+        mut at_pre_due: impl FnMut(),
+    ) {
+        let pre_due = due
+            .checked_sub(Duration::from_millis(1))
+            .expect("pre-due instant");
+        let now = Instant::now();
+        assert!(
+            now < due,
+            "pre-due check starts at or after due: {}",
+            self.diagnostic(stage, expected_entries, Some(due))
+        );
+        if now < pre_due {
+            tokio::time::advance(pre_due - now).await;
+        }
+        at_pre_due();
+        let early = wait_for_method_entry_above(self.store, self.method, expected_entries);
+        tokio::pin!(early);
+        let premature = tokio::select! {
+            biased;
+            () = &mut early => true,
+            () = tokio::time::sleep_until(pre_due) => false,
+        };
+        if premature || self.store.entry(self.method) != expected_entries {
+            panic!(
+                "provider entry before virtual due instant: {}",
+                self.diagnostic(stage, expected_entries, Some(due))
+            );
+        }
+    }
+
+    async fn assert_no_key_entry_before_due(
+        &self,
+        expected_entries: u32,
+        due: Instant,
+        watch: &mut oneshot::Receiver<()>,
+        stage: &str,
+        mut at_pre_due: impl FnMut(),
+    ) {
+        let pre_due = due
+            .checked_sub(Duration::from_millis(1))
+            .expect("pre-due instant");
+        let now = Instant::now();
+        assert!(
+            now < due,
+            "pre-due check starts at or after due: {}",
+            self.diagnostic(stage, expected_entries, Some(due))
+        );
+        if now < pre_due {
+            tokio::time::advance(pre_due - now).await;
+        }
+        at_pre_due();
+        let premature = tokio::select! {
+            biased;
+            result = &mut *watch => Some(result),
+            () = tokio::time::sleep_until(pre_due) => None,
+        };
+        if let Some(result) = premature {
+            panic!(
+                "provider entry before virtual due instant: key_entry_signal={result:?} {}",
+                self.diagnostic(stage, expected_entries, Some(due))
+            );
+        }
+        if self.store.entry(self.method) != expected_entries {
+            panic!(
+                "provider entry count changed before virtual due instant: {}",
+                self.diagnostic(stage, expected_entries, Some(due))
+            );
+        }
+    }
+
+    fn assert_key_entry_observed(
+        &self,
+        watch: &mut oneshot::Receiver<()>,
+        expected_entries: u32,
+        stage: &str,
+    ) {
+        if watch.try_recv().is_err() {
+            panic!(
+                "expected key provider entry was not observed: {}",
+                self.diagnostic(stage, expected_entries, None)
+            );
+        }
+        self.assert_entry_count(expected_entries, stage);
+    }
+
+    fn assert_key_entry_not_observed(&self, watch: &mut oneshot::Receiver<()>, stage: &str) {
+        if !matches!(watch.try_recv(), Err(oneshot::error::TryRecvError::Empty)) {
+            panic!(
+                "unexpected key provider entry: {}",
+                self.diagnostic(stage, self.store.entry(self.method), None)
+            );
+        }
+    }
+}
+
+async fn assert_not_cancelled_before_due(
+    cancellation: &CancellationToken,
+    due: Instant,
+    stage: &str,
+    mut at_pre_due: impl FnMut(),
+) {
+    let pre_due = due
+        .checked_sub(Duration::from_millis(1))
+        .expect("pre-due instant");
+    let now = Instant::now();
+    assert!(
+        now < due,
+        "{stage}: cancellation pre-due check starts at or after due instant {due:?}"
+    );
+    let cancelled = cancellation.cancelled();
+    tokio::pin!(cancelled);
+    if now < pre_due {
+        tokio::time::advance(pre_due - now).await;
+    }
+    at_pre_due();
+    let premature = tokio::select! {
+        biased;
+        () = &mut cancelled => true,
+        () = tokio::time::sleep_until(pre_due) => false,
+    };
+    assert!(
+        !premature && !cancellation.is_cancelled(),
+        "{stage}: operation cancelled before virtual due instant {due:?}"
+    );
+}
+
+async fn run_serial_budget_get(
+    owner: &LocalOwner,
+    store: &RecordingStore,
+    wrapped: Arc<ScopedObjectStore<RecordingStore>>,
+    operation_id: LocalOperationId,
+    key: &ObjectKey,
+    bytes: u64,
+    stage: &str,
+) -> Result<Vec<u8>, ObjectStoreError> {
+    let observer = StoreObserver::new(owner, store, CallMethod::Get, key);
+    let expected_before = store.entry(CallMethod::Get);
+    let expected_after = expected_before + 1;
+    let mut request = Box::pin({
+        let wrapped = Arc::clone(&wrapped);
+        let key = key.clone();
+        async move { wrapped.get(&key, None, &limits(bytes)).await }
+    });
+    poll_pending(request.as_mut(), stage);
+    assert_eq!(owner.snapshot().predispatch_calls, 1, "{stage}");
+    assert_eq!(
+        owner.operation(operation_id).unwrap().calls_waiting,
+        1,
+        "{stage}"
+    );
+    observer.assert_entry_count(expected_before, stage);
+    let due = Instant::now() + Duration::from_secs(bytes / MIB);
+    observer
+        .assert_no_entry_before_due(expected_before, due, stage, || {
+            poll_pending(request.as_mut(), stage);
+        })
+        .await;
+    advance_to_due(due, stage).await;
+    let result = poll_ready(request.as_mut(), stage);
+    observer.assert_entry_count(expected_after, stage);
+    assert_eq!(owner.snapshot().predispatch_calls, 0, "{stage}");
+    result
+}
+
+async fn assert_no_release_before_due(
+    owner: &LocalOwner,
+    due: Instant,
+    stage: &str,
+    mut at_pre_due: impl FnMut(),
+) {
+    let pre_due = due
+        .checked_sub(Duration::from_millis(1))
+        .expect("pre-due instant");
+    let now = Instant::now();
+    assert!(
+        now < due,
+        "{stage}: release pre-due check starts at or after due instant {due:?}"
+    );
+    let released = owner.inner.released.notified();
+    tokio::pin!(released);
+    released.as_mut().enable();
+    if now < pre_due {
+        tokio::time::advance(pre_due - now).await;
+    }
+    at_pre_due();
+    let premature = tokio::select! {
+        biased;
+        () = &mut released => true,
+        () = tokio::time::sleep_until(pre_due) => false,
+    };
+    assert!(
+        !premature,
+        "{stage}: operation released before virtual boundary {due:?}"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1976,19 +2347,41 @@ async fn t06_node_wide_call_bound_cancellation_and_error_fidelity() {
     let a = get(Arc::clone(&guarded), "b/one");
     let b = get(Arc::clone(&guarded), "b/two");
     parked.wait_until(|store| store.entered() == 2).await;
-    cancel_owner.cancel(cancel_id).unwrap();
-    let late_wrapped = Arc::clone(&guarded);
-    let late = Box::pin(async move { late_wrapped.get(&key("b/three"), None, &limits(0)).await });
+    let late_key = key("b/three");
+    let late_observer = StoreObserver::new(&cancel_owner, &parked, CallMethod::Get, &late_key);
+    let mut late_watch = parked.watch_entry(CallMethod::Get, Some(&late_key));
+    let mut late = Box::pin({
+        let guarded = Arc::clone(&guarded);
+        let late_key = late_key.clone();
+        async move { guarded.get(&late_key, None, &limits(0)).await }
+    });
+    poll_pending(late.as_mut(), "t06 late GET waits for the retained permit");
+    assert_eq!(cancel_owner.snapshot().predispatch_calls, 1);
+    assert_eq!(cancel_owner.operation(cancel_id).unwrap().calls_waiting, 1);
+    assert_eq!(cancel_owner.available_provider_calls(), 0);
     assert_eq!(
         parked.entered(),
         2,
         "no dispatch without a free retained permit"
     );
+    cancel_owner.cancel(cancel_id).unwrap();
+    assert_eq!(
+        cancel_owner.operation(cancel_id).unwrap().phase,
+        Phase::Retiring
+    );
     parked.release(1);
-    let third_result = late.await;
-    assert!(matches!(third_result, Err(ObjectStoreError::Cancelled)));
-    assert_eq!(parked.entered(), 2, "cancelled waiter never dispatches");
     parked.wait_until(|store| store.active() == 1).await;
+    assert_eq!(parked.entered(), 2, "cancelled waiter is not polled yet");
+    let third_result = poll_ready(late.as_mut(), "t06 cancelled GET after permit release");
+    assert!(matches!(third_result, Err(ObjectStoreError::Cancelled)));
+    assert_eq!(
+        parked.entered(),
+        2,
+        "cancelled waiter never dispatches even with a free permit"
+    );
+    assert_eq!(cancel_owner.available_provider_calls(), 1);
+    late_observer.assert_entry_count(2, "t06 cancelled GET");
+    late_observer.assert_key_entry_not_observed(&mut late_watch, "t06 cancelled GET");
     assert_eq!(
         parked.active(),
         1,
@@ -2024,26 +2417,41 @@ async fn t06_node_wide_call_bound_cancellation_and_error_fidelity() {
         }
     });
     serial.wait_until(|store| store.entered() == 1).await;
-    let get_handle = get(Arc::clone(&shared), "c/get");
-    let head_handle = tokio::spawn({
+    let mut get_waiter = Box::pin({
+        let shared = Arc::clone(&shared);
+        async move { shared.get(&key("c/get"), None, &limits(0)).await }
+    });
+    let mut head_waiter = Box::pin({
         let shared = Arc::clone(&shared);
         async move { shared.head(&key("c/head")).await }
     });
-    let delete_handle = tokio::spawn({
+    let mut delete_waiter = Box::pin({
         let shared = Arc::clone(&shared);
         async move { shared.delete(&key("c/delete")).await }
     });
-    for _ in 0..8 {
-        tokio::task::yield_now().await;
-    }
+    poll_pending(get_waiter.as_mut(), "t06 GET waits for the shared permit");
+    assert_eq!(single_owner.snapshot().predispatch_calls, 1);
+    assert_eq!(single_owner.operation(single_id).unwrap().calls_waiting, 1);
+    poll_pending(head_waiter.as_mut(), "t06 HEAD waits for the shared permit");
+    assert_eq!(single_owner.snapshot().predispatch_calls, 2);
+    assert_eq!(single_owner.operation(single_id).unwrap().calls_waiting, 2);
+    poll_pending(
+        delete_waiter.as_mut(),
+        "t06 DELETE waits for the shared permit",
+    );
+    assert_eq!(single_owner.snapshot().predispatch_calls, 3);
+    assert_eq!(single_owner.operation(single_id).unwrap().calls_waiting, 3);
     assert_eq!(serial.entered(), 1, "all methods share one semaphore");
+    assert_eq!(single_owner.available_provider_calls(), 0);
     serial.release(16);
     assert!(held_put.await.unwrap().is_ok());
-    assert!(get_handle.await.unwrap().is_ok());
-    assert!(head_handle.await.unwrap().is_ok());
-    assert!(delete_handle.await.unwrap().is_ok());
+    assert!(poll_ready(get_waiter.as_mut(), "t06 GET after shared release").is_ok());
+    assert!(poll_ready(head_waiter.as_mut(), "t06 HEAD after shared release").is_ok());
+    assert!(poll_ready(delete_waiter.as_mut(), "t06 DELETE after shared release").is_ok());
     assert_eq!(serial.entered(), 4);
     assert_eq!(serial.peak(), 1);
+    assert_eq!(single_owner.snapshot().predispatch_calls, 0);
+    assert_eq!(single_owner.operation(single_id).unwrap().calls_waiting, 0);
 
     // Capabilities are forwarded exactly and inner typed errors are unchanged.
     let capabilities = ObjectStoreCapabilities::IMMUTABLE_BASELINE
@@ -2070,8 +2478,6 @@ async fn t06_node_wide_call_bound_cancellation_and_error_fidelity() {
 
 #[tokio::test(start_paused = true)]
 async fn t07_get_budget_charges_before_dispatch_and_stays_bounded() {
-    use tokio_util::sync::CancellationToken;
-
     let world = world_with(profile_both(4, 2, 2), share(1, 8, 32), policy_min(), 4);
     let owner = world.owner();
     admitted(&owner, world.reader);
@@ -2080,39 +2486,38 @@ async fn t07_get_budget_charges_before_dispatch_and_stays_bounded() {
     let scope = owner.store_scope(id).unwrap();
     let store = RecordingStore::new(ObjectStoreCapabilities::IMMUTABLE_BASELINE);
     let wrapped = Arc::new(scope.wrap(Arc::clone(&store)));
-    let get = |bytes: u64| {
-        let wrapped = Arc::clone(&wrapped);
-        tokio::spawn(async move { wrapped.get(&key("e/get"), None, &limits(bytes)).await })
-    };
-    let tick = || async {
-        for _ in 0..8 {
-            tokio::task::yield_now().await;
-        }
-    };
+    let get_key = key("e/get");
 
-    // Empty bucket at 1 MiB/s: a 1 MiB GET makes zero inner calls before one
-    // controlled second and exactly one after it.
-    let first = get(MIB);
-    tick().await;
-    assert_eq!(store.entered(), 0);
-    tokio::time::advance(Duration::from_millis(999)).await;
-    tick().await;
-    assert_eq!(store.entered(), 0, "no credit before the controlled second");
-    tokio::time::advance(Duration::from_millis(1)).await;
-    assert!(first.await.unwrap().is_ok());
+    // Empty bucket at 1 MiB/s: a 1 MiB GET is polled to its actual credit wait
+    // and dispatches exactly once at the observed virtual due instant.
+    let first = run_serial_budget_get(
+        &owner,
+        &store,
+        Arc::clone(&wrapped),
+        id,
+        &get_key,
+        MIB,
+        "t07 first GET",
+    )
+    .await;
+    assert!(first.is_ok());
     assert_eq!(store.entered(), 1);
     assert_eq!(store.get_bytes(), MIB);
 
     // A dispatched failure consumes its token; the next GET waits another
     // controlled second and there is no hidden retry.
     store.inject_failure();
-    let failed = get(MIB);
-    tick().await;
-    tokio::time::advance(Duration::from_millis(999)).await;
-    tick().await;
-    assert_eq!(store.entered(), 1);
-    tokio::time::advance(Duration::from_millis(1)).await;
-    match failed.await.unwrap() {
+    let failed = run_serial_budget_get(
+        &owner,
+        &store,
+        Arc::clone(&wrapped),
+        id,
+        &get_key,
+        MIB,
+        "t07 failed GET",
+    )
+    .await;
+    match failed {
         Err(ObjectStoreError::Backend { detail }) => {
             assert_eq!(detail, "injected store failure");
         }
@@ -2121,27 +2526,38 @@ async fn t07_get_budget_charges_before_dispatch_and_stays_bounded() {
     assert_eq!(store.entered(), 2, "exactly one dispatch, no retry");
     assert_eq!(store.get_bytes(), 2 * MIB);
 
-    let third = get(MIB);
-    tick().await;
-    tokio::time::advance(Duration::from_millis(999)).await;
-    tick().await;
-    assert_eq!(store.entered(), 2, "a failed attempt is not refunded");
-    tokio::time::advance(Duration::from_millis(1)).await;
-    assert!(third.await.unwrap().is_ok());
+    let third = run_serial_budget_get(
+        &owner,
+        &store,
+        Arc::clone(&wrapped),
+        id,
+        &get_key,
+        MIB,
+        "t07 third GET",
+    )
+    .await;
+    assert!(third.is_ok());
     assert_eq!(store.entered(), 3);
 
-    // Exactly 64 MiB is admitted after sufficient controlled time; one byte
-    // over the fixed burst is rejected before any wait or dispatch.
-    let burst = get(MAX_GET_BYTES);
-    tick().await;
-    tokio::time::advance(Duration::from_millis(63_999)).await;
-    tick().await;
-    assert_eq!(store.entered(), 3);
-    tokio::time::advance(Duration::from_millis(1)).await;
-    assert!(burst.await.unwrap().is_ok());
+    // Exactly 64 MiB is admitted after the observed 64-second due instant; one
+    // byte over the fixed burst is rejected before any wait or dispatch.
+    let burst = run_serial_budget_get(
+        &owner,
+        &store,
+        Arc::clone(&wrapped),
+        id,
+        &get_key,
+        MAX_GET_BYTES,
+        "t07 burst GET",
+    )
+    .await;
+    assert!(burst.is_ok());
     assert_eq!(store.entered(), 4);
     let charged = store.get_bytes();
     assert_eq!(charged, 3 * MIB + MAX_GET_BYTES);
+    let before_entries = store.entry(CallMethod::Get);
+    let before_bytes = store.get_bytes();
+    let before_predispatch = owner.snapshot().predispatch_calls;
     match wrapped
         .get(&key("e/over"), None, &limits(MAX_GET_BYTES + 1))
         .await
@@ -2152,10 +2568,13 @@ async fn t07_get_budget_charges_before_dispatch_and_stays_bounded() {
         }
         other => panic!("oversized GET was not refused: {other:?}"),
     }
-    assert_eq!(store.entered(), 4);
-    assert_eq!(store.get_bytes(), charged);
+    assert_eq!(store.entry(CallMethod::Get), before_entries);
+    assert_eq!(store.get_bytes(), before_bytes);
+    assert_eq!(owner.snapshot().predispatch_calls, before_predispatch);
+    assert_eq!(owner.operation(id).unwrap().calls_waiting, 0);
 
-    // Concurrent waiters cannot exceed burst plus rate times elapsed.
+    // Concurrent waiters are observed at their actual admitted waiter count
+    // before controlled advances, and cannot exceed burst plus rate*elapsed.
     let concurrent_world =
         self::world_with(profile_both(4, 2, 2), share(1, 8, 32), policy_min(), 4);
     let concurrent_owner = concurrent_world.owner();
@@ -2166,6 +2585,14 @@ async fn t07_get_budget_charges_before_dispatch_and_stays_bounded() {
     let concurrent_scope = concurrent_owner.store_scope(concurrent_id).unwrap();
     let concurrent_store = RecordingStore::new(ObjectStoreCapabilities::IMMUTABLE_BASELINE);
     let shared = Arc::new(concurrent_scope.wrap(Arc::clone(&concurrent_store)));
+    let concurrent_key = key("f/0");
+    let concurrent_observer = StoreObserver::new(
+        &concurrent_owner,
+        &concurrent_store,
+        CallMethod::Get,
+        &concurrent_key,
+    );
+    let mut first_watch = concurrent_store.watch_entry(CallMethod::Get, None);
     let mut handles = Vec::new();
     for index in 0..10 {
         let shared = Arc::clone(&shared);
@@ -2174,10 +2601,70 @@ async fn t07_get_budget_charges_before_dispatch_and_stays_bounded() {
             shared.get(&key(&name), None, &limits(8 * MIB)).await
         }));
     }
-    for _ in 0..20 {
-        tick().await;
-        tokio::time::advance(Duration::from_secs(1)).await;
-    }
+    poll_until(|| concurrent_owner.snapshot().predispatch_calls == 10).await;
+    assert_eq!(
+        concurrent_owner
+            .operation(concurrent_id)
+            .unwrap()
+            .calls_waiting,
+        10
+    );
+    assert_eq!(concurrent_store.entry(CallMethod::Get), 0);
+    assert_eq!(concurrent_owner.available_get_credit(), 0);
+    let first_due = Instant::now() + Duration::from_secs(8);
+    concurrent_observer
+        .assert_no_key_entry_before_due(
+            0,
+            first_due,
+            &mut first_watch,
+            "t07 concurrent first credit",
+            || {
+                assert_eq!(concurrent_owner.snapshot().predispatch_calls, 10);
+            },
+        )
+        .await;
+    advance_to_due(first_due, "t07 concurrent first credit").await;
+    concurrent_observer
+        .wait_entry_count(1, first_due, "t07 concurrent first entry")
+        .await;
+    concurrent_observer.assert_key_entry_observed(
+        &mut first_watch,
+        1,
+        "t07 concurrent first entry",
+    );
+    poll_until(|| concurrent_owner.snapshot().predispatch_calls == 9).await;
+    assert_eq!(concurrent_store.get_bytes(), 8 * MIB);
+    assert_eq!(concurrent_owner.available_get_credit(), 0);
+
+    let second_due = first_due + Duration::from_secs(8);
+    let mut second_watch = concurrent_store.watch_entry(CallMethod::Get, None);
+    concurrent_observer
+        .assert_no_key_entry_before_due(
+            1,
+            second_due,
+            &mut second_watch,
+            "t07 concurrent second credit",
+            || {
+                assert_eq!(concurrent_owner.snapshot().predispatch_calls, 9);
+            },
+        )
+        .await;
+    advance_to_due(second_due, "t07 concurrent second credit").await;
+    concurrent_observer
+        .wait_entry_count(2, second_due, "t07 concurrent second entry")
+        .await;
+    concurrent_observer.assert_key_entry_observed(
+        &mut second_watch,
+        2,
+        "t07 concurrent second entry",
+    );
+    poll_until(|| concurrent_owner.snapshot().predispatch_calls == 8).await;
+    assert_eq!(concurrent_store.get_bytes(), 16 * MIB);
+    assert_eq!(concurrent_owner.available_get_credit(), 0);
+
+    tokio::time::advance(Duration::from_secs(4)).await;
+    assert_eq!(concurrent_store.entry(CallMethod::Get), 2);
+    assert_eq!(concurrent_store.get_bytes(), 16 * MIB);
     let elapsed_mib = 20;
     let dispatched = concurrent_store.get_bytes();
     assert_eq!(dispatched % (8 * MIB), 0);
@@ -2190,20 +2677,23 @@ async fn t07_get_budget_charges_before_dispatch_and_stays_bounded() {
         "consumed bytes stay within burst plus rate times elapsed"
     );
     concurrent_owner.cancel(concurrent_id).unwrap();
+    let mut completed = 0;
+    let mut cancelled = 0;
     for handle in handles {
-        let result = handle.await.unwrap();
-        assert!(
-            result.is_ok() || matches!(result, Err(ObjectStoreError::Cancelled)),
-            "waiter ended through cancellation or an admitted call"
-        );
+        match handle.await.unwrap() {
+            Ok(_) => completed += 1,
+            Err(ObjectStoreError::Cancelled) => cancelled += 1,
+            other => panic!("unexpected concurrent waiter outcome: {other:?}"),
+        }
     }
-    assert_eq!(
-        concurrent_store.get_bytes(),
-        dispatched,
-        "cancellation dispatches nothing new"
-    );
+    assert_eq!(completed, 2);
+    assert_eq!(cancelled, 8);
+    assert_eq!(concurrent_store.entry(CallMethod::Get), 2);
+    assert_eq!(concurrent_store.get_bytes(), dispatched);
+    assert_eq!(concurrent_owner.snapshot().predispatch_calls, 0);
 
-    // Cancellation before dispatch ends the wait with zero provider calls.
+    // Cancellation after directly polling the waiting GET ends it with zero
+    // provider calls and no debit.
     let cancel_world = self::world_with(profile_both(4, 2, 2), share(1, 8, 32), policy_min(), 4);
     let cancel_owner = cancel_world.owner();
     admitted(&cancel_owner, cancel_world.reader);
@@ -2212,53 +2702,114 @@ async fn t07_get_budget_charges_before_dispatch_and_stays_bounded() {
     let cancel_scope = cancel_owner.store_scope(cancel_id).unwrap();
     let cancel_store = RecordingStore::new(ObjectStoreCapabilities::IMMUTABLE_BASELINE);
     let cancelled = Arc::new(cancel_scope.wrap(Arc::clone(&cancel_store)));
-    let waiting = {
+    let waiting_key = key("g/get");
+    let waiting_observer =
+        StoreObserver::new(&cancel_owner, &cancel_store, CallMethod::Get, &waiting_key);
+    let mut waiting = Box::pin({
         let cancelled = Arc::clone(&cancelled);
-        tokio::spawn(async move { cancelled.get(&key("g/get"), None, &limits(MIB)).await })
-    };
-    tick().await;
+        let waiting_key = waiting_key.clone();
+        async move { cancelled.get(&waiting_key, None, &limits(MIB)).await }
+    });
+    poll_pending(waiting.as_mut(), "t07 cancelled GET waits for credit");
+    assert_eq!(cancel_owner.snapshot().predispatch_calls, 1);
+    assert_eq!(cancel_owner.operation(cancel_id).unwrap().calls_waiting, 1);
     assert_eq!(cancel_store.entered(), 0);
     cancel_owner.cancel(cancel_id).unwrap();
-    assert!(matches!(
-        waiting.await.unwrap(),
-        Err(ObjectStoreError::Cancelled)
-    ));
+    let waiting_result = poll_ready(waiting.as_mut(), "t07 cancelled GET");
+    assert!(matches!(waiting_result, Err(ObjectStoreError::Cancelled)));
+    waiting_observer.assert_entry_count(0, "t07 cancelled GET");
     assert_eq!(cancel_store.entered(), 0);
     assert_eq!(cancel_store.get_bytes(), 0);
+    assert_eq!(cancel_owner.snapshot().predispatch_calls, 0);
 
-    // An earlier applicable deadline ends a pre-dispatch wait with no dispatch.
+    // An earlier applicable deadline ends a polled pre-dispatch wait with no
+    // dispatch or debit at the exact observed deadline.
     let gate = Arc::new(StoreGate::new(share(1, 8, 32)));
+    let deadline = Instant::now() + Duration::from_millis(500);
     let earlier = StoreScope::new(
         Arc::clone(&owner.inner),
         id,
         Arc::clone(&gate),
         CancellationToken::new(),
         Arc::new(AtomicBool::new(true)),
-        Instant::now() + Duration::from_millis(500),
+        deadline,
     );
     let deadline_store = RecordingStore::new(ObjectStoreCapabilities::IMMUTABLE_BASELINE);
     let deadline_wrapped = earlier.wrap(Arc::clone(&deadline_store));
     let deadline_head = earlier.clone().wrap(Arc::clone(&deadline_store));
-    let deadline_wait = tokio::spawn(async move {
-        deadline_wrapped
-            .get(&key("h/get"), None, &limits(2 * MIB))
-            .await
+    let deadline_key = key("h/get");
+    let deadline_observer =
+        StoreObserver::new(&owner, &deadline_store, CallMethod::Get, &deadline_key);
+    let mut deadline_wait = Box::pin({
+        let deadline_wrapped = deadline_wrapped;
+        let deadline_key = deadline_key.clone();
+        async move {
+            deadline_wrapped
+                .get(&deadline_key, None, &limits(2 * MIB))
+                .await
+        }
     });
-    tick().await;
-    tokio::time::advance(Duration::from_millis(499)).await;
-    tick().await;
+    poll_pending(deadline_wait.as_mut(), "t07 deadline GET waits for credit");
+    assert_eq!(owner.snapshot().predispatch_calls, 1);
+    assert_eq!(owner.operation(id).unwrap().calls_waiting, 1);
     assert_eq!(deadline_store.entered(), 0);
-    tokio::time::advance(Duration::from_millis(1)).await;
+    deadline_observer
+        .assert_no_entry_before_due(0, deadline, "t07 deadline GET", || {
+            poll_pending(deadline_wait.as_mut(), "t07 deadline GET pre-due");
+        })
+        .await;
+    advance_to_due(deadline, "t07 deadline GET").await;
+    let deadline_result = poll_ready(deadline_wait.as_mut(), "t07 deadline GET");
+    assert!(matches!(deadline_result, Err(ObjectStoreError::Timeout)));
     assert!(matches!(
         deadline_head.head(&key("h/head")).await,
         Err(ObjectStoreError::Timeout)
     ));
-    assert!(matches!(
-        deadline_wait.await.unwrap(),
-        Err(ObjectStoreError::Timeout)
-    ));
     assert_eq!(deadline_store.entered(), 0);
     assert_eq!(deadline_store.get_bytes(), 0);
+    assert_eq!(owner.snapshot().predispatch_calls, 0);
+    assert_eq!(owner.operation(id).unwrap().calls_waiting, 0);
+}
+
+#[tokio::test(start_paused = true)]
+#[should_panic(expected = "provider entry before virtual due instant")]
+async fn t07_pre_due_oracle_rejects_injected_early_provider_entry() {
+    let world = world_with(profile_both(4, 2, 2), share(1, 8, 32), policy_min(), 4);
+    let owner = world.owner();
+    admitted(&owner, world.reader);
+    let log = Arc::new(TaskLog::default());
+    let id = run_immediate(&owner, &log, OpenOutcome::Opened).await;
+    let scope = owner.store_scope(id).unwrap();
+    let store = RecordingStore::new(ObjectStoreCapabilities::IMMUTABLE_BASELINE);
+    let wrapped = Arc::new(scope.wrap(Arc::clone(&store)));
+    let expected_key = key("negative/early-entry");
+    let observer = StoreObserver::new(&owner, &store, CallMethod::Get, &expected_key);
+    let mut watch = store.watch_entry(CallMethod::Get, Some(&expected_key));
+    let mut waiting = Box::pin({
+        let wrapped = Arc::clone(&wrapped);
+        let expected_key = expected_key.clone();
+        async move { wrapped.get(&expected_key, None, &limits(MIB)).await }
+    });
+    poll_pending(waiting.as_mut(), "negative control GET credit wait");
+    assert_eq!(owner.snapshot().predispatch_calls, 1);
+    assert_eq!(owner.operation(id).unwrap().calls_waiting, 1);
+    assert_eq!(store.entry(CallMethod::Get), 0);
+    let due = Instant::now() + Duration::from_secs(1);
+
+    // Disposable oracle validation: inject the expected key entry into the
+    // recorder before the observed virtual due instant, then require the same
+    // pre-due checker to reject it.
+    assert!(
+        ObjectStore::get(store.as_ref(), &expected_key, None, &limits(0))
+            .await
+            .is_ok()
+    );
+    assert_eq!(store.entry(CallMethod::Get), 1);
+    observer
+        .assert_no_key_entry_before_due(0, due, &mut watch, "negative early provider entry", || {
+            poll_pending(waiting.as_mut(), "negative control pre-due");
+        })
+        .await;
 }
 
 // ---------------------------------------------------------------------------
@@ -3485,6 +4036,7 @@ async fn n04_phase_deadlines_and_graceful_drain_are_independent() {
         DrainOutcome::Pending { outstanding, .. } => assert_eq!(outstanding, 1),
         DrainOutcome::Complete => panic!("active drain must remain pending"),
     }
+    let drain_due = Instant::now() + DRAIN_INTERVAL;
     assert_eq!(
         drain_owner
             .admit_operation(drain_world.reader_b)
@@ -3501,10 +4053,13 @@ async fn n04_phase_deadlines_and_graceful_drain_are_independent() {
         drain_owner.store_scope(drain_id).unwrap_err(),
         LocalError::Cancelled(drain_id)
     );
-    tokio::time::advance(DRAIN_INTERVAL - Duration::from_millis(1)).await;
-    for _ in 0..16 {
-        tokio::task::yield_now().await;
-    }
+    assert_not_cancelled_before_due(
+        &issued_before.cancellation(),
+        drain_due,
+        "n4 active drain grace",
+        || {},
+    )
+    .await;
     assert_eq!(
         drain_owner.operation(drain_id).unwrap().phase,
         Phase::Active
@@ -3516,7 +4071,7 @@ async fn n04_phase_deadlines_and_graceful_drain_are_independent() {
     let during_wrapped = issued_before.wrap(Arc::clone(&during_grace));
     assert!(during_wrapped.delete(&key("n4/during")).await.is_ok());
     assert_eq!(during_grace.entered(), 1);
-    tokio::time::advance(Duration::from_millis(1)).await;
+    advance_to_due(drain_due, "n4 active drain grace").await;
     poll_until(|| drain_owner.operation(drain_id).unwrap().phase == Phase::Retiring).await;
     assert_eq!(drain_owner.operation(drain_id).unwrap().pins, 1);
     assert_eq!(drain_owner.snapshot().held.memory_mib(), 1024);
@@ -3532,18 +4087,23 @@ async fn n04_phase_deadlines_and_graceful_drain_are_independent() {
     let repeat_log = Arc::new(TaskLog::default());
     let repeat_id = run_immediate(&repeat_owner, &repeat_log, OpenOutcome::Opened).await;
     let repeat_pin = repeat_owner.pin(repeat_id).unwrap();
+    let repeat_scope = repeat_owner.store_scope(repeat_id).unwrap();
     let _ = repeat_owner.begin_drain();
+    let repeat_due = Instant::now() + DRAIN_INTERVAL;
     tokio::time::advance(Duration::from_secs(20)).await;
     let _ = repeat_owner.begin_drain();
-    tokio::time::advance(Duration::from_millis(9_999)).await;
-    for _ in 0..16 {
-        tokio::task::yield_now().await;
-    }
+    assert_not_cancelled_before_due(
+        &repeat_scope.cancellation(),
+        repeat_due,
+        "n4 repeated drain grace",
+        || {},
+    )
+    .await;
     assert_eq!(
         repeat_owner.operation(repeat_id).unwrap().phase,
         Phase::Active
     );
-    tokio::time::advance(Duration::from_millis(1)).await;
+    advance_to_due(repeat_due, "n4 repeated drain grace").await;
     poll_until(|| repeat_owner.operation(repeat_id).unwrap().phase == Phase::Retiring).await;
     let _ = repeat_owner.shutdown();
     assert_eq!(
@@ -3624,16 +4184,24 @@ async fn n05_settlement_notification_is_registered_before_the_state_check() {
     let pending_log = Arc::new(TaskLog::default());
     let pending_parked = parked_work(&pending_log, OpenOutcome::Opened);
     let (pending_id, pending_release, _) = pending_parked.start(&pending_owner).await;
+    let (registered, registered_rx) = oneshot::channel();
     let waiter = tokio::spawn({
         let owner = Arc::new(pending_owner);
         async move {
-            super::test_wait::wait_settled(&owner, pending_id, super::test_wait::LOCAL_WAIT_BOUND)
-                .await
+            super::test_wait::wait_settled_hooked(
+                &owner,
+                pending_id,
+                super::test_wait::LOCAL_WAIT_BOUND,
+                move || {
+                    let _ = registered.send(());
+                },
+            )
+            .await
         }
     });
-    for _ in 0..8 {
-        tokio::task::yield_now().await;
-    }
+    registered_rx
+        .await
+        .expect("waiter registered before awaiting");
     pending_release.send(()).unwrap();
     waiter.await.unwrap().unwrap();
 }
@@ -3759,48 +4327,95 @@ async fn n07_get_credit_wait_does_not_hold_a_provider_permit() {
     let scope = owner.store_scope(id).unwrap();
     let inner = RecordingStore::parked(ObjectStoreCapabilities::IMMUTABLE_BASELINE);
     let wrapped = Arc::new(scope.wrap(Arc::clone(&inner)));
+    let get_key = key("n7/get");
+    let get_observer = StoreObserver::new(&owner, &inner, CallMethod::Get, &get_key);
+    let head_key = key("n7/head");
+    let head_observer = StoreObserver::new(&owner, &inner, CallMethod::Head, &head_key);
+    let mut get_watch = inner.watch_entry(CallMethod::Get, Some(&get_key));
 
-    // An empty bucket parks the GET on credit without any provider permit.
-    let get = tokio::spawn({
+    // An empty bucket parks the GET on its credit wait without any provider
+    // permit or provider entry.
+    let mut get_future = Box::pin({
         let wrapped = Arc::clone(&wrapped);
-        async move { wrapped.get(&key("n7/get"), None, &limits(MIB)).await }
+        let get_key = get_key.clone();
+        async move { wrapped.get(&get_key, None, &limits(MIB)).await }
     });
-    poll_until(|| owner.snapshot().predispatch_calls == 1).await;
-    assert_eq!(inner.entry(CallMethod::Get), 0);
+    poll_pending(get_future.as_mut(), "n7 GET credit wait");
+    assert_eq!(owner.snapshot().predispatch_calls, 1);
+    let waiting = owner.operation(id).unwrap();
+    assert_eq!(waiting.calls_waiting, 1);
+    assert_eq!(waiting.calls_active, 0);
     assert_eq!(owner.available_provider_calls(), 1);
+    assert_eq!(inner.entry(CallMethod::Get), 0);
+    let due = Instant::now() + Duration::from_secs(1);
 
-    // HEAD enters before any clock advance while GET still has zero entries.
-    let head = tokio::spawn({
+    // HEAD enters before any clock advance while GET still has zero entries and
+    // retains the only provider permit.
+    let mut head_future = Box::pin({
         let wrapped = Arc::clone(&wrapped);
-        async move { wrapped.head(&key("n7/head")).await }
+        let head_key = head_key.clone();
+        async move { wrapped.head(&head_key).await }
     });
-    inner
-        .wait_until(|store| store.entry(CallMethod::Head) == 1)
+    poll_pending(head_future.as_mut(), "n7 HEAD provider entry");
+    head_observer
+        .wait_entry_count(1, due, "n7 HEAD provider entry")
         .await;
     assert_eq!(inner.entry(CallMethod::Get), 0);
     assert_eq!(inner.peak(), 1);
+    assert_eq!(owner.available_provider_calls(), 0);
+    let active = owner.operation(id).unwrap();
+    assert_eq!(active.calls_waiting, 1);
+    assert_eq!(active.calls_active, 1);
 
-    // Only enough credit for the GET, then the provider peak stays one.
-    tokio::time::advance(Duration::from_millis(999)).await;
-    for _ in 0..8 {
-        tokio::task::yield_now().await;
-    }
-    assert_eq!(inner.entry(CallMethod::Get), 0);
-    tokio::time::advance(Duration::from_millis(1)).await;
-    for _ in 0..8 {
-        tokio::task::yield_now().await;
-    }
-    // HEAD still holds the single permit, so GET waits for capacity, not credit.
-    assert_eq!(inner.entry(CallMethod::Get), 0);
-    inner.release(1);
-    assert!(head.await.unwrap().is_ok());
-    inner
-        .wait_until(|store| store.entry(CallMethod::Get) == 1)
+    // Before the observed due instant GET cannot enter the provider while HEAD
+    // holds the single permit.
+    get_observer
+        .assert_no_key_entry_before_due(
+            0,
+            due,
+            &mut get_watch,
+            "n7 GET pre-due with HEAD held",
+            || {
+                poll_pending(get_future.as_mut(), "n7 GET pre-due with HEAD held");
+                assert_eq!(inner.entry(CallMethod::Get), 0);
+            },
+        )
         .await;
+    advance_to_due(due, "n7 GET credit due").await;
+
+    // At the due instant credit is available, but the sole permit is still held
+    // by HEAD, so the same GET remains pending without debiting or entering.
+    poll_pending(get_future.as_mut(), "n7 GET credit ready but permit held");
+    assert_eq!(owner.available_provider_calls(), 0);
+    assert!(owner.available_get_credit() >= credit_units(MIB));
+    assert_eq!(owner.snapshot().predispatch_calls, 1);
+    assert_eq!(inner.entry(CallMethod::Get), 0);
     assert_eq!(inner.peak(), 1);
+    get_observer.assert_key_entry_not_observed(&mut get_watch, "n7 GET credit due");
+
+    // Releasing HEAD admits exactly one GET entry, still at peak one.
     inner.release(1);
-    assert!(get.await.unwrap().is_ok());
+    let head_result = poll_ready(head_future.as_mut(), "n7 HEAD release");
+    assert!(head_result.is_ok());
+    poll_pending(get_future.as_mut(), "n7 GET enters provider gate");
+    get_observer.assert_key_entry_observed(&mut get_watch, 1, "n7 GET entry");
+    assert_eq!(inner.peak(), 1);
+    assert_eq!(owner.available_get_credit(), 0);
+    assert_eq!(owner.available_provider_calls(), 0);
+    let entered = owner.operation(id).unwrap();
+    assert_eq!(entered.calls_waiting, 0);
+    assert_eq!(entered.calls_active, 1);
+    inner.release(1);
+    let get_result = poll_ready(get_future.as_mut(), "n7 GET release");
+    assert!(get_result.is_ok());
+    get_observer.assert_entry_count(1, "n7 GET settled");
     assert_eq!(inner.get_bytes(), MIB);
+    assert_eq!(inner.peak(), 1);
+    assert_eq!(owner.available_provider_calls(), 1);
+    assert_eq!(owner.snapshot().predispatch_calls, 0);
+    let settled = owner.operation(id).unwrap();
+    assert_eq!(settled.calls_waiting, 0);
+    assert_eq!(settled.calls_active, 0);
 
     // The predispatch waiter admission count is exactly the configured queue
     // share; one more call is refused without a provider entry.
@@ -4260,41 +4875,71 @@ async fn n09_opening_scopes_never_outlive_the_observed_lease() {
     let (permit_id, permit_scope, permit_release, _) = permit_probe.start(&permit_owner).await;
     let permit_inner = RecordingStore::parked(ObjectStoreCapabilities::IMMUTABLE_BASELINE);
     let permit_wrapped = Arc::new(permit_scope.store(Arc::clone(&permit_inner)));
-    let head = tokio::spawn({
-        let wrapped = Arc::clone(&permit_wrapped);
-        async move { wrapped.head(&key("n9/permit-head")).await }
+    let head_key = key("n9/permit-head");
+    let head_observer =
+        StoreObserver::new(&permit_owner, &permit_inner, CallMethod::Head, &head_key);
+    let mut head = Box::pin({
+        let permit_wrapped = Arc::clone(&permit_wrapped);
+        let head_key = head_key.clone();
+        async move { permit_wrapped.head(&head_key).await }
     });
-    permit_inner
-        .wait_until(|store| store.entry(CallMethod::Head) == 1)
+    poll_pending(head.as_mut(), "n9 permit HEAD provider entry");
+    head_observer
+        .wait_entry_count(1, permit_lease, "n9 permit HEAD provider entry")
         .await;
-    let get = tokio::spawn({
-        let wrapped = Arc::clone(&permit_wrapped);
-        async move { wrapped.get(&key("n9/permit-get"), None, &limits(MIB)).await }
+    assert_eq!(permit_owner.available_provider_calls(), 0);
+    assert_eq!(permit_inner.peak(), 1);
+
+    let get_key = key("n9/permit-get");
+    let get_observer = StoreObserver::new(&permit_owner, &permit_inner, CallMethod::Get, &get_key);
+    let mut get = Box::pin({
+        let permit_wrapped = Arc::clone(&permit_wrapped);
+        let get_key = get_key.clone();
+        async move { permit_wrapped.get(&get_key, None, &limits(MIB)).await }
     });
-    // Accumulate enough credit for the GET while the permit stays held.
-    tokio::time::advance(Duration::from_millis(9_999)).await;
-    poll_until(|| permit_owner.snapshot().predispatch_calls == 1).await;
+    poll_pending(get.as_mut(), "n9 permit GET credit wait");
+    assert_eq!(permit_owner.snapshot().predispatch_calls, 1);
+    let waiting = permit_owner.operation(permit_id).unwrap();
+    assert_eq!(waiting.calls_waiting, 1);
+    assert_eq!(waiting.calls_active, 1);
+    assert_eq!(permit_inner.entry(CallMethod::Get), 0);
+
+    // Accumulate enough credit for the GET while the permit stays held, and
+    // reject any provider entry before the observed lease boundary.
+    let pre_due = permit_lease - Duration::from_millis(1);
+    tokio::time::advance(pre_due - Instant::now()).await;
+    poll_pending(get.as_mut(), "n9 permit GET credit ready permit held");
     let units_before = permit_owner.available_get_credit();
     assert!(units_before >= credit_units(MIB));
-    tokio::time::advance(Duration::from_millis(1)).await;
-    assert!(matches!(get.await.unwrap(), Err(ObjectStoreError::Timeout)));
+    assert_eq!(permit_owner.available_provider_calls(), 0);
     assert_eq!(permit_inner.entry(CallMethod::Get), 0);
+    get_observer
+        .assert_no_entry_before_due(0, permit_lease, "n9 permit GET pre-lease", || {
+            poll_pending(get.as_mut(), "n9 permit GET pre-lease");
+        })
+        .await;
+    advance_to_due(permit_lease, "n9 permit GET lease expiry").await;
+    let get_result = poll_ready(get.as_mut(), "n9 permit GET lease expiry");
+    assert!(matches!(get_result, Err(ObjectStoreError::Timeout)));
+    assert_eq!(permit_inner.entry(CallMethod::Get), 0);
+    assert_eq!(permit_inner.get_bytes(), 0);
     assert_eq!(
         permit_owner.available_get_credit(),
         units_before,
         "the expired GET did not debit the credit"
     );
-    // Releasing the provider permit after expiry still admits no GET entry.
+    assert_eq!(permit_owner.snapshot().predispatch_calls, 0);
+
+    // Join the timed-out GET before releasing the held permit, then settle the
+    // HEAD at the lease boundary and reject any late GET entry.
     permit_inner.release(1);
-    assert!(matches!(
-        head.await.unwrap(),
-        Err(ObjectStoreError::Timeout)
-    ));
-    for _ in 0..8 {
-        tokio::task::yield_now().await;
-    }
-    assert_eq!(permit_inner.entry(CallMethod::Get), 0);
+    let head_result = poll_ready(head.as_mut(), "n9 permit HEAD after lease expiry");
+    assert!(matches!(head_result, Err(ObjectStoreError::Timeout)));
+    assert_eq!(permit_inner.entry(CallMethod::Head), 1);
+    get_observer.assert_entry_count(0, "n9 permit GET after HEAD settles");
+    assert_eq!(permit_inner.get_bytes(), 0);
     assert_eq!(permit_owner.available_get_credit(), units_before);
+    assert_eq!(permit_owner.available_provider_calls(), 1);
     permit_release.send(()).unwrap();
     super::test_wait::wait_settled(&permit_owner, permit_id, super::test_wait::LOCAL_WAIT_BOUND)
         .await
@@ -4335,19 +4980,23 @@ async fn n10_opening_and_grace_deadlines_are_strictly_ordered() {
     let opening_log = Arc::new(TaskLog::default());
     let opening_probe = probe_work(&opening_log, OpenOutcome::Opened);
     let (opening_id, opening_scope, opening_release, _) = opening_probe.start(&opening_owner).await;
+    let opening_due = opening_scope.deadline();
     let opening_pin = opening_owner.pin(opening_id).unwrap();
     tokio::time::advance(OPEN_DEADLINE - Duration::from_secs(20)).await;
     let _ = opening_owner.begin_drain();
-    tokio::time::advance(Duration::from_secs(20) - Duration::from_millis(1)).await;
-    for _ in 0..16 {
-        tokio::task::yield_now().await;
-    }
+    assert_not_cancelled_before_due(
+        opening_scope.cancellation(),
+        opening_due,
+        "n10 opening deadline over grace",
+        || {},
+    )
+    .await;
     assert!(!opening_scope.cancellation().is_cancelled());
     assert_eq!(
         opening_owner.operation(opening_id).unwrap().phase,
         Phase::Opening
     );
-    tokio::time::advance(Duration::from_millis(1)).await;
+    advance_to_due(opening_due, "n10 opening deadline over grace").await;
     poll_until(|| opening_scope.cancellation().is_cancelled()).await;
     let opening_state = opening_owner.operation(opening_id).unwrap();
     assert_eq!(opening_state.phase, Phase::Retiring);
@@ -4373,11 +5022,13 @@ async fn n10_opening_and_grace_deadlines_are_strictly_ordered() {
     assert_eq!(opening_log.cleanups.load(Ordering::SeqCst), 1);
     assert_eq!(opening_owner.snapshot().released, 1);
     tokio::time::advance(Duration::from_secs(60)).await;
-    for _ in 0..16 {
-        tokio::task::yield_now().await;
-    }
     assert_eq!(opening_log.cleanups.load(Ordering::SeqCst), 1);
     assert_eq!(opening_owner.snapshot().released, 1);
+    let post_opening = opening_owner.reconcile();
+    assert_eq!(post_opening.released, 0);
+    assert_eq!(post_opening.pending, 0);
+    assert_eq!(post_opening.cancelled, 0);
+    assert_eq!(post_opening.deadlines, 0);
 
     // Opening at 120 seconds, drain grace at 70 seconds: grace wins while the
     // opening still has fifty seconds left.
@@ -4387,19 +5038,24 @@ async fn n10_opening_and_grace_deadlines_are_strictly_ordered() {
     let grace_log = Arc::new(TaskLog::default());
     let grace_probe = probe_work(&grace_log, OpenOutcome::Opened);
     let (grace_id, grace_scope, grace_release, _) = grace_probe.start(&grace_owner).await;
+    let grace_opening_due = grace_scope.deadline();
     let grace_pin = grace_owner.pin(grace_id).unwrap();
     tokio::time::advance(Duration::from_secs(40)).await;
     let _ = grace_owner.begin_drain();
-    tokio::time::advance(DRAIN_INTERVAL - Duration::from_millis(1)).await;
-    for _ in 0..16 {
-        tokio::task::yield_now().await;
-    }
+    let grace_due = Instant::now() + DRAIN_INTERVAL;
+    assert_not_cancelled_before_due(
+        grace_scope.cancellation(),
+        grace_due,
+        "n10 drain grace over opening",
+        || {},
+    )
+    .await;
     assert!(!grace_scope.cancellation().is_cancelled());
     assert_eq!(
         grace_owner.operation(grace_id).unwrap().phase,
         Phase::Opening
     );
-    tokio::time::advance(Duration::from_millis(1)).await;
+    advance_to_due(grace_due, "n10 drain grace over opening").await;
     poll_until(|| grace_scope.cancellation().is_cancelled()).await;
     let grace_state = grace_owner.operation(grace_id).unwrap();
     assert_eq!(grace_state.phase, Phase::Retiring);
@@ -4407,15 +5063,22 @@ async fn n10_opening_and_grace_deadlines_are_strictly_ordered() {
     assert_eq!(grace_state.pins, 1);
     assert_eq!(grace_owner.snapshot().held.memory_mib(), 1024);
     assert_eq!(grace_log.cleanups.load(Ordering::SeqCst), 0);
-    // The opening would still be live at 120 seconds; only grace expired here.
-    tokio::time::advance(Duration::from_secs(49)).await;
-    for _ in 0..16 {
-        tokio::task::yield_now().await;
-    }
+    // The opening deadline has not arrived; only grace expired, and the retained
+    // pin keeps the retired record from an early release before the due instant.
+    assert_no_release_before_due(
+        &grace_owner,
+        grace_opening_due,
+        "n10 grace over opening pre-due",
+        || {},
+    )
+    .await;
     assert_eq!(
         grace_owner.operation(grace_id).unwrap().phase,
         Phase::Retiring
     );
+    assert_eq!(grace_owner.operation(grace_id).unwrap().pins, 1);
+    assert_eq!(grace_owner.snapshot().held.memory_mib(), 1024);
+    assert_eq!(grace_log.cleanups.load(Ordering::SeqCst), 0);
     grace_release.send(()).unwrap();
     super::test_wait::wait_settled(&grace_owner, grace_id, super::test_wait::LOCAL_WAIT_BOUND)
         .await
@@ -4428,11 +5091,13 @@ async fn n10_opening_and_grace_deadlines_are_strictly_ordered() {
     assert_eq!(grace_log.cleanups.load(Ordering::SeqCst), 1);
     assert_eq!(grace_owner.snapshot().released, 1);
     tokio::time::advance(Duration::from_secs(60)).await;
-    for _ in 0..16 {
-        tokio::task::yield_now().await;
-    }
     assert_eq!(grace_log.cleanups.load(Ordering::SeqCst), 1);
     assert_eq!(grace_owner.snapshot().released, 1);
+    let post_grace = grace_owner.reconcile();
+    assert_eq!(post_grace.released, 0);
+    assert_eq!(post_grace.pending, 0);
+    assert_eq!(post_grace.cancelled, 0);
+    assert_eq!(post_grace.deadlines, 0);
 }
 
 #[tokio::test(start_paused = true)]
@@ -5812,13 +6477,18 @@ async fn f04_credit_waiter_cannot_rewind_elapsed_credit() {
         resume: resume_rx,
         after_wait,
     });
-    let first = tokio::spawn({
+    let first_key = key("f04/first");
+    let mut first = Box::pin({
         let wrapped = Arc::clone(&wrapped);
-        async move { wrapped.get(&key("f04/first"), None, &limits(MIB)).await }
+        let first_key = first_key.clone();
+        async move { wrapped.get(&first_key, None, &limits(MIB)).await }
     });
+    poll_pending(first.as_mut(), "f04 first GET before credit-lock hook");
     reached.await.unwrap();
     assert_eq!(owner.snapshot().predispatch_calls, 1);
+    assert_eq!(owner.operation(id).unwrap().calls_waiting, 1);
     assert_eq!(owner.available_provider_calls(), 1);
+    assert_eq!(store.entry(CallMethod::Get), 0);
     tokio::time::advance(Duration::from_secs(1)).await;
     assert!(
         wrapped
@@ -5830,33 +6500,73 @@ async fn f04_credit_waiter_cannot_rewind_elapsed_credit() {
     assert_eq!(store.get_bytes(), 2 * MIB);
     assert_eq!(owner.available_get_credit(), 0);
     resume.send(()).unwrap();
+    poll_pending(first.as_mut(), "f04 first GET resumes into credit wait");
     computed.await.unwrap();
-    let third = tokio::spawn({
-        let wrapped = Arc::clone(&wrapped);
-        async move { wrapped.get(&key("f04/third"), None, &limits(MIB)).await }
-    });
-    for _ in 0..8 {
-        tokio::task::yield_now().await;
-    }
+    assert_eq!(owner.snapshot().predispatch_calls, 1);
+    assert_eq!(owner.operation(id).unwrap().calls_waiting, 1);
     assert_eq!(store.entry(CallMethod::Get), 1, "no duplicated credit");
+    let due = Instant::now() + Duration::from_secs(1);
+
+    let third_key = key("f04/third");
+    let third_observer = StoreObserver::new(&owner, &store, CallMethod::Get, &third_key);
+    let mut third_watch = store.watch_entry(CallMethod::Get, Some(&third_key));
+    let mut third = Box::pin({
+        let wrapped = Arc::clone(&wrapped);
+        let third_key = third_key.clone();
+        async move { wrapped.get(&third_key, None, &limits(MIB)).await }
+    });
+    poll_pending(third.as_mut(), "f04 third GET credit wait");
     assert_eq!(owner.snapshot().predispatch_calls, 2);
+    assert_eq!(owner.operation(id).unwrap().calls_waiting, 2);
+    assert_eq!(store.entry(CallMethod::Get), 1, "no duplicated credit");
     assert_eq!(store.get_bytes(), 2 * MIB);
     assert_eq!(owner.available_get_credit(), 0);
     assert_eq!(owner.available_provider_calls(), 1);
+
+    // Both same-method GETs remain pending before their observed due instant;
+    // the key-specific witness rejects any early third entry and the direct
+    // first poll plus global entry count rejects an early first entry.
+    third_observer
+        .assert_no_key_entry_before_due(
+            1,
+            due,
+            &mut third_watch,
+            "f04 first and third pre-due",
+            || {
+                poll_pending(first.as_mut(), "f04 first GET pre-due");
+                poll_pending(third.as_mut(), "f04 third GET pre-due");
+            },
+        )
+        .await;
+    assert_eq!(store.entry(CallMethod::Get), 1, "no duplicated credit");
+    assert_eq!(store.get_bytes(), 2 * MIB);
+    assert_eq!(owner.available_get_credit(), 0);
+    assert_eq!(owner.available_provider_calls(), 1);
+
+    // HEAD makes progress while both credit waiters hold no provider permit.
     assert!(wrapped.head(&key("f04/head")).await.is_ok());
     assert_eq!(store.entry(CallMethod::Head), 1);
-    first.abort();
-    assert!(first.await.unwrap_err().is_cancelled());
-    poll_until(|| owner.snapshot().predispatch_calls == 1).await;
+    assert_eq!(store.entry(CallMethod::Get), 1);
+    assert_eq!(owner.available_provider_calls(), 1);
+
+    // Cancelling the first future leaves the exact third waiter.
+    drop(first);
+    assert_eq!(owner.snapshot().predispatch_calls, 1);
+    assert_eq!(owner.operation(id).unwrap().calls_waiting, 1);
     assert_eq!(owner.available_get_credit(), 0);
     assert_eq!(owner.available_provider_calls(), 1);
     assert!(!owner.snapshot().cleanup_pending);
-    tokio::time::advance(Duration::from_secs(1)).await;
-    assert!(third.await.unwrap().is_ok());
+    third_observer.assert_key_entry_not_observed(&mut third_watch, "f04 after first cancellation");
+
+    advance_to_due(due, "f04 third GET due").await;
+    let third_result = poll_ready(third.as_mut(), "f04 third GET due");
+    assert!(third_result.is_ok());
+    third_observer.assert_key_entry_observed(&mut third_watch, 2, "f04 third GET entry");
     assert_eq!(store.entry(CallMethod::Get), 2);
     assert_eq!(store.get_bytes(), 3 * MIB);
     assert_eq!(owner.available_get_credit(), 0);
     assert_eq!(owner.available_provider_calls(), 1);
+    assert_eq!(owner.snapshot().predispatch_calls, 0);
     owner.retire(id).unwrap();
     assert_eq!(log.cleanups.load(Ordering::SeqCst), 1);
 }
