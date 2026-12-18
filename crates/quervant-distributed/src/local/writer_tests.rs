@@ -1499,21 +1499,55 @@ fn workspace_names(workspace: &std::path::Path) -> Vec<String> {
     names
 }
 
-async fn wait_for(label: &str, mut predicate: impl FnMut() -> bool) {
-    for _ in 0..4096 {
-        if predicate() {
+async fn wait_records(world: &World, expected: usize) {
+    loop {
+        let settled = world.lifecycle.owner().inner.settled.notified();
+        let released = world.lifecycle.owner().inner.released.notified();
+        tokio::pin!(settled);
+        tokio::pin!(released);
+        settled.as_mut().enable();
+        released.as_mut().enable();
+        if world.lifecycle.owner().snapshot().records == expected {
             return;
         }
-        tokio::task::yield_now().await;
+        tokio::select! {
+            () = settled => {}
+            () = released => {}
+        }
     }
-    panic!("{label} was not observed");
 }
 
-async fn wait_records(world: &World, expected: usize) {
-    wait_for("retained writer records", || {
-        world.lifecycle.owner().snapshot().records == expected
-    })
-    .await;
+async fn owner_wait_settled(world: &World, operation: super::LocalOperationId) {
+    world
+        .lifecycle
+        .owner()
+        .wait_settled(operation)
+        .await
+        .unwrap();
+}
+
+async fn owner_wait_released(world: &World, operation: super::LocalOperationId) {
+    world
+        .lifecycle
+        .owner()
+        .wait_released(operation)
+        .await
+        .unwrap();
+}
+
+async fn wait_assignment_released(world: &World, assignment: Assignment) {
+    let operations = world.lifecycle.owner().assignment_operations(assignment);
+    for operation in operations {
+        owner_wait_released(world, operation).await;
+    }
+    assert!(
+        world
+            .lifecycle
+            .owner()
+            .assignment_operations(assignment)
+            .is_empty(),
+        "exact assignment operations released"
+    );
 }
 
 struct PreparedPair {
@@ -2395,8 +2429,10 @@ async fn writer_n8_capacity_cancel_pin_and_quarantine_hold_charges_until_release
         limited.lifecycle.status(target).observation,
         WriterObservation::Ready
     );
+    let old_operation = old_pin.operation();
     drop(old_pin);
-    wait_records(&limited, 0).await;
+    owner_wait_released(&limited, old_operation).await;
+    assert_eq!(limited.lifecycle.owner().snapshot().records, 0);
     assert_eq!(
         limited.lifecycle.reconcile(target).await.unwrap(),
         WriterObservation::Ready
@@ -2458,9 +2494,11 @@ async fn writer_n8_capacity_cancel_pin_and_quarantine_hold_charges_until_release
         assert_eq!(writer.confirmed_base(), &RemoteBaseGeneration::Empty);
     })
     .unwrap();
+    let held_operation = pin.operation();
     drop(pin);
     held.lifecycle.shutdown();
-    wait_records(&held, 0).await;
+    owner_wait_released(&held, held_operation).await;
+    assert_eq!(held.lifecycle.owner().snapshot().records, 0);
     assert_eq!(held.lifecycle.owner().snapshot().held.writer_slots(), 0);
     assert_eq!(workspace_entries(&held.workspace), 0);
     assert_eq!(
@@ -2478,10 +2516,16 @@ async fn writer_n8_capacity_cancel_pin_and_quarantine_hold_charges_until_release
         cleanup.lifecycle.reconcile(target).await.unwrap(),
         WriterObservation::Empty
     );
+    let cleanup_operation = cleanup.lifecycle.owner().assignment_operations(target)[0];
     cleanup.lifecycle.fail_next_workspace_removal();
     assert_eq!(
         cleanup.lifecycle.cancel(target).unwrap_err(),
         WriterError::CleanupPending
+    );
+    assert_eq!(
+        cleanup.lifecycle.owner().pending_cleanup(target),
+        Some(cleanup_operation),
+        "failed cleanup retains the exact pending record"
     );
     assert!(cleanup.lifecycle.owner().snapshot().cleanup_pending);
     assert_ne!(
@@ -2505,8 +2549,15 @@ async fn writer_n8_capacity_cancel_pin_and_quarantine_hold_charges_until_release
         cleanup.lifecycle.retry_cleanup(target).unwrap_err(),
         WriterError::CleanupPending
     );
+    assert_eq!(
+        cleanup.lifecycle.owner().pending_cleanup(target),
+        Some(cleanup_operation),
+        "refused retry keeps the same exact pending record"
+    );
     assert_eq!(workspace_entries(&cleanup.workspace), 2);
     cleanup.lifecycle.retry_cleanup(target).unwrap();
+    owner_wait_released(&cleanup, cleanup_operation).await;
+    assert_eq!(cleanup.lifecycle.owner().pending_cleanup(target), None);
     assert_eq!(workspace_names(&cleanup.workspace), vec!["operator-notes"]);
     assert!(sibling.join("keep").exists());
     assert!(!cleanup.lifecycle.owner().snapshot().cleanup_pending);
@@ -2698,8 +2749,17 @@ async fn writer_f1_terminal_loss_retires_exact_operation_after_held_pin_and_clea
     );
     assert_eq!(revoked.lifecycle.core_opens(), 1);
     assert_eq!(revoked.lifecycle.owner().snapshot().held.writer_slots(), 1);
+    let pinned_operation = pin.operation();
+    assert!(
+        revoked
+            .lifecycle
+            .owner()
+            .operation(pinned_operation)
+            .is_some()
+    );
     drop(pin);
-    wait_records(&revoked, 0).await;
+    owner_wait_released(&revoked, pinned_operation).await;
+    assert_eq!(revoked.lifecycle.owner().snapshot().records, 0);
     assert_eq!(workspace_entries(&revoked.workspace), 0);
     assert_eq!(revoked.lifecycle.owner().snapshot().held.writer_slots(), 0);
     assert_eq!(
@@ -2732,6 +2792,11 @@ async fn writer_f1_terminal_loss_retires_exact_operation_after_held_pin_and_clea
         cleanup.lifecycle.reconcile(target).await.unwrap_err(),
         WriterError::CleanupPending
     );
+    assert_eq!(
+        cleanup.lifecycle.owner().pending_cleanup(target),
+        Some(cleanup_operation),
+        "injected refusal retains the exact pending record"
+    );
     assert!(cleanup.lifecycle.owner().snapshot().cleanup_pending);
     assert!(
         cleanup
@@ -2755,8 +2820,9 @@ async fn writer_f1_terminal_loss_retires_exact_operation_after_held_pin_and_clea
     );
     assert_eq!(workspace_entries(&cleanup.workspace), 1);
     cleanup.lifecycle.retry_cleanup(target).unwrap();
-    wait_records(&cleanup, 0).await;
+    owner_wait_released(&cleanup, cleanup_operation).await;
     assert!(!cleanup.lifecycle.owner().snapshot().cleanup_pending);
+    assert_eq!(cleanup.lifecycle.owner().pending_cleanup(target), None);
     assert_eq!(workspace_entries(&cleanup.workspace), 0);
     assert_eq!(
         cleanup.lifecycle.status(target).observation,
@@ -2815,8 +2881,17 @@ async fn writer_f1_terminal_loss_retires_exact_operation_after_held_pin_and_clea
             .unwrap_err(),
         WriterError::NotReady
     );
+    let pinned_operation = old_pin.operation();
+    assert!(
+        replaced
+            .lifecycle
+            .owner()
+            .operation(pinned_operation)
+            .is_some()
+    );
     drop(old_pin);
-    wait_records(&replaced, 0).await;
+    owner_wait_released(&replaced, pinned_operation).await;
+    assert_eq!(replaced.lifecycle.owner().snapshot().records, 0);
     assert_eq!(workspace_entries(&replaced.workspace), 0);
     assert_eq!(replaced.lifecycle.owner().snapshot().held.writer_slots(), 0);
     assert_eq!(
@@ -3100,8 +3175,10 @@ async fn writer_f2_held_pin_successor_waits_for_capacity_and_release() {
         WriterError::NotReady
     );
     assert_eq!(workspace_entries(&world.workspace), 1);
+    let old_operation = old_pin.operation();
     drop(old_pin);
-    wait_records(&world, 0).await;
+    owner_wait_released(&world, old_operation).await;
+    assert_eq!(world.lifecycle.owner().snapshot().records, 0);
     assert_eq!(workspace_entries(&world.workspace), 0);
     assert_eq!(world.lifecycle.owner().snapshot().held.writer_slots(), 0);
     assert_eq!(
@@ -3362,12 +3439,17 @@ async fn writer_n8_cleanup_failure_quarantine_and_retry() {
         world.lifecycle.reconcile(target).await.unwrap(),
         WriterObservation::Empty
     );
+    let operation = world.lifecycle.owner().assignment_operations(target)[0];
     let workspace_before = workspace_entries(&world.workspace);
     assert_eq!(workspace_before, 1);
     world.lifecycle.fail_next_cleanup();
     assert_eq!(
         world.lifecycle.cancel(target).unwrap_err(),
         WriterError::CleanupPending
+    );
+    assert_eq!(
+        world.lifecycle.owner().pending_cleanup(target),
+        Some(operation)
     );
     assert!(world.lifecycle.owner().snapshot().cleanup_pending);
     assert_eq!(workspace_entries(&world.workspace), workspace_before);
@@ -3376,8 +3458,18 @@ async fn writer_n8_cleanup_failure_quarantine_and_retry() {
         WriterObservation::Released
     );
     // The exact owned cleanup is retried and only then releases the charge.
+    world.lifecycle.fail_next_cleanup();
+    assert_eq!(
+        world.lifecycle.retry_cleanup(target).unwrap_err(),
+        WriterError::CleanupPending
+    );
+    assert_eq!(
+        world.lifecycle.owner().pending_cleanup(target),
+        Some(operation)
+    );
     world.lifecycle.retry_cleanup(target).unwrap();
-    wait_records(&world, 0).await;
+    owner_wait_released(&world, operation).await;
+    assert_eq!(world.lifecycle.owner().pending_cleanup(target), None);
     assert!(!world.lifecycle.owner().snapshot().cleanup_pending);
     assert_eq!(workspace_entries(&world.workspace), 0);
     assert_eq!(
@@ -3720,9 +3812,11 @@ async fn writer_f3_regressive_held_pin_one_slot_capacity_and_cleanup_retry() {
     );
     assert_eq!(world.lifecycle.core_opens(), opens);
     assert_eq!(world.store.data_gets(), 0);
+    let pin_operation = pin.operation();
     assert_eq!(workspace_entries(&world.workspace), 1);
     drop(pin);
-    wait_records(&world, 0).await;
+    owner_wait_released(&world, pin_operation).await;
+    assert_eq!(world.lifecycle.owner().snapshot().records, 0);
     assert_eq!(workspace_entries(&world.workspace), 0);
     assert_eq!(world.lifecycle.owner().snapshot().held.writer_slots(), 0);
 
@@ -3760,6 +3854,11 @@ async fn writer_f3_regressive_held_pin_one_slot_capacity_and_cleanup_retry() {
         cleanup.lifecycle.reconcile(target).await.unwrap_err(),
         WriterError::CleanupPending
     );
+    assert_eq!(
+        cleanup.lifecycle.owner().pending_cleanup(target),
+        Some(cleanup_operation),
+        "first cleanup refusal retains the exact pending record"
+    );
     assert!(cleanup.lifecycle.owner().snapshot().cleanup_pending);
     assert_eq!(
         cleanup
@@ -3777,8 +3876,9 @@ async fn writer_f3_regressive_held_pin_one_slot_capacity_and_cleanup_retry() {
     assert_eq!(workspace_entries(&cleanup.workspace), 1);
     assert_not_ready_or_empty(cleanup.lifecycle.status(target));
     cleanup.lifecycle.retry_cleanup(target).unwrap();
-    wait_records(&cleanup, 0).await;
+    owner_wait_released(&cleanup, cleanup_operation).await;
     assert!(!cleanup.lifecycle.owner().snapshot().cleanup_pending);
+    assert_eq!(cleanup.lifecycle.owner().pending_cleanup(target), None);
     assert_eq!(workspace_entries(&cleanup.workspace), 0);
     assert_eq!(cleanup.lifecycle.owner().snapshot().held.writer_slots(), 0);
     assert_eq!(
@@ -3807,6 +3907,12 @@ async fn writer_f3_regressive_held_pin_one_slot_capacity_and_cleanup_retry() {
         cleanup.lifecycle.reconcile(target).await.unwrap_err(),
         WriterError::CleanupPending
     );
+    let provisional_operation = cleanup.lifecycle.owner().assignment_operations(target)[0];
+    assert_eq!(
+        cleanup.lifecycle.owner().pending_cleanup(target),
+        Some(provisional_operation),
+        "provisional cleanup refusal retains the exact transient record"
+    );
     assert!(cleanup.lifecycle.owner().snapshot().cleanup_pending);
     assert_eq!(cleanup.lifecycle.owner().snapshot().records, 1);
     assert_eq!(cleanup.lifecycle.owner().snapshot().held.writer_slots(), 1);
@@ -3817,8 +3923,9 @@ async fn writer_f3_regressive_held_pin_one_slot_capacity_and_cleanup_retry() {
     assert_eq!(workspace_entries(&cleanup.workspace), 0);
     assert_not_ready_or_empty(cleanup.lifecycle.status(target));
     cleanup.lifecycle.retry_cleanup(target).unwrap();
-    wait_records(&cleanup, 0).await;
+    owner_wait_released(&cleanup, provisional_operation).await;
     assert!(!cleanup.lifecycle.owner().snapshot().cleanup_pending);
+    assert_eq!(cleanup.lifecycle.owner().pending_cleanup(target), None);
     assert_eq!(cleanup.lifecycle.owner().snapshot().held.writer_slots(), 0);
     assert_eq!(cleanup.store.puts(), 0);
 
@@ -3864,14 +3971,14 @@ async fn writer_f3_same_shard_replacement_transfers_floor_and_foreign_shard_is_u
     );
     assert_eq!(world.lifecycle.core_opens(), opens + 1);
     assert_eq!(world.store.puts(), 0);
-    wait_for("old assignment retired", || {
+    owner_wait_released(&world, old_operation).await;
+    assert!(
         world
             .lifecycle
             .owner()
             .assignment_operations(target)
             .is_empty()
-    })
-    .await;
+    );
     let new_operation = world
         .lifecycle
         .owner()
@@ -3948,14 +4055,7 @@ async fn writer_f3_same_shard_replacement_transfers_floor_and_foreign_shard_is_u
         foreign_world.lifecycle.reconcile(target).await.unwrap_err(),
         WriterError::RegressiveAuthority
     );
-    wait_for("shard zero old operation released", || {
-        foreign_world
-            .lifecycle
-            .owner()
-            .assignment_operations(target)
-            .is_empty()
-    })
-    .await;
+    wait_assignment_released(&foreign_world, target).await;
     assert_eq!(
         foreign_world
             .lifecycle
@@ -3971,14 +4071,7 @@ async fn writer_f3_same_shard_replacement_transfers_floor_and_foreign_shard_is_u
         foreign_world.lifecycle.reconcile(target).await.unwrap_err(),
         WriterError::RegressiveAuthority
     );
-    wait_for("shard zero provisional released", || {
-        foreign_world
-            .lifecycle
-            .owner()
-            .assignment_operations(target)
-            .is_empty()
-    })
-    .await;
+    wait_assignment_released(&foreign_world, target).await;
     assert_eq!(
         foreign_world
             .lifecycle
@@ -4069,10 +4162,10 @@ async fn writer_f1_older_desired_view_preserves_released_floor() {
         fake.insert_raw(&pointer_key(shard(1)).unwrap(), &stale_bytes_flow);
         store.reset();
         let installed_reject = lifecycle.reconcile(target_b).await;
-        wait_for("B released after regressive QPUB", || {
-            lifecycle.owner().assignment_operations(target_b).is_empty()
-        })
-        .await;
+        for b_operation in lifecycle.owner().assignment_operations(target_b) {
+            lifecycle.owner().wait_released(b_operation).await.unwrap();
+        }
+        assert!(lifecycle.owner().assignment_operations(target_b).is_empty());
         let reject_opens = lifecycle.core_opens();
         let reject_data = store.data_gets();
         let reject_qpub = store.qpub_gets();
@@ -4321,14 +4414,14 @@ async fn writer_f1_newer_same_shard_replacement_preserves_ordered_floor() {
     );
     assert_eq!(world.lifecycle.core_opens(), opens + 1);
     assert_eq!(world.store.puts(), 0);
-    wait_for("old assignment retired", || {
+    owner_wait_released(&world, old_operation).await;
+    assert!(
         world
             .lifecycle
             .owner()
             .assignment_operations(target)
             .is_empty()
-    })
-    .await;
+    );
     let new_operation = world
         .lifecycle
         .owner()
@@ -4476,14 +4569,7 @@ async fn writer_f1_stale_provisional_selection_refuses_before_core_open() {
         result_a.unwrap_err(),
         WriterError::Proof(ProofFailure::SourceUnavailable)
     );
-    wait_for("A provisional selection released", || {
-        world
-            .lifecycle
-            .owner()
-            .assignment_operations(target_a)
-            .is_empty()
-    })
-    .await;
+    wait_assignment_released(&world, target_a).await;
     assert_eq!(world.lifecycle.core_opens(), opens);
     assert_eq!(world.store.data_gets(), 0);
     assert_eq!(world.store.puts(), 0);
@@ -4560,14 +4646,7 @@ async fn writer_f1_newer_view_between_revalidation_and_publication_refuses() {
         result_a.unwrap_err(),
         WriterError::Proof(ProofFailure::SourceUnavailable)
     );
-    wait_for("A publication operation released", || {
-        world
-            .lifecycle
-            .owner()
-            .assignment_operations(target_a)
-            .is_empty()
-    })
-    .await;
+    wait_assignment_released(&world, target_a).await;
     assert_eq!(world.lifecycle.core_opens(), opens + 1);
     assert_eq!(world.store.data_gets(), 0);
     assert_eq!(world.store.puts(), 0);
@@ -5971,21 +6050,34 @@ async fn writer_pub_t3_materialization_limit_pending_serialization_and_competing
         1
     );
 
-    // A simultaneous same-shard changed operation waits on the lane and does
-    // not prepare a second candidate while the first is pending.
-    let second_lifecycle = Arc::clone(&world.lifecycle);
-    let mut second = tokio::spawn(async move {
-        second_lifecycle
-            .operate_write(target_a, Some(insert_batch("a2", "alpha2")))
-            .await
-    });
-    tokio::select! {
-        result = &mut second => panic!("same-shard operation progressed while pending: {result:?}"),
-        _ = tokio::task::yield_now() => {}
-    }
-    assert_eq!(world.lifecycle.core_opens(), opens);
-    assert_eq!(world.store.puts(), puts_before);
-    assert_eq!(world.authority.publish_calls(), 1);
+    // A simultaneous same-shard changed operation reaches the same-assignment
+    // lane synchronously and remains directly Pending without preparing a
+    // second candidate while the first is pending.
+    use std::future::Future;
+    use std::task::{Context, Poll};
+    let waker = std::task::Waker::noop();
+    let mut context = Context::from_waker(waker);
+    let mut second = Box::pin(
+        world
+            .lifecycle
+            .operate_write(target_a, Some(insert_batch("a2", "alpha2"))),
+    );
+    assert!(
+        matches!(second.as_mut().poll(&mut context), Poll::Pending),
+        "second same-shard operation must block at the lane lock"
+    );
+    assert_eq!(world.lifecycle.core_opens(), opens, "no extra Core open");
+    assert_eq!(world.store.puts(), puts_before, "no extra local upload");
+    assert_eq!(
+        world.authority.publish_calls(),
+        1,
+        "no extra CAS submission"
+    );
+    assert_eq!(
+        world.authority.cas_applied(),
+        0,
+        "first publication is still parked"
+    );
     assert_ne!(
         world.lifecycle.status(target_a).observation,
         WriterObservation::Ready
@@ -5997,7 +6089,7 @@ async fn writer_pub_t3_materialization_limit_pending_serialization_and_competing
         first_outcome,
         WriterOperationOutcome::Confirmed { generation: 1, .. }
     ));
-    let second_outcome = second.await.expect("second join").expect("second result");
+    let second_outcome = second.await.expect("second result");
     assert!(matches!(
         second_outcome,
         WriterOperationOutcome::Confirmed { generation: 2, .. }
@@ -7016,10 +7108,8 @@ async fn writer_f1_pending_settlement_isolated_from_successor_handle_and_block()
         .unwrap();
     drop(guard);
     drop(old_pin);
-    wait_for("old pinned operation released", || {
-        world.lifecycle.owner().operation(old_operation).is_none()
-    })
-    .await;
+    owner_wait_released(&world, old_operation).await;
+    assert!(world.lifecycle.owner().operation(old_operation).is_none());
     assert_eq!(
         world.lifecycle.owner().assignment_operations(target),
         vec![successor_operation]

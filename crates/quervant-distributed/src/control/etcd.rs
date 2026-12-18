@@ -1123,6 +1123,9 @@ mod cache_tests {
 
     #[tokio::test]
     async fn cache_serializes_only_one_cold_miss_per_slot() {
+        use std::future::Future;
+        use std::task::{Context, Poll};
+
         let cache = ChannelCache::<TestClient>::new(1);
         let dials = Arc::new(AtomicU64::new(0));
         let (arrived_tx, arrived_rx) = tokio::sync::oneshot::channel();
@@ -1139,37 +1142,52 @@ mod cache_tests {
                 .acquire(0, deadline(), || async move {
                     let id = first_dials.fetch_add(1, Ordering::SeqCst) + 1;
                     if let Some(tx) = first_arrived.lock().unwrap().take() {
-                        let _ = tx.send(());
+                        tx.send(()).expect("first dial arrival");
                     }
-                    let mut guard = first_release.lock().await;
-                    let _ = guard.take();
+                    let receiver = first_release
+                        .lock()
+                        .await
+                        .take()
+                        .expect("first dial release receiver");
+                    receiver.await.map_err(|_| ControlError::Unavailable)?;
                     Ok(TestClient(id))
                 })
                 .await
         });
         arrived_rx.await.expect("first dial started");
         assert_eq!(dials.load(Ordering::SeqCst), 1);
+        assert!(
+            cache.cached(0).is_none(),
+            "first dial has not installed yet"
+        );
 
         let second_cache = Arc::clone(&cache);
         let second_dials = Arc::clone(&dials);
-        let second = tokio::spawn(async move {
-            second_cache
-                .acquire(0, deadline(), || async move {
-                    let id = second_dials.fetch_add(1, Ordering::SeqCst) + 1;
-                    Ok(TestClient(id))
-                })
-                .await
-        });
-        tokio::task::yield_now().await;
+        let mut second = Box::pin(second_cache.acquire(0, deadline(), || async move {
+            let id = second_dials.fetch_add(1, Ordering::SeqCst) + 1;
+            Ok(TestClient(id))
+        }));
+        let waker = std::task::Waker::noop();
+        let mut context = Context::from_waker(waker);
+        assert!(
+            matches!(second.as_mut().poll(&mut context), Poll::Pending),
+            "waiter must be directly Pending at the empty slot initialization lock"
+        );
         assert_eq!(
             dials.load(Ordering::SeqCst),
             1,
             "waiter must not begin a second dial while the slot initializes"
         );
-        let _ = release_tx.send(());
-        let (first_client, first_handle) = first.await.unwrap().expect("first acquire");
-        let (second_client, second_handle) = second.await.unwrap().expect("second acquire");
+        assert!(
+            matches!(second.as_mut().poll(&mut context), Poll::Pending),
+            "waiter remains Pending while the first dial owns initialization"
+        );
         assert_eq!(dials.load(Ordering::SeqCst), 1);
+
+        release_tx.send(()).expect("release first dial");
+        let (first_client, first_handle) = first.await.unwrap().expect("first acquire");
+        let (second_client, second_handle) = second.await.expect("second acquire");
+        assert_eq!(dials.load(Ordering::SeqCst), 1, "exactly one cold dial");
         assert_eq!(first_client, second_client);
         assert_eq!(first_handle.generation, second_handle.generation);
     }

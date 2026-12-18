@@ -1880,7 +1880,7 @@ async fn publication_service_f1_overlapping_renewal_cannot_reopen_newer_due() {
         matches!(second, RenewalOutcome::Deferred),
         "overlapping renewal is deferred, got {second:?}"
     );
-    let _ = release.send(());
+    release.send(()).expect("release renewal gate");
     let first = first.await.expect("first renewal task");
     assert!(
         matches!(first, RenewalOutcome::Deferred),
@@ -1968,7 +1968,7 @@ async fn publication_service_f1_superseded_failure_cannot_open_reconciliation() 
     // Mutate the durable leader identity while the first snapshot is parked so
     // its completed turn returns the typed NotLeader failure, not a live proof.
     rig.overwrite_leader_coordinator(2);
-    let _ = release.send(());
+    release.send(()).expect("release renewal gate");
     let first = first.await.expect("first renewal task");
     assert!(
         matches!(&first, RenewalOutcome::Failed(ControlError::NotLeader)),
@@ -2434,7 +2434,7 @@ async fn publication_service_n4_submitted_outcomes_are_typed_and_bound() {
                 &crate::publication::pointer_key(shard()).unwrap(),
                 &winner.encode().unwrap(),
             );
-            let _ = release.send(());
+            release.send(()).expect("release CAS gate");
         }
     );
     let outcome = result.expect("outer acceptance");
@@ -2464,7 +2464,7 @@ async fn publication_service_n4_submitted_outcomes_are_typed_and_bound() {
         async {
             arrived.await.expect("pre-CAS barrier");
             cancelled.service.close();
-            let _ = release.send(());
+            release.send(()).expect("release cancelled CAS gate");
         }
     );
     let outcome = result.expect("cancellation is a typed outcome");
@@ -2496,7 +2496,7 @@ async fn publication_service_n4_deadline_after_submission_is_unknown() {
         async {
             arrived.await.expect("pre-CAS barrier");
             tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-            let _ = release.send(());
+            drop(release);
         }
     );
     let outcome = result.expect("deadline is a typed outcome");
@@ -2564,7 +2564,7 @@ async fn publication_service_n5_exclusive_turn_renewal_and_cleanup() {
                 .await
                 .expect_err("renewal due");
             assert_eq!(refused.code(), crate::service::ErrorCode::Unavailable);
-            let _ = release.send(());
+            release.send(()).expect("release publication gate");
         }
     );
     let outcome = first_result.expect("first publication");
@@ -2602,7 +2602,7 @@ async fn publication_service_n5_exclusive_turn_renewal_and_cleanup() {
         async {
             arrived.await.expect("pre-dispatch barrier");
             cancelled.service.close();
-            let _ = release.send(());
+            release.send(()).expect("release pre-dispatch gate");
         }
     );
     let error = result.expect_err("pre-dispatch cancellation");
@@ -4210,11 +4210,19 @@ async fn host_trusted_turn_rechecks_due_renewal_after_acquiring_the_guard() {
 #[tokio::test(start_paused = true)]
 async fn host_instruction_worker_retries_1_2_4_5_without_resetting_on_successful_renewal() {
     use crate::host::LocalInstruction;
-    use crate::host::coordinator::{InstructionState, instruction_loop};
+    use crate::host::coordinator::instruction_loop;
 
-    let rig = NativeRig::ready("host-instruction-backoff").await;
+    let mut rig = NativeRig::ready("host-instruction-backoff").await;
     let node = NodeId::new(1).unwrap();
     let incarnation = Incarnation::new(1).unwrap();
+    let next_incarnation = Incarnation::new(2).unwrap();
+    // Move the live identity to the second roster incarnation so the second
+    // instruction is a distinct valid enrollment bind after instruction one.
+    rig.node.leave().await.expect("leave inc1");
+    assert!(matches!(
+        rig.node.tick().await.expect("register inc2"),
+        crate::control::NodeTick::Registered { incarnation } if incarnation == next_incarnation
+    ));
     for _ in 0..4 {
         rig.connector.script().push(
             ScriptInvocation::AnyEnrollmentTxn,
@@ -4224,9 +4232,14 @@ async fn host_instruction_worker_retries_1_2_4_5_without_resetting_on_successful
     rig.connector
         .script()
         .push(ScriptInvocation::AnyEnrollmentTxn, ScriptAction::Delegate);
-    let before = count_invocations(&rig.connector, |inv| {
-        matches!(inv, ScriptInvocation::EnrollmentTxn(_))
-    });
+    rig.connector.script().push(
+        ScriptInvocation::AnyEnrollmentTxn,
+        ScriptAction::KvFailure(crate::catalog::kv::KvFailure::Unavailable),
+    );
+    rig.connector
+        .script()
+        .push(ScriptInvocation::AnyEnrollmentTxn, ScriptAction::Delegate);
+    let before = rig.connector.enrollment_attempt_instants().len();
     let cancel = tokio_util::sync::CancellationToken::new();
     let (fatal_tx, mut fatal_rx) = tokio::sync::mpsc::channel(4);
     let service = Arc::clone(&rig.service);
@@ -4234,54 +4247,109 @@ async fn host_instruction_worker_retries_1_2_4_5_without_resetting_on_successful
     let task = tokio::spawn(async move {
         instruction_loop(
             service,
-            vec![LocalInstruction::RevokeNode(node, incarnation)],
+            vec![
+                LocalInstruction::RevokeNode(node, incarnation),
+                LocalInstruction::EnrolNode(node, next_incarnation),
+            ],
             stop,
             fatal_tx,
         )
         .await;
     });
-    let enrollment_calls = || {
-        count_invocations(&rig.connector, |inv| {
-            matches!(inv, ScriptInvocation::EnrollmentTxn(_))
-        }) - before
-    };
-    for _ in 0..1000 {
+    let attempts = rig.connector.wait_enrollment_attempts(before + 1).await;
+    let origin = attempts[before];
+    assert_eq!(
+        origin.duration_since(tokio::time::Instant::now()),
+        Duration::ZERO,
+        "first scripted enrollment attempt occurs at the initial instant"
+    );
+    let mut count = 1usize;
+    for (delay, cumulative) in [(1u64, 1u64), (2, 3), (4, 7), (5, 12)] {
+        tokio::time::advance(Duration::from_secs(delay) - Duration::from_millis(1)).await;
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            rig.connector.enrollment_attempt_instants().len(),
+            before + count,
+            "no enrollment attempt {delay}ms before the due instant"
+        );
+        if delay == 4 {
+            // A successful renewal during the backoff sequence refreshes the
+            // local proof without resetting the consecutive failure schedule.
+            assert!(matches!(
+                rig.service.renew().await,
+                RenewalOutcome::Renewed(_)
+            ));
+            assert_eq!(
+                rig.connector.enrollment_attempt_instants().len(),
+                before + count,
+                "renewal itself submits no enrollment attempt"
+            );
+        }
+        tokio::time::advance(Duration::from_millis(1)).await;
+        let attempts = rig
+            .connector
+            .wait_enrollment_attempts(before + count + 1)
+            .await;
+        let instant = attempts[before + count];
+        assert_eq!(
+            instant.duration_since(origin),
+            Duration::from_secs(cumulative),
+            "attempt {count} occurs at the exact cumulative backoff instant"
+        );
+        count += 1;
+    }
+    // Instruction one completed at 12 seconds and reset the backoff. The
+    // second distinct instruction immediately reaches one more enrollment
+    // transaction, fails once, and retries after exactly one second.
+    let attempts = rig
+        .connector
+        .wait_enrollment_attempts(before + count + 1)
+        .await;
+    assert_eq!(
+        attempts[before + count].duration_since(origin),
+        Duration::from_secs(12),
+        "second instruction begins without inherited delay"
+    );
+    count += 1;
+    tokio::time::advance(Duration::from_millis(999)).await;
+    for _ in 0..8 {
         tokio::task::yield_now().await;
     }
     assert_eq!(
-        enrollment_calls(),
-        1,
-        "first attempt at the initial time; fatal={:?}",
-        fatal_rx.try_recv()
+        rig.connector.enrollment_attempt_instants().len(),
+        before + count,
+        "second instruction waits its reset one-second delay"
     );
-    // Each recoverable instruction failure waits exactly 1, 2, 4 then 5s,
-    // and the independent renewal refreshes the same proof without resetting
-    // the consecutive instruction-failure backoff.
-    for (delay, expected) in [(1u64, 2usize), (2, 3), (4, 4)] {
-        tokio::time::advance(Duration::from_secs(delay)).await;
-        for _ in 0..10 {
-            tokio::task::yield_now().await;
-        }
-        assert_eq!(enrollment_calls(), expected, "retry after {delay}s");
-    }
-    // Refresh the original unexpired session before the 5s retry would cross
-    // the original 12-second local proof boundary.
-    assert!(matches!(
-        rig.service.renew().await,
-        RenewalOutcome::Renewed(_)
-    ));
-    tokio::time::advance(Duration::from_secs(5)).await;
-    for _ in 0..20 {
+    tokio::time::advance(Duration::from_millis(1)).await;
+    let attempts = rig
+        .connector
+        .wait_enrollment_attempts(before + count + 1)
+        .await;
+    assert_eq!(
+        attempts[before + count].duration_since(origin),
+        Duration::from_secs(13),
+        "second instruction retry occurs after one second"
+    );
+    count += 1;
+    assert_eq!(
+        rig.connector.enrollment_attempt_instants().len(),
+        before + count
+    );
+    for _ in 0..16 {
         tokio::task::yield_now().await;
     }
-    assert_eq!(enrollment_calls(), 5, "fifth attempt succeeds after 5s cap");
-    assert!(fatal_rx.try_recv().is_err());
-    // The next instruction (already-bootstrapped enrollment) completes without
-    // a failure backoff from the previous instruction.
+    assert!(
+        fatal_rx.try_recv().is_err(),
+        "no fatal instruction worker result"
+    );
     cancel.cancel();
-    let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+    tokio::time::timeout(Duration::from_secs(2), task)
+        .await
+        .expect("instruction worker joins")
+        .expect("instruction task");
     rig.connector.script().assert_done();
-    let _ = InstructionState::new(vec![]);
 }
 
 #[tokio::test]

@@ -3614,26 +3614,42 @@ async fn writer_real_f2_r13_materialization_limit_and_same_shard_serialization()
     );
     assert_eq!(rig.authority_store.counts().1, 0);
     let puts_before = rig.writer.store.puts();
-    let second_lifecycle = Arc::clone(&rig.writer.lifecycle);
-    let mut second = tokio::spawn(async move {
-        second_lifecycle
-            .operate_write(target, Some(real_insert_batch("a2", "alpha2")))
-            .await
-    });
-    tokio::select! {
-        result = &mut second => panic!("second same-shard candidate progressed: {result:?}"),
-        _ = tokio::task::yield_now() => {}
-    }
-    assert_eq!(rig.writer.lifecycle.core_opens(), opens);
-    assert_eq!(rig.writer.store.puts(), puts_before);
-    assert_eq!(rig.authority_store.counts().1, 0);
+    use std::future::Future;
+    use std::task::{Context, Poll};
+    let waker = std::task::Waker::noop();
+    let mut context = Context::from_waker(waker);
+    let mut second = Box::pin(
+        rig.writer
+            .lifecycle
+            .operate_write(target, Some(real_insert_batch("a2", "alpha2"))),
+    );
+    assert!(
+        matches!(second.as_mut().poll(&mut context), Poll::Pending),
+        "second same-shard operation must block at the lane lock"
+    );
+    assert_eq!(
+        rig.writer.lifecycle.core_opens(),
+        opens,
+        "no extra Core open"
+    );
+    assert_eq!(
+        rig.writer.store.puts(),
+        puts_before,
+        "no extra local upload"
+    );
+    assert_eq!(
+        rig.authority_store.counts().1,
+        0,
+        "no extra authority CAS before release"
+    );
+    let authority_bytes_before = rig.writer.fixture.root_get(&pointer_path).body;
     release.send(()).expect("release first publish");
     let first_result = first.await.expect("first join").unwrap();
     assert!(matches!(
         first_result,
         WriterOperationOutcome::Confirmed { generation: 1, .. }
     ));
-    let second_result = second.await.expect("second join").unwrap();
+    let second_result = second.await.expect("second result");
     assert!(matches!(
         second_result,
         WriterOperationOutcome::Confirmed { generation: 2, .. }
@@ -3658,6 +3674,11 @@ async fn writer_real_f2_r13_materialization_limit_and_same_shard_serialization()
     assert_eq!(
         rig.writer.fixture.root_get(&pointer_path).body,
         pointer.encode().unwrap()
+    );
+    assert_ne!(
+        rig.writer.fixture.root_get(&pointer_path).body,
+        authority_bytes_before,
+        "two publications advanced the authoritative pointer bytes"
     );
     rig.finish().await;
 }

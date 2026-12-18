@@ -993,14 +993,27 @@ mod tests {
             .admission()
             .admit_probe(peer, &header, &spec, None)
             .expect("admitted");
-        let stream = <FoundationService as InternalControlService>::probe_transport(
+        let mut stream = <FoundationService as InternalControlService>::probe_transport(
             service.as_ref(),
             context,
             probe_spec,
         )
         .expect("stream");
-        // The producer runs as a tracked task; let it start before observing.
-        tokio::task::yield_now().await;
+        let first = tokio::time::timeout(Duration::from_secs(2), stream.next())
+            .await
+            .expect("F1-S08 producer Start within the bound")
+            .expect("F1-S08 producer stream item")
+            .expect("F1-S08 producer Start frame");
+        assert!(
+            matches!(
+                first,
+                ProbeEvent::Start {
+                    sample_count: 64,
+                    ..
+                }
+            ),
+            "F1-S08 producer emitted its exact Start before cancellation"
+        );
         assert_eq!(
             service.stats().active_producers(),
             1,
@@ -1026,6 +1039,18 @@ mod tests {
             "F1-S08 no new registration"
         );
 
+        // The tracked producer observes cancellation and the consumer stream
+        // reports that exact terminal failure.
+        let cancelled = tokio::time::timeout(Duration::from_secs(2), stream.next())
+            .await
+            .expect("F1-S08 producer cancellation within the bound")
+            .expect("F1-S08 cancellation item")
+            .expect_err("F1-S08 cancelled producer must not yield another frame");
+        assert_eq!(cancelled.code(), ErrorCode::Cancelled);
+        assert!(
+            stream.next().await.is_none(),
+            "F1-S08 cancelled stream is terminal"
+        );
         // Bounded tracker wait proves the producer released its permits.
         tokio::time::timeout(SHUTDOWN_WAIT, service.wait_for_producers())
             .await
@@ -1033,7 +1058,6 @@ mod tests {
             .expect("F1-S08 checked tracker");
         assert_eq!(service.stats().active_producers(), 0, "F1-S08");
         assert_eq!(service.stats().active_work(), 0, "F1-S08");
-        drop(stream);
     }
 
     // ------------------------------------------------------------- F1-S10

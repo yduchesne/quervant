@@ -419,6 +419,7 @@ pub(super) struct GuardedStore<S> {
     versioned_reads: AtomicU64,
     get_keys: Mutex<Vec<String>>,
     pre_cas: Mutex<Option<Pause>>,
+    post_cas: Mutex<Option<Pause>>,
     put_override: Mutex<Option<Arc<S>>>,
 }
 
@@ -443,6 +444,7 @@ impl<S> GuardedStore<S> {
             versioned_reads: AtomicU64::new(0),
             get_keys: Mutex::new(Vec::new()),
             pre_cas: Mutex::new(None),
+            post_cas: Mutex::new(None),
             put_override: Mutex::new(None),
         }
     }
@@ -496,10 +498,52 @@ impl<S> GuardedStore<S> {
         tokio::sync::oneshot::Receiver<()>,
         tokio::sync::oneshot::Sender<()>,
     ) {
+        Self::arm_pause(&self.pre_cas)
+    }
+
+    fn arm_post_cas(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        Self::arm_pause(&self.post_cas)
+    }
+
+    fn arm_pause(
+        slot: &Mutex<Option<Pause>>,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
         let (arrived, arrived_rx) = tokio::sync::oneshot::channel();
         let (release_tx, release) = tokio::sync::oneshot::channel();
-        *self.pre_cas.lock().unwrap() = Some(Pause { arrived, release });
+        let mut slot = slot.lock().unwrap();
+        assert!(slot.is_none(), "only one stage pause may be armed");
+        *slot = Some(Pause { arrived, release });
         (arrived_rx, release_tx)
+    }
+
+    async fn wait_pause(slot: &Mutex<Option<Pause>>) -> Result<(), ConditionalWriteError> {
+        let pause = slot.lock().unwrap().take();
+        let Some(pause) = pause else {
+            return Ok(());
+        };
+        crate::host::test_support::await_stage_release(
+            pause.arrived,
+            pause.release,
+            Duration::from_secs(10),
+        )
+        .await
+        .map_err(|failure| {
+            let error = match failure {
+                crate::host::test_support::StageGateError::SenderLost => {
+                    ObjectStoreError::Cancelled
+                }
+                crate::host::test_support::StageGateError::Expired => ObjectStoreError::Timeout,
+            };
+            ConditionalWriteError::OutcomeUnknown(error)
+        })
     }
 }
 
@@ -579,11 +623,7 @@ impl<S: ConditionalObjectStore> ConditionalObjectStore for GuardedStore<S> {
         body: &[u8],
         limits: &TransferLimits,
     ) -> Result<(), ConditionalWriteError> {
-        let pause = self.pre_cas.lock().unwrap().take();
-        if let Some(pause) = pause {
-            let _ = pause.arrived.send(());
-            let _ = tokio::time::timeout(Duration::from_secs(10), pause.release).await;
-        }
+        Self::wait_pause(&self.pre_cas).await?;
         self.swaps.fetch_add(1, Ordering::SeqCst);
         if self.uncertain_cas_not_applied.swap(false, Ordering::SeqCst) {
             return Err(ConditionalWriteError::OutcomeUnknown(
@@ -594,6 +634,9 @@ impl<S: ConditionalObjectStore> ConditionalObjectStore for GuardedStore<S> {
             .inner
             .compare_and_swap(key, expected_version, content, body, limits)
             .await;
+        if result.is_ok() {
+            Self::wait_pause(&self.post_cas).await?;
+        }
         if self.fail_read_after_cas.swap(false, Ordering::SeqCst) {
             self.fail_next_read.store(true, Ordering::SeqCst);
         }
@@ -2417,6 +2460,7 @@ enum ReconcileFault {
     None,
     BeforeSubmit,
     AckAfterApply,
+    PauseBeforeSubmit,
     PauseAfterApply,
 }
 
@@ -2424,6 +2468,16 @@ type FaultPause = (
     tokio::sync::oneshot::Sender<()>,
     tokio::sync::oneshot::Receiver<()>,
 );
+
+async fn await_recovery_gate(
+    arrived: tokio::sync::oneshot::Sender<()>,
+    release: tokio::sync::oneshot::Receiver<()>,
+    expiry: Duration,
+) -> Result<(), quervant_distributed::catalog::kv::KvFailure> {
+    crate::host::test_support::await_stage_release(arrived, release, expiry)
+        .await
+        .map_err(|_| quervant_distributed::catalog::kv::KvFailure::Unavailable)
+}
 
 #[derive(Clone)]
 struct ReconcileFaultConnector {
@@ -2455,7 +2509,9 @@ impl ReconcileFaultConnector {
     ) {
         let (arrived, arrived_rx) = tokio::sync::oneshot::channel();
         let (release_tx, release_rx) = tokio::sync::oneshot::channel();
-        *self.pause.lock().unwrap() = Some((arrived, release_rx));
+        let mut slot = self.pause.lock().unwrap();
+        assert!(slot.is_none(), "only one recovery pause may be armed");
+        *slot = Some((arrived, release_rx));
         (arrived_rx, release_tx)
     }
 
@@ -2625,12 +2681,18 @@ impl crate::control::backend::ControlBackend for ReconcileFaultBackend {
                     let _reply = self.inner.recovery_txn(spec).await?;
                     Err(quervant_distributed::catalog::kv::KvFailure::Unavailable)
                 }
+                ReconcileFault::PauseBeforeSubmit => {
+                    let pause = self.pause.lock().unwrap().take();
+                    if let Some((arrived, release)) = pause {
+                        await_recovery_gate(arrived, release, Duration::from_secs(60)).await?;
+                    }
+                    self.inner.recovery_txn(spec).await
+                }
                 ReconcileFault::PauseAfterApply => {
                     let reply = self.inner.recovery_txn(spec).await?;
                     let pause = self.pause.lock().unwrap().take();
                     if let Some((arrived, release)) = pause {
-                        let _ = arrived.send(());
-                        let _ = tokio::time::timeout(Duration::from_secs(60), release).await;
+                        await_recovery_gate(arrived, release, Duration::from_secs(60)).await?;
                     }
                     Ok(reply)
                 }
@@ -5197,3 +5259,126 @@ async fn publication_i_real_r06_barrier_fences_both_orders_and_reopens_exactly()
 
 #[path = "publication_service_real.rs"]
 mod publication_service_real;
+
+#[tokio::test(start_paused = true)]
+async fn recovery_stage_gate_normal_loss_and_expiry_are_typed() {
+    let (arrived_tx, arrived_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    let waiter = tokio::spawn(await_recovery_gate(
+        arrived_tx,
+        release_rx,
+        Duration::from_secs(60),
+    ));
+    arrived_rx.await.expect("arrival");
+    release_tx.send(()).expect("release");
+    assert_eq!(waiter.await.unwrap(), Ok(()));
+
+    let (arrived_tx, arrived_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    let waiter = tokio::spawn(await_recovery_gate(
+        arrived_tx,
+        release_rx,
+        Duration::from_secs(60),
+    ));
+    arrived_rx.await.expect("arrival");
+    drop(release_tx);
+    assert_eq!(
+        waiter.await.unwrap(),
+        Err(quervant_distributed::catalog::kv::KvFailure::Unavailable)
+    );
+
+    let (arrived_tx, arrived_rx) = tokio::sync::oneshot::channel();
+    let (_release_tx, release_rx) = tokio::sync::oneshot::channel();
+    let waiter = tokio::spawn(await_recovery_gate(
+        arrived_tx,
+        release_rx,
+        Duration::from_secs(60),
+    ));
+    arrived_rx.await.expect("arrival");
+    tokio::time::advance(Duration::from_secs(60)).await;
+    assert_eq!(
+        waiter.await.unwrap(),
+        Err(quervant_distributed::catalog::kv::KvFailure::Unavailable)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn g2_real_guarded_store_stage_gates_never_fall_through() {
+    use quervant_objectstore::FakeObjectStore;
+
+    let inner = FakeObjectStore::new(
+        ObjectStoreCapabilities::IMMUTABLE_BASELINE.with_conditional_versioned_update(true),
+    );
+    let key = quervant_distributed::publication::pointer_key(logical_shard(index_id(), 0)).unwrap();
+    inner.insert_raw(&key, b"base");
+    let store = GuardedStore::new(inner);
+    let limits = TransferLimits::new(512);
+    let version = store
+        .read_versioned(&key, &limits)
+        .await
+        .expect("base version")
+        .version;
+    let proposed = ContentDescriptor::of(b"proposed");
+
+    // Pre-CAS sender loss and expiry: zero forwarded calls, unchanged raw state.
+    for sender_loss in [true, false] {
+        let (arrived, release) = store.arm_pre_cas();
+        let mut future =
+            Box::pin(store.compare_and_swap(&key, &version, &proposed, b"proposed", &limits));
+        tokio::select! {
+            result = &mut future => panic!("pre-CAS gate fell through: {result:?}"),
+            arrived = arrived => arrived.expect("pre-CAS arrival"),
+        }
+        assert_eq!(store.counts(), (0, 0, 0));
+        assert!(store.get_keys().is_empty());
+        if sender_loss {
+            drop(release);
+        } else {
+            tokio::time::advance(Duration::from_secs(10)).await;
+        }
+        assert!(matches!(
+            future.await,
+            Err(ConditionalWriteError::OutcomeUnknown(_))
+        ));
+        assert_eq!(store.counts(), (0, 0, 0));
+        assert_eq!(
+            store
+                .read_versioned(&key, &limits)
+                .await
+                .expect("unchanged base")
+                .bytes,
+            b"base"
+        );
+    }
+
+    // Post-CAS sender loss and expiry after application: one effect only and
+    // a typed uncertain failure, never ordinary success.
+    for (sender_loss, label) in [(true, "loss"), (false, "expiry")] {
+        let body = format!("applied-{label}");
+        let descriptor = ContentDescriptor::of(body.as_bytes());
+        store.reset();
+        let version = store
+            .read_versioned(&key, &limits)
+            .await
+            .expect("current version")
+            .version;
+        let (arrived, release) = store.arm_post_cas();
+        let mut future =
+            Box::pin(store.compare_and_swap(&key, &version, &descriptor, body.as_bytes(), &limits));
+        tokio::select! {
+            result = &mut future => panic!("post-CAS gate fell through: {result:?}"),
+            arrived = arrived => arrived.expect("post-CAS arrival"),
+        }
+        assert_eq!(store.counts().1, 1);
+        if sender_loss {
+            drop(release);
+        } else {
+            tokio::time::advance(Duration::from_secs(10)).await;
+        }
+        assert!(matches!(
+            future.await,
+            Err(ConditionalWriteError::OutcomeUnknown(_))
+        ));
+        assert_eq!(store.counts().1, 1);
+    }
+}

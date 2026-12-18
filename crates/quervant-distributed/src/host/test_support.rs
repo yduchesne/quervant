@@ -6,12 +6,41 @@
 //! blocking fronts for shutdown/abort regression cases.
 
 use std::collections::VecDeque;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tokio::sync::{Notify, watch};
+
+/// One test-only quarantine ownership decision observation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum QuarantineDecision {
+    EarlyDrop,
+    Settled,
+    Retained,
+}
+
+impl QuarantineDecision {
+    pub(crate) const fn tag(self) -> &'static str {
+        match self {
+            Self::EarlyDrop => "EARLY_DROP",
+            Self::Settled => "SETTLED",
+            Self::Retained => "RETAINED",
+        }
+    }
+}
+
+struct QuarantineLog {
+    events: VecDeque<(u64, QuarantineDecision)>,
+    next_sequence: u64,
+}
+
+static QUARANTINE_OBSERVATIONS: Mutex<QuarantineLog> = Mutex::new(QuarantineLog {
+    events: VecDeque::new(),
+    next_sequence: 0,
+});
+static QUARANTINE_NOTIFY: Notify = Notify::const_new();
 
 /// One bounded latest completed-cycle snapshot.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1033,6 +1062,8 @@ pub(crate) struct HostTestHooks {
     instruction_attempts: AtomicU64,
     instruction_events: Mutex<VecDeque<String>>,
     instruction_notify: Notify,
+    emit_quarantine_frames: bool,
+    emit_assignment_frames: bool,
 }
 
 const MAX_INSTRUCTION_EVENTS: usize = 64;
@@ -1070,7 +1101,19 @@ impl HostTestHooks {
             instruction_attempts: AtomicU64::new(0),
             instruction_events: Mutex::new(VecDeque::new()),
             instruction_notify: Notify::new(),
+            emit_quarantine_frames: false,
+            emit_assignment_frames: false,
         }
+    }
+
+    pub(crate) fn with_quarantine_frames(mut self) -> Self {
+        self.emit_quarantine_frames = true;
+        self
+    }
+
+    pub(crate) fn with_assignment_frames(mut self) -> Self {
+        self.emit_assignment_frames = true;
+        self
     }
 
     pub(crate) fn with_server_trigger(mut self) -> Self {
@@ -1948,6 +1991,11 @@ pub(crate) async fn pause_membership_after_register(cancel: &tokio_util::sync::C
     }
 }
 
+/// Deterministic entry acknowledgement path beside one release file.
+pub(crate) fn reconcile_block_entered_path(release: &Path) -> PathBuf {
+    PathBuf::from(format!("{}.entered", release.display()))
+}
+
 /// Deterministic blocking section inside an owned async task poll.
 ///
 /// It intentionally blocks the worker thread without yielding, so Tokio task
@@ -1961,9 +2009,118 @@ pub(crate) fn block_if_configured(point: BlockPoint) {
     let Some(path) = hooks.block_file(point).map(std::path::Path::to_path_buf) else {
         return;
     };
+    if point == BlockPoint::Reconcile {
+        let _ = std::fs::write(reconcile_block_entered_path(&path), b"entered");
+    }
     while !path.exists() {
         std::thread::sleep(Duration::from_millis(10));
     }
+}
+
+/// Result of one test-only stage gate wait.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StageGateError {
+    SenderLost,
+    Expired,
+}
+
+/// Acknowledge exact stage arrival and permit continuation only after one
+/// explicit successful release. Sender loss and expiry never permit fallthrough.
+pub(crate) async fn await_stage_release(
+    arrived: tokio::sync::oneshot::Sender<()>,
+    release: tokio::sync::oneshot::Receiver<()>,
+    expiry: Duration,
+) -> Result<(), StageGateError> {
+    let _ = arrived.send(());
+    match tokio::time::timeout(expiry, release).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(_)) => Err(StageGateError::SenderLost),
+        Err(_) => Err(StageGateError::Expired),
+    }
+}
+
+/// Current monotonic quarantine observation sequence.
+pub(crate) fn quarantine_observation_sequence() -> u64 {
+    QUARANTINE_OBSERVATIONS
+        .lock()
+        .expect("quarantine observation lock")
+        .next_sequence
+}
+
+/// Record one test-only quarantine ownership decision. The global bounded log
+/// serves in-process controls, while configured host children also emit one
+/// sanitized frame on stdout for a cross-process waiter.
+pub(crate) fn record_quarantine_decision(decision: QuarantineDecision) {
+    let (sequence, emit) = {
+        let mut log = QUARANTINE_OBSERVATIONS
+            .lock()
+            .expect("quarantine observation lock");
+        log.next_sequence = log.next_sequence.saturating_add(1);
+        let sequence = log.next_sequence;
+        log.events.push_back((sequence, decision));
+        while log.events.len() > 64 {
+            log.events.pop_front();
+        }
+        let emit = active().is_some_and(|hooks| hooks.emit_quarantine_frames);
+        (sequence, emit)
+    };
+    QUARANTINE_NOTIFY.notify_waiters();
+    if emit {
+        use std::io::Write;
+        let mut stdout = std::io::stdout().lock();
+        let _ = writeln!(stdout, "QVQUAR\t{}\t{sequence}", decision.tag());
+        let _ = stdout.flush();
+    }
+}
+
+/// Wait for one exact quarantine decision after `after`, registering the
+/// notification before rechecking the bounded observation log.
+pub(crate) async fn wait_quarantine_decision(after: u64, expected: QuarantineDecision) -> u64 {
+    loop {
+        let notified = QUARANTINE_NOTIFY.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        {
+            let log = QUARANTINE_OBSERVATIONS
+                .lock()
+                .expect("quarantine observation lock");
+            if let Some((sequence, _)) = log
+                .events
+                .iter()
+                .find(|(sequence, decision)| *sequence > after && *decision == expected)
+            {
+                return *sequence;
+            }
+        }
+        notified.await;
+    }
+}
+
+/// Emit one exact assignment reconciliation observation for a configured
+/// cross-process host child.
+pub(crate) fn record_assignment_reconcile(
+    role: &'static str,
+    assignment: crate::control::Assignment,
+    outcome: &'static str,
+) {
+    let Some(hooks) = active() else {
+        return;
+    };
+    if !hooks.emit_assignment_frames {
+        return;
+    }
+    use std::io::Write;
+    let mut stdout = std::io::stdout().lock();
+    let _ = writeln!(
+        stdout,
+        "QVASSIGN\t{role}\t{}\t{}\t{}\t{}\t{}\t{outcome}",
+        assignment.shard().index().get(),
+        assignment.shard().shard(),
+        assignment.node_id().get(),
+        assignment.incarnation().get(),
+        assignment.assignment_revision().get(),
+    );
+    let _ = stdout.flush();
 }
 
 #[cfg(test)]
@@ -2300,5 +2457,56 @@ mod capture_tests {
             observation.to_frame(),
             format!("QVTRIG\tSKIP_WAIT\t{first}\t{retry}\t{retry}")
         );
+    }
+}
+
+#[cfg(test)]
+mod stage_gate_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn stage_gate_accepts_only_explicit_successful_release() {
+        let (arrived_tx, arrived_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let waiter = tokio::spawn(await_stage_release(
+            arrived_tx,
+            release_rx,
+            Duration::from_secs(10),
+        ));
+        arrived_rx.await.expect("arrival");
+        release_tx.send(()).expect("release");
+        assert_eq!(waiter.await.unwrap(), Ok(()));
+
+        let (arrived_tx, arrived_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let waiter = tokio::spawn(await_stage_release(
+            arrived_tx,
+            release_rx,
+            Duration::from_secs(10),
+        ));
+        arrived_rx.await.expect("arrival");
+        drop(release_tx);
+        assert_eq!(
+            waiter.await.unwrap(),
+            Err(StageGateError::SenderLost),
+            "lost release sender cannot permit continuation"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stage_gate_expiry_is_typed_and_never_permits_continuation() {
+        let (arrived_tx, arrived_rx) = tokio::sync::oneshot::channel();
+        let (_release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let waiter = tokio::spawn(await_stage_release(
+            arrived_tx,
+            release_rx,
+            Duration::from_secs(10),
+        ));
+        arrived_rx.await.expect("arrival");
+        tokio::time::advance(Duration::from_millis(9_999)).await;
+        tokio::task::yield_now().await;
+        assert!(!waiter.is_finished(), "no expiry before the deadline");
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert_eq!(waiter.await.unwrap(), Err(StageGateError::Expired));
     }
 }

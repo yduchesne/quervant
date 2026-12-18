@@ -2008,6 +2008,28 @@ impl GuardedObjectStore {
             self.deletes.load(Ordering::SeqCst),
         )
     }
+
+    async fn wait_pause(slot: &Mutex<Option<StorePause>>) -> Result<(), ConditionalWriteError> {
+        let pause = slot.lock().unwrap().take();
+        let Some(pause) = pause else {
+            return Ok(());
+        };
+        crate::host::test_support::await_stage_release(
+            pause.arrived,
+            pause.release,
+            Duration::from_secs(10),
+        )
+        .await
+        .map_err(|failure| {
+            let error = match failure {
+                crate::host::test_support::StageGateError::SenderLost => {
+                    ObjectStoreError::Cancelled
+                }
+                crate::host::test_support::StageGateError::Expired => ObjectStoreError::Timeout,
+            };
+            ConditionalWriteError::OutcomeUnknown(error)
+        })
+    }
 }
 
 impl ObjectStore for GuardedObjectStore {
@@ -2084,23 +2106,18 @@ impl ConditionalObjectStore for GuardedObjectStore {
     ) -> Result<(), ConditionalWriteError> {
         // Take the pause out of the lock before awaiting so a parked call
         // never holds the mutex across a suspension point.
-        let pause = self.pre_cas.lock().unwrap().take();
-        if let Some(pause) = pause {
-            let _ = pause.arrived.send(());
-            let _ = tokio::time::timeout(Duration::from_secs(10), pause.release).await;
-        }
+        Self::wait_pause(&self.pre_cas).await?;
         // Count only forwarded provider submissions, never a parked call.
         self.swaps.fetch_add(1, Ordering::SeqCst);
         let result = self
             .inner
             .compare_and_swap(key, expected_version, content, body, limits)
             .await;
-        let pause = self.post_cas.lock().unwrap().take();
-        if let Some(pause) = pause {
-            let _ = pause.arrived.send(());
-            let _ = tokio::time::timeout(Duration::from_secs(10), pause.release).await;
+        let gate = Self::wait_pause(&self.post_cas).await;
+        match gate {
+            Ok(()) => result,
+            Err(error) => Err(error),
         }
-        result
     }
 }
 
@@ -2939,7 +2956,7 @@ async fn installation_t7_cancellation_before_and_after_possible_submission() {
         arrived = arrived => arrived.expect("pre-CAS arrival"),
     }
     drop(future);
-    let _ = release.send(());
+    drop(release);
     assert_eq!(store.swaps(), 0);
     assert_eq!(
         fixture.pointer_object(0),
@@ -2982,7 +2999,7 @@ async fn installation_t7_cancellation_before_and_after_possible_submission() {
         arrived = arrived => arrived.expect("post-CAS arrival"),
     }
     drop(future);
-    let _ = release.send(());
+    drop(release);
     assert_eq!(store.swaps(), 1);
     let applied = installed_pointer(shard, 1, 1, 1).encode().unwrap();
     assert_eq!(fixture.pointer_object(0), applied);
@@ -3667,4 +3684,128 @@ async fn writer_observation_returns_typed_grant_binding_and_refuses_missing_or_r
             .unwrap_err(),
         ControlError::Revoked
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn installation_stage_gates_pre_and_post_cas_never_fall_through() {
+    let fixture = Fixture::ready(1).await;
+    let key = pointer_key(fixture.shard(0)).unwrap();
+    let limits = TransferLimits::new(512);
+    let base = fixture.objects.object(&key).expect("base pointer");
+    let store = std::sync::Arc::new(fixture.guarded());
+
+    // Pre-CAS sender loss: exact arrival, zero forwarded calls, no effect.
+    let next = {
+        let mut bytes = base.clone();
+        bytes.push(0x01);
+        bytes
+    };
+    let descriptor = ContentDescriptor::of(&next);
+    let version = store
+        .read_versioned(&key, &limits)
+        .await
+        .expect("version")
+        .version;
+    let (arrived, release) = store.arm_pre_cas();
+    let mut future = Box::pin(store.compare_and_swap(&key, &version, &descriptor, &next, &limits));
+    tokio::select! {
+        result = &mut future => panic!("pre-CAS gate fell through: {result:?}"),
+        arrived = arrived => arrived.expect("pre-CAS arrival"),
+    }
+    assert_eq!(store.swaps(), 0, "no forwarded pre-CAS submission");
+    assert_eq!(fixture.objects.object(&key).unwrap(), base);
+    drop(release);
+    assert!(matches!(
+        future.await,
+        Err(ConditionalWriteError::OutcomeUnknown(
+            ObjectStoreError::Cancelled
+        ))
+    ));
+    assert_eq!(store.swaps(), 0);
+    assert_eq!(fixture.objects.object(&key).unwrap(), base);
+
+    // Pre-CAS expiry: same typed failure and zero effect.
+    let version = store
+        .read_versioned(&key, &limits)
+        .await
+        .expect("version")
+        .version;
+    let (arrived, _release) = store.arm_pre_cas();
+    let mut future = Box::pin(store.compare_and_swap(&key, &version, &descriptor, &next, &limits));
+    tokio::select! {
+        result = &mut future => panic!("pre-CAS gate fell through: {result:?}"),
+        arrived = arrived => arrived.expect("pre-CAS arrival"),
+    }
+    tokio::time::advance(Duration::from_secs(10)).await;
+    assert!(matches!(
+        future.await,
+        Err(ConditionalWriteError::OutcomeUnknown(
+            ObjectStoreError::Timeout
+        ))
+    ));
+    assert_eq!(store.swaps(), 0);
+    assert_eq!(fixture.objects.object(&key).unwrap(), base);
+
+    // Post-CAS sender loss after application: exactly one effect, uncertain
+    // failure, never ordinary success.
+    let applied = {
+        let mut bytes = base.clone();
+        bytes.push(0x02);
+        bytes
+    };
+    let applied_descriptor = ContentDescriptor::of(&applied);
+    let version = store
+        .read_versioned(&key, &limits)
+        .await
+        .expect("version")
+        .version;
+    let (arrived, release) = store.arm_post_cas();
+    let mut future =
+        Box::pin(store.compare_and_swap(&key, &version, &applied_descriptor, &applied, &limits));
+    tokio::select! {
+        result = &mut future => panic!("post-CAS gate fell through: {result:?}"),
+        arrived = arrived => arrived.expect("post-CAS arrival"),
+    }
+    assert_eq!(store.swaps(), 1, "one applied CAS before gate settlement");
+    assert_eq!(fixture.objects.object(&key).unwrap(), applied);
+    drop(release);
+    assert!(matches!(
+        future.await,
+        Err(ConditionalWriteError::OutcomeUnknown(
+            ObjectStoreError::Cancelled
+        ))
+    ));
+    assert_eq!(store.swaps(), 1, "no duplicate post-gate CAS");
+    assert_eq!(fixture.objects.object(&key).unwrap(), applied);
+
+    // Post-CAS expiry after application: same one effect and typed failure.
+    let expired = {
+        let mut bytes = base.clone();
+        bytes.push(0x03);
+        bytes
+    };
+    let expired_descriptor = ContentDescriptor::of(&expired);
+    let version = store
+        .read_versioned(&key, &limits)
+        .await
+        .expect("version")
+        .version;
+    let (arrived, _release) = store.arm_post_cas();
+    let mut future =
+        Box::pin(store.compare_and_swap(&key, &version, &expired_descriptor, &expired, &limits));
+    tokio::select! {
+        result = &mut future => panic!("post-CAS gate fell through: {result:?}"),
+        arrived = arrived => arrived.expect("post-CAS arrival"),
+    }
+    assert_eq!(store.swaps(), 2);
+    assert_eq!(fixture.objects.object(&key).unwrap(), expired);
+    tokio::time::advance(Duration::from_secs(10)).await;
+    assert!(matches!(
+        future.await,
+        Err(ConditionalWriteError::OutcomeUnknown(
+            ObjectStoreError::Timeout
+        ))
+    ));
+    assert_eq!(store.swaps(), 2);
+    assert_eq!(fixture.objects.object(&key).unwrap(), expired);
 }

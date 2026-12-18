@@ -1066,7 +1066,7 @@ async fn publication_service_real_r4_exclusive_turn_and_due_renewal() {
                 .await
                 .expect_err("renewal due");
             assert_eq!(refused.code(), crate::service::ErrorCode::Unavailable);
-            let _ = release.send(());
+            release.send(()).expect("release gated publication stage");
         }
     );
     let outcome = first.expect("first publication");

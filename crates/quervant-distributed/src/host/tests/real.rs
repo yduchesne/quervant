@@ -446,6 +446,22 @@ impl SelfChild {
         let _ = self.child.start_kill();
         self.child.wait().await.expect("kill self child")
     }
+
+    async fn stop_graceful_with_stderr(mut self) -> (std::process::ExitStatus, String) {
+        let pid = self.pid();
+        let _ = rustix::process::kill_process(
+            rustix::process::Pid::from_raw(pid as i32).expect("valid pid"),
+            rustix::process::Signal::TERM,
+        );
+        let status = if let Some(status) = self.wait_timeout(Duration::from_secs(20)).await {
+            status
+        } else {
+            let _ = self.child.start_kill();
+            self.child.wait().await.expect("kill self child")
+        };
+        let stderr = self.read_stderr().await;
+        (status, stderr)
+    }
 }
 
 struct ParentRig {
@@ -1602,6 +1618,35 @@ async fn host_real_r03_revocation_closes_admission_and_releases_owned_cleanup() 
     rig.finish().await;
 }
 
+async fn raw_mark_reader_drain(rig: &mut ParentRig) {
+    let state_key = b"/quervant/v1/control/state";
+    let pair = rig
+        .cluster_mut()
+        .root()
+        .try_exact(state_key)
+        .await
+        .expect("raw state read")
+        .expect("control state exists");
+    let mut state =
+        crate::control::decode_state(&pair.value, cid().as_bytes(), rig.cluster().native())
+            .expect("decode control state");
+    state.state_rev = state.state_rev.saturating_add(1);
+    let reader = state.managed[0].shards[0]
+        .readers
+        .iter_mut()
+        .find(|reader| {
+            reader.node_id == node() && reader.incarnation == Incarnation::new(1).unwrap()
+        })
+        .expect("node reader row");
+    reader.mode = ReaderMode::Drain;
+    let encoded = crate::control::encode_state(cid().as_bytes(), rig.cluster().native(), &state);
+    rig.cluster_mut()
+        .root()
+        .try_put(state_key, &encoded)
+        .await
+        .expect("raw drain state write");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires owned three-member etcd and pinned RustFS; run tests/distributed/run-publication.sh"]
 async fn host_real_r04_coordinator_restart_requires_fresh_probes() {
@@ -1652,10 +1697,23 @@ async fn host_real_r04_coordinator_restart_requires_fresh_probes() {
     let status = coord_child.stop_graceful().await;
     assert!(status.success());
 
-    // Interrupt the node without a graceful leave so its live lease remains
-    // briefly observable while its lifecycle listener is gone. A restarted
-    // Coordinator must not reuse prior observations to electively mutate
-    // placement without fresh probes.
+    // Put the exact reader row into Drain while the node is still alive so it
+    // records the real Released report, then interrupt it so its live lease
+    // remains briefly observable while its lifecycle listener is gone.
+    raw_mark_reader_drain(&mut rig).await;
+    wait_reader_report(
+        &rig,
+        Incarnation::new(1).unwrap(),
+        |o| o == ObservedReader::Released,
+        "reader released before r04 interruption",
+    )
+    .await;
+    let live_key = format!("/quervant/v1/control/nodes/{:016x}/live", node().get()).into_bytes();
+    let raw_before_kill = rig.raw(b"/quervant/v1/").await;
+    let live_before_kill = raw_before_kill
+        .get(&live_key)
+        .cloned()
+        .expect("live record before kill");
     let status = node_host.kill_abrupt().await;
     assert!(!status.success());
     let before = ControlReader::new(rig.cluster().endpoints(&rig.cluster().pki.observer))
@@ -1669,9 +1727,72 @@ async fn host_real_r04_coordinator_restart_requires_fresh_probes() {
             .any(|entry| entry.live_incarnation() == Some(Incarnation::new(1).unwrap()))
     );
     let before_revision = before.state_revision();
+
+    // Own the dead node endpoint with a test listener. Every accepted
+    // connection is a fresh leader lifecycle probe; the listener completes a
+    // deterministic refusal by closing it.
+    let listener = {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            match tokio::net::TcpListener::bind(("127.0.0.1", node_port)).await {
+                Ok(listener) => break listener,
+                Err(_) if tokio::time::Instant::now() < deadline => {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                Err(error) => panic!("bind dead node probe listener: {error}"),
+            }
+        }
+    };
+    let listener_stop = tokio_util::sync::CancellationToken::new();
+    let listener_stop_task = listener_stop.clone();
+    let (probe_arrived_tx, mut probe_arrived_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (probe_completed_tx, mut probe_completed_rx) = tokio::sync::mpsc::unbounded_channel();
+    let listener_task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                biased;
+                () = listener_stop_task.cancelled() => break,
+                accepted = listener.accept() => {
+                    let Ok((mut stream, _)) = accepted else { break };
+                    let _ = probe_arrived_tx.send(());
+                    let mut byte = [0u8; 1];
+                    let _ = tokio::time::timeout(
+                        Duration::from_millis(250),
+                        AsyncReadExt::read(&mut stream, &mut byte),
+                    )
+                    .await;
+                    drop(stream);
+                    let _ = probe_completed_tx.send(());
+                }
+            }
+        }
+    });
     let coord_child = HostChild::spawn(&coord_bin, &coord_config);
     wait_leader(&rig, CoordinatorId::new(1).unwrap()).await;
-    tokio::time::sleep(Duration::from_secs(2)).await;
+    tokio::time::timeout(Duration::from_secs(20), probe_arrived_rx.recv())
+        .await
+        .expect("fresh leader probe did not reach the dead node endpoint")
+        .expect("probe listener channel");
+    let raw_during_probe = rig.raw(b"/quervant/v1/").await;
+    let live_during_probe = raw_during_probe
+        .get(&live_key)
+        .expect("old live lease remains present during fresh probe");
+    assert_eq!(live_during_probe.lease, live_before_kill.lease);
+    assert_eq!(live_during_probe.value, live_before_kill.value);
+    tokio::time::timeout(Duration::from_secs(5), probe_completed_rx.recv())
+        .await
+        .expect("probe refusal did not complete")
+        .expect("probe completion channel");
+    // A second fresh probe can only occur after the leader completed the
+    // intervening renewal/placement cycle and remained alive.
+    tokio::time::timeout(Duration::from_secs(20), probe_arrived_rx.recv())
+        .await
+        .expect("leader did not continue through a completed renewal cycle")
+        .expect("second probe channel");
+    tokio::time::timeout(Duration::from_secs(5), probe_completed_rx.recv())
+        .await
+        .expect("second probe refusal did not complete")
+        .expect("second probe completion channel");
     let after = ControlReader::new(rig.cluster().endpoints(&rig.cluster().pki.observer))
         .view()
         .await
@@ -1697,6 +1818,8 @@ async fn host_real_r04_coordinator_restart_requires_fresh_probes() {
     assert_eq!(placement_signature(&after), placement_signature(&before));
     // Fresh leader session exists and is renewing.
     assert!(after.leader().is_some());
+    listener_stop.cancel();
+    let _ = tokio::time::timeout(Duration::from_secs(5), listener_task).await;
     let status = coord_child.stop_graceful().await;
     assert!(status.success());
     rig.finish().await;
@@ -2295,7 +2418,9 @@ async fn run_r08_child_host() -> ! {
     let config = PathBuf::from(raw_config);
     let raw_block = std::env::var("QUERVANT_HOST_F2_BLOCK_FILE").expect("block file");
     let block = PathBuf::from(raw_block);
-    let hooks = Arc::new(super::test_support::HostTestHooks::new(None, Some(block)));
+    let hooks = Arc::new(
+        super::test_support::HostTestHooks::new(None, Some(block)).with_quarantine_frames(),
+    );
     super::test_support::install(Arc::clone(&hooks));
     let shutdown = tokio_util::sync::CancellationToken::new();
     let signal_shutdown = shutdown.clone();
@@ -2309,6 +2434,7 @@ async fn run_r08_child_host() -> ! {
         Err(error) => writeln!(stdout, "QVF2\t{}", error.code()).expect("write f2 frame"),
     }
     stdout.flush().expect("flush f2 frame");
+    drop(stdout);
     // Keep this test runtime deliberately alive so the process-owned
     // quarantine task retains the root lock until parent process termination.
     loop {
@@ -2340,6 +2466,38 @@ async fn run_r06_pause_child_host() {
         Err(error) => writeln!(stdout, "QVPAUSE\t{}", error.code()).expect("write pause frame"),
     }
     stdout.flush().expect("flush pause frame");
+}
+
+async fn run_r06_dirty_child_host() {
+    use std::io::Write;
+
+    let raw_config = std::env::var("QUERVANT_HOST_SELF_CONFIG").expect("child config path");
+    let config = PathBuf::from(raw_config);
+    let hooks =
+        Arc::new(super::test_support::HostTestHooks::new(None, None).with_assignment_frames());
+    super::test_support::install(hooks);
+    let shutdown = tokio_util::sync::CancellationToken::new();
+    let signal_shutdown = shutdown.clone();
+    tokio::spawn(async move {
+        crate::host::wait_for_shutdown_signal(signal_shutdown).await;
+    });
+    let result = crate::host::run_search_node(&config, shutdown).await;
+    super::test_support::clear();
+    let mut stdout = std::io::stdout().lock();
+    match result {
+        Ok(()) => {
+            writeln!(stdout, "QVDIRTY\tOK").expect("write dirty frame");
+            stdout.flush().expect("flush dirty frame");
+        }
+        Err(error) => {
+            writeln!(stdout, "QVDIRTY\t{}", error.code()).expect("write dirty frame");
+            stdout.flush().expect("flush dirty frame");
+            let mut stderr = std::io::stderr().lock();
+            writeln!(stderr, "{}", error.code()).expect("write dirty stderr");
+            stderr.flush().expect("flush dirty stderr");
+            std::process::exit(1);
+        }
+    }
 }
 
 async fn r10_command_loop() {
@@ -2879,15 +3037,45 @@ async fn host_real_r05_stable_cycles_and_coordinator_disconnection() {
     // re-elects and serves the same cluster.
     let status = coord_child.stop_graceful().await;
     assert!(status.success());
-    tokio::time::sleep(Duration::from_secs(2)).await;
-    let after_drop = rig.raw(b"/quervant/v1/").await;
+    // Observe a real successful membership renewal after Coordinator absence
+    // using the existing bounded child capture before re-reading raw state.
     assert_eq!(
-        after_drop.get(&epoch_key).map(|r| &r.value),
-        Some(&epoch_before.value)
+        send_child_command(&mut node_host, "ARM").await,
+        "QVCMD\tARM\tOK"
     );
     assert_eq!(
-        after_drop.get(&live_key).expect("live after drop").value,
-        live_before.value
+        send_child_command(&mut node_host, "MARK\tBEGIN").await,
+        "QVCMD\tMARK\tBEGIN\tOK"
+    );
+    let renewal_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let snapshot = receive_capture(&mut node_host).await;
+        let begin = snapshot.restore_begin_us.unwrap_or(u64::MAX);
+        let observed = snapshot.membership.attempts.iter().any(|attempt| {
+            attempt.class == super::test_support::LoopResultClass::Success
+                && attempt.started_us >= begin
+                && attempt.completed_us.is_some()
+        });
+        if observed {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < renewal_deadline,
+            "membership did not complete a successful renewal after Coordinator shutdown"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let after_drop = rig.raw(b"/quervant/v1/").await;
+    let live_after_drop = after_drop.get(&live_key).expect("live after drop");
+    assert_eq!(
+        live_after_drop.lease, live_before.lease,
+        "same original lease identity"
+    );
+    assert_eq!(live_after_drop.value, live_before.value, "same live bytes");
+    assert_eq!(
+        after_drop.get(&epoch_key).map(|r| &r.value),
+        Some(&epoch_before.value),
+        "same epoch record"
     );
     let coord_child = HostChild::spawn(&coord_bin, &coord_config);
     wait_leader(&rig, CoordinatorId::new(1).unwrap()).await;
@@ -3220,6 +3408,10 @@ async fn host_real_r06_slow_bootstrap_interrupted_residue_and_clean_quarantine()
         run_r06_pause_child_host().await;
         return;
     }
+    if std::env::var("QUERVANT_HOST_SELF_CHILD").ok().as_deref() == Some("r06-dirty") {
+        run_r06_dirty_child_host().await;
+        return;
+    }
     let (mut rig, mut coord, _) = prepare_rig("hostr06", true).await;
     let workspace = rig.fresh_workspace("r06-node");
     let config_dir = rig.fresh_dir("r06-config");
@@ -3424,12 +3616,39 @@ async fn host_real_r06_slow_bootstrap_interrupted_residue_and_clean_quarantine()
         workspace2_port,
         authority_port,
     );
-    let fresh = HostChild::spawn(&node_bin, &node_config2);
+    let mut fresh = SelfChild::spawn(R06_FULL_CASE, "r06-dirty", &node_config2, &[]);
     wait_node_live(&rig, Incarnation::new(2).unwrap()).await;
     enrol_live_node(&rig, &mut coord, Incarnation::new(2).unwrap()).await;
-    let (_, reader_assignment) =
+    let (writer_assignment, reader_assignment) =
         wait_assignments(&rig, &mut coord, Incarnation::new(2).unwrap()).await;
-    tokio::time::sleep(Duration::from_secs(2)).await;
+    let _ = writer_assignment;
+    // Observe the successor's exact assignment reconciliation and dirty-root
+    // refusal through the bounded child frame before asserting no readiness.
+    let assignment_deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let line = fresh
+            .next_prefixed_line("QVASSIGN", Duration::from_secs(20))
+            .await;
+        let fields: Vec<&str> = line.split('\t').collect();
+        assert_eq!(fields.len(), 8, "malformed assignment frame: {line}");
+        if fields[1] == "READER"
+            && fields[2] == index_id().get().to_string()
+            && fields[3] == reader_assignment.shard().shard().to_string()
+            && fields[4] == node().get().to_string()
+            && fields[5] == Incarnation::new(2).unwrap().get().to_string()
+            && fields[6] == reader_assignment.assignment_revision().get().to_string()
+        {
+            assert_eq!(
+                fields[7], "WORKSPACE_RESIDUE",
+                "exact successor reader reconciliation must refuse dirty residue: {line}"
+            );
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < assignment_deadline,
+            "successor reader assignment reconciliation was not observed"
+        );
+    }
     let view = ControlReader::new(rig.cluster().endpoints(&rig.cluster().pki.observer))
         .view()
         .await
@@ -3793,6 +4012,7 @@ async fn host_real_r08_shutdown_quarantine_retains_lock_until_task_settlement() 
     );
     let block_file = config_dir.join("release-reconcile");
     let block_text = block_file.display().to_string();
+    let entered_file = super::test_support::reconcile_block_entered_path(&block_file);
     let mut first = SelfChild::spawn(
         R08_FULL_CASE,
         "f2",
@@ -3808,6 +4028,20 @@ async fn host_real_r08_shutdown_quarantine_retains_lock_until_task_settlement() 
     let epoch_before = before.get(&epoch_key).cloned().expect("epoch record");
     let live_before = before.get(&live_key).cloned().expect("live record");
     let enrollment_before = enrollment_records(&before);
+
+    // The reconcile task must have entered its blocking section before TERM.
+    let entered_deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    while !entered_file.exists() {
+        assert!(
+            tokio::time::Instant::now() < entered_deadline,
+            "reconcile owner never entered its configured blocked section"
+        );
+        assert!(
+            first.child.try_wait().unwrap().is_none(),
+            "child exited before entering the blocked reconcile section"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 
     // Graceful shutdown crosses the reconcile abort-join budget: the blocked
     // owned task survives abort, so the host returns failure without leave and
@@ -3871,46 +4105,66 @@ async fn host_real_r08_shutdown_quarantine_retains_lock_until_task_settlement() 
         "contention has no etcd effect"
     );
 
-    // Release the blocked section. Either the task settles cleanly and the
-    // quarantine releases the lock only after verified settlement, or the
-    // quarantine retains ownership until process termination. Both must avoid
-    // leave/success while uncertain.
+    // Release the blocked section and require the quarantine's explicit
+    // ownership decision before probing the same root lock directly.
     write_private(&block_file, b"release");
-    tokio::time::sleep(Duration::from_secs(1)).await;
-    let mut contender = HostChild::spawn(&node_bin, &node_config);
-    let retained = if let Some(status) = contender.wait_timeout(Duration::from_secs(3)).await {
-        assert!(!status.success());
-        let stderr = contender.read_stderr().await;
-        assert!(stderr.contains("HOST_ROOT_LOCK_BUSY"), "{stderr}");
-        let after_release = rig.raw(b"/quervant/v1/").await;
-        assert_eq!(
-            after_release, after_failure,
-            "no leave/release while retained"
-        );
-        true
-    } else {
-        // Clean join and verified physical settlement released the lock while
-        // the first process stayed alive; stop this probe before the successor.
-        let _ = contender.kill_abrupt().await;
-        let after_release = rig.raw(b"/quervant/v1/").await;
-        assert_eq!(
-            after_release.get(&epoch_key),
-            Some(&epoch_before),
-            "clean settlement issues no new epoch"
-        );
-        assert_eq!(
-            enrollment_records(&after_release),
-            enrollment_before,
-            "clean settlement issues no enrollment rewrite"
-        );
-        false
+    let decision_frame = first
+        .next_prefixed_line("QVQUAR", Duration::from_secs(25))
+        .await;
+    let decision_fields: Vec<&str> = decision_frame.split('\t').collect();
+    assert_eq!(
+        decision_fields.len(),
+        3,
+        "malformed quarantine frame: {decision_frame}"
+    );
+    let decision = match decision_fields[1] {
+        "SETTLED" => super::test_support::QuarantineDecision::Settled,
+        "RETAINED" => super::test_support::QuarantineDecision::Retained,
+        other => panic!("unexpected quarantine decision {other}"),
     };
+    assert_ne!(
+        decision,
+        super::test_support::QuarantineDecision::EarlyDrop,
+        "production shutdown must never early-drop the root lock"
+    );
+    assert!(
+        first.child.try_wait().unwrap().is_none(),
+        "owner remains alive while its ownership decision is witnessed"
+    );
+    match decision {
+        super::test_support::QuarantineDecision::Settled => {
+            // An alive-owner release is accepted only with this explicit
+            // clean-settlement witness, and the root lock is directly free.
+            assert_released_lock(&workspace).await;
+            let after_release = rig.raw(b"/quervant/v1/").await;
+            assert_eq!(
+                after_release.get(&epoch_key),
+                Some(&epoch_before),
+                "clean settlement issues no new epoch"
+            );
+            assert_eq!(
+                enrollment_records(&after_release),
+                enrollment_before,
+                "clean settlement issues no enrollment rewrite"
+            );
+            let _ = first.kill_abrupt().await;
+            assert_released_lock(&workspace).await;
+        }
+        super::test_support::QuarantineDecision::Retained => {
+            assert_quarantined_lock(&workspace).await;
+            let after_release = rig.raw(b"/quervant/v1/").await;
+            assert_eq!(
+                after_release, after_failure,
+                "no leave/release while retained"
+            );
+            let _ = first.kill_abrupt().await;
+            assert_released_lock(&workspace).await;
+        }
+        super::test_support::QuarantineDecision::EarlyDrop => unreachable!(),
+    }
 
     // A fresh incarnation on the same root starts after either verified clean
     // settlement or first-process termination (OS flock release after tasks).
-    if retained {
-        let _ = first.kill_abrupt().await;
-    }
     let workspace2_port = free_port();
     let node_config2 = write_node_config(
         &rig,
@@ -3931,9 +4185,6 @@ async fn host_real_r08_shutdown_quarantine_retains_lock_until_task_settlement() 
     );
     let status = fresh.stop_graceful().await;
     assert!(status.success(), "fresh launch shutdown failed: {status:?}");
-    if !retained {
-        let _ = first.kill_abrupt().await;
-    }
     rig.finish().await;
 }
 
@@ -6113,6 +6364,16 @@ type ActivationPause = (
     tokio::sync::oneshot::Receiver<()>,
 );
 
+async fn await_activation_gate(
+    arrived: tokio::sync::oneshot::Sender<()>,
+    release: tokio::sync::oneshot::Receiver<()>,
+    expiry: Duration,
+) -> Result<(), crate::catalog::kv::KvFailure> {
+    crate::host::test_support::await_stage_release(arrived, release, expiry)
+        .await
+        .map_err(|_| crate::catalog::kv::KvFailure::Unavailable)
+}
+
 #[derive(Default)]
 struct ActivationInnerObservation {
     parked_spec: Option<crate::control::ActivationTxn>,
@@ -6160,7 +6421,9 @@ impl ActivationFaultConnector {
     ) {
         let (arrived_tx, arrived_rx) = tokio::sync::oneshot::channel();
         let (release_tx, release_rx) = tokio::sync::oneshot::channel();
-        *self.pause.lock().unwrap() = Some((arrived_tx, release_rx));
+        let mut slot = self.pause.lock().unwrap();
+        assert!(slot.is_none(), "only one activation pause may be armed");
+        *slot = Some((arrived_tx, release_rx));
         (arrived_rx, release_tx)
     }
 
@@ -6310,8 +6573,7 @@ impl crate::control::ControlBackend for ActivationFaultBackend {
         Box::pin(async move {
             observation.lock().unwrap().parked_spec = Some(spec.clone());
             if let Some((arrived, release)) = pause {
-                let _ = arrived.send(());
-                let _ = tokio::time::timeout(Duration::from_secs(60), release).await;
+                await_activation_gate(arrived, release, Duration::from_secs(60)).await?;
             }
             observation.lock().unwrap().inner_calls += 1;
             let reply = match self.inner.activation_txn(spec).await {
@@ -6609,7 +6871,7 @@ async fn activation_real_r3_parked_probe_and_real_denial_refuses() {
             .try_put(&key, &value)
             .await
             .expect("fixture-only real denial write");
-        let _ = release.send(());
+        release.send(()).expect("release gated stage");
         (qpub_before, objects_before, catalog_before)
     };
     let (result, (qpub_before, objects_before, catalog_before)) = tokio::join!(eval, mutation);
@@ -7624,7 +7886,7 @@ async fn activation_transition_real_r4_first_last_domain_mutations_and_positive_
                 result = &mut future => panic!("completed before boundary: {result:?}"),
             }
             raw_rewrite_key(&mut activation.rig, &key).await;
-            let _ = release.send(());
+            release.send(()).expect("release gated stage");
             let result = future.await;
             let final_raw = activation.rig.raw(b"/quervant/v1/").await;
             let before_catalog = before;
@@ -7681,7 +7943,7 @@ async fn activation_transition_real_r4_first_last_domain_mutations_and_positive_
         )
         .await
         .expect("unrelated prefix write");
-    let _ = release.send(());
+    release.send(()).expect("release gated stage");
     assert_eq!(
         future.await.unwrap(),
         crate::control::activation::ActivationOutcome::Activated
@@ -7807,7 +8069,7 @@ async fn activation_transition_real_r5_revocation_blocks_activation() {
         "participant denial must encode the exact known binding"
     );
     assert_eq!(present.lease, 0);
-    let _ = release.send(());
+    release.send(()).expect("release gated stage");
     let result = future.await;
     assert_eq!(
         result.unwrap_err(),
@@ -7926,7 +8188,7 @@ async fn activation_transition_real_r6_leader_lease_loss_blocks_activation() {
     );
     let after_revoke_raw = activation.rig.raw(b"/quervant/v1/").await;
     assert_catalog_unchanged(&before, &after_revoke_raw, activation_operation());
-    let _ = release.send(());
+    release.send(()).expect("release gated stage");
     let result = future.await;
     assert_eq!(
         result.unwrap_err(),
@@ -7993,7 +8255,7 @@ async fn activation_transition_real_r7_race_lost_ack_replay_conflict_and_noop() 
         outcome_b,
         crate::control::activation::ActivationOutcome::Replay
     );
-    let _ = release.send(());
+    release.send(()).expect("release gated stage");
     let _outcome_a = parked.await;
 
     let active_raw = activation.rig.raw(b"/quervant/v1/").await;
@@ -8425,4 +8687,46 @@ async fn activation_transition_real_r8_d04_publication_history_transfer_and_reco
 
     let _ = coord.resign().await;
     stop_activation_node_and_finish(activation).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn activation_stage_gate_normal_loss_and_expiry_are_typed() {
+    let (arrived_tx, arrived_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    let waiter = tokio::spawn(await_activation_gate(
+        arrived_tx,
+        release_rx,
+        Duration::from_secs(60),
+    ));
+    arrived_rx.await.expect("arrival");
+    release_tx.send(()).expect("release");
+    assert_eq!(waiter.await.unwrap(), Ok(()));
+
+    let (arrived_tx, arrived_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    let waiter = tokio::spawn(await_activation_gate(
+        arrived_tx,
+        release_rx,
+        Duration::from_secs(60),
+    ));
+    arrived_rx.await.expect("arrival");
+    drop(release_tx);
+    assert_eq!(
+        waiter.await.unwrap(),
+        Err(crate::catalog::kv::KvFailure::Unavailable)
+    );
+
+    let (arrived_tx, arrived_rx) = tokio::sync::oneshot::channel();
+    let (_release_tx, release_rx) = tokio::sync::oneshot::channel();
+    let waiter = tokio::spawn(await_activation_gate(
+        arrived_tx,
+        release_rx,
+        Duration::from_secs(60),
+    ));
+    arrived_rx.await.expect("arrival");
+    tokio::time::advance(Duration::from_secs(60)).await;
+    assert_eq!(
+        waiter.await.unwrap(),
+        Err(crate::catalog::kv::KvFailure::Unavailable)
+    );
 }

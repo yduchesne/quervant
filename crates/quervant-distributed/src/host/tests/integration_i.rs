@@ -1578,62 +1578,151 @@ fn integration_raw_forbidden_reply(status: &tonic::Status, expected_request_id: 
         && detail.request_id == expected_request_id
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+struct RelayOptions {
+    panic_child: bool,
+    fail_child: bool,
+    cancel_delay: Option<Duration>,
+}
+
 struct CountingForwardRelay {
     port: u16,
     accepted: Arc<AtomicU64>,
     forwarded: Arc<AtomicU64>,
+    active_children: Arc<AtomicU64>,
     stop: CancellationToken,
-    task: tokio::task::JoinHandle<()>,
+    task: tokio::task::JoinHandle<Result<(), String>>,
 }
 
 impl CountingForwardRelay {
     async fn start(upstream_port: u16) -> Self {
+        Self::start_with_options(upstream_port, RelayOptions::default()).await
+    }
+
+    async fn start_with_options(upstream_port: u16, options: RelayOptions) -> Self {
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
             .await
             .expect("bind counting relay");
         let port = listener.local_addr().expect("relay addr").port();
         let accepted = Arc::new(AtomicU64::new(0));
         let forwarded = Arc::new(AtomicU64::new(0));
+        let active_children = Arc::new(AtomicU64::new(0));
         let stop = CancellationToken::new();
         let task_accepted = Arc::clone(&accepted);
         let task_forwarded = Arc::clone(&forwarded);
+        let task_active = Arc::clone(&active_children);
         let task_stop = stop.clone();
         let task = tokio::spawn(async move {
+            struct ChildGuard(Arc<AtomicU64>);
+            impl Drop for ChildGuard {
+                fn drop(&mut self) {
+                    self.0.fetch_sub(1, Ordering::SeqCst);
+                }
+            }
             let mut relays = tokio::task::JoinSet::new();
+            let mut failure: Option<String> = None;
+            let mut cancelled = false;
             loop {
                 tokio::select! {
                     biased;
-                    () = task_stop.cancelled() => break,
                     joined = relays.join_next(), if !relays.is_empty() => {
-                        let _ = joined;
+                        match joined {
+                            Some(Ok(Ok(()))) => {}
+                            Some(Ok(Err(error))) => {
+                                failure = Some(error);
+                                break;
+                            }
+                            Some(Err(error)) if error.is_panic() => {
+                                failure = Some("relay child panicked".to_owned());
+                                break;
+                            }
+                            Some(Err(error)) => {
+                                failure = Some(format!("relay child join failed: {error}"));
+                                break;
+                            }
+                            None => {}
+                        }
                     }
                     accepted = listener.accept() => {
-                        let Ok((inbound, _)) = accepted else { break };
+                        let Ok((inbound, _)) = accepted else {
+                            failure = Some("relay listener accept failed".to_owned());
+                            break;
+                        };
                         task_accepted.fetch_add(1, Ordering::SeqCst);
                         let target = ("127.0.0.1", upstream_port);
                         let forwarded = Arc::clone(&task_forwarded);
+                        let active = Arc::clone(&task_active);
+                        let panic_child = options.panic_child;
+                        let fail_child = options.fail_child;
+                        active.fetch_add(1, Ordering::SeqCst);
                         relays.spawn(async move {
-                            let Ok(mut outbound) = tokio::net::TcpStream::connect(target).await else {
-                                return;
+                            let _guard = ChildGuard(active);
+                            if panic_child {
+                                panic!("scripted relay child panic");
+                            }
+                            if fail_child {
+                                return Err("scripted relay child failure".to_owned());
+                            }
+                            let Ok(mut outbound) = tokio::net::TcpStream::connect(target).await
+                            else {
+                                return Ok(());
                             };
                             forwarded.fetch_add(1, Ordering::SeqCst);
                             let mut inbound = inbound;
+                            // Per-connection copy completion, reset or timeout ends
+                            // only that child; the listener remains available.
                             let _ = tokio::time::timeout(
                                 Duration::from_secs(5),
                                 tokio::io::copy_bidirectional(&mut inbound, &mut outbound),
                             )
                             .await;
+                            Ok(())
                         });
+                    }
+                    () = task_stop.cancelled() => {
+                        cancelled = true;
+                        break;
                     }
                 }
             }
+            if cancelled && let Some(delay) = options.cancel_delay {
+                tokio::time::sleep(delay).await;
+            }
             relays.abort_all();
-            while relays.join_next().await.is_some() {}
+            let cleanup_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            while !relays.is_empty() {
+                match tokio::time::timeout_at(cleanup_deadline, relays.join_next()).await {
+                    Ok(Some(Ok(Ok(())))) => {}
+                    Ok(Some(Ok(Err(error)))) => {
+                        if failure.is_none() {
+                            failure = Some(error);
+                        }
+                    }
+                    Ok(Some(Err(error))) if error.is_panic() => {
+                        if failure.is_none() {
+                            failure = Some("relay child panicked during cleanup".to_owned());
+                        }
+                    }
+                    Ok(Some(Err(_))) => {}
+                    Ok(None) => break,
+                    Err(_) => {
+                        if failure.is_none() {
+                            failure = Some("relay child cleanup timed out".to_owned());
+                        }
+                        break;
+                    }
+                }
+            }
+            match failure {
+                Some(error) => Err(error),
+                None => Ok(()),
+            }
         });
         Self {
             port,
             accepted,
             forwarded,
+            active_children,
             stop,
             task,
         }
@@ -1651,21 +1740,48 @@ impl CountingForwardRelay {
         self.forwarded.load(Ordering::SeqCst)
     }
 
-    async fn stop(self) {
-        self.stop.cancel();
-        let _ = tokio::time::timeout(Duration::from_secs(5), self.task).await;
+    fn active_children(&self) -> u64 {
+        self.active_children.load(Ordering::SeqCst)
     }
+
+    async fn stop(self) -> Result<(), String> {
+        self.stop_with_timeout(Duration::from_secs(5)).await
+    }
+
+    async fn stop_with_timeout(mut self, limit: Duration) -> Result<(), String> {
+        self.stop.cancel();
+        match tokio::time::timeout(limit, &mut self.task).await {
+            Ok(Ok(Ok(()))) => Ok(()),
+            Ok(Ok(Err(error))) => Err(error),
+            Ok(Err(error)) => Err(format!("relay task join failed: {error}")),
+            Err(_) => {
+                self.task.abort();
+                let _ = (&mut self.task).await;
+                Err("relay stop timed out and the retained task was aborted and reaped".to_owned())
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct ListenerOptions {
+    panic_on_accept: bool,
+    cancel_delay: Option<Duration>,
 }
 
 struct RefusingTcpListener {
     port: u16,
     accepted: Arc<AtomicU64>,
     stop: CancellationToken,
-    task: tokio::task::JoinHandle<()>,
+    task: tokio::task::JoinHandle<Result<(), String>>,
 }
 
 impl RefusingTcpListener {
     async fn start(port: u16) -> Self {
+        Self::start_with_options(port, ListenerOptions::default()).await
+    }
+
+    async fn start_with_options(port: u16, options: ListenerOptions) -> Self {
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
             .await
             .expect("bind refusing lifecycle listener");
@@ -1679,12 +1795,25 @@ impl RefusingTcpListener {
                     biased;
                     () = task_stop.cancelled() => break,
                     accepted = listener.accept() => {
-                        let Ok((stream, _)) = accepted else { break };
-                        task_accepted.fetch_add(1, Ordering::SeqCst);
-                        drop(stream);
+                        match accepted {
+                            Ok((stream, _)) => {
+                                task_accepted.fetch_add(1, Ordering::SeqCst);
+                                if options.panic_on_accept {
+                                    panic!("scripted listener accept panic");
+                                }
+                                drop(stream);
+                            }
+                            Err(error) => {
+                                return Err(format!("listener accept failed: {error}"));
+                            }
+                        }
                     }
                 }
             }
+            if let Some(delay) = options.cancel_delay {
+                tokio::time::sleep(delay).await;
+            }
+            Ok(())
         });
         Self {
             port,
@@ -1698,9 +1827,25 @@ impl RefusingTcpListener {
         self.accepted.load(Ordering::SeqCst)
     }
 
-    async fn stop(self) {
+    async fn stop(self) -> Result<(), String> {
+        self.stop_with_timeout(Duration::from_secs(5)).await
+    }
+
+    async fn stop_with_timeout(mut self, limit: Duration) -> Result<(), String> {
         self.stop.cancel();
-        let _ = tokio::time::timeout(Duration::from_secs(5), self.task).await;
+        match tokio::time::timeout(limit, &mut self.task).await {
+            Ok(Ok(Ok(()))) => Ok(()),
+            Ok(Ok(Err(error))) => Err(error),
+            Ok(Err(error)) => Err(format!("listener task join failed: {error}")),
+            Err(_) => {
+                self.task.abort();
+                let _ = (&mut self.task).await;
+                Err(
+                    "listener stop timed out and the retained task was aborted and reaped"
+                        .to_owned(),
+                )
+            }
+        }
     }
 }
 
@@ -2526,7 +2671,7 @@ async fn integration_i_real_r01_enrollment_empty_committed_active() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     drop(wrong_pin_result);
-    relay.stop().await;
+    relay.stop().await.expect("stop counting relay");
     let stat_after_wrong_pin = integration_stat(&mut node_host, 10).await;
     assert_eq!(
         stat_after_wrong_pin.lifecycle_observed, stat_raw_done.lifecycle_observed,
@@ -4328,7 +4473,7 @@ async fn integration_i_real_r04_failover_node_loss_restart() {
         refusing_status.success(),
         "refusing coordinator child shutdown failed"
     );
-    refusing.stop().await;
+    refusing.stop().await.expect("stop refusing listener");
 
     // The old incarnation lease expires; its obsolete listener/incarnation is
     // rejected and its workspace residue is left isolated for the successor.
@@ -6774,6 +6919,218 @@ async fn integration_proxy_completed_503_and_retained_delay_permit() {
     );
     assert_eq!(proxy.observed("GET", "manifest-filtered"), 2);
     proxy.stop().await;
+    upstream.abort();
+    let _ = upstream.await;
+}
+
+#[tokio::test]
+async fn listener_support_stop_propagates_panics_and_reaps_delayed_tasks() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // Normal relay: one forwarded connection, every owned child settles and
+    // the port can be rebound before reuse.
+    let (upstream_port, upstream) = spawn_fake_http_upstream().await;
+    let relay = CountingForwardRelay::start(upstream_port).await;
+    let relay_port = relay.port();
+    let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", relay_port))
+        .await
+        .expect("connect relay");
+    stream
+        .write_all(
+            b"GET /listener-control HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .expect("write relay request");
+    let mut response = Vec::new();
+    stream
+        .read_to_end(&mut response)
+        .await
+        .expect("read relay response");
+    assert!(String::from_utf8_lossy(&response).starts_with("HTTP/1.1 200"));
+    assert_eq!(relay.accepted(), 1);
+    assert_eq!(relay.forwarded(), 1);
+    drop(stream);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while relay.active_children() != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("normal relay child settled");
+    relay.stop().await.expect("normal relay stop");
+    let rebound = tokio::net::TcpListener::bind(("127.0.0.1", relay_port))
+        .await
+        .expect("relay port released for reuse");
+    drop(rebound);
+
+    // Injected child panic is propagated after bounded child cleanup.
+    let panicking = CountingForwardRelay::start_with_options(
+        upstream_port,
+        RelayOptions {
+            panic_child: true,
+            fail_child: false,
+            cancel_delay: None,
+        },
+    )
+    .await;
+    let panic_port = panicking.port();
+    let _ = tokio::net::TcpStream::connect(("127.0.0.1", panic_port)).await;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !panicking.task.is_finished() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("relay child panic finishes the task");
+    let error = panicking
+        .stop()
+        .await
+        .expect_err("child panic must propagate");
+    assert!(error.contains("panic"), "{error}");
+    let rebound = tokio::net::TcpListener::bind(("127.0.0.1", panic_port))
+        .await
+        .expect("panicking relay port released");
+    drop(rebound);
+
+    // Injected relay child error is likewise propagated after child cleanup.
+    let failing = CountingForwardRelay::start_with_options(
+        upstream_port,
+        RelayOptions {
+            panic_child: false,
+            fail_child: true,
+            cancel_delay: None,
+        },
+    )
+    .await;
+    let failing_port = failing.port();
+    let _ = tokio::net::TcpStream::connect(("127.0.0.1", failing_port)).await;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !failing.task.is_finished() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("relay child failure finishes the task");
+    let error = failing
+        .stop()
+        .await
+        .expect_err("child failure must propagate");
+    assert!(error.contains("scripted relay child failure"), "{error}");
+    let rebound = tokio::net::TcpListener::bind(("127.0.0.1", failing_port))
+        .await
+        .expect("failing relay port released");
+    drop(rebound);
+
+    // Delayed cancellation exceeds the stop timeout; the retained task is
+    // aborted and reaped, its children settle and its listener port is free.
+    let delayed = CountingForwardRelay::start_with_options(
+        upstream_port,
+        RelayOptions {
+            panic_child: false,
+            fail_child: false,
+            cancel_delay: Some(Duration::from_secs(10)),
+        },
+    )
+    .await;
+    let delayed_port = delayed.port();
+    let delayed_children = Arc::clone(&delayed.active_children);
+    let mut delayed_stream = tokio::net::TcpStream::connect(("127.0.0.1", delayed_port))
+        .await
+        .expect("connect delayed relay");
+    delayed_stream
+        .write_all(b"GET /delayed HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .await
+        .expect("write delayed request");
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while delayed.active_children() == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("delayed relay own child active");
+    let error = delayed
+        .stop_with_timeout(Duration::from_millis(50))
+        .await
+        .expect_err("delayed cancellation must time out");
+    assert!(error.contains("timed out"), "{error}");
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while delayed_children.load(Ordering::SeqCst) != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("aborted relay owned child settled");
+    let rebound = tokio::net::TcpListener::bind(("127.0.0.1", delayed_port))
+        .await
+        .expect("aborted relay port released");
+    drop(rebound);
+
+    // Refusing listener normal, panic and delayed cancellation controls.
+    let free = free_port();
+    let listener = RefusingTcpListener::start(free).await;
+    let stream = tokio::net::TcpStream::connect(("127.0.0.1", free))
+        .await
+        .expect("connect refusing listener");
+    drop(stream);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while listener.accepted() == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("refusing listener accepted");
+    listener.stop().await.expect("normal listener stop");
+    let rebound = tokio::net::TcpListener::bind(("127.0.0.1", free))
+        .await
+        .expect("listener port released");
+    drop(rebound);
+
+    let panic_port = free_port();
+    let panicking = RefusingTcpListener::start_with_options(
+        panic_port,
+        ListenerOptions {
+            panic_on_accept: true,
+            cancel_delay: None,
+        },
+    )
+    .await;
+    let _ = tokio::net::TcpStream::connect(("127.0.0.1", panic_port)).await;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !panicking.task.is_finished() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("panicking listener finishes its task");
+    let error = panicking
+        .stop()
+        .await
+        .expect_err("listener panic must propagate");
+    assert!(error.contains("panic"), "{error}");
+    let rebound = tokio::net::TcpListener::bind(("127.0.0.1", panic_port))
+        .await
+        .expect("panicking listener port released");
+    drop(rebound);
+
+    let delayed_port = free_port();
+    let delayed = RefusingTcpListener::start_with_options(
+        delayed_port,
+        ListenerOptions {
+            panic_on_accept: false,
+            cancel_delay: Some(Duration::from_secs(10)),
+        },
+    )
+    .await;
+    let error = delayed
+        .stop_with_timeout(Duration::from_millis(50))
+        .await
+        .expect_err("delayed listener cancellation must time out");
+    assert!(error.contains("timed out"), "{error}");
+    let rebound = tokio::net::TcpListener::bind(("127.0.0.1", delayed_port))
+        .await
+        .expect("aborted listener port released");
+    drop(rebound);
+
     upstream.abort();
     let _ = upstream.await;
 }

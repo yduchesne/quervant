@@ -1341,6 +1341,11 @@ async fn t05_cancellation_pins_deadline_and_cleanup_release_once() {
     );
     let quarantined = failing_owner.snapshot();
     assert!(quarantined.cleanup_pending);
+    assert_eq!(
+        failing_owner.pending_cleanup(world.reader),
+        Some(active),
+        "failed cleanup retains the exact pending record"
+    );
     assert_eq!(quarantined.records, 1);
     assert_eq!(quarantined.held.memory_mib(), 1024);
     assert_eq!(
@@ -1351,11 +1356,18 @@ async fn t05_cancellation_pins_deadline_and_cleanup_release_once() {
         failing_owner.retry_cleanup(active).unwrap_err(),
         LocalError::CleanupPending(active)
     );
+    assert_eq!(
+        failing_owner.pending_cleanup(world.reader),
+        Some(active),
+        "refused retry keeps the same pending record"
+    );
     assert_eq!(failing_log.cleanups.load(Ordering::SeqCst), 2);
 
     // Retrying the same owned cleanup succeeds and releases exactly once.
     failing_log.fail_cleanup.store(false, Ordering::SeqCst);
     failing_owner.retry_cleanup(active).unwrap();
+    failing_owner.wait_released(active).await.unwrap();
+    assert_eq!(failing_owner.pending_cleanup(world.reader), None);
     assert!(failing_owner.operation(active).is_none());
     assert_eq!(failing_log.cleanups.load(Ordering::SeqCst), 3);
     assert_eq!(failing_owner.snapshot().released, 1);
@@ -1550,7 +1562,7 @@ async fn t08_empty_queue_bounds_and_event_order_are_bounded() {
         let wrapped = Arc::clone(&wrapped);
         async move { wrapped.get(&key("s/get"), None, &limits(0)).await }
     });
-    poll_until(|| inner.entered() == 1).await;
+    inner.wait_until(|store| store.entered() == 1).await;
     match store_owner.shutdown() {
         DrainOutcome::Pending {
             outstanding,
@@ -1626,6 +1638,7 @@ struct RecordingStore {
     delete_entries: AtomicU32,
     fail_next: AtomicBool,
     gate: Option<Arc<Semaphore>>,
+    changed: tokio::sync::Notify,
 }
 
 struct InFlight<'a>(&'a RecordingStore);
@@ -1633,6 +1646,7 @@ struct InFlight<'a>(&'a RecordingStore);
 impl Drop for InFlight<'_> {
     fn drop(&mut self) {
         self.0.active.fetch_sub(1, Ordering::SeqCst);
+        self.0.changed.notify_waiters();
     }
 }
 
@@ -1650,6 +1664,7 @@ impl RecordingStore {
             delete_entries: AtomicU32::new(0),
             fail_next: AtomicBool::new(false),
             gate: None,
+            changed: tokio::sync::Notify::new(),
         })
     }
 
@@ -1666,6 +1681,7 @@ impl RecordingStore {
             delete_entries: AtomicU32::new(0),
             fail_next: AtomicBool::new(false),
             gate: Some(Arc::new(Semaphore::new(0))),
+            changed: tokio::sync::Notify::new(),
         })
     }
 
@@ -1673,7 +1689,20 @@ impl RecordingStore {
         let active = self.active.fetch_add(1, Ordering::SeqCst) + 1;
         self.peak.fetch_max(active, Ordering::SeqCst);
         self.entered.fetch_add(1, Ordering::SeqCst);
+        self.changed.notify_waiters();
         InFlight(self)
+    }
+
+    async fn wait_until(&self, mut predicate: impl FnMut(&Self) -> bool) {
+        loop {
+            let changed = self.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            if predicate(self) {
+                return;
+            }
+            changed.await;
+        }
     }
 
     fn entry(&self, method: CallMethod) -> u32 {
@@ -1698,6 +1727,7 @@ impl RecordingStore {
     fn release(&self, permits: u32) {
         if let Some(gate) = &self.gate {
             gate.add_permits(usize::try_from(permits).unwrap_or(usize::MAX));
+            self.changed.notify_waiters();
         }
     }
 
@@ -1794,14 +1824,30 @@ fn limits(bytes: u64) -> TransferLimits {
     TransferLimits::new(bytes)
 }
 
+async fn wait_operation_uncertain(owner: &LocalOwner, id: LocalOperationId) {
+    loop {
+        let settled = owner.inner.settled.notified();
+        tokio::pin!(settled);
+        settled.as_mut().enable();
+        if owner.operation(id).is_some_and(|record| record.uncertain) {
+            return;
+        }
+        settled.await;
+    }
+}
+
 async fn poll_until(condition: impl Fn() -> bool) {
-    for _ in 0..64 {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
         if condition() {
             return;
         }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "condition not reached within the bounded real-clock wait"
+        );
         tokio::task::yield_now().await;
     }
-    assert!(condition(), "condition not reached after bounded polling");
 }
 
 // ---------------------------------------------------------------------------
@@ -1824,39 +1870,53 @@ async fn t06_node_wide_call_bound_cancellation_and_error_fidelity() {
     };
     let first = get(Arc::clone(&wrapped), "a/one");
     let second = get(Arc::clone(&wrapped), "a/two");
-    poll_until(|| inner.entered() == 2).await;
+    inner.wait_until(|store| store.entered() == 2).await;
     assert_eq!(inner.active(), 2);
     assert_eq!(inner.peak(), 2);
 
     // The third call cannot enter the inner store under a two-call share.
-    let third = tokio::spawn({
-        let wrapped = Arc::clone(&wrapped);
-        async move {
-            wrapped
-                .put(
-                    &key("a/three"),
-                    &ContentDescriptor::new(0, ContentDigest::sha256_v1(b"")),
-                    b"",
-                    PutPrecondition::IfAbsent,
-                    &limits(0),
-                )
-                .await
-        }
+    use std::future::Future;
+    use std::task::{Context, Poll};
+    let waker = std::task::Waker::noop();
+    let mut context = Context::from_waker(waker);
+    let third_wrapped = Arc::clone(&wrapped);
+    let mut third = Box::pin(async move {
+        third_wrapped
+            .put(
+                &key("a/three"),
+                &ContentDescriptor::new(0, ContentDigest::sha256_v1(b"")),
+                b"",
+                PutPrecondition::IfAbsent,
+                &limits(0),
+            )
+            .await
     });
-    for _ in 0..8 {
-        tokio::task::yield_now().await;
-    }
+    assert!(
+        matches!(third.as_mut().poll(&mut context), Poll::Pending),
+        "third call must be directly Pending at the node-wide provider permit"
+    );
     assert_eq!(inner.entered(), 2, "third call is blocked before dispatch");
     assert_eq!(inner.peak(), 2);
 
-    // Releasing one parked inner call lets the third enter, still at peak two.
+    // Releasing exactly one parked inner call frees one node-wide permit; the
+    // same pinned third PUT enters the inner store and waits at peak two.
     inner.release(1);
-    poll_until(|| inner.entered() == 3).await;
+    inner.wait_until(|store| store.active() == 1).await;
+    assert_eq!(inner.entered(), 2, "third call has not been polled yet");
+    assert!(
+        matches!(third.as_mut().poll(&mut context), Poll::Pending),
+        "third call entered the inner store and remained pending at its gate"
+    );
+    assert_eq!(
+        inner.entered(),
+        3,
+        "third call entered only after one release"
+    );
     assert_eq!(inner.peak(), 2);
     inner.release(8);
     assert!(first.await.unwrap().is_ok());
     assert!(second.await.unwrap().is_ok());
-    assert!(third.await.unwrap().is_ok());
+    assert!(third.await.is_ok());
     assert_eq!(inner.peak(), 2);
 
     // Cancellation after dispatch retains the permit until the inner call
@@ -1871,22 +1931,20 @@ async fn t06_node_wide_call_bound_cancellation_and_error_fidelity() {
     let guarded = Arc::new(cancel_scope.wrap(Arc::clone(&parked)));
     let a = get(Arc::clone(&guarded), "b/one");
     let b = get(Arc::clone(&guarded), "b/two");
-    poll_until(|| parked.entered() == 2).await;
+    parked.wait_until(|store| store.entered() == 2).await;
     cancel_owner.cancel(cancel_id).unwrap();
-    let late = get(Arc::clone(&guarded), "b/three");
-    for _ in 0..8 {
-        tokio::task::yield_now().await;
-    }
+    let late_wrapped = Arc::clone(&guarded);
+    let late = Box::pin(async move { late_wrapped.get(&key("b/three"), None, &limits(0)).await });
     assert_eq!(
         parked.entered(),
         2,
         "no dispatch without a free retained permit"
     );
     parked.release(1);
-    let third_result = late.await.unwrap();
+    let third_result = late.await;
     assert!(matches!(third_result, Err(ObjectStoreError::Cancelled)));
     assert_eq!(parked.entered(), 2, "cancelled waiter never dispatches");
-    poll_until(|| parked.active() == 1).await;
+    parked.wait_until(|store| store.active() == 1).await;
     assert_eq!(
         parked.active(),
         1,
@@ -1921,7 +1979,7 @@ async fn t06_node_wide_call_bound_cancellation_and_error_fidelity() {
                 .await
         }
     });
-    poll_until(|| serial.entered() == 1).await;
+    serial.wait_until(|store| store.entered() == 1).await;
     let get_handle = get(Arc::clone(&shared), "c/get");
     let head_handle = tokio::spawn({
         let shared = Arc::clone(&shared);
@@ -2386,7 +2444,8 @@ async fn t10_owner_boundaries_scope_accessors_and_close_paths() {
     // Drain does not cancel admitted work before grace expiry.
     assert_eq!(owner.operation(id).unwrap().phase, Phase::Active);
     tokio::time::advance(DRAIN_INTERVAL).await;
-    poll_until(|| owner.operation(id).is_none()).await;
+    owner.wait_released(id).await.unwrap();
+    assert!(owner.operation(id).is_none());
     assert_eq!(owner.begin_drain(), DrainOutcome::Complete);
 
     // A failed open records its typed outcome and is cleaned once.
@@ -2479,6 +2538,11 @@ async fn t10_owner_boundaries_scope_accessors_and_close_paths() {
         LocalError::CleanupPending(pending_id)
     );
     assert_eq!(
+        pending_owner.pending_cleanup(pending_world.reader),
+        Some(pending_id),
+        "failed cleanup retains the exact pending record"
+    );
+    assert_eq!(
         pending_owner
             .dispatch_next(immediate_work(
                 &Arc::new(TaskLog::default()),
@@ -2499,6 +2563,8 @@ async fn t10_owner_boundaries_scope_accessors_and_close_paths() {
     }
     pending_log.fail_cleanup.store(false, Ordering::SeqCst);
     pending_owner.retry_cleanup(pending_id).unwrap();
+    pending_owner.wait_released(pending_id).await.unwrap();
+    assert_eq!(pending_owner.pending_cleanup(pending_world.reader), None);
     assert_eq!(pending_owner.shutdown(), DrainOutcome::Complete);
 }
 
@@ -2931,7 +2997,7 @@ async fn n03_each_scoped_call_retains_its_operation_until_provider_settlement() 
             let wrapped = Arc::clone(&wrapped);
             async move { invoke(&wrapped, method).await }
         });
-        poll_until(|| inner.entry(method) == 1).await;
+        inner.wait_until(|store| store.entry(method) == 1).await;
         assert_eq!(owner.operation(id).unwrap().calls_active, 1, "{method:?}");
 
         // No model pin exists: the scoped call itself is the owned lifetime.
@@ -2953,7 +3019,8 @@ async fn n03_each_scoped_call_retains_its_operation_until_provider_settlement() 
             call.await.unwrap(),
             Err(ObjectStoreError::Cancelled)
         ));
-        poll_until(|| owner.operation(id).is_none()).await;
+        owner.wait_released(id).await.unwrap();
+        assert!(owner.operation(id).is_none());
         assert_eq!(log.cleanups.load(Ordering::SeqCst), 1, "{method:?}");
         assert_eq!(owner.snapshot().released, 1, "{method:?}");
         assert!(matches!(
@@ -3001,11 +3068,13 @@ async fn n03b_dropped_call_futures_fence_the_exact_lifetime() {
         let wrapped = Arc::clone(&dropped_wrapped);
         async move { wrapped.head(&key("drop/dispatched")).await }
     });
-    poll_until(|| dropped_inner.entry(CallMethod::Head) == 1).await;
+    dropped_inner
+        .wait_until(|store| store.entry(CallMethod::Head) == 1)
+        .await;
     assert_eq!(dropped_owner.available_provider_calls(), 0);
     dispatched.abort();
     let _ = dispatched.await;
-    poll_until(|| dropped_owner.operation(dropped_id).unwrap().uncertain).await;
+    wait_operation_uncertain(&dropped_owner, dropped_id).await;
     let quarantined = dropped_owner.snapshot();
     assert!(quarantined.cleanup_pending);
     assert_eq!(quarantined.held.memory_mib(), 1024);
@@ -3224,7 +3293,9 @@ async fn n04_predispatch_waiters_recheck_grace_before_provider_entry() {
             let wrapped = Arc::clone(&wrapped);
             async move { wrapped.head(&key("n04/held")).await }
         });
-        poll_until(|| store.entry(CallMethod::Head) == 1).await;
+        store
+            .wait_until(|store| store.entry(CallMethod::Head) == 1)
+            .await;
         let _ = owner.begin_drain();
         owner.inner.lock().timer.as_ref().unwrap().abort();
         let waiting = tokio::spawn({
@@ -3600,7 +3671,9 @@ async fn n07_get_credit_wait_does_not_hold_a_provider_permit() {
         let wrapped = Arc::clone(&wrapped);
         async move { wrapped.head(&key("n7/head")).await }
     });
-    poll_until(|| inner.entry(CallMethod::Head) == 1).await;
+    inner
+        .wait_until(|store| store.entry(CallMethod::Head) == 1)
+        .await;
     assert_eq!(inner.entry(CallMethod::Get), 0);
     assert_eq!(inner.peak(), 1);
 
@@ -3618,7 +3691,9 @@ async fn n07_get_credit_wait_does_not_hold_a_provider_permit() {
     assert_eq!(inner.entry(CallMethod::Get), 0);
     inner.release(1);
     assert!(head.await.unwrap().is_ok());
-    poll_until(|| inner.entry(CallMethod::Get) == 1).await;
+    inner
+        .wait_until(|store| store.entry(CallMethod::Get) == 1)
+        .await;
     assert_eq!(inner.peak(), 1);
     inner.release(1);
     assert!(get.await.unwrap().is_ok());
@@ -4080,7 +4155,9 @@ async fn n09_opening_scopes_never_outlive_the_observed_lease() {
         let wrapped = Arc::clone(&permit_wrapped);
         async move { wrapped.head(&key("n9/permit-head")).await }
     });
-    poll_until(|| permit_inner.entry(CallMethod::Head) == 1).await;
+    permit_inner
+        .wait_until(|store| store.entry(CallMethod::Head) == 1)
+        .await;
     let get = tokio::spawn({
         let wrapped = Arc::clone(&permit_wrapped);
         async move { wrapped.get(&key("n9/permit-get"), None, &limits(MIB)).await }
@@ -4746,7 +4823,9 @@ async fn n09c_contended_get_resumes_its_credit_wait_without_dispatch() {
         let wrapped = Arc::clone(&wrapped);
         async move { wrapped.head(&key("n9c/holder")).await }
     });
-    poll_until(|| inner.entry(CallMethod::Head) == 1).await;
+    inner
+        .wait_until(|store| store.entry(CallMethod::Head) == 1)
+        .await;
     assert_eq!(owner.available_provider_calls(), 0);
 
     // The first GET observes credit and queues for the held permit.
@@ -4773,7 +4852,9 @@ async fn n09c_contended_get_resumes_its_credit_wait_without_dispatch() {
     // dispatches into the provider.
     inner.release(1);
     assert!(holder.await.unwrap().is_ok());
-    poll_until(|| inner.entry(CallMethod::Get) == 1).await;
+    inner
+        .wait_until(|store| store.entry(CallMethod::Get) == 1)
+        .await;
     assert_eq!(owner.available_get_credit(), 0);
     assert!(!first.is_finished());
 
@@ -4794,7 +4875,9 @@ async fn n09c_contended_get_resumes_its_credit_wait_without_dispatch() {
 
     // Fresh credit admits exactly one retry with one debit and one dispatch.
     tokio::time::advance(Duration::from_secs(8)).await;
-    poll_until(|| inner.entry(CallMethod::Get) == 2).await;
+    inner
+        .wait_until(|store| store.entry(CallMethod::Get) == 2)
+        .await;
     inner.release(1);
     assert!(second.await.unwrap().is_ok());
     assert_eq!(inner.entry(CallMethod::Get), 2);
@@ -5154,7 +5237,9 @@ async fn f01b_node_loss_retains_a_dispatched_call_until_it_settles() {
         let wrapped = Arc::clone(&wrapped);
         async move { wrapped.head(&key("f1b/dispatched")).await }
     });
-    poll_until(|| inner.entry(CallMethod::Head) == 1).await;
+    inner
+        .wait_until(|store| store.entry(CallMethod::Head) == 1)
+        .await;
     assert_eq!(owner.available_provider_calls(), 7);
 
     // The node-wide loss fences the record while its call is in flight.
@@ -5770,14 +5855,16 @@ async fn f03b_uncertain_call_and_cleanup_failure_quarantine_in_either_order() {
             let wrapped = Arc::clone(&wrapped);
             async move { wrapped.head(&key("f3b/dropped")).await }
         });
-        poll_until(|| inner.entry(CallMethod::Head) == 1).await;
+        inner
+            .wait_until(|store| store.entry(CallMethod::Head) == 1)
+            .await;
         assert_eq!(owner.available_provider_calls(), 0);
 
         failing_log.fail_cleanup.store(true, Ordering::SeqCst);
         if uncertain_first {
             call.abort();
             let _ = call.await;
-            poll_until(|| owner.operation(uncertain).unwrap().uncertain).await;
+            wait_operation_uncertain(&owner, uncertain).await;
             assert_eq!(
                 owner.retire(uncertain).unwrap_err(),
                 LocalError::CleanupPending(uncertain)
@@ -5798,7 +5885,7 @@ async fn f03b_uncertain_call_and_cleanup_failure_quarantine_in_either_order() {
             );
             call.abort();
             let _ = call.await;
-            poll_until(|| owner.operation(uncertain).unwrap().uncertain).await;
+            wait_operation_uncertain(&owner, uncertain).await;
             assert_eq!(
                 owner.retire(uncertain).unwrap_err(),
                 LocalError::CleanupPending(uncertain)

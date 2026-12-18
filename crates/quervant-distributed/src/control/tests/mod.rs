@@ -617,6 +617,8 @@ pub(super) struct FakeBackend {
     script: Script,
     invocations: Arc<Mutex<Vec<ScriptInvocation>>>,
     race: Arc<Mutex<Option<RaceWitness>>>,
+    enrollment_attempts: Arc<Mutex<Vec<tokio::time::Instant>>>,
+    enrollment_notify: Arc<tokio::sync::Notify>,
 }
 
 impl Kv for FakeBackend {
@@ -963,6 +965,11 @@ impl ControlBackend for FakeBackend {
             .lock()
             .unwrap()
             .push(ScriptInvocation::EnrollmentTxn(spec.clone()));
+        self.enrollment_attempts
+            .lock()
+            .unwrap()
+            .push(tokio::time::Instant::now());
+        self.enrollment_notify.notify_waiters();
         let wire = ControlTxn {
             compares: spec.compares.clone(),
             writes: spec.writes.clone(),
@@ -1062,6 +1069,8 @@ pub(super) struct FakeConnector {
     script: Script,
     invocations: Arc<Mutex<Vec<ScriptInvocation>>>,
     race: Arc<Mutex<Option<RaceWitness>>>,
+    enrollment_attempts: Arc<Mutex<Vec<tokio::time::Instant>>>,
+    enrollment_notify: Arc<tokio::sync::Notify>,
 }
 
 impl FakeConnector {
@@ -1077,6 +1086,25 @@ impl FakeConnector {
             script: Script::new(),
             invocations: Arc::new(Mutex::new(Vec::new())),
             race: Arc::new(Mutex::new(None)),
+            enrollment_attempts: Arc::new(Mutex::new(Vec::new())),
+            enrollment_notify: Arc::new(tokio::sync::Notify::new()),
+        }
+    }
+
+    fn enrollment_attempt_instants(&self) -> Vec<tokio::time::Instant> {
+        self.enrollment_attempts.lock().unwrap().clone()
+    }
+
+    async fn wait_enrollment_attempts(&self, count: usize) -> Vec<tokio::time::Instant> {
+        loop {
+            let notified = self.enrollment_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let attempts = self.enrollment_attempt_instants();
+            if attempts.len() >= count {
+                return attempts;
+            }
+            notified.await;
         }
     }
 
@@ -1191,6 +1219,8 @@ impl Connector for FakeConnector {
                 script: self.script.clone(),
                 invocations: self.invocations.clone(),
                 race: self.race.clone(),
+                enrollment_attempts: self.enrollment_attempts.clone(),
+                enrollment_notify: self.enrollment_notify.clone(),
             })
         })
     }
