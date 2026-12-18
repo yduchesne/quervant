@@ -1137,15 +1137,30 @@ mod tests {
         closed: std::sync::atomic::AtomicBool,
         active: std::sync::atomic::AtomicU64,
         resigns: std::sync::atomic::AtomicU64,
+        on_drop: Option<tokio::sync::oneshot::Sender<u64>>,
     }
 
     impl FakeSettlement {
         fn new() -> Arc<Self> {
+            Self::with_drop_notice(None)
+        }
+
+        fn with_drop_notice(on_drop: Option<tokio::sync::oneshot::Sender<u64>>) -> Arc<Self> {
             Arc::new(Self {
                 closed: std::sync::atomic::AtomicBool::new(false),
                 active: std::sync::atomic::AtomicU64::new(0),
                 resigns: std::sync::atomic::AtomicU64::new(0),
+                on_drop,
             })
+        }
+    }
+
+    impl Drop for FakeSettlement {
+        fn drop(&mut self) {
+            if let Some(notice) = self.on_drop.take() {
+                let count = self.resigns.load(std::sync::atomic::Ordering::SeqCst);
+                let _ = notice.send(count);
+            }
         }
     }
 
@@ -1401,24 +1416,32 @@ mod tests {
         assert_eq!(service.resigns.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn coordinator_supervisor_retains_nonjoining_handle_without_resignation() {
-        let service = FakeSettlement::new();
+        let (notice, dropped) = tokio::sync::oneshot::channel();
+        let service = FakeSettlement::with_drop_notice(Some(notice));
         let weak = Arc::downgrade(&service);
         let server_cancel = CancellationToken::new();
         let renewal_cancel = CancellationToken::new();
         let instruction_cancel = CancellationToken::new();
         let (fatal_tx, fatal_rx) = mpsc::channel(2);
         let _keep = fatal_tx;
-        let release = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let release_task = Arc::clone(&release);
-        let server: Option<tokio::task::JoinHandle<Result<(), HostError>>> =
-            Some(tokio::task::spawn_blocking(move || {
-                while !release_task.load(std::sync::atomic::Ordering::SeqCst) {
-                    std::thread::sleep(Duration::from_millis(1));
-                }
-                Ok(())
-            }));
+        // A queued blocking task can still be aborted. Start the shutdown
+        // clock only after the worker has entered its non-abortable section.
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let (release, gate) = tokio::sync::oneshot::channel();
+        let worker = tokio::task::spawn_blocking(move || {
+            started.send(()).expect("signal worker entry");
+            gate.blocking_recv().expect("release worker");
+            Ok(())
+        });
+        let handle = worker.abort_handle();
+        let server = Some(worker);
+        tokio::time::timeout(Duration::from_secs(10), ready)
+            .await
+            .expect("worker startup deadline")
+            .expect("worker started");
+        tokio::time::pause();
         let renewal = Some(tokio::spawn({
             let token = renewal_cancel.clone();
             async move { token.cancelled().await }
@@ -1447,6 +1470,8 @@ mod tests {
             tokio::time::advance(Duration::from_secs(8)).await;
             tokio::task::yield_now().await;
         }
+        // Real thread scheduling and final destruction need a real clock.
+        tokio::time::resume();
         let outcome = tokio::time::timeout(Duration::from_secs(1), supervisor)
             .await
             .expect("supervisor settles timeouts")
@@ -1460,13 +1485,15 @@ mod tests {
             "no uncertain resignation while a worker is live"
         );
         drop(retained);
-        release.store(true, std::sync::atomic::Ordering::SeqCst);
-        for _ in 0..1000 {
-            if weak.upgrade().is_none() {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
+        assert!(weak.upgrade().is_some());
+        assert!(!handle.is_finished());
+        release.send(()).expect("release blocked server");
+        let resigns = tokio::time::timeout(Duration::from_secs(10), dropped)
+            .await
+            .expect("settlement did not release service")
+            .expect("final resignation count");
+        assert!(handle.is_finished());
+        assert_eq!(resigns, 0, "no resignation during exceptional settlement");
         assert!(
             weak.upgrade().is_none(),
             "exceptional settlement releases service only after actual join"
