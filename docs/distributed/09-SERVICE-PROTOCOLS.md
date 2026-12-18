@@ -289,3 +289,9 @@ launched production OS processes:
 The G2 host serves Provisioned indexes only, each Coordinator host binds one
 configured Authority shard scope, and no public mutation/query, activation,
 retention, general administration or arbitrary-provider guarantee is introduced.
+
+## DS-001-13 — D06 multi-shard admission and mutation transport (planned)
+
+D05-H3 added Active and the trusted activation instruction after the G2 baseline above. Its production Authority endpoint still has one configured shard scope. [D06 §6](D06-INGESTION-ARCHITECTURE.md) extends the existing elected Coordinator with an opt-in version-2 configuration and exact shard authorization across explicitly enabled index topologies. Version-1 authority scope remains unchanged. Publication and read-only reconciliation retain capabilities 3 and 4, the same exclusive driver and all original caller and fencing checks.
+
+The separate Indexing Coordinator can route all participating logical shards through a bounded number of calls. Capability 6 submits a batch to an authenticated Search Node. Capability 7 observes reader visibility. Public gRPC and HTTPS share one mutation service. Production access remains disabled until the relevant implementation and configuration are in place. Two real shards exercise the smallest cross-shard case. Higher-count scheduling tests use metadata and simulated replies without physical engines.
