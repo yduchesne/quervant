@@ -1,6 +1,6 @@
 # DS-001 — Service interfaces, RPC and presentation protocol architecture
 
-**Status:** proposed architectural decision, approved in principle for documentation; normative when this PR is accepted. **v0.2 design requirement, not a claim of implementation or a frozen public wire/API schema.** Depends on [03 distributed querying](03-QUERYING.md), [07 C7 streaming](07-STREAMING.md), [core streaming](../STREAMING_SEARCH.md), [02 ingestion](02-INGESTION.md), and [06 safety protocols](06-SAFETY-PROTOCOLS.md).
+**Status:** proposed architectural decision, approved in principle for documentation; normative when this PR is accepted. **v0.2 design requirement, not a claim of implementation or a frozen public wire/API schema.** The [D06 design](D06-INGESTION-ARCHITECTURE.md) specifies the new separate mutation and visibility endpoints (capabilities 6 and 7), shared public gRPC/HTTPS mutation application service, trusted index scopes and typed wire constraints. No D06 endpoint is delivered by this documentation change; D01–D05 endpoints retain their existing contracts. Depends on [03 distributed querying](03-QUERYING.md), [07 C7 streaming](07-STREAMING.md), [core streaming](../STREAMING_SEARCH.md), [02 ingestion](02-INGESTION.md), and [06 safety protocols](06-SAFETY-PROTOCOLS.md).
 
 ## DS-001-01 — Decision
 
@@ -289,3 +289,9 @@ launched production OS processes:
 The G2 host serves Provisioned indexes only, each Coordinator host binds one
 configured Authority shard scope, and no public mutation/query, activation,
 retention, general administration or arbitrary-provider guarantee is introduced.
+
+## DS-001-13 — D06 multi-shard admission and mutation transport (planned)
+
+D05-H3 added Active and the trusted activation instruction after the G2 baseline above. Its production Authority endpoint still has one configured shard scope. [D06 §6](D06-INGESTION-ARCHITECTURE.md) extends the existing elected Coordinator by adding a paged multi-index authorization option to the [D06-PRE](D06-PRE-CONTROL-PLANE-ARCHITECTURE.md) version-2 singleton configuration. Check exact shard authorization across explicitly enabled index topologies. Version-1 authority scope remains unchanged. Publication and read-only reconciliation retain capabilities 3 and 4, the same exclusive driver and all original caller and fencing checks.
+
+The separate Indexing Coordinator can route all participating logical shards through a bounded number of calls. Capability 6 submits a batch to an authenticated Search Node. Capability 7 observes reader visibility. Public gRPC and HTTPS share one mutation service. Production access remains disabled until the relevant implementation and configuration are in place. Two real shards exercise the smallest cross-shard case. Higher-count scheduling tests use metadata and simulated replies without physical engines.

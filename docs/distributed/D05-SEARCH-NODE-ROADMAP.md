@@ -15,7 +15,7 @@ Operator-owned execution order after the D05 design and selection change merges.
 ## D05-A: Durable incarnation enrolment and sealed caller binding
 
 ### Status
-PENDING
+DONE
 
 ### Goal
 Implement the trusted Coordinator's local enrolment, denial and lookup boundary with QENR v1, dedicated fenced transactions and least-privilege RBAC. Use real D01 authentication and D03 epoch/live evidence. Keep transport and activation closed. Extend the existing etcd runner and its CI selection for every new enrolment case. Protect D05 inputs at the first shared service boundary.
@@ -66,7 +66,7 @@ Own the tests and runner selection here. Specify the performance design and dete
 ## D05-B: Static cluster capacity and placement admission
 
 ### Status
-PENDING
+DONE
 
 ### Goal
 Implement the bounded D05 roster, D03 profile mapping and checked candidate eligibility calculation. Keep it a pure admission policy over validated inputs. No new store writes, task supervisor or physical opens. D05-D2 will compose this policy with the live scheduler.
@@ -111,7 +111,7 @@ Own the tests and runner selection here. Specify the performance design and dete
 ## D05-B2: Local operation ownership, reservations and cancellation
 
 ### Status
-PENDING
+DONE
 
 ### Goal
 Build the transport-neutral task and reservation owner on the D05-B limits. Enforce queue and transfer bounds in Distributed with controlled clocks and a scoped store wrapper. Model handle lifetimes without real reader or writer activation, production RPC or new durable state.
@@ -159,7 +159,7 @@ Own the tests and runner selection here. Specify the performance design and dete
 ## D05-C: Exact-generation reader bootstrap and local drain
 
 ### Status
-PENDING
+DONE
 
 ### Goal
 Use the reserved slot, scoped QPUB reads and ExternalGenerationReader::open_exact to establish the exact local reader or verified Empty identity. Expose only a local typed observation and pin/drain boundary. D05-D owns control reports. No remote reclamation, writer dependency or distributed query execution.
@@ -210,7 +210,7 @@ Own the tests and runner selection here. Specify the performance design and dete
 ## D05-D: Reader reports and exact Empty representation
 
 ### Status
-PENDING
+DONE
 
 ### Goal
 Implement phase 4 in the live report codec, typed observations and lifecycle-to-NodeAgent reporting. Preserve the existing encoded phases. Keep production rollout disabled until guarded placement and the D05 hosts are integrated. This item cannot authorize retirement from a report.
@@ -259,7 +259,7 @@ Own the tests and runner selection here. Specify the performance design and dete
 ## D05-D2: Guarded replacement and placement reconciliation
 
 ### Status
-PENDING
+DONE
 
 ### Goal
 Connect the D05-B placement policy and D05-D reports to the fenced Coordinator. Gather fresh physical reader evidence via the application probe before each relevant desired write. Use real in-process owners for this interface. G adds its transport. No wire API, grant installation or catalog transition.
@@ -310,7 +310,7 @@ Own the tests and runner selection here. Specify the performance design and dete
 ## D05-E: Publication Authority application admission
 
 ### Status
-PENDING
+DONE
 
 ### Goal
 Define the narrow publication and historical reconciliation application operations over D04. Verify D01-authenticated contexts and D05-A bindings through the sealed issuer. Qualify the actual Coordinator paths using service-level native tests and real providers. No listener or writer lifecycle. E and E2 use real D04 fixture grants and prepared candidates until F and F2 compose the node writer.
@@ -359,7 +359,7 @@ Own the tests and runner selection here. Specify the performance design and dete
 ## D05-E2: Authenticated Authority transport and client
 
 ### Status
-PENDING
+DONE
 
 ### Goal
 Bind only the D05-E service to the versioned Tonic/Prost Authority endpoint with capabilities 3 and 4. Implement bounded client and server admission, exact correlation and typed uncertain outcomes. Use child-process test launchers around real endpoints before G2 composes the hosts.
@@ -407,7 +407,7 @@ Own the tests and runner selection here. Specify the performance design and dete
 ## D05-F: Installed-grant writer activation and revocation
 
 ### Status
-PENDING
+DONE
 
 ### Goal
 Implement the local private writer owner and D05-mode grant and installation guards. Reuse D04 allocation, owner installation and ExternalPublicationWriter::open_from_base. Establish exactly when a writer is usable and how it stops. Leave publication, private mutation and handoff composition to F2.
@@ -455,7 +455,7 @@ Own the tests and runner selection here. Specify the performance design and dete
 ## D05-F2: Private publication, ambiguous outcomes and writer handoff
 
 ### Status
-PENDING
+DONE
 
 ### Goal
 Compose D05-F with E2 and D04 using one private shard-local operation, including a fresh PublicationId for a changed candidate. Exercise the actual publication client, drain, takeover and authorized reconciliation. Leave client acknowledgments, routed mutation and public APIs to D06.
@@ -504,7 +504,7 @@ Own the tests and runner selection here. Specify the performance design and dete
 ## D05-G: Authenticated lifecycle observation endpoint
 
 ### Status
-PENDING
+DONE
 
 ### Goal
 Bind the read-only local probe to the separate capability-5 Search Node endpoint and Coordinator client. Use actual reader and writer owners, including D05-D2 replacement. Exercise real sockets and processes using narrow launchers. No deployment supervisor or catalog transition.
@@ -552,7 +552,7 @@ Own the tests and runner selection here. Specify the performance design and dete
 ## D05-G2: Host supervision, reconciliation and restart
 
 ### Status
-PENDING
+DONE
 
 ### Goal
 Compose two production host entry points with typed configuration, the pinned scoped adapter and the qualified lifecycle and RPC implementations. Own the host supervisor, workspace lock, D03 membership, launch, cancellation and recovery. Use separate real processes. No public mutation/query APIs or general D13 administration.
@@ -602,7 +602,7 @@ Own the tests and runner selection here. Specify the performance design and dete
 ## D05-H: Active codec and compatibility of existing consumers
 
 ### Status
-PENDING
+DONE
 
 ### Goal
 Introduce the Active lifecycle and Activate receipt codecs and prepare all existing consumers for the coordinated upgrade. Qualify Active using deliberately seeded test fixtures. No production transition, readiness decision or new operational privilege is exposed here.
@@ -650,7 +650,7 @@ Own the tests and runner selection here. Specify the performance design and dete
 ## D05-H2: Read-only index activation evidence
 
 ### Status
-PENDING
+DONE
 
 ### Goal
 Assemble and validate the private one-operation readiness evidence for the exact index and provisioning operation, including real G probes from G2 hosts. Bound the work, preserve D03 scheduling and D04 fencing, and expose no transition or reusable authorization.
@@ -698,7 +698,7 @@ Own the tests and runner selection here. Specify the performance design and dete
 ## D05-H3: Fenced Provisioned-to-Active catalog transition
 
 ### Status
-PENDING
+DONE
 
 ### Goal
 Consume H2 evidence exactly once in the typed fenced activation transaction. Implement replay, ambiguity and failover reconciliation. Preserve D04 behavior on actual transitioned indexes. No lifecycle rollback, deletion or cross-store atomicity claim.
@@ -748,7 +748,7 @@ Own the tests and runner selection here. Specify the performance design and dete
 ## D05-I: Cross-process Search Node lifecycle integration qualification
 
 ### Status
-PENDING
+DONE
 
 ### Goal
 Compose the merged contracts using the G2 process harness and existing real-service runners. This qualification item permits tests, fixtures, test registration and runner changes across the workspace, including tests colocated in any source module. Preserve production behavior. A production contract defect requires a separately reviewed correction. No timing campaign or new service behavior.
