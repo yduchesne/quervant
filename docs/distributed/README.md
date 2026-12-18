@@ -19,7 +19,9 @@
 
 **D05 completed implementation inputs** — [Search Node lifecycle decisions](D05-SEARCH-NODE-ARCHITECTURE.md), [complexity assessment and split rationale](D05-ROADMAP-ASSESSMENT.md) and [Codegrinder roadmap](D05-SEARCH-NODE-ROADMAP.md). The D05 decisions govern the new host, enrolment and compatibility extensions. D01–D04 documents still describe their delivered baselines. See [D05 closeout](D05-CLOSEOUT.md) for the merged implementation and handoff.
 
-**D06 implementation inputs** — [Distributed ingestion architecture](D06-INGESTION-ARCHITECTURE.md), [complexity assessment](D06-ROADMAP-ASSESSMENT.md), and [Codegrinder roadmap](D06-INGESTION-ROADMAP.md). The new roadmap is selected in [grind.toml](../../grind.toml) on D06-ARCH merge. Runtime delivery remains pending.
+**D06-PRE selected implementation inputs** — [Scalable control plane and resource-driven admission](D06-PRE-CONTROL-PLANE-ARCHITECTURE.md), [assessment](D06-PRE-ROADMAP-ASSESSMENT.md) and [Codegrinder roadmap](D06-PRE-CONTROL-PLANE-ROADMAP.md). [grind.toml](../../grind.toml) selects the shared test safeguards first.
+
+**D06 deferred implementation inputs** — [Distributed ingestion architecture](D06-INGESTION-ARCHITECTURE.md), [complexity assessment](D06-ROADMAP-ASSESSMENT.md), and [Codegrinder roadmap](D06-INGESTION-ROADMAP.md). Select ingestion in a separate maintainer change after D06-PRE closeout. Runtime delivery remains pending.
 
 These files are the **normative distributed design register**. [../ARCHITECTURE.md](../ARCHITECTURE.md) is the cross-release overview; [../ROADMAP.md](../ROADMAP.md) owns release boundaries. Existing core storage, query and mutation contracts remain authoritative for shard-local behavior. Where a prior distributed overview differs, this register supersedes it. Do not modify core behavior to satisfy distributed orchestration without an explicit compatibility decision.
 

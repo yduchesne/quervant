@@ -8,18 +8,18 @@ D06 is considerably more than an RPC wrapper around the merged private writer. C
 
 The former B2 proposal explicitly leaves global query resolution and durable selection-plan replay unresolved. The D06 roadmap therefore includes explicit keys only (including Keys Delete); Query/QueryUpsert are unsupported on the distributed surface, even single-shard. The request token is content-bound, not an opaque UUID; same full token with changed payload on disjoint shards fails at preflight without any additional global metadata write. A whole-request atomicity demand on multiple shards fails before dispatch. These choices remove global transaction, journal, and predicate design from D06 while preserving shard-local replay and staged order. Public native gRPC and HTTPS use the same service per DS-001; complete deployment/provisioning remains later D13.
 
-## Review findings for d06-v2
+## Review findings for d06-v3
 
 The first draft allowed at most 64 participating shards and assumed that one production Coordinator could already publish for multiple shards. [D05 host configuration](../../crates/quervant-distributed/src/host/config.rs) binds one shard, and [PublicationService](../../crates/quervant-distributed/src/service/application.rs) compares each request against that singleton. D05-I setup can prepare owners through trusted fixture calls. A running multi-shard endpoint needs separate implementation and qualification before routing depends on it.
 
-- **A0** makes test resource safety independently reviewable before A adds new real-service work. The [provider runner](../../tests/rustfs/run-d04.sh) currently attempts owned compose cleanup on exit and can ignore teardown failure. Cover the failure path and protect unrelated resources.
+- **[D06-PRE-A0](D06-PRE-CONTROL-PLANE-ROADMAP.md)** owns shared test resource safety before ingestion begins. Reuse its 20 GB combined fixture ceiling and peak monitoring. The [provider runner](../../tests/rustfs/run-d04.sh) currently attempts owned compose cleanup on exit and can ignore teardown failure. Cover the failure path and protect unrelated resources.
 - **A–C** preserve validation order and committed replay. Core validates supplied documents and patch structure before lookup. Its local commit can advance before external confirmation. The [D05 writer](../../crates/quervant-distributed/src/local/writer.rs) flags a confirmed workspace for rollover on the next change. Test the immediate duplicate and the next genuine mutation separately.
 - **E2** defines scope checks on the existing trusted service. **E3** exercises the configured production host, grant instructions and single authenticated endpoint. F2 requires both through its dependency on E3.
 - **B, F, G and H** distinguish raw wire validation from validation after decoding, require exact result mapping, and bound live work while processing all request groups. **K and L** verify the production path from public ingress to real authoritative generations and reader visibility.
 
 ### What scales in the tests
 
-The number of logical shards comes from the admitted topology. There is no separate two-shard or 64-shard product ceiling. The current catalog limit is 1,024 shards per index. The current control-plane limit is 128 managed shards across the cluster, subject to sufficient placement capacity. D06 changes neither limit.
+The number of logical shards comes from the admitted topology. There is no separate two-shard or 64-shard product ceiling. The current catalog limit is 1,024 shards per index. The legacy D03 layout allows 128 managed shards across the cluster. [D06-PRE](D06-PRE-CONTROL-PLANE-ARCHITECTURE.md) replaces the aggregate ceiling in v2 with resource-driven placement while preserving D02 routing.
 
 For perspective, [D05 admission](D05-SEARCH-NODE-ARCHITECTURE.md) charges at least 1.5 GiB memory and 2 GiB workspace per writer, plus 1 GiB memory and 1.5 GiB workspace per reader. With one of each per shard, two fully populated clusters would have the following **logical minimum reservations** before replacement overlap or extra replicas. Actual process memory, provider storage and filesystem usage depend on data and deployment.
 
@@ -28,13 +28,12 @@ For perspective, [D05 admission](D05-SEARCH-NODE-ARCHITECTURE.md) charges at lea
 | 64 | 128 | 320 GiB | 448 GiB |
 | 128 | 256 | 640 GiB | 896 GiB |
 
-Neither layout is part of ordinary qualification. Run high-count cases with compact routing metadata and scripted replies only. For 128 targets, one short key and one result per target exercise index partitioning and the production scheduler across multiple windows. Assert the request's actual charged data stays within the §8 budget and count overlapping work. Do not instantiate one engine, worker, full-size buffer or service per logical shard. Use the real one-cluster, one- or two-shard fixture serially for actual publication, conflict, failover, recovery and visibility. See [D06 architecture §9](D06-INGESTION-ARCHITECTURE.md) for the test split and cleanup obligations.
+Neither layout is part of ordinary qualification. Run high-count cases with compact routing metadata and scripted replies only. For 128 and 129 targets, one short key and one result per target exercise index partitioning and the production scheduler across multiple windows. Assert the request's actual charged data stays within the §8 budget and count overlapping work. Do not instantiate one engine, worker, full-size buffer or service per logical shard. Use the real one-cluster, one- or two-shard fixture serially for actual publication, conflict, failover, recovery and visibility. See [D06 architecture §9](D06-INGESTION-ARCHITECTURE.md) for the test split and cleanup obligations.
 
 ## Risk-based split
 
 | Item | Complexity / risk | Contract introduced | Real boundary owned |
 |---|---|---|---|
-| D06-A0 | M / resource and cleanup risk | Test-only disk and memory checks, owned teardown | Existing serial real runners |
 | D06-A | M / high compatibility risk | Shared explicit validation, stable fingerprint and durable replay proof | D04 combined real writer reopen |
 | D06-B | M / high semantic risk | Versioned content binding, exact partition, shape and budgets | Pure (no dispatch) |
 | D06-C | H / very high safety risk | Actual Core outcome survives exact fenced publication and ambiguity | Combined etcd + RustFS |
@@ -51,15 +50,15 @@ Neither layout is part of ordinary qualification. Run high-count cases with comp
 | D06-K | H / high integration risk | Host configuration, lifecycle and process-owned cleanup | Actual production binaries and both real runners |
 | D06-L | H / high qualification risk | Complete composed failure matrix, independent native oracles | Actual production binaries and both real runners |
 
-M = moderate, independently reviewable contract; H = high complexity or safety sensitivity, not permission for unrestricted implementation. A and B isolate two different fingerprint/partition concerns; C and D separate durable evidence from task ownership and early acknowledgment. E and F can be designed independently after B, but the selected roadmap is ordered and automatically merges one completed unit at a time. F2 closes the actual node transport before G can forward a request. H is deliberately separate from durability: ready labels and locally committed data cannot justify SEARCHABLE. I and J separately qualify each presentation protocol before K binds production hosts. L adds no runtime behavior.
+M = moderate, independently reviewable contract; H = high complexity or safety sensitivity, not permission for unrestricted implementation. A and B isolate two different fingerprint/partition concerns; C and D separate durable evidence from task ownership and early acknowledgment. E and F can be designed independently after B, but the ingestion roadmap is ordered and automatically merges one completed unit at a time. F2 closes the actual node transport before G can forward a request. H is deliberately separate from durability: ready labels and locally committed data cannot justify SEARCHABLE. I and J separately qualify each presentation protocol before K binds production hosts. L adds no runtime behavior.
 
-Dependency graph (all D01–D05 merged externally):
+Dependency graph after D06-PRE closeout and operator selection
 
 ```text
-A0 -> A -> B -> C -> D ---------+
-           |                    |
-           +-> E -> E2 -> E3 ---+-> F2 -> G -> H -> I -> J -> K -> L
-           +-> F ---------------+
+A -> B -> C -> D ---------+
+     |                    |
+     +-> E -> E2 -> E3 ---+-> F2 -> G -> H -> I -> J -> K -> L
+     +-> F ---------------+
 ```
 
 Every PR owns its introduced behavior, targeted real tests where applicable, independent review and standard hosted rust aggregate. Do not defer a real-boundary failure to L. A–B and F establish reusable contracts with no independently advertised mutation feature. E3 enables opt-in multi-shard Authority service configuration. C–F2 add no public mutation endpoint. G–J enable shared application and presentation contracts, with production host opt-in delivered in K. L qualifies the composed system.
@@ -72,6 +71,6 @@ Native acceptance includes the exact observable effects and negative controls in
 
 ## Completion and reassessment
 
-D06 has sixteen pending implementation units. The first is D06-A0. Reassess after D06-D and E3 using actual PR turnaround, fixture cost and failure history. The earlier estimate covered thirteen items and is superseded. Any further split requires a maintainer-owned roadmap amendment that preserves all affected gates.
+D06 has fifteen pending implementation units beginning with D06-A. The shared fixture item moved to D06-PRE. Reassess after D06-D and E3 using actual PR turnaround, fixture cost and failure history. The earlier estimate covered thirteen items and is superseded. Any further split requires a maintainer-owned roadmap amendment that preserves all affected gates.
 
 D06 closes only after D06-L and all predecessors merge with required checks, then the maintainer records closeout and selects the next roadmap. No query-targeted distributed mutation, cross-shard atomicity, journal, destructive GC, distributed query, deployment automation or v0.2 release qualification is implied.
