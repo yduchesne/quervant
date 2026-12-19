@@ -2376,15 +2376,22 @@ fn cancellation_early_error(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn assert_not_cancelled_before_due(
+    owner: &LocalOwner,
+    id: LocalOperationId,
     cancellation: &CancellationToken,
+    watch: &LifecycleWatch,
     due: Instant,
     stage: &str,
     at_checkpoint: impl FnMut(),
     last_state: impl Fn() -> String,
 ) {
     assert_not_cancelled_before_due_with(
+        owner,
+        id,
         cancellation,
+        watch,
         due,
         stage,
         at_checkpoint,
@@ -2409,8 +2416,47 @@ async fn settle_virtual_due_instant() {
     settle_virtual_instant().await;
 }
 
-async fn assert_not_cancelled_before_due_with(
+fn check_cancellation_witness(
+    owner: &LocalOwner,
+    id: LocalOperationId,
     cancellation: &CancellationToken,
+    watch: &LifecycleWatch,
+    due: Instant,
+    stage: &str,
+    last_state: &impl Fn() -> String,
+) -> Result<bool, Box<EarlyTransition>> {
+    if let Some(observed_at) = watch.cancelled_at() {
+        if observed_at < due {
+            return Err(Box::new(cancellation_early_error(
+                stage,
+                observed_at,
+                due,
+                last_state(),
+            )));
+        }
+        return Ok(true);
+    }
+    if cancellation.is_cancelled() {
+        panic!(
+            "operation cancellation token cancelled without a recorded source timestamp: stage={stage} due={due:?} operation={id:?} last_state={}",
+            last_state()
+        );
+    }
+    if owner.operation(id).is_none() {
+        panic!(
+            "operation record missing without a recorded cancellation witness: stage={stage} due={due:?} operation={id:?} last_state={}",
+            last_state()
+        );
+    }
+    Ok(false)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn assert_not_cancelled_before_due_with(
+    owner: &LocalOwner,
+    id: LocalOperationId,
+    cancellation: &CancellationToken,
+    watch: &LifecycleWatch,
     due: Instant,
     stage: &str,
     mut at_checkpoint: impl FnMut(),
@@ -2422,16 +2468,9 @@ async fn assert_not_cancelled_before_due_with(
         start < due,
         "{stage}: cancellation pre-due check starts at or after due instant {due:?}"
     );
-    if cancellation.is_cancelled() {
-        return Err(Box::new(cancellation_early_error(
-            stage,
-            Instant::now(),
-            due,
-            last_state(),
-        )));
+    if check_cancellation_witness(owner, id, cancellation, watch, due, stage, &last_state)? {
+        return Ok(());
     }
-    let cancelled = cancellation.cancelled();
-    tokio::pin!(cancelled);
     let mut deadline = super::test_wait::Deadline::new(limit);
     let checkpoints = [
         due.checked_sub(Duration::from_millis(1)),
@@ -2442,67 +2481,57 @@ async fn assert_not_cancelled_before_due_with(
         if checkpoint <= Instant::now() {
             continue;
         }
-        tokio::select! {
-            () = &mut cancelled => {
-                let observed = Instant::now();
-                if observed < due {
-                    return Err(Box::new(cancellation_early_error(stage, observed, due, last_state())));
+        {
+            let watch_cancellation = watch.wait_cancellation();
+            tokio::pin!(watch_cancellation);
+            tokio::select! {
+                at = &mut watch_cancellation => {
+                    return check_cancellation_witness(
+                        owner,
+                        id,
+                        cancellation,
+                        watch,
+                        due,
+                        stage,
+                        &last_state,
+                    )
+                    .and_then(|_| if at < due {
+                        Err(Box::new(cancellation_early_error(stage, at, due, last_state())))
+                    } else {
+                        Ok(())
+                    });
                 }
-                return Ok(());
-            }
-            () = tokio::time::advance(checkpoint - Instant::now()) => {}
-            () = deadline.expired() => {
-                panic!(
-                    "virtual cancellation watch timed out in real time after {limit:?}: stage={stage} cancelled={} last_state={}",
-                    cancellation.is_cancelled(),
-                    last_state(),
-                );
+                () = tokio::time::advance(checkpoint - Instant::now()) => {}
+                () = deadline.expired() => {
+                    panic!(
+                        "virtual cancellation watch timed out in real time after {limit:?}: stage={stage} cancelled={} last_state={}",
+                        cancellation.is_cancelled(),
+                        last_state(),
+                    );
+                }
             }
         }
         if checkpoint < due {
             settle_virtual_instant().await;
-            if cancellation.is_cancelled() {
-                let observed = Instant::now();
-                if observed < due {
-                    return Err(Box::new(cancellation_early_error(
-                        stage,
-                        observed,
-                        due,
-                        last_state(),
-                    )));
-                }
+            if check_cancellation_witness(owner, id, cancellation, watch, due, stage, &last_state)?
+            {
                 return Ok(());
             }
             at_checkpoint();
             settle_virtual_instant().await;
-            if cancellation.is_cancelled() {
-                let observed = Instant::now();
-                if observed < due {
-                    return Err(Box::new(cancellation_early_error(
-                        stage,
-                        observed,
-                        due,
-                        last_state(),
-                    )));
-                }
+            if check_cancellation_witness(owner, id, cancellation, watch, due, stage, &last_state)?
+            {
                 return Ok(());
             }
         } else {
             settle_virtual_due_instant().await;
-            if cancellation.is_cancelled() {
-                let observed = Instant::now();
-                if observed < due {
-                    return Err(Box::new(cancellation_early_error(
-                        stage,
-                        observed,
-                        due,
-                        last_state(),
-                    )));
-                }
+            if check_cancellation_witness(owner, id, cancellation, watch, due, stage, &last_state)?
+            {
                 return Ok(());
             }
         }
     }
+    let _ = check_cancellation_witness(owner, id, cancellation, watch, due, stage, &last_state)?;
     Ok(())
 }
 
@@ -2573,6 +2602,7 @@ fn release_early_error(
 async fn assert_no_release_before_due(
     owner: &LocalOwner,
     id: LocalOperationId,
+    watch: &LifecycleWatch,
     due: Instant,
     stage: &str,
     at_checkpoint: impl FnMut(),
@@ -2580,6 +2610,7 @@ async fn assert_no_release_before_due(
     assert_no_release_before_due_with(
         owner,
         id,
+        watch,
         due,
         stage,
         at_checkpoint,
@@ -2589,9 +2620,39 @@ async fn assert_no_release_before_due(
     .unwrap_or_else(|error| panic!("{error}"));
 }
 
+fn check_release_witness(
+    owner: &LocalOwner,
+    id: LocalOperationId,
+    watch: &LifecycleWatch,
+    due: Instant,
+    stage: &str,
+) -> Result<bool, Box<EarlyTransition>> {
+    if let Some(observed_at) = watch.released_at() {
+        if observed_at < due {
+            return Err(Box::new(release_early_error(
+                owner,
+                id,
+                stage,
+                observed_at,
+                due,
+            )));
+        }
+        return Ok(true);
+    }
+    if owner.operation(id).is_none() {
+        panic!(
+            "operation record missing without a recorded exact-release witness: stage={stage} due={due:?} operation={id:?} last_record={:?} last_owner_snapshot={:?}",
+            owner.operation(id),
+            owner.snapshot(),
+        );
+    }
+    Ok(false)
+}
+
 async fn assert_no_release_before_due_with(
     owner: &LocalOwner,
     id: LocalOperationId,
+    watch: &LifecycleWatch,
     due: Instant,
     stage: &str,
     mut at_checkpoint: impl FnMut(),
@@ -2602,14 +2663,8 @@ async fn assert_no_release_before_due_with(
         start < due,
         "{stage}: release pre-due check starts at or after due instant {due:?}"
     );
-    if owner.operation(id).is_none() {
-        return Err(Box::new(release_early_error(
-            owner,
-            id,
-            stage,
-            Instant::now(),
-            due,
-        )));
+    if check_release_witness(owner, id, watch, due, stage)? {
+        return Ok(());
     }
     let mut deadline = super::test_wait::Deadline::new(limit);
     let checkpoints = [
@@ -2621,51 +2676,44 @@ async fn assert_no_release_before_due_with(
         if checkpoint <= Instant::now() {
             continue;
         }
-        tokio::select! {
-            () = tokio::time::advance(checkpoint - Instant::now()) => {}
-            () = deadline.expired() => {
-                panic!(
-                    "virtual operation-release watch timed out in real time after {limit:?}: stage={stage} last_record={:?} last_owner_snapshot={:?}",
-                    owner.operation(id),
-                    owner.snapshot(),
-                );
+        {
+            let watch_release = watch.wait_release();
+            tokio::pin!(watch_release);
+            tokio::select! {
+                at = &mut watch_release => {
+                    if at < due {
+                        return Err(Box::new(release_early_error(owner, id, stage, at, due)));
+                    }
+                    return Ok(());
+                }
+                () = tokio::time::advance(checkpoint - Instant::now()) => {}
+                () = deadline.expired() => {
+                    panic!(
+                        "virtual operation-release watch timed out in real time after {limit:?}: stage={stage} last_record={:?} last_owner_snapshot={:?}",
+                        owner.operation(id),
+                        owner.snapshot(),
+                    );
+                }
             }
         }
         if checkpoint < due {
             settle_virtual_instant().await;
-            if owner.operation(id).is_none() {
-                let observed = Instant::now();
-                if observed < due {
-                    return Err(Box::new(release_early_error(
-                        owner, id, stage, observed, due,
-                    )));
-                }
+            if check_release_witness(owner, id, watch, due, stage)? {
                 return Ok(());
             }
             at_checkpoint();
             settle_virtual_instant().await;
-            if owner.operation(id).is_none() {
-                let observed = Instant::now();
-                if observed < due {
-                    return Err(Box::new(release_early_error(
-                        owner, id, stage, observed, due,
-                    )));
-                }
+            if check_release_witness(owner, id, watch, due, stage)? {
                 return Ok(());
             }
         } else {
             settle_virtual_due_instant().await;
-            if owner.operation(id).is_none() {
-                let observed = Instant::now();
-                if observed < due {
-                    return Err(Box::new(release_early_error(
-                        owner, id, stage, observed, due,
-                    )));
-                }
+            if check_release_witness(owner, id, watch, due, stage)? {
                 return Ok(());
             }
         }
     }
+    let _ = check_release_witness(owner, id, watch, due, stage)?;
     Ok(())
 }
 
@@ -4652,6 +4700,7 @@ async fn n04_phase_deadlines_and_graceful_drain_are_independent() {
     let drain_id = run_immediate(&drain_owner, &drain_log, OpenOutcome::Opened).await;
     let drain_pin = drain_owner.pin(drain_id).unwrap();
     let issued_before = drain_owner.store_scope(drain_id).unwrap();
+    let drain_watch = drain_owner.watch_lifecycle(drain_id).unwrap();
     match drain_owner.begin_drain() {
         DrainOutcome::Pending { outstanding, .. } => assert_eq!(outstanding, 1),
         DrainOutcome::Complete => panic!("active drain must remain pending"),
@@ -4679,7 +4728,10 @@ async fn n04_phase_deadlines_and_graceful_drain_are_independent() {
     assert!(during_wrapped.delete(&key("n4/during")).await.is_ok());
     assert_eq!(during_grace.entered(), 1);
     assert_not_cancelled_before_due(
+        &drain_owner,
+        drain_id,
         &issued_before.cancellation(),
+        &drain_watch,
         drain_due,
         "n4 active drain grace",
         || {
@@ -4739,12 +4791,16 @@ async fn n04_phase_deadlines_and_graceful_drain_are_independent() {
     let repeat_id = run_immediate(&repeat_owner, &repeat_log, OpenOutcome::Opened).await;
     let repeat_pin = repeat_owner.pin(repeat_id).unwrap();
     let repeat_scope = repeat_owner.store_scope(repeat_id).unwrap();
+    let repeat_watch = repeat_owner.watch_lifecycle(repeat_id).unwrap();
     let _ = repeat_owner.begin_drain();
     let repeat_due = Instant::now() + DRAIN_INTERVAL;
     tokio::time::advance(Duration::from_secs(20)).await;
     let _ = repeat_owner.begin_drain();
     assert_not_cancelled_before_due(
+        &repeat_owner,
+        repeat_id,
         &repeat_scope.cancellation(),
+        &repeat_watch,
         repeat_due,
         "n4 repeated drain grace",
         || {
@@ -5715,10 +5771,14 @@ async fn n10_opening_and_grace_deadlines_are_strictly_ordered() {
     let (opening_id, opening_scope, opening_release, _) = opening_probe.start(&opening_owner).await;
     let opening_due = opening_scope.deadline();
     let opening_pin = opening_owner.pin(opening_id).unwrap();
+    let opening_watch = opening_owner.watch_lifecycle(opening_id).unwrap();
     tokio::time::advance(OPEN_DEADLINE - Duration::from_secs(20)).await;
     let _ = opening_owner.begin_drain();
     assert_not_cancelled_before_due(
+        &opening_owner,
+        opening_id,
         opening_scope.cancellation(),
+        &opening_watch,
         opening_due,
         "n10 opening deadline over grace",
         || {
@@ -5799,11 +5859,15 @@ async fn n10_opening_and_grace_deadlines_are_strictly_ordered() {
     let (grace_id, grace_scope, grace_release, _) = grace_probe.start(&grace_owner).await;
     let grace_opening_due = grace_scope.deadline();
     let grace_pin = grace_owner.pin(grace_id).unwrap();
+    let grace_watch = grace_owner.watch_lifecycle(grace_id).unwrap();
     tokio::time::advance(Duration::from_secs(40)).await;
     let _ = grace_owner.begin_drain();
     let grace_due = Instant::now() + DRAIN_INTERVAL;
     assert_not_cancelled_before_due(
+        &grace_owner,
+        grace_id,
         grace_scope.cancellation(),
+        &grace_watch,
         grace_due,
         "n10 drain grace over opening",
         || {
@@ -5853,6 +5917,7 @@ async fn n10_opening_and_grace_deadlines_are_strictly_ordered() {
     assert_no_release_before_due(
         &grace_owner,
         grace_id,
+        &grace_watch,
         grace_opening_due,
         "n10 grace over opening pre-due",
         || {
@@ -7750,8 +7815,10 @@ async fn n07_withheld_local_waits_fail_bounded_with_last_state() {
 
 #[tokio::test(start_paused = true)]
 async fn n04_boundary_oracle_rejects_early_cancellation_and_accepts_due() {
+    // Early cancellation at due - 500 us through the watched owner retirement
+    // path is rejected using the recorded source timestamp.
     let world = world_with(profile_both(4, 2, 2), share(1, 8, 32), policy_min(), 4);
-    let owner = world.owner();
+    let owner = Arc::new(world.owner());
     admitted(&owner, world.reader);
     let log = Arc::new(TaskLog::default());
     let id = run_immediate(&owner, &log, OpenOutcome::Opened).await;
@@ -7771,18 +7838,24 @@ async fn n04_boundary_oracle_rejects_early_cancellation_and_accepts_due() {
     assert_eq!(owner.snapshot().predispatch_calls, 1);
     assert_eq!(owner.operation(id).unwrap().calls_waiting, 1);
     assert_eq!(store.entry(CallMethod::Get), 0);
+    let watch = owner.watch_lifecycle(id).unwrap();
     let due = Instant::now() + Duration::from_secs(1);
     let cancel_at = due - Duration::from_micros(500);
     let cancellation = scope.cancellation();
-    let inject_cancellation = cancellation.clone();
+    let inject_owner = Arc::clone(&owner);
     let injector = tokio::spawn(async move {
         while Instant::now() < cancel_at {
             tokio::task::yield_now().await;
         }
-        inject_cancellation.cancel();
+        inject_owner
+            .cancel(id)
+            .expect("early cancellation traverses owner retirement");
     });
-    let error = assert_not_cancelled_before_due_with(
+    let result = assert_not_cancelled_before_due_with(
+        &owner,
+        id,
         &cancellation,
+        &watch,
         due,
         "n04 early cancellation control",
         || {
@@ -7802,12 +7875,13 @@ async fn n04_boundary_oracle_rejects_early_cancellation_and_accepts_due() {
         },
         super::test_wait::LOCAL_WAIT_BOUND,
     )
-    .await
-    .expect_err("early cancellation at due - 500 us must be rejected");
+    .await;
     injector.await.expect("early cancellation injector joins");
+    let error = result.expect_err("early cancellation at due - 500 us must be rejected");
     assert_eq!(error.transition, "operation cancellation");
     assert_eq!(error.stage, "n04 early cancellation control");
     assert_eq!(error.observed_at, cancel_at);
+    assert_eq!(watch.cancelled_at(), Some(cancel_at));
     assert_eq!(error.due, due);
     assert!(
         error
@@ -7815,6 +7889,17 @@ async fn n04_boundary_oracle_rejects_early_cancellation_and_accepts_due() {
             .contains("operation cancellation before virtual due instant"),
         "{error}"
     );
+    // The cancellation itself does not dispatch or release the waiting call's
+    // retained charge and cleanup until that call actually settles.
+    let retiring = owner.operation(id).unwrap();
+    assert_eq!(retiring.phase, Phase::Retiring);
+    assert_eq!(retiring.outcome, Some(OperationOutcome::Cancelled));
+    assert_eq!(retiring.calls_waiting, 1);
+    assert_eq!(store.entry(CallMethod::Get), 0);
+    assert_eq!(store.entered(), 0);
+    assert_eq!(store.get_bytes(), 0);
+    assert_eq!(log.cleanups.load(Ordering::SeqCst), 0);
+    assert_eq!(owner.snapshot().held.memory_mib(), 1024);
     assert!(matches!(
         poll_ready(waiting.as_mut(), "n04 early-cancelled GET"),
         Err(ObjectStoreError::Cancelled)
@@ -7822,13 +7907,14 @@ async fn n04_boundary_oracle_rejects_early_cancellation_and_accepts_due() {
     assert_eq!(store.entry(CallMethod::Get), 0);
     assert_eq!(store.entered(), 0);
     assert_eq!(store.get_bytes(), 0);
-    assert_eq!(log.cleanups.load(Ordering::SeqCst), 0);
-    assert_eq!(owner.snapshot().held.memory_mib(), 1024);
-    assert_eq!(owner.operation(id).unwrap().calls_waiting, 0);
+    assert!(owner.operation(id).is_none());
+    assert_eq!(owner.snapshot().released, 1);
+    assert_eq!(owner.snapshot().held.memory_mib(), 0);
+    assert_eq!(log.cleanups.load(Ordering::SeqCst), 1);
 
     // Due-time positive control: cancellation at the boundary is permitted.
     let world = world_with(profile_both(4, 2, 2), share(1, 8, 32), policy_min(), 4);
-    let owner = world.owner();
+    let owner = Arc::new(world.owner());
     admitted(&owner, world.reader);
     let log = Arc::new(TaskLog::default());
     let id = run_immediate(&owner, &log, OpenOutcome::Opened).await;
@@ -7845,17 +7931,23 @@ async fn n04_boundary_oracle_rejects_early_cancellation_and_accepts_due() {
         waiting.as_mut(),
         "n04 due cancellation GET waits for credit",
     );
+    let watch = owner.watch_lifecycle(id).unwrap();
     let due = Instant::now() + Duration::from_secs(1);
     let cancellation = scope.cancellation();
-    let inject_cancellation = cancellation.clone();
+    let inject_owner = Arc::clone(&owner);
     let injector = tokio::spawn(async move {
         while Instant::now() < due {
             tokio::task::yield_now().await;
         }
-        inject_cancellation.cancel();
+        inject_owner
+            .cancel(id)
+            .expect("due cancellation traverses owner retirement");
     });
     assert_not_cancelled_before_due(
+        &owner,
+        id,
         &cancellation,
+        &watch,
         due,
         "n04 due cancellation positive control",
         || {
@@ -7876,14 +7968,108 @@ async fn n04_boundary_oracle_rejects_early_cancellation_and_accepts_due() {
     .await;
     injector.await.expect("due cancellation injector joins");
     assert!(cancellation.is_cancelled());
+    assert_eq!(watch.cancelled_at(), Some(due));
+    assert_eq!(owner.operation(id).unwrap().calls_waiting, 1);
+    assert_eq!(log.cleanups.load(Ordering::SeqCst), 0);
+    assert_eq!(owner.snapshot().held.memory_mib(), 1024);
     assert!(matches!(
         poll_ready(waiting.as_mut(), "n04 due-cancelled GET"),
         Err(ObjectStoreError::Cancelled)
     ));
     assert_eq!(store.entry(CallMethod::Get), 0);
     assert_eq!(store.entered(), 0);
+    assert!(owner.operation(id).is_none());
+    assert_eq!(owner.snapshot().released, 1);
+    assert_eq!(owner.snapshot().held.memory_mib(), 0);
+    assert_eq!(log.cleanups.load(Ordering::SeqCst), 1);
+
+    // Full-interval negative control: an owner transition at due - 250 us
+    // occurs after the due - 500 us checkpoint while the watcher notification
+    // is buffered until due. The recorded source timestamp still rejects it
+    // when the helper finally observes the notification at due.
+    let world = world_with(profile_both(4, 2, 2), share(1, 8, 32), policy_min(), 4);
+    let owner = Arc::new(world.owner());
+    admitted(&owner, world.reader);
+    let log = Arc::new(TaskLog::default());
+    let id = run_immediate(&owner, &log, OpenOutcome::Opened).await;
+    let scope = owner.store_scope(id).unwrap();
+    let store = RecordingStore::new(ObjectStoreCapabilities::IMMUTABLE_BASELINE);
+    let wrapped = Arc::new(scope.wrap(Arc::clone(&store)));
+    let waiting_key = key("n04/delayed-cancel");
+    let mut waiting = Box::pin({
+        let wrapped = Arc::clone(&wrapped);
+        let waiting_key = waiting_key.clone();
+        async move { wrapped.get(&waiting_key, None, &limits(MIB)).await }
+    });
+    poll_pending(
+        waiting.as_mut(),
+        "n04 delayed cancellation GET waits for credit",
+    );
+    let watch = owner.watch_lifecycle(id).unwrap();
+    watch.hold_notifications();
+    let due = Instant::now() + Duration::from_secs(1);
+    let checkpoints_due = due - Duration::from_micros(500);
+    let cancel_at = due - Duration::from_micros(250);
+    let cancellation = scope.cancellation();
+    tokio::time::advance(checkpoints_due - Instant::now()).await;
+    assert_eq!(Instant::now(), checkpoints_due);
+    assert!(!cancellation.is_cancelled());
+    tokio::time::advance(cancel_at - Instant::now()).await;
+    assert_eq!(Instant::now(), cancel_at);
+    owner
+        .cancel(id)
+        .expect("delayed early cancellation traverses owner retirement");
+    assert_eq!(watch.cancelled_at(), Some(cancel_at));
+    tokio::time::advance(due - Instant::now()).await;
+    assert_eq!(Instant::now(), due);
+    watch.release_notifications();
+    assert!(
+        Instant::now() >= due,
+        "delayed notification is finally observed only at due"
+    );
+    let error = check_cancellation_witness(
+        &owner,
+        id,
+        &cancellation,
+        &watch,
+        due,
+        "n04 delayed early cancellation control",
+        &|| {
+            format!(
+                "cancelled={} owner_snapshot={:?} operation={:?} store={{ {} }} cleanups={}",
+                cancellation.is_cancelled(),
+                owner.snapshot(),
+                owner.operation(id),
+                store.diagnostic_state(),
+                log.cleanups.load(Ordering::SeqCst),
+            )
+        },
+    )
+    .expect_err("delayed early cancellation at due - 250 us must be rejected");
+    assert_eq!(error.transition, "operation cancellation");
+    assert_eq!(error.stage, "n04 delayed early cancellation control");
+    assert_eq!(error.observed_at, cancel_at);
+    assert_eq!(error.due, due);
+    assert!(
+        error
+            .to_string()
+            .contains("operation cancellation before virtual due instant"),
+        "{error}"
+    );
+    assert_eq!(owner.operation(id).unwrap().calls_waiting, 1);
+    assert_eq!(store.entry(CallMethod::Get), 0);
+    assert_eq!(store.entered(), 0);
     assert_eq!(log.cleanups.load(Ordering::SeqCst), 0);
     assert_eq!(owner.snapshot().held.memory_mib(), 1024);
+    assert!(matches!(
+        poll_ready(waiting.as_mut(), "n04 delayed-cancelled GET"),
+        Err(ObjectStoreError::Cancelled)
+    ));
+    assert_eq!(store.entry(CallMethod::Get), 0);
+    assert_eq!(store.entered(), 0);
+    assert!(owner.operation(id).is_none());
+    assert_eq!(owner.snapshot().released, 1);
+    assert_eq!(log.cleanups.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test(start_paused = true)]
@@ -7896,6 +8082,7 @@ async fn n10_boundary_oracle_rejects_early_release_and_ignores_unrelated() {
     let target_log = Arc::new(TaskLog::default());
     let target = run_immediate(&owner, &target_log, OpenOutcome::Opened).await;
     let target_pin = owner.pin(target).unwrap();
+    let target_watch = owner.watch_lifecycle(target).unwrap();
     owner.cancel(target).unwrap();
     assert_eq!(owner.operation(target).unwrap().phase, Phase::Retiring);
     assert_eq!(owner.operation(target).unwrap().pins, 1);
@@ -7911,9 +8098,10 @@ async fn n10_boundary_oracle_rejects_early_release_and_ignores_unrelated() {
         drop(target_pin);
         assert!(inject_owner.operation(target).is_none());
     });
-    let error = assert_no_release_before_due_with(
+    let result = assert_no_release_before_due_with(
         &owner,
         target,
+        &target_watch,
         due,
         "n10 early release control",
         || {
@@ -7922,12 +8110,13 @@ async fn n10_boundary_oracle_rejects_early_release_and_ignores_unrelated() {
         },
         super::test_wait::LOCAL_WAIT_BOUND,
     )
-    .await
-    .expect_err("early exact release at due - 500 us must be rejected");
+    .await;
     injector.await.expect("early release injector joins");
+    let error = result.expect_err("early exact release at due - 500 us must be rejected");
     assert_eq!(error.transition, "operation release");
     assert_eq!(error.stage, "n10 early release control");
     assert_eq!(error.observed_at, release_at);
+    assert_eq!(target_watch.released_at(), Some(release_at));
     assert_eq!(error.due, due);
     assert!(
         error
@@ -7948,6 +8137,7 @@ async fn n10_boundary_oracle_rejects_early_release_and_ignores_unrelated() {
     let target_log = Arc::new(TaskLog::default());
     let target = run_immediate(&owner, &target_log, OpenOutcome::Opened).await;
     let target_pin = owner.pin(target).unwrap();
+    let target_watch = owner.watch_lifecycle(target).unwrap();
     owner.cancel(target).unwrap();
     admitted(&owner, world.reader_b);
     let other_log = Arc::new(TaskLog::default());
@@ -7962,20 +8152,28 @@ async fn n10_boundary_oracle_rejects_early_release_and_ignores_unrelated() {
         inject_owner.cancel(other).unwrap();
         assert!(inject_owner.operation(other).is_none());
     });
-    assert_no_release_before_due(&owner, target, due, "n10 unrelated release ignored", || {
-        let record = owner
-            .operation(target)
-            .expect("retained pin keeps the exact target record");
-        assert_eq!(record.phase, Phase::Retiring);
-        assert_eq!(record.pins, 1);
-        assert!(record.charged());
-        assert!(owner.snapshot().held.memory_mib() >= 1024);
-        assert_eq!(target_log.cleanups.load(Ordering::SeqCst), 0);
-    })
+    assert_no_release_before_due(
+        &owner,
+        target,
+        &target_watch,
+        due,
+        "n10 unrelated release ignored",
+        || {
+            let record = owner
+                .operation(target)
+                .expect("retained pin keeps the exact target record");
+            assert_eq!(record.phase, Phase::Retiring);
+            assert_eq!(record.pins, 1);
+            assert!(record.charged());
+            assert!(owner.snapshot().held.memory_mib() >= 1024);
+            assert_eq!(target_log.cleanups.load(Ordering::SeqCst), 0);
+        },
+    )
     .await;
     injector.await.expect("unrelated release injector joins");
     assert!(owner.operation(other).is_none());
     assert_eq!(other_log.cleanups.load(Ordering::SeqCst), 1);
+    assert!(target_watch.released_at().is_none());
     assert_eq!(owner.operation(target).unwrap().phase, Phase::Retiring);
     assert_eq!(owner.operation(target).unwrap().pins, 1);
     assert_eq!(target_log.cleanups.load(Ordering::SeqCst), 0);
@@ -7990,6 +8188,7 @@ async fn n10_boundary_oracle_rejects_early_release_and_ignores_unrelated() {
     let target_log = Arc::new(TaskLog::default());
     let target = run_immediate(&owner, &target_log, OpenOutcome::Opened).await;
     let target_pin = owner.pin(target).unwrap();
+    let target_watch = owner.watch_lifecycle(target).unwrap();
     owner.cancel(target).unwrap();
     let due = Instant::now() + Duration::from_secs(1);
     let inject_owner = Arc::clone(&owner);
@@ -8003,6 +8202,7 @@ async fn n10_boundary_oracle_rejects_early_release_and_ignores_unrelated() {
     assert_no_release_before_due(
         &owner,
         target,
+        &target_watch,
         due,
         "n10 due release positive control",
         || {
@@ -8013,7 +8213,113 @@ async fn n10_boundary_oracle_rejects_early_release_and_ignores_unrelated() {
     .await;
     injector.await.expect("due release injector joins");
     assert!(owner.operation(target).is_none());
+    assert_eq!(target_watch.released_at(), Some(due));
     assert_eq!(target_log.cleanups.load(Ordering::SeqCst), 1);
+
+    // Full-interval negative control: exact release at due - 250 us occurs
+    // after the due - 500 us checkpoint while the watcher notification is
+    // buffered until due. The recorded source removal timestamp still rejects
+    // it when finally observed at due.
+    let world = self::world();
+    let owner = Arc::new(world.owner());
+    admitted(&owner, world.reader);
+    let target_log = Arc::new(TaskLog::default());
+    let target = run_immediate(&owner, &target_log, OpenOutcome::Opened).await;
+    let target_pin = owner.pin(target).unwrap();
+    let target_watch = owner.watch_lifecycle(target).unwrap();
+    target_watch.hold_notifications();
+    owner.cancel(target).unwrap();
+    let due = Instant::now() + Duration::from_secs(1);
+    let checkpoints_due = due - Duration::from_micros(500);
+    let release_at = due - Duration::from_micros(250);
+    tokio::time::advance(checkpoints_due - Instant::now()).await;
+    assert_eq!(Instant::now(), checkpoints_due);
+    assert_eq!(owner.operation(target).unwrap().pins, 1);
+    tokio::time::advance(release_at - Instant::now()).await;
+    assert_eq!(Instant::now(), release_at);
+    drop(target_pin);
+    assert!(owner.operation(target).is_none());
+    assert_eq!(target_watch.released_at(), Some(release_at));
+    tokio::time::advance(due - Instant::now()).await;
+    assert_eq!(Instant::now(), due);
+    target_watch.release_notifications();
+    assert!(
+        Instant::now() >= due,
+        "delayed release notification is finally observed only at due"
+    );
+    let error = check_release_witness(
+        &owner,
+        target,
+        &target_watch,
+        due,
+        "n10 delayed early release control",
+    )
+    .expect_err("delayed early release at due - 250 us must be rejected");
+    assert_eq!(error.transition, "operation release");
+    assert_eq!(error.stage, "n10 delayed early release control");
+    assert_eq!(error.observed_at, release_at);
+    assert_eq!(error.due, due);
+    assert!(
+        error
+            .to_string()
+            .contains("operation release before virtual due instant"),
+        "{error}"
+    );
+    assert!(owner.operation(target).is_none());
+    assert_eq!(target_log.cleanups.load(Ordering::SeqCst), 1);
+    assert_eq!(owner.snapshot().released, 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn n04_lifecycle_watch_rejects_absent_transitioned_and_preserves_first_timestamp() {
+    let world = world();
+    let owner = world.owner();
+    let queued = admitted(&owner, world.reader);
+    match owner.watch_lifecycle(queued) {
+        Err(LocalError::Stale(id)) if id == queued => {}
+        Err(error) => panic!("queued registration must be refused as stale: {error:?}"),
+        Ok(_) => panic!("queued registration must not arm a released-reservation witness"),
+    }
+    owner.cancel(queued).unwrap();
+    assert!(owner.operation(queued).is_none());
+    assert_eq!(
+        owner.snapshot().released,
+        0,
+        "queued discard is not retained-record release"
+    );
+
+    admitted(&owner, world.reader);
+    let log = Arc::new(TaskLog::default());
+    let id = run_immediate(&owner, &log, OpenOutcome::Opened).await;
+    let pin = owner.pin(id).unwrap();
+    let watch = owner.watch_lifecycle(id).unwrap();
+    match owner.watch_lifecycle(id) {
+        Err(LocalError::InvalidConfiguration) => {}
+        Err(error) => panic!("duplicate registration must be refused: {error:?}"),
+        Ok(_) => panic!("duplicate registration must not replace the armed witness"),
+    }
+    owner.cancel(id).unwrap();
+    let first_cancellation = Instant::now();
+    assert_eq!(watch.cancelled_at(), Some(first_cancellation));
+    tokio::time::advance(Duration::from_secs(5)).await;
+    owner.cancel(id).unwrap();
+    assert_eq!(
+        watch.cancelled_at(),
+        Some(first_cancellation),
+        "later retirement cannot overwrite the first cancellation instant"
+    );
+    assert_eq!(owner.operation(id).unwrap().pins, 1);
+    assert_eq!(log.cleanups.load(Ordering::SeqCst), 0);
+    let release_before = Instant::now();
+    drop(pin);
+    assert!(owner.operation(id).is_none());
+    assert_eq!(log.cleanups.load(Ordering::SeqCst), 1);
+    assert_eq!(watch.released_at(), Some(release_before));
+    match owner.watch_lifecycle(id) {
+        Err(LocalError::UnknownOperation) => {}
+        Err(error) => panic!("registration for released target must fail: {error:?}"),
+        Ok(_) => panic!("absent target must not arm a witness"),
+    }
 }
 
 #[tokio::test]

@@ -524,6 +524,114 @@ impl ParentRig {
     }
 }
 
+async fn capture_desired_state(rig: &mut ParentRig, stage: &str, target: &str) -> RawRecord {
+    let key = crate::control::state_key();
+    let safe_key = String::from_utf8_lossy(&key);
+    match rig.cluster_mut().root().try_exact(&key).await {
+        Ok(Some(record)) => record,
+        Ok(None) => panic!(
+            "durable desired-state record missing: stage={stage} target={target} key={safe_key}"
+        ),
+        Err(error) => panic!(
+            "durable desired-state record read failed: stage={stage} target={target} key={safe_key} error={error:?}"
+        ),
+    }
+}
+
+fn guard_desired_state(
+    stage: &str,
+    target: &str,
+    before: &RawRecord,
+    after: &RawRecord,
+) -> Result<(), String> {
+    if before == after {
+        return Ok(());
+    }
+    let key = String::from_utf8_lossy(&before.key);
+    Err(format!(
+        "durable desired state changed during read-only observation: stage={stage} target={target} key={key} before_mod_revision={} after_mod_revision={} before_create_revision={} after_create_revision={} before_version={} after_version={} before_lease={} after_lease={}",
+        before.mod_revision,
+        after.mod_revision,
+        before.create_revision,
+        after.create_revision,
+        before.version,
+        after.version,
+        before.lease,
+        after.lease,
+    ))
+}
+
+fn assert_desired_state_unchanged(
+    stage: &str,
+    target: &str,
+    before: &RawRecord,
+    after: &RawRecord,
+) {
+    guard_desired_state(stage, target, before, after).unwrap_or_else(|error| panic!("{error}"));
+}
+
+#[test]
+fn desired_state_observation_control() {
+    let record = RawRecord {
+        key: crate::control::state_key(),
+        value: b"secret-encoded-desired-state-bytes".to_vec(),
+        create_revision: 41,
+        mod_revision: 57,
+        version: 3,
+        lease: 0,
+    };
+    guard_desired_state("test", "identical", &record, &record.clone())
+        .expect("identical copied RawRecord must pass the durable-state guard");
+
+    let mut changed_value = record.clone();
+    changed_value.value[0] ^= 0xff;
+    let value_error = guard_desired_state("test", "changed-value", &record, &changed_value)
+        .expect_err("changed RawRecord value must be rejected by the durable-state guard");
+    assert!(value_error.contains("stage=test"), "{value_error}");
+    assert!(
+        value_error.contains("target=changed-value"),
+        "{value_error}"
+    );
+    assert!(
+        value_error.contains("key=/quervant/v1/control/state"),
+        "{value_error}"
+    );
+    assert!(
+        value_error.contains("before_mod_revision=57"),
+        "{value_error}"
+    );
+    assert!(
+        value_error.contains("after_mod_revision=57"),
+        "{value_error}"
+    );
+    assert!(
+        !value_error.contains("secret-encoded-desired-state-bytes"),
+        "guard failure must not expose encoded desired-state bytes: {value_error}"
+    );
+
+    let mut changed_mod_revision = record.clone();
+    changed_mod_revision.mod_revision += 1;
+    let revision_error = guard_desired_state(
+        "test",
+        "changed-mod-revision",
+        &record,
+        &changed_mod_revision,
+    )
+    .expect_err("changed RawRecord mod revision must be rejected by the durable-state guard");
+    assert!(
+        revision_error.contains("before_mod_revision=57"),
+        "{revision_error}"
+    );
+    assert!(
+        revision_error.contains("after_mod_revision=58"),
+        "{revision_error}"
+    );
+    assert!(
+        !revision_error.contains("secret-encoded-desired-state-bytes"),
+        "guard failure must not expose encoded desired-state bytes: {revision_error}"
+    );
+}
+
 async fn acquire(coord: &mut Coordinator) {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
     loop {
@@ -653,19 +761,187 @@ async fn prepare_rig(label: &str, second: bool) -> (ParentRig, Coordinator, Entr
     )
 }
 
-async fn wait_node_live(rig: &ParentRig, incarnation: Incarnation) {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+fn describe_node_wait(
+    view: &crate::control::ControlView,
+    stage: &str,
+    requested_id: NodeId,
+    requested_incarnation: Option<Incarnation>,
+) -> String {
+    let target_incarnation = requested_incarnation
+        .map(|incarnation| format!("{incarnation:?}"))
+        .unwrap_or_else(|| "none".to_owned());
+    match view
+        .nodes()
+        .iter()
+        .find(|entry| entry.profile().node_id() == requested_id)
+    {
+        Some(entry) => format!(
+            "stage={stage} target_node={requested_id:?} target_incarnation={target_incarnation} last_node_present=true last_live_incarnation={:?} last_status={:?} last_mode={:?} last_recorded_incarnation={:?} state_revision={}",
+            entry.live_incarnation(),
+            entry.status(),
+            entry.mode(),
+            entry.last_incarnation(),
+            view.state_revision(),
+        ),
+        None => format!(
+            "stage={stage} target_node={requested_id:?} target_incarnation={target_incarnation} last_node_present=false last_live_incarnation=none last_status=absent last_mode=absent last_recorded_incarnation=none state_revision={}",
+            view.state_revision(),
+        ),
+    }
+}
+
+async fn try_wait_node_live_for(
+    rig: &ParentRig,
+    id: NodeId,
+    incarnation: Incarnation,
+    limit: Duration,
+) -> Result<(), String> {
+    let deadline = tokio::time::Instant::now() + limit;
     loop {
         let view = ControlReader::new(rig.cluster().endpoints(&rig.cluster().pki.observer))
             .view()
             .await
             .expect("control view");
         if view.nodes().iter().any(|entry| {
-            entry.profile().node_id() == node() && entry.live_incarnation() == Some(incarnation)
+            entry.profile().node_id() == id && entry.live_incarnation() == Some(incarnation)
         }) {
-            return;
+            return Ok(());
         }
-        assert!(tokio::time::Instant::now() < deadline, "node live timeout");
+        if tokio::time::Instant::now() >= deadline {
+            return Err(format!(
+                "wait_node_live timed out after {limit:?}: {}",
+                describe_node_wait(&view, "wait_node_live", id, Some(incarnation))
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+async fn wait_node_live(rig: &ParentRig, incarnation: Incarnation) {
+    try_wait_node_live_for(rig, node(), incarnation, Duration::from_secs(20))
+        .await
+        .unwrap_or_else(|error| panic!("{error}"));
+}
+
+async fn try_wait_node_leave(rig: &ParentRig, id: NodeId, limit: Duration) -> Result<(), String> {
+    let deadline = tokio::time::Instant::now() + limit;
+    loop {
+        let view = ControlReader::new(rig.cluster().endpoints(&rig.cluster().pki.observer))
+            .view()
+            .await
+            .expect("control view");
+        let live = view
+            .nodes()
+            .iter()
+            .find(|entry| entry.profile().node_id() == id)
+            .and_then(|entry| entry.live_incarnation());
+        if live.is_none() {
+            return Ok(());
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(format!(
+                "wait_node_leave timed out after {limit:?}: {}",
+                describe_node_wait(&view, "wait_node_leave", id, None)
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+async fn wait_node_leave(rig: &ParentRig, id: NodeId, limit: Duration) {
+    try_wait_node_leave(rig, id, limit)
+        .await
+        .unwrap_or_else(|error| panic!("{error}"));
+}
+
+fn describe_assignments_wait(
+    view: &crate::control::ControlView,
+    shard: LogicalShardId,
+    target_node: NodeId,
+    incarnation: Incarnation,
+) -> String {
+    let Some(managed) = view
+        .managed()
+        .iter()
+        .find(|managed| managed.index_id() == index_id())
+    else {
+        return format!(
+            "stage=wait_assignments target_shard={shard:?} target_node={target_node:?} target_incarnation={incarnation:?} last_index_present=false last_shard_present=false last_writer=none last_reader=none last_all_readers=[] state_revision={}",
+            view.state_revision(),
+        );
+    };
+    let Some(shard_view) = managed.shards().iter().find(|entry| entry.shard() == shard) else {
+        return format!(
+            "stage=wait_assignments target_shard={shard:?} target_node={target_node:?} target_incarnation={incarnation:?} last_index_present=true last_shard_present=false last_writer=none last_reader=none last_all_readers=[] state_revision={}",
+            view.state_revision(),
+        );
+    };
+    let writer = shard_view.writer();
+    let matching_reader = shard_view
+        .readers()
+        .iter()
+        .map(|entry| *entry.assignment())
+        .find(|a| a.node_id() == target_node && a.incarnation() == incarnation);
+    let all_readers: Vec<Assignment> = shard_view
+        .readers()
+        .iter()
+        .map(|entry| *entry.assignment())
+        .collect();
+    format!(
+        "stage=wait_assignments target_shard={shard:?} target_node={target_node:?} target_incarnation={incarnation:?} last_index_present=true last_shard_present=true last_writer={writer:?} last_reader={matching_reader:?} last_all_readers={all_readers:?} state_revision={}",
+        view.state_revision(),
+    )
+}
+
+async fn try_wait_assignments_for(
+    rig: &ParentRig,
+    mut coord: Option<&mut Coordinator>,
+    target_node: NodeId,
+    incarnation: Incarnation,
+    ordinal: u32,
+    limit: Duration,
+) -> Result<(Assignment, Assignment), String> {
+    let deadline = tokio::time::Instant::now() + limit;
+    let target_shard = shard_id(ordinal);
+    let mut last_tick: Option<Result<CoordinatorTick, ControlError>> = None;
+    loop {
+        if let Some(coordinator) = coord.as_mut() {
+            last_tick = Some(coordinator.tick().await);
+        }
+        let view = ControlReader::new(rig.cluster().endpoints(&rig.cluster().pki.observer))
+            .view()
+            .await
+            .expect("control view");
+        let matching = view
+            .managed()
+            .iter()
+            .find(|managed| managed.index_id() == index_id())
+            .and_then(|managed| {
+                managed
+                    .shards()
+                    .iter()
+                    .find(|entry| entry.shard() == target_shard)
+            })
+            .and_then(|shard| {
+                let writer = shard
+                    .writer()
+                    .filter(|a| a.node_id() == target_node && a.incarnation() == incarnation)?;
+                let reader = shard
+                    .readers()
+                    .iter()
+                    .map(|entry| *entry.assignment())
+                    .find(|a| a.node_id() == target_node && a.incarnation() == incarnation)?;
+                Some((writer, reader))
+            });
+        if let Some(pair) = matching {
+            return Ok(pair);
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(format!(
+                "wait_assignments timed out after {limit:?}: {} last_tick={last_tick:?}",
+                describe_assignments_wait(&view, target_shard, target_node, incarnation)
+            ));
+        }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }
@@ -675,40 +951,16 @@ async fn wait_assignments(
     coord: &mut Coordinator,
     incarnation: Incarnation,
 ) -> (Assignment, Assignment) {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-    loop {
-        let _ = coord.tick().await;
-        let view = ControlReader::new(rig.cluster().endpoints(&rig.cluster().pki.observer))
-            .view()
-            .await
-            .expect("control view");
-        let managed = view
-            .managed()
-            .iter()
-            .find(|managed| managed.index_id() == index_id())
-            .expect("managed index");
-        let shard = managed
-            .shards()
-            .iter()
-            .find(|entry| entry.shard() == shard_id(0))
-            .expect("shard 0");
-        let writer = shard
-            .writer()
-            .filter(|a| a.node_id() == node() && a.incarnation() == incarnation);
-        let reader = shard
-            .readers()
-            .iter()
-            .map(|entry| *entry.assignment())
-            .find(|a| a.node_id() == node() && a.incarnation() == incarnation);
-        if let (Some(writer), Some(reader)) = (writer, reader) {
-            return (writer, reader);
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "desired assignments timeout"
-        );
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    try_wait_assignments_for(
+        rig,
+        Some(coord),
+        node(),
+        incarnation,
+        0,
+        Duration::from_secs(30),
+    )
+    .await
+    .unwrap_or_else(|error| panic!("{error}"))
 }
 
 async fn allocate_writer_grant_ready(
@@ -842,8 +1094,23 @@ async fn wait_reader_report(
     }
 }
 
-async fn wait_leader(rig: &ParentRig, coordinator: CoordinatorId) {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(25);
+fn describe_leader_wait(view: &crate::control::ControlView, requested: CoordinatorId) -> String {
+    let leader = view.leader();
+    format!(
+        "stage=wait_leader target_coordinator={requested:?} last_leader_present={} last_leader_coordinator={:?} last_leader_term={:?} state_revision={}",
+        leader.is_some(),
+        leader.map(|leader| leader.coordinator_id()),
+        leader.map(|leader| leader.term()),
+        view.state_revision(),
+    )
+}
+
+async fn try_wait_leader(
+    rig: &ParentRig,
+    coordinator: CoordinatorId,
+    limit: Duration,
+) -> Result<(), String> {
+    let deadline = tokio::time::Instant::now() + limit;
     loop {
         let view = ControlReader::new(rig.cluster().endpoints(&rig.cluster().pki.observer))
             .view()
@@ -853,11 +1120,22 @@ async fn wait_leader(rig: &ParentRig, coordinator: CoordinatorId) {
             .leader()
             .is_some_and(|leader| leader.coordinator_id() == coordinator)
         {
-            return;
+            return Ok(());
         }
-        assert!(tokio::time::Instant::now() < deadline, "leader timeout");
+        if tokio::time::Instant::now() >= deadline {
+            return Err(format!(
+                "wait_leader timed out after {limit:?}: {}",
+                describe_leader_wait(&view, coordinator)
+            ));
+        }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+}
+
+async fn wait_leader(rig: &ParentRig, coordinator: CoordinatorId) {
+    try_wait_leader(rig, coordinator, Duration::from_secs(25))
+        .await
+        .unwrap_or_else(|error| panic!("{error}"));
 }
 
 fn read_qpub(rig: &ParentRig) -> (Vec<u8>, Option<String>, PublicationPointer) {
@@ -869,19 +1147,39 @@ fn read_qpub(rig: &ParentRig) -> (Vec<u8>, Option<String>, PublicationPointer) {
     (response.body, etag, pointer)
 }
 
-async fn wait_pointer_owner(rig: &ParentRig) {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(25);
+fn describe_pointer_wait(pointer: &PublicationPointer) -> String {
+    format!(
+        "stage=wait_pointer_owner target_shard={:?} last_owner={:?} last_pointer_revision={:?} last_recovery_generation={:?} last_pointer_state={:?} last_committed_generation={:?}",
+        shard_id(0),
+        pointer.owner(),
+        pointer.revision(),
+        pointer.recovery_generation(),
+        pointer.state(),
+        pointer.committed().map(|committed| committed.generation()),
+    )
+}
+
+async fn try_wait_pointer_owner(rig: &ParentRig, limit: Duration) -> Result<(), String> {
+    let deadline = tokio::time::Instant::now() + limit;
     loop {
         let (_, _, pointer) = read_qpub(rig);
         if pointer.owner().is_some() {
-            return;
+            return Ok(());
         }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "installed owner timeout"
-        );
+        if tokio::time::Instant::now() >= deadline {
+            return Err(format!(
+                "wait_pointer_owner timed out after {limit:?}: {}",
+                describe_pointer_wait(&pointer)
+            ));
+        }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+}
+
+async fn wait_pointer_owner(rig: &ParentRig) {
+    try_wait_pointer_owner(rig, Duration::from_secs(25))
+        .await
+        .unwrap_or_else(|error| panic!("{error}"));
 }
 
 fn write_node_config(
@@ -1287,6 +1585,83 @@ async fn host_real_r01_node_reader_empty_commit_and_probe() {
         ]),
     );
 
+    // In-fixture negative control: the initialized owner-free pointer is not
+    // an installed owner, and bounded observation mutates no placement,
+    // revision, pointer or object.
+    let pointer_objects_before = rig.fixture.list_keys();
+    let (qpub_initial, etag_initial, pointer_initial) = read_qpub(&rig);
+    assert_eq!(
+        pointer_initial.owner(),
+        None,
+        "initialized pointer starts owner-free before installation"
+    );
+    let pointer_state_before =
+        capture_desired_state(&mut rig, "wait_pointer_owner", "owner-free").await;
+    let pointer_error = try_wait_pointer_owner(&rig, Duration::from_millis(150))
+        .await
+        .expect_err("owner-free initialized pointer must time out");
+    assert!(
+        pointer_error.contains("wait_pointer_owner")
+            && pointer_error.contains(&format!("target_shard={:?}", shard_id(0)))
+            && pointer_error.contains("last_owner=None")
+            && pointer_error.contains(&format!(
+                "last_pointer_revision={:?}",
+                pointer_initial.revision()
+            ))
+            && pointer_error.contains(&format!(
+                "last_recovery_generation={:?}",
+                pointer_initial.recovery_generation()
+            )),
+        "{pointer_error}"
+    );
+    let (qpub_initial_after, etag_initial_after, pointer_initial_after) = read_qpub(&rig);
+    assert_eq!(qpub_initial_after, qpub_initial);
+    assert_eq!(etag_initial_after, etag_initial);
+    assert_eq!(pointer_initial_after, pointer_initial);
+    assert_eq!(rig.fixture.list_keys(), pointer_objects_before);
+    let pointer_state_after =
+        capture_desired_state(&mut rig, "wait_pointer_owner", "owner-free").await;
+    assert_desired_state_unchanged(
+        "wait_pointer_owner",
+        "owner-free",
+        &pointer_state_before,
+        &pointer_state_after,
+    );
+
+    // A different Coordinator ID while the real leader exists reports both
+    // requested and final leader identity without mutating durable state.
+    let leader_state_before =
+        capture_desired_state(&mut rig, "wait_leader", "different-coordinator").await;
+    let leader_objects_before = rig.fixture.list_keys();
+    let (leader_qpub_before, leader_etag_before, leader_pointer_before) = read_qpub(&rig);
+    let wrong_coordinator = CoordinatorId::new(2).unwrap();
+    let leader_error = try_wait_leader(&rig, wrong_coordinator, Duration::from_millis(150))
+        .await
+        .expect_err("different Coordinator ID must time out while leader exists");
+    assert!(
+        leader_error.contains("wait_leader")
+            && leader_error.contains(&format!("target_coordinator={wrong_coordinator:?}"))
+            && leader_error.contains("last_leader_present=true")
+            && leader_error.contains(&format!(
+                "last_leader_coordinator={:?}",
+                Some(CoordinatorId::new(1).unwrap())
+            )),
+        "{leader_error}"
+    );
+    let leader_state_after =
+        capture_desired_state(&mut rig, "wait_leader", "different-coordinator").await;
+    assert_desired_state_unchanged(
+        "wait_leader",
+        "different-coordinator",
+        &leader_state_before,
+        &leader_state_after,
+    );
+    let (leader_qpub_after, leader_etag_after, leader_pointer_after) = read_qpub(&rig);
+    assert_eq!(leader_qpub_after, leader_qpub_before);
+    assert_eq!(leader_etag_after, leader_etag_before);
+    assert_eq!(leader_pointer_after, leader_pointer_before);
+    assert_eq!(rig.fixture.list_keys(), leader_objects_before);
+
     // Before any host activation no reader observation exists.
     let view = ControlReader::new(rig.cluster().endpoints(&rig.cluster().pki.observer))
         .view()
@@ -1304,6 +1679,64 @@ async fn host_real_r01_node_reader_empty_commit_and_probe() {
     let coord_bin = host_binary("quervant-coordinator", "QUERVANT_HOST_COORDINATOR_BIN");
     let node_child = HostChild::spawn(&node_bin, &node_config);
     wait_node_live(&rig, Incarnation::new(1).unwrap()).await;
+
+    // Short-bound negative controls for every live-node state shape: another
+    // live incarnation is present, and an unconfigured node is absent.
+    let node_state_before = capture_desired_state(
+        &mut rig,
+        "wait_node_live",
+        "absent-incarnation-and-unconfigured-node",
+    )
+    .await;
+    let node_objects_before = rig.fixture.list_keys();
+    let (qpub_before, etag_before, pointer_before) = read_qpub(&rig);
+    let absent_incarnation = Incarnation::new(2).unwrap();
+    let node_error =
+        try_wait_node_live_for(&rig, node(), absent_incarnation, Duration::from_millis(150))
+            .await
+            .expect_err("absent incarnation while incarnation 1 is live must time out");
+    assert!(
+        node_error.contains("wait_node_live")
+            && node_error.contains(&format!("target_node={:?}", node()))
+            && node_error.contains(&format!("target_incarnation={absent_incarnation:?}"))
+            && node_error.contains("last_node_present=true")
+            && node_error.contains("last_live_incarnation=Some")
+            && node_error.contains("last_status=Active"),
+        "{node_error}"
+    );
+    let absent_node_error = try_wait_node_live_for(
+        &rig,
+        node_id(2),
+        Incarnation::new(1).unwrap(),
+        Duration::from_millis(150),
+    )
+    .await
+    .expect_err("unconfigured node must time out");
+    assert!(
+        absent_node_error.contains("wait_node_live")
+            && absent_node_error.contains(&format!("target_node={:?}", node_id(2)))
+            && absent_node_error.contains("last_node_present=false")
+            && absent_node_error.contains("last_status=absent"),
+        "{absent_node_error}"
+    );
+    let node_state_after = capture_desired_state(
+        &mut rig,
+        "wait_node_live",
+        "absent-incarnation-and-unconfigured-node",
+    )
+    .await;
+    assert_desired_state_unchanged(
+        "wait_node_live",
+        "absent-incarnation-and-unconfigured-node",
+        &node_state_before,
+        &node_state_after,
+    );
+    let (qpub_after, etag_after, pointer_after) = read_qpub(&rig);
+    assert_eq!(qpub_after, qpub_before);
+    assert_eq!(etag_after, etag_before);
+    assert_eq!(pointer_after, pointer_before);
+    assert_eq!(rig.fixture.list_keys(), node_objects_before);
+
     enrol_live_node(&rig, &mut coord, Incarnation::new(1).unwrap()).await;
     let (writer_assignment, reader_assignment) =
         wait_assignments(&rig, &mut coord, Incarnation::new(1).unwrap()).await;
@@ -1314,6 +1747,54 @@ async fn host_real_r01_node_reader_empty_commit_and_probe() {
         "reader empty report",
     )
     .await;
+
+    // A real assignment exists; an absent incarnation is reported with the
+    // last observed writer and missing matching reader, without extra writes.
+    // Read-only observation must not drive the Coordinator or mutate durable
+    // desired state.
+    let assignment_state_before =
+        capture_desired_state(&mut rig, "wait_assignments", "absent-incarnation").await;
+    let assignment_objects_before = rig.fixture.list_keys();
+    let (assignment_qpub_before, assignment_etag_before, assignment_pointer_before) =
+        read_qpub(&rig);
+    let assignment_error = try_wait_assignments_for(
+        &rig,
+        None,
+        node(),
+        Incarnation::new(2).unwrap(),
+        0,
+        Duration::from_millis(150),
+    )
+    .await
+    .expect_err("absent assignment incarnation must time out");
+    assert!(
+        assignment_error.contains("wait_assignments")
+            && assignment_error.contains(&format!("target_shard={:?}", shard_id(0)))
+            && assignment_error.contains(&format!("target_node={:?}", node()))
+            && assignment_error.contains(&format!(
+                "target_incarnation={:?}",
+                Incarnation::new(2).unwrap()
+            ))
+            && assignment_error.contains("last_index_present=true")
+            && assignment_error.contains("last_shard_present=true")
+            && assignment_error.contains("last_writer=Some")
+            && assignment_error.contains("last_reader=None")
+            && assignment_error.contains("last_tick=None"),
+        "{assignment_error}"
+    );
+    let assignment_state_after =
+        capture_desired_state(&mut rig, "wait_assignments", "absent-incarnation").await;
+    assert_desired_state_unchanged(
+        "wait_assignments",
+        "absent-incarnation",
+        &assignment_state_before,
+        &assignment_state_after,
+    );
+    let (assignment_qpub_after, assignment_etag_after, assignment_pointer_after) = read_qpub(&rig);
+    assert_eq!(assignment_qpub_after, assignment_qpub_before);
+    assert_eq!(assignment_etag_after, assignment_etag_before);
+    assert_eq!(assignment_pointer_after, assignment_pointer_before);
+    assert_eq!(rig.fixture.list_keys(), assignment_objects_before);
 
     coord.resign().await.expect("resign parent coordinator");
     let coord_child = HostChild::spawn(&coord_bin, &coord_config);
@@ -2357,6 +2838,64 @@ fn loop_observed_failure_and_retry(
         .skip(first + 1)
         .any(|attempt| attempt.started_us > first_end && attempt.completed_us.is_some())
 }
+fn describe_cycle_snapshot(snapshot: &super::test_support::HostCycleSnapshot) -> String {
+    format!(
+        "cycles={} records={} queued={} unsettled_tasks={} pins={} tasks_started={} control_view_attempts={} control_view_completions={} control_physical_dials={} membership_attempts={} membership_completions={} reconcile_attempts={} reconcile_completions={}",
+        snapshot.cycles,
+        snapshot.records,
+        snapshot.queued,
+        snapshot.unsettled_tasks,
+        snapshot.pins,
+        snapshot.tasks_started,
+        snapshot.control_view_attempts,
+        snapshot.control_view_completions,
+        snapshot.control_physical_dials,
+        snapshot.membership_attempts,
+        snapshot.membership_completions,
+        snapshot.reconcile_attempts,
+        snapshot.reconcile_completions,
+    )
+}
+
+fn describe_capture_snapshot(snapshot: &super::test_support::HostCaptureSnapshot) -> String {
+    let count = |attempts: &[super::test_support::LoopAttemptSnapshot], in_flight: u64| {
+        let completed = attempts
+            .iter()
+            .filter(|attempt| attempt.completed_us.is_some())
+            .count();
+        let recoverable = attempts
+            .iter()
+            .filter(|attempt| {
+                attempt.class == super::test_support::LoopResultClass::Recoverable
+                    && attempt.completed_us.is_some()
+            })
+            .count();
+        let success = attempts
+            .iter()
+            .filter(|attempt| {
+                attempt.class == super::test_support::LoopResultClass::Success
+                    && attempt.completed_us.is_some()
+            })
+            .count();
+        format!(
+            "total={} completed={completed} recoverable={recoverable} success={success} in_flight={in_flight}",
+            attempts.len()
+        )
+    };
+    format!(
+        "armed={} overflow={} restore_begin_us={:?} membership=[{}] view=[{}] other_connects={} other_physical_dials={} control_view_attempts={} control_view_completions={}",
+        snapshot.armed,
+        snapshot.overflow,
+        snapshot.restore_begin_us,
+        count(&snapshot.membership.attempts, snapshot.membership.in_flight),
+        count(&snapshot.view.attempts, snapshot.view.in_flight),
+        snapshot.other_connects,
+        snapshot.other_physical_dials,
+        snapshot.control_view_attempts,
+        snapshot.control_view_completions,
+    )
+}
+
 const R06_FULL_CASE: &str =
     "host::tests_real::host_real_r06_slow_bootstrap_interrupted_residue_and_clean_quarantine";
 
@@ -2466,7 +3005,7 @@ async fn run_r05_control_case(
         }
         assert!(
             tokio::time::Instant::now() < trigger_deadline,
-            "{label}: control trigger did not fire after completed failure and retry"
+            "{label}: control trigger did not fire after completed failure and retry: target_trigger_mode={expected_mode:?} last_trigger_observation=none"
         );
         assert!(
             child.child.try_wait().unwrap().is_none(),
@@ -2505,7 +3044,8 @@ async fn run_r05_control_case(
         }
         assert!(
             tokio::time::Instant::now() < retry_deadline,
-            "{label}: both loops did not complete a failure and retry before restore"
+            "{label}: both loops did not complete a failure and retry before restore: last_capture={{{}}}",
+            describe_capture_snapshot(&snapshot)
         );
         assert!(
             child.child.try_wait().unwrap().is_none(),
@@ -2541,7 +3081,8 @@ async fn run_r05_control_case(
         }
         assert!(
             tokio::time::Instant::now() < recovery_deadline,
-            "{label}: membership and view did not succeed after restore"
+            "{label}: membership and view did not succeed after restore: last_capture={{{}}}",
+            describe_capture_snapshot(&snapshot)
         );
         assert!(
             child.child.try_wait().unwrap().is_none(),
@@ -3259,9 +3800,15 @@ async fn host_real_r05_stable_cycles_and_coordinator_disconnection() {
         directory_entry_count(&workspace.join("writer")),
     ) != (0, 1)
     {
+        let last_entries = (
+            directory_entry_count(&workspace.join("reader")),
+            directory_entry_count(&workspace.join("writer")),
+        );
         assert!(
             tokio::time::Instant::now() < install_deadline,
-            "initial host handles did not install"
+            "initial host handles did not install: target_workspace_entries=(reader=0,writer=1) last_workspace_entries=(reader={},writer={})",
+            last_entries.0,
+            last_entries.1
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
@@ -3462,7 +4009,8 @@ async fn host_real_r05_stable_cycles_and_coordinator_disconnection() {
         }
         assert!(
             tokio::time::Instant::now() < renewal_deadline,
-            "membership did not complete a successful renewal after Coordinator shutdown"
+            "membership did not complete a successful renewal after Coordinator shutdown: last_capture={{{}}}",
+            describe_capture_snapshot(&snapshot)
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
@@ -3584,7 +4132,8 @@ async fn host_real_r05_stable_cycles_and_coordinator_disconnection() {
         }
         assert!(
             tokio::time::Instant::now() < failure_deadline,
-            "expected completed membership and view failures plus a retry before restore"
+            "expected completed membership and view failures plus a retry before restore: last_capture={{{}}}",
+            describe_capture_snapshot(&snapshot)
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
@@ -3612,7 +4161,8 @@ async fn host_real_r05_stable_cycles_and_coordinator_disconnection() {
         }
         assert!(
             tokio::time::Instant::now() < recovery_deadline,
-            "membership and view did not succeed after relay restore"
+            "membership and view did not succeed after relay restore: last_capture={{{}}}",
+            describe_capture_snapshot(&snapshot)
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     };
@@ -3655,7 +4205,10 @@ async fn host_real_r05_stable_cycles_and_coordinator_disconnection() {
         }
         assert!(
             tokio::time::Instant::now() < recovery_deadline,
-            "node did not recover stable cycles after transport restore"
+            "node did not recover stable cycles after transport restore: target_cycles={} target_view_attempts={} last_cycle={{{}}}",
+            outage_base.cycles + 2,
+            outage_base.control_view_attempts,
+            describe_cycle_snapshot(&snapshot)
         );
     };
     let outage_cycles = outage_recovered.cycles - outage_base.cycles;
@@ -3952,9 +4505,10 @@ async fn host_real_r06_slow_bootstrap_interrupted_residue_and_clean_quarantine()
     .await;
     let artifact_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
     while nonempty_workspace_files(&workspace.join("reader")) == 0 {
+        let last_nonempty = nonempty_workspace_files(&workspace.join("reader"));
         assert!(
             tokio::time::Instant::now() < artifact_deadline,
-            "child did not materialize a nonempty committed reader workspace"
+            "child did not materialize a nonempty committed reader workspace: target_reader_workspace=committed nonempty_files>0 last_nonempty_files={last_nonempty}"
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
@@ -3997,9 +4551,12 @@ async fn host_real_r06_slow_bootstrap_interrupted_residue_and_clean_quarantine()
         if !records.contains_key(&live_key) {
             break;
         }
+        let last_live = records.get(&live_key);
         assert!(
             tokio::time::Instant::now() < live_expiry_deadline,
-            "interrupted child lease did not expire without a leave"
+            "interrupted child lease did not expire without a leave: target_node={:?} last_live_present=true last_live_lease={:?}",
+            node(),
+            last_live.map(|record| record.lease)
         );
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
@@ -4047,7 +4604,11 @@ async fn host_real_r06_slow_bootstrap_interrupted_residue_and_clean_quarantine()
         }
         assert!(
             tokio::time::Instant::now() < assignment_deadline,
-            "successor reader assignment reconciliation was not observed"
+            "successor reader assignment reconciliation was not observed: target_node={:?} target_incarnation={:?} target_shard={:?} target_revision={} last_frame={line}",
+            node(),
+            Incarnation::new(2).unwrap(),
+            reader_assignment.shard(),
+            reader_assignment.assignment_revision().get(),
         );
     }
     let view = ControlReader::new(rig.cluster().endpoints(&rig.cluster().pki.observer))
@@ -5946,20 +6507,9 @@ fn activation_operation() -> OperationId {
 }
 
 async fn wait_node_live_for(rig: &ParentRig, id: NodeId, incarnation: Incarnation) {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(25);
-    loop {
-        let view = ControlReader::new(rig.cluster().endpoints(&rig.cluster().pki.observer))
-            .view()
-            .await
-            .expect("control view");
-        if view.nodes().iter().any(|entry| {
-            entry.profile().node_id() == id && entry.live_incarnation() == Some(incarnation)
-        }) {
-            return;
-        }
-        assert!(tokio::time::Instant::now() < deadline, "node live timeout");
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    try_wait_node_live_for(rig, id, incarnation, Duration::from_secs(25))
+        .await
+        .unwrap_or_else(|error| panic!("{error}"));
 }
 
 async fn wait_assignments_for(
@@ -5968,38 +6518,129 @@ async fn wait_assignments_for(
     incarnation: Incarnation,
     ordinal: u32,
 ) -> (Assignment, Assignment) {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    try_wait_assignments_for(
+        rig,
+        Some(coord),
+        node(),
+        incarnation,
+        ordinal,
+        Duration::from_secs(30),
+    )
+    .await
+    .unwrap_or_else(|error| panic!("{error}"))
+}
+
+fn describe_two_node_assignments_wait(
+    view: &crate::control::ControlView,
+    incarnation: Incarnation,
+) -> String {
+    let Some(managed) = view
+        .managed()
+        .iter()
+        .find(|managed| managed.index_id() == index_id())
+    else {
+        return format!(
+            "stage=wait_assignments_for_two_nodes target_nodes=[{:?},{:?}] target_incarnation={incarnation:?} last_index_present=false last_shards=[] state_revision={}",
+            node_id(1),
+            node_id(2),
+            view.state_revision(),
+        );
+    };
+    let mut shards = Vec::new();
+    for ordinal in 0..2u32 {
+        let shard = shard_id(ordinal);
+        let Some(shard_view) = managed.shards().iter().find(|entry| entry.shard() == shard) else {
+            shards.push(format!("shard{ordinal}={shard:?}:present=false"));
+            continue;
+        };
+        let node1_reader = shard_view
+            .readers()
+            .iter()
+            .map(|entry| *entry.assignment())
+            .find(|a| a.node_id() == node_id(1) && a.incarnation() == incarnation);
+        let node2_reader = shard_view
+            .readers()
+            .iter()
+            .map(|entry| *entry.assignment())
+            .find(|a| a.node_id() == node_id(2) && a.incarnation() == incarnation);
+        shards.push(format!(
+            "shard{ordinal}={shard:?}:present=true:writer={:?}:node1_reader={node1_reader:?}:node2_reader={node2_reader:?}",
+            shard_view.writer(),
+        ));
+    }
+    format!(
+        "stage=wait_assignments_for_two_nodes target_nodes=[{:?},{:?}] target_incarnation={incarnation:?} last_index_present=true last_shards=[{}] state_revision={}",
+        node_id(1),
+        node_id(2),
+        shards.join(","),
+        view.state_revision(),
+    )
+}
+
+async fn try_wait_assignments_for_two_nodes(
+    rig: &ParentRig,
+    mut coord: Option<&mut Coordinator>,
+    incarnation: Incarnation,
+    limit: Duration,
+) -> Result<Vec<(Assignment, Assignment)>, String> {
+    let deadline = tokio::time::Instant::now() + limit;
+    let mut last_tick: Option<Result<CoordinatorTick, ControlError>> = None;
     loop {
-        let _ = coord.tick().await;
+        if let Some(coordinator) = coord.as_mut() {
+            last_tick = Some(coordinator.tick().await);
+        }
         let view = ControlReader::new(rig.cluster().endpoints(&rig.cluster().pki.observer))
             .view()
             .await
             .expect("control view");
+        let mut pairs = Vec::new();
+        let mut complete = true;
         let managed = view
             .managed()
             .iter()
-            .find(|managed| managed.index_id() == index_id())
-            .expect("managed index");
-        let shard = managed
-            .shards()
-            .iter()
-            .find(|entry| entry.shard() == shard_id(ordinal))
-            .expect("shard");
-        let writer = shard
-            .writer()
-            .filter(|a| a.node_id() == node() && a.incarnation() == incarnation);
-        let reader = shard
-            .readers()
-            .iter()
-            .map(|entry| *entry.assignment())
-            .find(|a| a.node_id() == node() && a.incarnation() == incarnation);
-        if let (Some(writer), Some(reader)) = (writer, reader) {
-            return (writer, reader);
+            .find(|managed| managed.index_id() == index_id());
+        if let Some(managed) = managed {
+            for ordinal in 0..2u32 {
+                let target_shard = shard_id(ordinal);
+                let Some(shard) = managed
+                    .shards()
+                    .iter()
+                    .find(|entry| entry.shard() == target_shard)
+                else {
+                    complete = false;
+                    continue;
+                };
+                let writer = shard
+                    .writer()
+                    .filter(|a| a.node_id() == node_id(1) && a.incarnation() == incarnation);
+                let reader = shard
+                    .readers()
+                    .iter()
+                    .map(|entry| *entry.assignment())
+                    .find(|a| a.node_id() == node_id(1) && a.incarnation() == incarnation);
+                let other_reader = shard
+                    .readers()
+                    .iter()
+                    .map(|entry| *entry.assignment())
+                    .find(|a| a.node_id() == node_id(2) && a.incarnation() == incarnation);
+                if let (Some(writer), Some(reader), Some(_)) = (writer, reader, other_reader) {
+                    pairs.push((writer, reader));
+                } else {
+                    complete = false;
+                }
+            }
+        } else {
+            complete = false;
         }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "desired assignments timeout shard {ordinal}"
-        );
+        if complete {
+            return Ok(pairs);
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(format!(
+                "wait_assignments_for_two_nodes timed out after {limit:?}: {} last_tick={last_tick:?}",
+                describe_two_node_assignments_wait(&view, incarnation)
+            ));
+        }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }
@@ -6009,54 +6650,9 @@ async fn wait_assignments_for_two_nodes(
     coord: &mut Coordinator,
     incarnation: Incarnation,
 ) -> Vec<(Assignment, Assignment)> {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(35);
-    loop {
-        let _ = coord.tick().await;
-        let view = ControlReader::new(rig.cluster().endpoints(&rig.cluster().pki.observer))
-            .view()
-            .await
-            .expect("control view");
-        let managed = view
-            .managed()
-            .iter()
-            .find(|managed| managed.index_id() == index_id())
-            .expect("managed index");
-        let mut pairs = Vec::new();
-        let mut complete = true;
-        for ordinal in 0..2u32 {
-            let shard = managed
-                .shards()
-                .iter()
-                .find(|entry| entry.shard() == shard_id(ordinal))
-                .expect("shard");
-            let writer = shard
-                .writer()
-                .filter(|a| a.node_id() == node_id(1) && a.incarnation() == incarnation);
-            let reader = shard
-                .readers()
-                .iter()
-                .map(|entry| *entry.assignment())
-                .find(|a| a.node_id() == node_id(1) && a.incarnation() == incarnation);
-            let other_reader = shard
-                .readers()
-                .iter()
-                .map(|entry| *entry.assignment())
-                .find(|a| a.node_id() == node_id(2) && a.incarnation() == incarnation);
-            if let (Some(writer), Some(reader), Some(_)) = (writer, reader, other_reader) {
-                pairs.push((writer, reader));
-            } else {
-                complete = false;
-            }
-        }
-        if complete {
-            return pairs;
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "two-node desired assignments timeout"
-        );
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    try_wait_assignments_for_two_nodes(rig, Some(coord), incarnation, Duration::from_secs(35))
+        .await
+        .unwrap_or_else(|error| panic!("{error}"))
 }
 
 fn node_id(value: u64) -> NodeId {
@@ -6468,29 +7064,35 @@ impl ActivationProbe for ParkingProbe {
 async fn acquire_activation_driver(
     rig: &ParentRig,
 ) -> CoordinatorDriver<crate::control::EtcdFactory> {
+    let target = CoordinatorId::new(7).unwrap();
     let mut driver = CoordinatorDriver::with_enrollment(
         crate::control::EtcdFactory::new(rig.cluster().endpoints(&rig.cluster().pki.coord_a)),
-        CoordinatorId::new(7).unwrap(),
+        target,
         rig.roster.clone(),
     )
     .unwrap();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(35);
     loop {
-        match driver.tick().await {
+        let last_tick = match driver.tick().await {
             Ok(CoordinatorTick::Acquired { .. }) => return driver,
-            Ok(_)
-            | Err(
-                ControlError::Conflict
-                | ControlError::Unavailable
-                | ControlError::Deadline
-                | ControlError::NotLeader
-                | ControlError::LeaseLost,
-            ) => {}
+            Ok(tick) => format!("{tick:?}"),
+            Err(error)
+                if matches!(
+                    error,
+                    ControlError::Conflict
+                        | ControlError::Unavailable
+                        | ControlError::Deadline
+                        | ControlError::NotLeader
+                        | ControlError::LeaseLost
+                ) =>
+            {
+                format!("{error:?}")
+            }
             Err(error) => panic!("activation driver election failed: {error:?}"),
-        }
+        };
         assert!(
             tokio::time::Instant::now() < deadline,
-            "activation driver election timeout"
+            "activation driver election timeout: target_coordinator={target:?} last_tick={last_tick}"
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
@@ -6666,11 +7268,33 @@ async fn stop_activation_node_and_finish(rig: ActivationRealRig) {
     rig.rig.finish().await;
 }
 
-async fn wait_index_active_raw(
+fn describe_index_activation_wait(
+    records: &BTreeMap<Vec<u8>, RawRecord>,
+    index_key: &[u8],
+    op_key: &[u8],
+    operation: OperationId,
+) -> String {
+    let index_state = match records.get(index_key) {
+        None => "missing".to_owned(),
+        Some(record) => match crate::catalog::codec::IndexRecord::decode(&record.value) {
+            Ok(decoded) => format!("lifecycle={:?}", decoded.lifecycle),
+            Err(_) => "decode_error".to_owned(),
+        },
+    };
+    format!(
+        "stage=wait_index_active_raw target_operation={operation} target_index={:?} last_index_key_present={} last_index_state={index_state} last_operation_row_present={}",
+        index_id(),
+        records.contains_key(index_key),
+        records.contains_key(op_key),
+    )
+}
+
+async fn try_wait_index_active_raw(
     rig: &mut ParentRig,
     operation: OperationId,
-) -> BTreeMap<Vec<u8>, RawRecord> {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(35);
+    limit: Duration,
+) -> Result<BTreeMap<Vec<u8>, RawRecord>, String> {
+    let deadline = tokio::time::Instant::now() + limit;
     let index_key = format!("/quervant/v1/catalog/indexes/{:016x}", index_id().get()).into_bytes();
     let op_key = format!("/quervant/v1/catalog/ops/{operation}").into_bytes();
     loop {
@@ -6685,14 +7309,25 @@ async fn wait_index_active_raw(
                 .is_ok_and(|decoded| decoded.lifecycle == crate::catalog::IndexLifecycle::Active)
         });
         if active && records.contains_key(&op_key) {
-            return records;
+            return Ok(records);
         }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "activation instruction did not commit Active"
-        );
+        if tokio::time::Instant::now() >= deadline {
+            return Err(format!(
+                "wait_index_active_raw timed out after {limit:?}: {}",
+                describe_index_activation_wait(&records, &index_key, &op_key, operation)
+            ));
+        }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+}
+
+async fn wait_index_active_raw(
+    rig: &mut ParentRig,
+    operation: OperationId,
+) -> BTreeMap<Vec<u8>, RawRecord> {
+    try_wait_index_active_raw(rig, operation, Duration::from_secs(35))
+        .await
+        .unwrap_or_else(|error| panic!("{error}"))
 }
 
 async fn activation_raw_instruction(
@@ -6732,29 +7367,31 @@ async fn activation_harness_driver(
     rig: &ParentRig,
     connector: ActivationFaultConnector,
 ) -> CoordinatorDriver<ActivationFaultConnector> {
-    let mut driver = CoordinatorDriver::with_enrollment(
-        connector,
-        CoordinatorId::new(7).unwrap(),
-        rig.roster.clone(),
-    )
-    .unwrap();
+    let target = CoordinatorId::new(7).unwrap();
+    let mut driver =
+        CoordinatorDriver::with_enrollment(connector, target, rig.roster.clone()).unwrap();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(35);
     loop {
-        match driver.tick().await {
+        let last_tick = match driver.tick().await {
             Ok(CoordinatorTick::Acquired { .. }) => return driver,
-            Ok(_)
-            | Err(
-                ControlError::Conflict
-                | ControlError::Unavailable
-                | ControlError::Deadline
-                | ControlError::NotLeader
-                | ControlError::LeaseLost,
-            ) => {}
+            Ok(tick) => format!("{tick:?}"),
+            Err(error)
+                if matches!(
+                    error,
+                    ControlError::Conflict
+                        | ControlError::Unavailable
+                        | ControlError::Deadline
+                        | ControlError::NotLeader
+                        | ControlError::LeaseLost
+                ) =>
+            {
+                format!("{error:?}")
+            }
             Err(error) => panic!("activation harness election failed: {error:?}"),
-        }
+        };
         assert!(
             tokio::time::Instant::now() < deadline,
-            "activation harness election timeout"
+            "activation harness election timeout: target_coordinator={target:?} last_tick={last_tick}"
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
@@ -7863,6 +8500,55 @@ async fn activation_real_r2_degraded_reader_and_missing_role_exact_work() {
     enrol_activation_node(&rig, &mut coord, node_id(2), Incarnation::new(1).unwrap()).await;
     let assignments =
         wait_assignments_for_two_nodes(&rig, &mut coord, Incarnation::new(1).unwrap()).await;
+    let two_node_state_before = capture_desired_state(
+        &mut rig,
+        "wait_assignments_for_two_nodes",
+        "absent-incarnation",
+    )
+    .await;
+    let two_node_objects_before = rig.fixture.list_keys();
+    let two_node_qpub_before = capture_activation_qpub(&rig);
+    let two_node_error = try_wait_assignments_for_two_nodes(
+        &rig,
+        None,
+        Incarnation::new(2).unwrap(),
+        Duration::from_millis(150),
+    )
+    .await
+    .expect_err("absent two-node assignment incarnation must time out");
+    assert!(
+        two_node_error.contains("wait_assignments_for_two_nodes")
+            && two_node_error.contains(&format!(
+                "target_nodes=[{:?},{:?}]",
+                node_id(1),
+                node_id(2)
+            ))
+            && two_node_error.contains(&format!(
+                "target_incarnation={:?}",
+                Incarnation::new(2).unwrap()
+            ))
+            && two_node_error.contains("last_index_present=true")
+            && two_node_error.contains("present=true")
+            && two_node_error.contains("writer=Some")
+            && two_node_error.contains("node1_reader=None")
+            && two_node_error.contains("node2_reader=None")
+            && two_node_error.contains("last_tick=None"),
+        "{two_node_error}"
+    );
+    let two_node_state_after = capture_desired_state(
+        &mut rig,
+        "wait_assignments_for_two_nodes",
+        "absent-incarnation",
+    )
+    .await;
+    assert_desired_state_unchanged(
+        "wait_assignments_for_two_nodes",
+        "absent-incarnation",
+        &two_node_state_before,
+        &two_node_state_after,
+    );
+    assert_eq!(rig.fixture.list_keys(), two_node_objects_before);
+    assert_activation_qpub_unchanged(&rig, &two_node_qpub_before);
     let mut grants = Vec::new();
     for ordinal in 0..2u32 {
         let shard = shard_id(ordinal);
@@ -7912,26 +8598,7 @@ async fn activation_real_r2_degraded_reader_and_missing_role_exact_work() {
     // an eligible live reader. Node 1 remains the one-of-two reader.
     let status = node2.stop_graceful().await;
     assert!(status.success(), "R2 node2 graceful stop failed");
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
-    loop {
-        let view = ControlReader::new(rig.cluster().endpoints(&rig.cluster().pki.observer))
-            .view()
-            .await
-            .expect("control view");
-        let node2_live = view
-            .nodes()
-            .iter()
-            .find(|entry| entry.profile().node_id() == node_id(2))
-            .and_then(|entry| entry.live_incarnation());
-        if node2_live.is_none() {
-            break;
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "node2 leave timeout"
-        );
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    wait_node_leave(&rig, node_id(2), Duration::from_secs(15)).await;
     coord
         .resign()
         .await
@@ -8244,6 +8911,41 @@ async fn activation_transition_real_r1_trusted_host_instruction_empty_and_commit
             (bytes, etag)
         })
         .collect();
+    let objects_before = activation.rig.fixture.list_keys();
+    // In-fixture negative control: the activation operation is uncommitted
+    // while the provisioned index remains non-Active, and observation mutates
+    // no catalog, pointer or object state.
+    let uncommitted_error = try_wait_index_active_raw(
+        &mut activation.rig,
+        activation_operation(),
+        Duration::from_millis(150),
+    )
+    .await
+    .expect_err("uncommitted activation operation must time out");
+    assert!(
+        uncommitted_error.contains("wait_index_active_raw")
+            && uncommitted_error.contains(&format!("target_operation={}", activation_operation()))
+            && uncommitted_error.contains(&format!("target_index={:?}", index_id()))
+            && uncommitted_error.contains("last_index_key_present=true")
+            && uncommitted_error.contains("last_index_state=lifecycle=Provisioned")
+            && uncommitted_error.contains("last_operation_row_present=false"),
+        "{uncommitted_error}"
+    );
+    assert_eq!(
+        activation.rig.raw(b"/quervant/v1/catalog/").await,
+        before_catalog,
+        "negative activation observation must not mutate catalog state"
+    );
+    assert_eq!(
+        activation.rig.fixture.list_keys(),
+        objects_before,
+        "negative activation observation must not mutate ObjectStore objects"
+    );
+    for ordinal in 0..2u32 {
+        let (bytes, etag, _) = read_qpub_at(&activation.rig, ordinal);
+        assert_eq!(bytes, qpub_before[ordinal as usize].0);
+        assert_eq!(etag, qpub_before[ordinal as usize].1);
+    }
     let coord_child = activation_raw_instruction(
         &mut activation.rig,
         &activation.config_dir,
@@ -9049,27 +9751,7 @@ async fn activation_transition_real_r2_host_instruction_degraded_reader() {
     }
     let status = node2.stop_graceful().await;
     assert!(status.success(), "H3 R2 node2 graceful stop failed");
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
-    loop {
-        let view = ControlReader::new(rig.cluster().endpoints(&rig.cluster().pki.observer))
-            .view()
-            .await
-            .expect("control view");
-        if view
-            .nodes()
-            .iter()
-            .find(|entry| entry.profile().node_id() == node_id(2))
-            .and_then(|entry| entry.live_incarnation())
-            .is_none()
-        {
-            break;
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "node2 leave timeout"
-        );
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    wait_node_leave(&rig, node_id(2), Duration::from_secs(20)).await;
     coord.resign().await.expect("resign parent coordinator");
     let coord_config = write_r2_coordinator_config(
         &rig,

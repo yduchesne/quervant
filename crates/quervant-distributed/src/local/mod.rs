@@ -971,6 +971,133 @@ impl Drop for PinGuard {
 // Owned state.
 // ---------------------------------------------------------------------------
 
+#[cfg(test)]
+#[derive(Clone)]
+pub(crate) struct LifecycleWatch {
+    inner: Arc<LifecycleWatchInner>,
+}
+
+#[cfg(test)]
+struct LifecycleWatchInner {
+    state: Mutex<LifecycleWatchState>,
+    changed: Notify,
+}
+
+#[cfg(test)]
+#[derive(Default)]
+struct LifecycleWatchState {
+    cancelled_at: Option<Instant>,
+    released_at: Option<Instant>,
+    hold_notifications: bool,
+    pending_notification: bool,
+}
+
+#[cfg(test)]
+impl LifecycleWatch {
+    fn new() -> Self {
+        Self {
+            inner: Arc::new(LifecycleWatchInner {
+                state: Mutex::new(LifecycleWatchState::default()),
+                changed: Notify::new(),
+            }),
+        }
+    }
+
+    fn record_cancellation(&self, at: Instant) {
+        let notify = {
+            let mut state = self.inner.state.lock().expect("lifecycle watch lock");
+            if state.cancelled_at.is_some() {
+                return;
+            }
+            state.cancelled_at = Some(at);
+            if state.hold_notifications {
+                state.pending_notification = true;
+                false
+            } else {
+                true
+            }
+        };
+        if notify {
+            self.inner.changed.notify_waiters();
+        }
+    }
+
+    fn record_release(&self, at: Instant) {
+        let notify = {
+            let mut state = self.inner.state.lock().expect("lifecycle watch lock");
+            if state.released_at.is_some() {
+                return;
+            }
+            state.released_at = Some(at);
+            if state.hold_notifications {
+                state.pending_notification = true;
+                false
+            } else {
+                true
+            }
+        };
+        if notify {
+            self.inner.changed.notify_waiters();
+        }
+    }
+
+    pub(crate) fn cancelled_at(&self) -> Option<Instant> {
+        self.inner
+            .state
+            .lock()
+            .expect("lifecycle watch lock")
+            .cancelled_at
+    }
+
+    pub(crate) fn released_at(&self) -> Option<Instant> {
+        self.inner
+            .state
+            .lock()
+            .expect("lifecycle watch lock")
+            .released_at
+    }
+
+    pub(crate) async fn wait_cancellation(&self) -> Instant {
+        loop {
+            let notified = self.inner.changed.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if let Some(at) = self.cancelled_at() {
+                return at;
+            }
+            notified.await;
+        }
+    }
+
+    pub(crate) async fn wait_release(&self) -> Instant {
+        loop {
+            let notified = self.inner.changed.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if let Some(at) = self.released_at() {
+                return at;
+            }
+            notified.await;
+        }
+    }
+
+    pub(crate) fn hold_notifications(&self) {
+        let mut state = self.inner.state.lock().expect("lifecycle watch lock");
+        state.hold_notifications = true;
+    }
+
+    pub(crate) fn release_notifications(&self) {
+        let notify = {
+            let mut state = self.inner.state.lock().expect("lifecycle watch lock");
+            state.hold_notifications = false;
+            std::mem::take(&mut state.pending_notification)
+        };
+        if notify {
+            self.inner.changed.notify_waiters();
+        }
+    }
+}
+
 struct OperationRecord {
     id: LocalOperationId,
     /// The complete local target identity, when the operation was admitted by
@@ -1003,6 +1130,8 @@ struct OperationRecord {
     cleanup_done: bool,
     cleanup_running: bool,
     task: Option<JoinHandle<()>>,
+    #[cfg(test)]
+    lifecycle_watch: Option<LifecycleWatch>,
 }
 
 impl OperationRecord {
@@ -1046,6 +1175,8 @@ impl OperationRecord {
             cleanup_done: false,
             cleanup_running: false,
             task: None,
+            #[cfg(test)]
+            lifecycle_watch: None,
         }
     }
 
@@ -1073,6 +1204,10 @@ impl OperationRecord {
     fn retire(&mut self) {
         self.live.store(false, Ordering::Release);
         self.cancellation.cancel();
+        #[cfg(test)]
+        if let Some(watch) = &self.lifecycle_watch {
+            watch.record_cancellation(Instant::now());
+        }
         self.phase = Phase::Retiring;
     }
 
@@ -1349,7 +1484,17 @@ impl OwnerState {
     }
 
     fn release(&mut self, id: LocalOperationId) {
+        #[cfg(test)]
+        let watch = self
+            .records
+            .iter()
+            .find(|record| record.id == id)
+            .and_then(|record| record.lifecycle_watch.clone());
         self.records.retain(|record| record.id != id);
+        #[cfg(test)]
+        if let Some(watch) = watch {
+            watch.record_release(Instant::now());
+        }
         self.released = self.released.saturating_add(1);
     }
 
@@ -4009,6 +4154,34 @@ impl LocalOwner {
     #[cfg(test)]
     pub(crate) fn credit_commit_samples(&self) -> u32 {
         self.inner.gate.commit_samples()
+    }
+
+    /// Arm one test-only lifecycle witness for an existing retained operation.
+    ///
+    /// Registration happens under the owner lock before any drain, deadline or
+    /// explicit cancellation can transition the target. The witness records the
+    /// source instants of the first cancellation and exact record removal.
+    #[cfg(test)]
+    pub(crate) fn watch_lifecycle(
+        &self,
+        id: LocalOperationId,
+    ) -> Result<LifecycleWatch, LocalError> {
+        let mut state = self.inner.lock();
+        let record = state.record_mut(id).ok_or(LocalError::UnknownOperation)?;
+        match record.phase {
+            Phase::Opening | Phase::Active => {}
+            Phase::Queued => return Err(LocalError::Stale(id)),
+            Phase::Retiring => return Err(LocalError::Cancelled(id)),
+        }
+        if record.cancellation.is_cancelled() || !record.live.load(Ordering::Acquire) {
+            return Err(LocalError::Cancelled(id));
+        }
+        if record.lifecycle_watch.is_some() {
+            return Err(LocalError::InvalidConfiguration);
+        }
+        let watch = LifecycleWatch::new();
+        record.lifecycle_watch = Some(watch.clone());
+        Ok(watch)
     }
 
     /// Shorten one opening boundary so the acquisition deadline branch can be
