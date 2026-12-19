@@ -557,6 +557,8 @@ enum FakeReconcileMode {
 struct FakePublishPause {
     arrived: oneshot::Sender<()>,
     release: oneshot::Receiver<()>,
+    withhold_arrival: bool,
+    entered: Option<oneshot::Sender<()>>,
 }
 
 struct FakeAuthority {
@@ -610,8 +612,30 @@ impl FakeAuthority {
         *self.publish_pause.lock().unwrap() = Some(FakePublishPause {
             arrived,
             release: release_rx,
+            withhold_arrival: false,
+            entered: None,
         });
         (arrived_rx, release)
+    }
+
+    #[cfg(test)]
+    fn arm_publish_pause_withheld_arrival(
+        &self,
+    ) -> (
+        oneshot::Receiver<()>,
+        oneshot::Sender<()>,
+        oneshot::Receiver<()>,
+    ) {
+        let (arrived, arrived_rx) = oneshot::channel();
+        let (entered, entered_rx) = oneshot::channel();
+        let (release, release_rx) = oneshot::channel();
+        *self.publish_pause.lock().unwrap() = Some(FakePublishPause {
+            arrived,
+            release: release_rx,
+            withhold_arrival: true,
+            entered: Some(entered),
+        });
+        (arrived_rx, release, entered_rx)
     }
 
     fn publish_calls(&self) -> u64 {
@@ -768,7 +792,12 @@ impl WriterPublicationTransport for FakeAuthority {
             if mode == FakePublishMode::HoldUntilCancel {
                 let pause = self.publish_pause.lock().unwrap().take();
                 if let Some(pause) = pause {
-                    let _ = pause.arrived.send(());
+                    if let Some(entered) = pause.entered {
+                        let _ = entered.send(());
+                    }
+                    if !pause.withhold_arrival {
+                        let _ = pause.arrived.send(());
+                    }
                     tokio::select! {
                         biased;
                         () = cancel.cancelled() => {
@@ -793,7 +822,12 @@ impl WriterPublicationTransport for FakeAuthority {
             } else {
                 let pause = self.publish_pause.lock().unwrap().take();
                 if let Some(pause) = pause {
-                    let _ = pause.arrived.send(());
+                    if let Some(entered) = pause.entered {
+                        let _ = entered.send(());
+                    }
+                    if !pause.withhold_arrival {
+                        let _ = pause.arrived.send(());
+                    }
                     let _ = pause.release.await;
                 }
             }
@@ -1499,21 +1533,82 @@ fn workspace_names(workspace: &std::path::Path) -> Vec<String> {
     names
 }
 
-async fn wait_for(label: &str, mut predicate: impl FnMut() -> bool) {
-    for _ in 0..4096 {
-        if predicate() {
-            return;
-        }
-        tokio::task::yield_now().await;
-    }
-    panic!("{label} was not observed");
+async fn wait_records(world: &World, expected: usize) {
+    super::test_wait::wait_records(
+        world.lifecycle.owner(),
+        expected,
+        super::test_wait::LOCAL_WAIT_BOUND,
+    )
+    .await
+    .unwrap_or_else(|error| panic!("{error}"));
 }
 
-async fn wait_records(world: &World, expected: usize) {
-    wait_for("retained writer records", || {
-        world.lifecycle.owner().snapshot().records == expected
-    })
-    .await;
+async fn owner_wait_settled(world: &World, operation: super::LocalOperationId) {
+    super::test_wait::wait_settled(
+        world.lifecycle.owner(),
+        operation,
+        super::test_wait::LOCAL_WAIT_BOUND,
+    )
+    .await
+    .unwrap_or_else(|error| panic!("{error}"));
+}
+
+async fn owner_wait_released(world: &World, operation: super::LocalOperationId) {
+    super::test_wait::wait_released(
+        world.lifecycle.owner(),
+        operation,
+        super::test_wait::LOCAL_WAIT_BOUND,
+    )
+    .await
+    .unwrap_or_else(|error| panic!("{error}"));
+}
+
+const WRITER_PUB_T3_STAGE_WAIT_BOUND: Duration = super::test_wait::LOCAL_WAIT_BOUND;
+
+fn writer_pub_t3_stage_state(world: &World, target: Assignment, stage: &str) -> String {
+    let owner = world.lifecycle.owner().snapshot();
+    format!(
+        "stage={stage} shard={:?} assignment={target:?} last_owner_snapshot={owner:?} core_opens={} uploads={} publish_calls={} reconcile_calls={} cas_applied={}",
+        target.shard(),
+        world.lifecycle.core_opens(),
+        world.store.puts(),
+        world.authority.publish_calls(),
+        world.authority.reconcile_calls(),
+        world.authority.cas_applied(),
+    )
+}
+
+async fn writer_pub_t3_await_arrival(
+    world: &World,
+    target: Assignment,
+    first: &mut super::test_wait::OwnedTask<Result<WriterOperationOutcome, WriterOperationError>>,
+    arrived: oneshot::Receiver<()>,
+    stage: &str,
+    limit: Duration,
+) -> Result<(), String> {
+    super::test_wait::try_stage_arrival(
+        limit,
+        stage,
+        || writer_pub_t3_stage_state(world, target, stage),
+        arrived,
+        first.handle_mut(),
+    )
+    .await
+}
+
+async fn wait_assignment_released(world: &World, assignment: Assignment) {
+    let operations = world.lifecycle.owner().assignment_operations(assignment);
+    for operation in operations {
+        owner_wait_released(world, operation).await;
+    }
+    assert!(
+        world
+            .lifecycle
+            .owner()
+            .assignment_operations(assignment)
+            .is_empty(),
+        "exact assignment operations released"
+    );
 }
 
 struct PreparedPair {
@@ -1751,13 +1846,26 @@ fn install_replacement_b(
     target_b
 }
 
-async fn wait_cleanup_barrier(rx: &std::sync::mpsc::Receiver<()>) {
+async fn wait_cleanup_barrier(
+    rx: &std::sync::mpsc::Receiver<()>,
+    limit: std::time::Duration,
+) -> Result<(), String> {
+    let deadline = std::time::Instant::now() + limit;
     loop {
         match rx.try_recv() {
-            Ok(()) => return,
-            Err(std::sync::mpsc::TryRecvError::Empty) => tokio::task::yield_now().await,
+            Ok(()) => return Ok(()),
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                panic!("cleanup pause disconnected before arriving")
+                return Err(format!(
+                    "wait_cleanup_barrier timed out: operation=cleanup_barrier stage=pause channel=disconnected last_limit={limit:?}"
+                ));
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                if std::time::Instant::now() >= deadline {
+                    return Err(format!(
+                        "wait_cleanup_barrier timed out after {limit:?}: operation=cleanup_barrier stage=pause channel=empty"
+                    ));
+                }
+                tokio::task::yield_now().await;
             }
         }
     }
@@ -2395,8 +2503,10 @@ async fn writer_n8_capacity_cancel_pin_and_quarantine_hold_charges_until_release
         limited.lifecycle.status(target).observation,
         WriterObservation::Ready
     );
+    let old_operation = old_pin.operation();
     drop(old_pin);
-    wait_records(&limited, 0).await;
+    owner_wait_released(&limited, old_operation).await;
+    assert_eq!(limited.lifecycle.owner().snapshot().records, 0);
     assert_eq!(
         limited.lifecycle.reconcile(target).await.unwrap(),
         WriterObservation::Ready
@@ -2458,9 +2568,11 @@ async fn writer_n8_capacity_cancel_pin_and_quarantine_hold_charges_until_release
         assert_eq!(writer.confirmed_base(), &RemoteBaseGeneration::Empty);
     })
     .unwrap();
+    let held_operation = pin.operation();
     drop(pin);
     held.lifecycle.shutdown();
-    wait_records(&held, 0).await;
+    owner_wait_released(&held, held_operation).await;
+    assert_eq!(held.lifecycle.owner().snapshot().records, 0);
     assert_eq!(held.lifecycle.owner().snapshot().held.writer_slots(), 0);
     assert_eq!(workspace_entries(&held.workspace), 0);
     assert_eq!(
@@ -2478,10 +2590,16 @@ async fn writer_n8_capacity_cancel_pin_and_quarantine_hold_charges_until_release
         cleanup.lifecycle.reconcile(target).await.unwrap(),
         WriterObservation::Empty
     );
+    let cleanup_operation = cleanup.lifecycle.owner().assignment_operations(target)[0];
     cleanup.lifecycle.fail_next_workspace_removal();
     assert_eq!(
         cleanup.lifecycle.cancel(target).unwrap_err(),
         WriterError::CleanupPending
+    );
+    assert_eq!(
+        cleanup.lifecycle.owner().pending_cleanup(target),
+        Some(cleanup_operation),
+        "failed cleanup retains the exact pending record"
     );
     assert!(cleanup.lifecycle.owner().snapshot().cleanup_pending);
     assert_ne!(
@@ -2505,8 +2623,15 @@ async fn writer_n8_capacity_cancel_pin_and_quarantine_hold_charges_until_release
         cleanup.lifecycle.retry_cleanup(target).unwrap_err(),
         WriterError::CleanupPending
     );
+    assert_eq!(
+        cleanup.lifecycle.owner().pending_cleanup(target),
+        Some(cleanup_operation),
+        "refused retry keeps the same exact pending record"
+    );
     assert_eq!(workspace_entries(&cleanup.workspace), 2);
     cleanup.lifecycle.retry_cleanup(target).unwrap();
+    owner_wait_released(&cleanup, cleanup_operation).await;
+    assert_eq!(cleanup.lifecycle.owner().pending_cleanup(target), None);
     assert_eq!(workspace_names(&cleanup.workspace), vec!["operator-notes"]);
     assert!(sibling.join("keep").exists());
     assert!(!cleanup.lifecycle.owner().snapshot().cleanup_pending);
@@ -2698,8 +2823,17 @@ async fn writer_f1_terminal_loss_retires_exact_operation_after_held_pin_and_clea
     );
     assert_eq!(revoked.lifecycle.core_opens(), 1);
     assert_eq!(revoked.lifecycle.owner().snapshot().held.writer_slots(), 1);
+    let pinned_operation = pin.operation();
+    assert!(
+        revoked
+            .lifecycle
+            .owner()
+            .operation(pinned_operation)
+            .is_some()
+    );
     drop(pin);
-    wait_records(&revoked, 0).await;
+    owner_wait_released(&revoked, pinned_operation).await;
+    assert_eq!(revoked.lifecycle.owner().snapshot().records, 0);
     assert_eq!(workspace_entries(&revoked.workspace), 0);
     assert_eq!(revoked.lifecycle.owner().snapshot().held.writer_slots(), 0);
     assert_eq!(
@@ -2732,6 +2866,11 @@ async fn writer_f1_terminal_loss_retires_exact_operation_after_held_pin_and_clea
         cleanup.lifecycle.reconcile(target).await.unwrap_err(),
         WriterError::CleanupPending
     );
+    assert_eq!(
+        cleanup.lifecycle.owner().pending_cleanup(target),
+        Some(cleanup_operation),
+        "injected refusal retains the exact pending record"
+    );
     assert!(cleanup.lifecycle.owner().snapshot().cleanup_pending);
     assert!(
         cleanup
@@ -2755,8 +2894,9 @@ async fn writer_f1_terminal_loss_retires_exact_operation_after_held_pin_and_clea
     );
     assert_eq!(workspace_entries(&cleanup.workspace), 1);
     cleanup.lifecycle.retry_cleanup(target).unwrap();
-    wait_records(&cleanup, 0).await;
+    owner_wait_released(&cleanup, cleanup_operation).await;
     assert!(!cleanup.lifecycle.owner().snapshot().cleanup_pending);
+    assert_eq!(cleanup.lifecycle.owner().pending_cleanup(target), None);
     assert_eq!(workspace_entries(&cleanup.workspace), 0);
     assert_eq!(
         cleanup.lifecycle.status(target).observation,
@@ -2815,8 +2955,17 @@ async fn writer_f1_terminal_loss_retires_exact_operation_after_held_pin_and_clea
             .unwrap_err(),
         WriterError::NotReady
     );
+    let pinned_operation = old_pin.operation();
+    assert!(
+        replaced
+            .lifecycle
+            .owner()
+            .operation(pinned_operation)
+            .is_some()
+    );
     drop(old_pin);
-    wait_records(&replaced, 0).await;
+    owner_wait_released(&replaced, pinned_operation).await;
+    assert_eq!(replaced.lifecycle.owner().snapshot().records, 0);
     assert_eq!(workspace_entries(&replaced.workspace), 0);
     assert_eq!(replaced.lifecycle.owner().snapshot().held.writer_slots(), 0);
     assert_eq!(
@@ -3100,8 +3249,10 @@ async fn writer_f2_held_pin_successor_waits_for_capacity_and_release() {
         WriterError::NotReady
     );
     assert_eq!(workspace_entries(&world.workspace), 1);
+    let old_operation = old_pin.operation();
     drop(old_pin);
-    wait_records(&world, 0).await;
+    owner_wait_released(&world, old_operation).await;
+    assert_eq!(world.lifecycle.owner().snapshot().records, 0);
     assert_eq!(workspace_entries(&world.workspace), 0);
     assert_eq!(world.lifecycle.owner().snapshot().held.writer_slots(), 0);
     assert_eq!(
@@ -3362,12 +3513,17 @@ async fn writer_n8_cleanup_failure_quarantine_and_retry() {
         world.lifecycle.reconcile(target).await.unwrap(),
         WriterObservation::Empty
     );
+    let operation = world.lifecycle.owner().assignment_operations(target)[0];
     let workspace_before = workspace_entries(&world.workspace);
     assert_eq!(workspace_before, 1);
     world.lifecycle.fail_next_cleanup();
     assert_eq!(
         world.lifecycle.cancel(target).unwrap_err(),
         WriterError::CleanupPending
+    );
+    assert_eq!(
+        world.lifecycle.owner().pending_cleanup(target),
+        Some(operation)
     );
     assert!(world.lifecycle.owner().snapshot().cleanup_pending);
     assert_eq!(workspace_entries(&world.workspace), workspace_before);
@@ -3376,8 +3532,18 @@ async fn writer_n8_cleanup_failure_quarantine_and_retry() {
         WriterObservation::Released
     );
     // The exact owned cleanup is retried and only then releases the charge.
+    world.lifecycle.fail_next_cleanup();
+    assert_eq!(
+        world.lifecycle.retry_cleanup(target).unwrap_err(),
+        WriterError::CleanupPending
+    );
+    assert_eq!(
+        world.lifecycle.owner().pending_cleanup(target),
+        Some(operation)
+    );
     world.lifecycle.retry_cleanup(target).unwrap();
-    wait_records(&world, 0).await;
+    owner_wait_released(&world, operation).await;
+    assert_eq!(world.lifecycle.owner().pending_cleanup(target), None);
     assert!(!world.lifecycle.owner().snapshot().cleanup_pending);
     assert_eq!(workspace_entries(&world.workspace), 0);
     assert_eq!(
@@ -3720,9 +3886,11 @@ async fn writer_f3_regressive_held_pin_one_slot_capacity_and_cleanup_retry() {
     );
     assert_eq!(world.lifecycle.core_opens(), opens);
     assert_eq!(world.store.data_gets(), 0);
+    let pin_operation = pin.operation();
     assert_eq!(workspace_entries(&world.workspace), 1);
     drop(pin);
-    wait_records(&world, 0).await;
+    owner_wait_released(&world, pin_operation).await;
+    assert_eq!(world.lifecycle.owner().snapshot().records, 0);
     assert_eq!(workspace_entries(&world.workspace), 0);
     assert_eq!(world.lifecycle.owner().snapshot().held.writer_slots(), 0);
 
@@ -3760,6 +3928,11 @@ async fn writer_f3_regressive_held_pin_one_slot_capacity_and_cleanup_retry() {
         cleanup.lifecycle.reconcile(target).await.unwrap_err(),
         WriterError::CleanupPending
     );
+    assert_eq!(
+        cleanup.lifecycle.owner().pending_cleanup(target),
+        Some(cleanup_operation),
+        "first cleanup refusal retains the exact pending record"
+    );
     assert!(cleanup.lifecycle.owner().snapshot().cleanup_pending);
     assert_eq!(
         cleanup
@@ -3777,8 +3950,9 @@ async fn writer_f3_regressive_held_pin_one_slot_capacity_and_cleanup_retry() {
     assert_eq!(workspace_entries(&cleanup.workspace), 1);
     assert_not_ready_or_empty(cleanup.lifecycle.status(target));
     cleanup.lifecycle.retry_cleanup(target).unwrap();
-    wait_records(&cleanup, 0).await;
+    owner_wait_released(&cleanup, cleanup_operation).await;
     assert!(!cleanup.lifecycle.owner().snapshot().cleanup_pending);
+    assert_eq!(cleanup.lifecycle.owner().pending_cleanup(target), None);
     assert_eq!(workspace_entries(&cleanup.workspace), 0);
     assert_eq!(cleanup.lifecycle.owner().snapshot().held.writer_slots(), 0);
     assert_eq!(
@@ -3807,6 +3981,12 @@ async fn writer_f3_regressive_held_pin_one_slot_capacity_and_cleanup_retry() {
         cleanup.lifecycle.reconcile(target).await.unwrap_err(),
         WriterError::CleanupPending
     );
+    let provisional_operation = cleanup.lifecycle.owner().assignment_operations(target)[0];
+    assert_eq!(
+        cleanup.lifecycle.owner().pending_cleanup(target),
+        Some(provisional_operation),
+        "provisional cleanup refusal retains the exact transient record"
+    );
     assert!(cleanup.lifecycle.owner().snapshot().cleanup_pending);
     assert_eq!(cleanup.lifecycle.owner().snapshot().records, 1);
     assert_eq!(cleanup.lifecycle.owner().snapshot().held.writer_slots(), 1);
@@ -3817,8 +3997,9 @@ async fn writer_f3_regressive_held_pin_one_slot_capacity_and_cleanup_retry() {
     assert_eq!(workspace_entries(&cleanup.workspace), 0);
     assert_not_ready_or_empty(cleanup.lifecycle.status(target));
     cleanup.lifecycle.retry_cleanup(target).unwrap();
-    wait_records(&cleanup, 0).await;
+    owner_wait_released(&cleanup, provisional_operation).await;
     assert!(!cleanup.lifecycle.owner().snapshot().cleanup_pending);
+    assert_eq!(cleanup.lifecycle.owner().pending_cleanup(target), None);
     assert_eq!(cleanup.lifecycle.owner().snapshot().held.writer_slots(), 0);
     assert_eq!(cleanup.store.puts(), 0);
 
@@ -3864,14 +4045,14 @@ async fn writer_f3_same_shard_replacement_transfers_floor_and_foreign_shard_is_u
     );
     assert_eq!(world.lifecycle.core_opens(), opens + 1);
     assert_eq!(world.store.puts(), 0);
-    wait_for("old assignment retired", || {
+    owner_wait_released(&world, old_operation).await;
+    assert!(
         world
             .lifecycle
             .owner()
             .assignment_operations(target)
             .is_empty()
-    })
-    .await;
+    );
     let new_operation = world
         .lifecycle
         .owner()
@@ -3948,14 +4129,7 @@ async fn writer_f3_same_shard_replacement_transfers_floor_and_foreign_shard_is_u
         foreign_world.lifecycle.reconcile(target).await.unwrap_err(),
         WriterError::RegressiveAuthority
     );
-    wait_for("shard zero old operation released", || {
-        foreign_world
-            .lifecycle
-            .owner()
-            .assignment_operations(target)
-            .is_empty()
-    })
-    .await;
+    wait_assignment_released(&foreign_world, target).await;
     assert_eq!(
         foreign_world
             .lifecycle
@@ -3971,14 +4145,7 @@ async fn writer_f3_same_shard_replacement_transfers_floor_and_foreign_shard_is_u
         foreign_world.lifecycle.reconcile(target).await.unwrap_err(),
         WriterError::RegressiveAuthority
     );
-    wait_for("shard zero provisional released", || {
-        foreign_world
-            .lifecycle
-            .owner()
-            .assignment_operations(target)
-            .is_empty()
-    })
-    .await;
+    wait_assignment_released(&foreign_world, target).await;
     assert_eq!(
         foreign_world
             .lifecycle
@@ -4069,10 +4236,16 @@ async fn writer_f1_older_desired_view_preserves_released_floor() {
         fake.insert_raw(&pointer_key(shard(1)).unwrap(), &stale_bytes_flow);
         store.reset();
         let installed_reject = lifecycle.reconcile(target_b).await;
-        wait_for("B released after regressive QPUB", || {
-            lifecycle.owner().assignment_operations(target_b).is_empty()
-        })
-        .await;
+        for b_operation in lifecycle.owner().assignment_operations(target_b) {
+            super::test_wait::wait_released(
+                lifecycle.owner(),
+                b_operation,
+                super::test_wait::LOCAL_WAIT_BOUND,
+            )
+            .await
+            .unwrap();
+        }
+        assert!(lifecycle.owner().assignment_operations(target_b).is_empty());
         let reject_opens = lifecycle.core_opens();
         let reject_data = store.data_gets();
         let reject_qpub = store.qpub_gets();
@@ -4321,14 +4494,14 @@ async fn writer_f1_newer_same_shard_replacement_preserves_ordered_floor() {
     );
     assert_eq!(world.lifecycle.core_opens(), opens + 1);
     assert_eq!(world.store.puts(), 0);
-    wait_for("old assignment retired", || {
+    owner_wait_released(&world, old_operation).await;
+    assert!(
         world
             .lifecycle
             .owner()
             .assignment_operations(target)
             .is_empty()
-    })
-    .await;
+    );
     let new_operation = world
         .lifecycle
         .owner()
@@ -4476,14 +4649,7 @@ async fn writer_f1_stale_provisional_selection_refuses_before_core_open() {
         result_a.unwrap_err(),
         WriterError::Proof(ProofFailure::SourceUnavailable)
     );
-    wait_for("A provisional selection released", || {
-        world
-            .lifecycle
-            .owner()
-            .assignment_operations(target_a)
-            .is_empty()
-    })
-    .await;
+    wait_assignment_released(&world, target_a).await;
     assert_eq!(world.lifecycle.core_opens(), opens);
     assert_eq!(world.store.data_gets(), 0);
     assert_eq!(world.store.puts(), 0);
@@ -4560,14 +4726,7 @@ async fn writer_f1_newer_view_between_revalidation_and_publication_refuses() {
         result_a.unwrap_err(),
         WriterError::Proof(ProofFailure::SourceUnavailable)
     );
-    wait_for("A publication operation released", || {
-        world
-            .lifecycle
-            .owner()
-            .assignment_operations(target_a)
-            .is_empty()
-    })
-    .await;
+    wait_assignment_released(&world, target_a).await;
     assert_eq!(world.lifecycle.core_opens(), opens + 1);
     assert_eq!(world.store.data_gets(), 0);
     assert_eq!(world.store.puts(), 0);
@@ -5224,12 +5383,9 @@ async fn writer_f1_cleanup_pause_allows_unrelated_bookkeeping_and_keeps_charge()
     world.store.reset();
     let lifecycle_b = Arc::clone(&world.lifecycle);
     let b_task = tokio::spawn(async move { lifecycle_b.reconcile(new_assignment).await });
-    tokio::time::timeout(
-        Duration::from_secs(30),
-        wait_cleanup_barrier(&cleanup_arrived),
-    )
-    .await
-    .expect("A cleanup reaches its bounded pause");
+    wait_cleanup_barrier(&cleanup_arrived, Duration::from_secs(10))
+        .await
+        .unwrap_or_else(|error| panic!("{error}"));
 
     let paused = world.lifecycle.owner().operation(old_operation).unwrap();
     assert_eq!(paused.phase, super::Phase::Retiring);
@@ -5918,14 +6074,32 @@ async fn writer_pub_t3_materialization_limit_pending_serialization_and_competing
 
     let (arrived, release) = world.authority.arm_publish_pause();
     let first_lifecycle = Arc::clone(&world.lifecycle);
-    let first = tokio::spawn(async move {
+    let mut first = super::test_wait::OwnedTask::new(tokio::spawn(async move {
         first_lifecycle
             .operate_write(target_a, Some(insert_batch("a1", "alpha")))
             .await
-    });
-    arrived
-        .await
-        .expect("first publish parked after preparation");
+    }));
+    if let Err(error) = writer_pub_t3_await_arrival(
+        &world,
+        target_a,
+        &mut first,
+        arrived,
+        "writer_pub_t3 first publication arrival",
+        WRITER_PUB_T3_STAGE_WAIT_BOUND,
+    )
+    .await
+    {
+        if !first.is_finished() {
+            super::test_wait::abort_and_reap_stage_task(
+                first.handle_mut(),
+                WRITER_PUB_T3_STAGE_WAIT_BOUND,
+                "writer_pub_t3 first publication arrival cleanup",
+                || writer_pub_t3_stage_state(&world, target_a, "first publication arrival cleanup"),
+            )
+            .await;
+        }
+        panic!("{error}");
+    }
     assert_eq!(world.authority.publish_calls(), 1);
     assert_eq!(world.authority.cas_applied(), 0);
     assert_eq!(
@@ -5971,36 +6145,88 @@ async fn writer_pub_t3_materialization_limit_pending_serialization_and_competing
         1
     );
 
-    // A simultaneous same-shard changed operation waits on the lane and does
-    // not prepare a second candidate while the first is pending.
-    let second_lifecycle = Arc::clone(&world.lifecycle);
-    let mut second = tokio::spawn(async move {
-        second_lifecycle
-            .operate_write(target_a, Some(insert_batch("a2", "alpha2")))
-            .await
-    });
-    tokio::select! {
-        result = &mut second => panic!("same-shard operation progressed while pending: {result:?}"),
-        _ = tokio::task::yield_now() => {}
-    }
-    assert_eq!(world.lifecycle.core_opens(), opens);
-    assert_eq!(world.store.puts(), puts_before);
-    assert_eq!(world.authority.publish_calls(), 1);
+    // A simultaneous same-shard changed operation reaches the same-assignment
+    // lane synchronously and remains directly Pending without preparing a
+    // second candidate while the first is pending.
+    use std::future::Future;
+    use std::task::{Context, Poll};
+    let waker = std::task::Waker::noop();
+    let mut context = Context::from_waker(waker);
+    let mut second = Box::pin(
+        world
+            .lifecycle
+            .operate_write(target_a, Some(insert_batch("a2", "alpha2"))),
+    );
+    assert!(
+        matches!(second.as_mut().poll(&mut context), Poll::Pending),
+        "second same-shard operation must block at the lane lock"
+    );
+    assert_eq!(world.lifecycle.core_opens(), opens, "no extra Core open");
+    assert_eq!(world.store.puts(), puts_before, "no extra local upload");
+    assert_eq!(
+        world.authority.publish_calls(),
+        1,
+        "no extra CAS submission"
+    );
+    assert_eq!(
+        world.authority.cas_applied(),
+        0,
+        "first publication is still parked"
+    );
     assert_ne!(
         world.lifecycle.status(target_a).observation,
         WriterObservation::Ready
     );
 
     release.send(()).expect("release first publish");
-    let first_outcome = first.await.expect("first join").expect("first result");
+    let first_join = match super::test_wait::try_bounded_stage_wait(
+        WRITER_PUB_T3_STAGE_WAIT_BOUND,
+        "writer_pub_t3 first publication completion",
+        || writer_pub_t3_stage_state(&world, target_a, "first publication completion"),
+        first.handle_mut(),
+    )
+    .await
+    {
+        Ok(joined) => joined,
+        Err(error) => {
+            drop(second);
+            if !first.is_finished() {
+                super::test_wait::abort_and_reap_stage_task(
+                    first.handle_mut(),
+                    WRITER_PUB_T3_STAGE_WAIT_BOUND,
+                    "writer_pub_t3 first publication completion cleanup",
+                    || {
+                        writer_pub_t3_stage_state(
+                            &world,
+                            target_a,
+                            "first publication completion cleanup",
+                        )
+                    },
+                )
+                .await;
+            }
+            panic!("{error}");
+        }
+    };
+    let first_outcome = first_join.expect("first join").expect("first result");
     assert!(matches!(
         first_outcome,
         WriterOperationOutcome::Confirmed { generation: 1, .. }
     ));
-    let second_outcome = second.await.expect("second join").expect("second result");
+    let second_outcome = match super::test_wait::try_bounded_stage_wait(
+        WRITER_PUB_T3_STAGE_WAIT_BOUND,
+        "writer_pub_t3 second publication completion",
+        || writer_pub_t3_stage_state(&world, target_a, "second publication completion"),
+        second,
+    )
+    .await
+    {
+        Ok(result) => result,
+        Err(error) => panic!("{error}"),
+    };
     assert!(matches!(
         second_outcome,
-        WriterOperationOutcome::Confirmed { generation: 2, .. }
+        Ok(WriterOperationOutcome::Confirmed { generation: 2, .. })
     ));
     assert_eq!(world.authority.cas_applied(), 2);
     assert_eq!(world.lifecycle.core_opens(), opens + 1, "one rollover open");
@@ -6047,24 +6273,104 @@ async fn writer_pub_t3_materialization_limit_pending_serialization_and_competing
     );
     let (arrived, release) = first_world.authority.arm_publish_pause();
     let old_lifecycle = Arc::clone(&first_world.lifecycle);
-    let old_call = tokio::spawn(async move {
+    let mut old_call = super::test_wait::OwnedTask::new(tokio::spawn(async move {
         old_lifecycle
             .operate_write(target_a, Some(insert_batch("old", "epsilon")))
             .await
-    });
-    arrived.await.expect("old attempt parked before CAS");
-    let winner = second_world
-        .lifecycle
-        .operate_write(target_a, Some(insert_batch("winner", "omega")))
-        .await
-        .expect("winner publication");
+    }));
+    if let Err(error) = writer_pub_t3_await_arrival(
+        &first_world,
+        target_a,
+        &mut old_call,
+        arrived,
+        "writer_pub_t3 competing old-attempt arrival",
+        WRITER_PUB_T3_STAGE_WAIT_BOUND,
+    )
+    .await
+    {
+        if !old_call.is_finished() {
+            super::test_wait::abort_and_reap_stage_task(
+                old_call.handle_mut(),
+                WRITER_PUB_T3_STAGE_WAIT_BOUND,
+                "writer_pub_t3 competing old-attempt arrival cleanup",
+                || {
+                    writer_pub_t3_stage_state(
+                        &first_world,
+                        target_a,
+                        "competing old-attempt arrival cleanup",
+                    )
+                },
+            )
+            .await;
+        }
+        panic!("{error}");
+    }
+    let winner = match super::test_wait::try_bounded_stage_wait(
+        WRITER_PUB_T3_STAGE_WAIT_BOUND,
+        "writer_pub_t3 competing winner completion",
+        || writer_pub_t3_stage_state(&second_world, target_a, "competing winner completion"),
+        second_world
+            .lifecycle
+            .operate_write(target_a, Some(insert_batch("winner", "omega"))),
+    )
+    .await
+    {
+        Ok(result) => result,
+        Err(error) => {
+            drop(release);
+            if !old_call.is_finished() {
+                super::test_wait::abort_and_reap_stage_task(
+                    old_call.handle_mut(),
+                    WRITER_PUB_T3_STAGE_WAIT_BOUND,
+                    "writer_pub_t3 competing winner completion cleanup",
+                    || {
+                        writer_pub_t3_stage_state(
+                            &first_world,
+                            target_a,
+                            "competing winner completion cleanup",
+                        )
+                    },
+                )
+                .await;
+            }
+            panic!("{error}");
+        }
+    }
+    .expect("winner publication");
     assert!(matches!(
         winner,
         WriterOperationOutcome::Confirmed { generation: 1, .. }
     ));
     release.send(()).expect("release losing old attempt");
-    let loser = old_call
-        .await
+    let loser_join = match super::test_wait::try_bounded_stage_wait(
+        WRITER_PUB_T3_STAGE_WAIT_BOUND,
+        "writer_pub_t3 competing loser completion",
+        || writer_pub_t3_stage_state(&first_world, target_a, "competing loser completion"),
+        old_call.handle_mut(),
+    )
+    .await
+    {
+        Ok(joined) => joined,
+        Err(error) => {
+            if !old_call.is_finished() {
+                super::test_wait::abort_and_reap_stage_task(
+                    old_call.handle_mut(),
+                    WRITER_PUB_T3_STAGE_WAIT_BOUND,
+                    "writer_pub_t3 competing loser completion cleanup",
+                    || {
+                        writer_pub_t3_stage_state(
+                            &first_world,
+                            target_a,
+                            "competing loser completion cleanup",
+                        )
+                    },
+                )
+                .await;
+            }
+            panic!("{error}");
+        }
+    };
+    let loser = loser_join
         .expect("loser join")
         .expect("loser typed outcome");
     assert_eq!(loser, WriterOperationOutcome::Rejected);
@@ -6096,6 +6402,249 @@ async fn writer_pub_t3_materialization_limit_pending_serialization_and_competing
         losing_attempt.candidate().manifest().digest.to_hex()
     );
     assert!(fake.contains(&ObjectKey::parse(losing_manifest_key).unwrap()));
+}
+
+#[tokio::test]
+async fn writer_pub_t3_withheld_arrival_and_completion_are_bounded_and_cleaned() {
+    let limit = Duration::from_millis(100);
+    let target = assignment(0);
+
+    // Withheld arrival: the publish handler reaches the paused stage and
+    // retains the arrival sender without sending its event. The stage wait
+    // times out with exact work counters and no forbidden extra work.
+    let arrival_world = World::new("pub-t3-withheld-arrival", false, 2, 1).await;
+    assert_eq!(
+        arrival_world.lifecycle.reconcile(target).await.unwrap(),
+        WriterObservation::Empty
+    );
+    let opens_before = arrival_world.lifecycle.core_opens();
+    let (arrived, release, entered) = arrival_world.authority.arm_publish_pause_withheld_arrival();
+    let first_lifecycle = Arc::clone(&arrival_world.lifecycle);
+    let mut first = super::test_wait::OwnedTask::new(tokio::spawn(async move {
+        first_lifecycle
+            .operate_write(target, Some(insert_batch("a1", "alpha")))
+            .await
+    }));
+    super::test_wait::try_bounded_stage_wait(
+        super::test_wait::LOCAL_WAIT_BOUND,
+        "writer_pub_t3 withheld arrival stage entry",
+        || writer_pub_t3_stage_state(&arrival_world, target, "withheld arrival stage entry"),
+        entered,
+    )
+    .await
+    .expect("withheld arrival stage entry bound")
+    .expect("publish handler reached paused stage");
+    let entered_state = writer_pub_t3_stage_state(&arrival_world, target, "withheld arrival stage");
+    assert_eq!(arrival_world.authority.publish_calls(), 1);
+    assert_eq!(arrival_world.authority.cas_applied(), 0);
+    assert_eq!(arrival_world.lifecycle.core_opens(), opens_before);
+    let puts_at_stage = arrival_world.store.puts();
+    assert!(
+        puts_at_stage > 0,
+        "prepared candidate uploads reached publish: {puts_at_stage}"
+    );
+    assert_eq!(
+        arrival_world
+            .lifecycle
+            .owner()
+            .snapshot()
+            .held
+            .materialization_slots(),
+        1
+    );
+    let error = tokio::time::timeout(
+        Duration::from_secs(5),
+        writer_pub_t3_await_arrival(
+            &arrival_world,
+            target,
+            &mut first,
+            arrived,
+            "writer_pub_t3 withheld arrival",
+            limit,
+        ),
+    )
+    .await
+    .expect("outer disposable safety watchdog must not fire before the inner stage bound")
+    .expect_err("retained arrival sender must not satisfy arrival");
+    assert!(
+        error.contains("timed out")
+            && error.contains("stage=writer_pub_t3 withheld arrival")
+            && error.contains("publish_calls=1")
+            && error.contains("cas_applied=0")
+            && error.contains(&format!("uploads={puts_at_stage}"))
+            && error.contains(&format!("core_opens={opens_before}"))
+            && error.contains("last_owner_snapshot="),
+        "{error}"
+    );
+    let after_timeout_state =
+        writer_pub_t3_stage_state(&arrival_world, target, "withheld arrival after timeout");
+    assert!(
+        after_timeout_state
+            .contains(&entered_state[entered_state.find("last_owner_snapshot=").unwrap()..]),
+        "no work changed during withheld arrival wait: before={entered_state} after={after_timeout_state}"
+    );
+    assert_eq!(arrival_world.authority.publish_calls(), 1);
+    assert_eq!(arrival_world.authority.cas_applied(), 0);
+    assert_eq!(arrival_world.store.puts(), puts_at_stage);
+    assert_eq!(arrival_world.lifecycle.core_opens(), opens_before);
+    assert!(!first.is_finished(), "withheld arrival owner still parked");
+    super::test_wait::abort_and_reap_stage_task(
+        first.handle_mut(),
+        super::test_wait::LOCAL_WAIT_BOUND,
+        "writer_pub_t3 withheld arrival cleanup",
+        || writer_pub_t3_stage_state(&arrival_world, target, "withheld arrival cleanup"),
+    )
+    .await;
+    assert!(first.is_finished(), "aborted arrival owner reaped");
+    drop(release);
+
+    // Post-arrival stalled completion: arrival succeeds, the release sender is
+    // retained, and the first spawned join times out with last owner and work
+    // counters. No extra publication or CAS occurs before cleanup.
+    let completion_world = World::new("pub-t3-stalled-completion", false, 2, 1).await;
+    assert_eq!(
+        completion_world.lifecycle.reconcile(target).await.unwrap(),
+        WriterObservation::Empty
+    );
+    let (arrived, release) = completion_world.authority.arm_publish_pause();
+    let first_lifecycle = Arc::clone(&completion_world.lifecycle);
+    let mut first = super::test_wait::OwnedTask::new(tokio::spawn(async move {
+        first_lifecycle
+            .operate_write(target, Some(insert_batch("a1", "alpha")))
+            .await
+    }));
+    writer_pub_t3_await_arrival(
+        &completion_world,
+        target,
+        &mut first,
+        arrived,
+        "writer_pub_t3 stalled completion arrival",
+        super::test_wait::LOCAL_WAIT_BOUND,
+    )
+    .await
+    .expect("arrival precedes stalled completion");
+    let completion_puts = completion_world.store.puts();
+    let completion_opens = completion_world.lifecycle.core_opens();
+    let error = tokio::time::timeout(
+        Duration::from_secs(5),
+        super::test_wait::try_bounded_stage_wait(
+            limit,
+            "writer_pub_t3 stalled first completion",
+            || writer_pub_t3_stage_state(&completion_world, target, "stalled first completion"),
+            first.handle_mut(),
+        ),
+    )
+    .await
+    .expect("outer disposable safety watchdog must not fire before the inner stage bound")
+    .expect_err("retained release must stall first completion");
+    assert!(
+        error.contains("timed out")
+            && error.contains("stage=writer_pub_t3 stalled first completion")
+            && error.contains("publish_calls=1")
+            && error.contains("cas_applied=0")
+            && error.contains(&format!("uploads={completion_puts}"))
+            && error.contains(&format!("core_opens={completion_opens}"))
+            && error.contains("last_owner_snapshot="),
+        "{error}"
+    );
+    assert_eq!(completion_world.authority.publish_calls(), 1);
+    assert_eq!(completion_world.authority.cas_applied(), 0);
+    assert_eq!(completion_world.store.puts(), completion_puts);
+    assert_eq!(completion_world.lifecycle.core_opens(), completion_opens);
+    assert_eq!(
+        completion_world
+            .lifecycle
+            .owner()
+            .snapshot()
+            .held
+            .materialization_slots(),
+        1
+    );
+    super::test_wait::abort_and_reap_stage_task(
+        first.handle_mut(),
+        super::test_wait::LOCAL_WAIT_BOUND,
+        "writer_pub_t3 stalled first completion cleanup",
+        || writer_pub_t3_stage_state(&completion_world, target, "stalled first cleanup"),
+    )
+    .await;
+    assert!(first.is_finished(), "aborted completion owner reaped");
+    drop(release);
+
+    // Post-arrival stalled inline second completion: the second same-shard
+    // operation remains directly Pending behind the held first lane and its
+    // completion wait times out without preparing or submitting extra work.
+    let second_world = World::new("pub-t3-stalled-second", false, 2, 1).await;
+    assert_eq!(
+        second_world.lifecycle.reconcile(target).await.unwrap(),
+        WriterObservation::Empty
+    );
+    let (arrived, release) = second_world.authority.arm_publish_pause();
+    let first_lifecycle = Arc::clone(&second_world.lifecycle);
+    let mut first = super::test_wait::OwnedTask::new(tokio::spawn(async move {
+        first_lifecycle
+            .operate_write(target, Some(insert_batch("a1", "alpha")))
+            .await
+    }));
+    writer_pub_t3_await_arrival(
+        &second_world,
+        target,
+        &mut first,
+        arrived,
+        "writer_pub_t3 stalled second arrival",
+        super::test_wait::LOCAL_WAIT_BOUND,
+    )
+    .await
+    .expect("first arrival precedes second pending");
+    use std::future::Future;
+    use std::task::{Context, Poll};
+    let waker = std::task::Waker::noop();
+    let mut context = Context::from_waker(waker);
+    let mut second = Box::pin(
+        second_world
+            .lifecycle
+            .operate_write(target, Some(insert_batch("a2", "alpha2"))),
+    );
+    assert!(
+        matches!(second.as_mut().poll(&mut context), Poll::Pending),
+        "second same-shard operation blocks at the lane lock"
+    );
+    let second_puts = second_world.store.puts();
+    let second_opens = second_world.lifecycle.core_opens();
+    let error = tokio::time::timeout(
+        Duration::from_secs(5),
+        super::test_wait::try_bounded_stage_wait(
+            limit,
+            "writer_pub_t3 stalled second completion",
+            || writer_pub_t3_stage_state(&second_world, target, "stalled second completion"),
+            second,
+        ),
+    )
+    .await
+    .expect("outer disposable safety watchdog must not fire before the inner stage bound")
+    .expect_err("held first lane must stall second completion");
+    assert!(
+        error.contains("timed out")
+            && error.contains("stage=writer_pub_t3 stalled second completion")
+            && error.contains("publish_calls=1")
+            && error.contains("cas_applied=0")
+            && error.contains(&format!("uploads={second_puts}"))
+            && error.contains(&format!("core_opens={second_opens}"))
+            && error.contains("last_owner_snapshot="),
+        "{error}"
+    );
+    assert_eq!(second_world.authority.publish_calls(), 1);
+    assert_eq!(second_world.authority.cas_applied(), 0);
+    assert_eq!(second_world.store.puts(), second_puts);
+    assert_eq!(second_world.lifecycle.core_opens(), second_opens);
+    super::test_wait::abort_and_reap_stage_task(
+        first.handle_mut(),
+        super::test_wait::LOCAL_WAIT_BOUND,
+        "writer_pub_t3 stalled second cleanup",
+        || writer_pub_t3_stage_state(&second_world, target, "stalled second cleanup"),
+    )
+    .await;
+    assert!(first.is_finished(), "aborted second-lane owner reaped");
+    drop(release);
 }
 
 #[tokio::test]
@@ -7016,10 +7565,8 @@ async fn writer_f1_pending_settlement_isolated_from_successor_handle_and_block()
         .unwrap();
     drop(guard);
     drop(old_pin);
-    wait_for("old pinned operation released", || {
-        world.lifecycle.owner().operation(old_operation).is_none()
-    })
-    .await;
+    owner_wait_released(&world, old_operation).await;
+    assert!(world.lifecycle.owner().operation(old_operation).is_none());
     assert_eq!(
         world.lifecycle.owner().assignment_operations(target),
         vec![successor_operation]
@@ -8968,12 +9515,9 @@ async fn writer_probe_slot_revalidates_during_replacement_cleanup_pause() {
     world.store.reset();
     let lifecycle_b = Arc::clone(&world.lifecycle);
     let b_task = tokio::spawn(async move { lifecycle_b.reconcile(new_assignment).await });
-    tokio::time::timeout(
-        Duration::from_secs(30),
-        wait_cleanup_barrier(&cleanup_arrived),
-    )
-    .await
-    .expect("A cleanup reaches its bounded pause");
+    wait_cleanup_barrier(&cleanup_arrived, Duration::from_secs(10))
+        .await
+        .unwrap_or_else(|error| panic!("{error}"));
 
     // The old operation is retiring and cleanup-pending. Neither a probe of
     // the retiring assignment nor one of the not-yet-installed successor can
@@ -9043,6 +9587,7 @@ async fn writer_two_phase_fence_closes_admission_before_exact_retire() {
         WriterObservation::Empty
     );
     let pin = world.lifecycle.begin_new_work(target).await.unwrap();
+    let operation = pin.operation();
     let before = world.lifecycle.owner().snapshot();
     assert_eq!(before.records, 1);
     assert_eq!(before.pins, 1);
@@ -9077,15 +9622,42 @@ async fn writer_two_phase_fence_closes_admission_before_exact_retire() {
         WriterObservation::Released
     );
 
+    // The held pin retains the exact operation: the shared bounded wait must
+    // name that record and its owner state rather than releasing prematurely.
+    let retained = world
+        .lifecycle
+        .owner()
+        .operation(operation)
+        .expect("held pin retains the exact operation");
+    assert_eq!(retained.pins, 1);
+    assert!(retained.phase != super::Phase::Queued);
+    let error = super::test_wait::wait_released(
+        world.lifecycle.owner(),
+        operation,
+        Duration::from_millis(50),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        error.contains("wait_released timed out")
+            && error.contains(&format!("operation={operation:?}"))
+            && error.contains("expected=released")
+            && error.contains("last_record=Some")
+            && error.contains("pins: 1")
+            && error.contains("last_owner_snapshot=")
+            && error.contains("records: 1"),
+        "{error}"
+    );
+    assert!(world.lifecycle.owner().operation(operation).is_some());
+    assert_eq!(world.lifecycle.owner().snapshot().records, 1);
+
     drop(pin);
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while world.lifecycle.status(target).observation != WriterObservation::Released {
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "pinned writer operation did not release after pin drop"
-        );
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    owner_wait_released(&world, operation).await;
+    assert_eq!(
+        world.lifecycle.status(target).observation,
+        WriterObservation::Released,
+        "pinned writer operation releases only after pin drop"
+    );
     assert_eq!(world.lifecycle.owner().snapshot().records, 0);
     assert_eq!(
         world.lifecycle.probe_slot(&request),
@@ -9141,4 +9713,27 @@ async fn writer_100_completed_stable_cycles_reuse_one_open_and_workspace() {
         .map(|entry| entry.unwrap().file_name())
         .collect::<Vec<_>>();
     assert_eq!(entries_after, entries_before);
+}
+
+#[tokio::test]
+async fn writer_f1_cleanup_barrier_withheld_event_fails_with_channel_state() {
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    let error = wait_cleanup_barrier(&rx, Duration::from_millis(50))
+        .await
+        .unwrap_err();
+    assert!(
+        error.contains("wait_cleanup_barrier")
+            && error.contains("operation=cleanup_barrier")
+            && error.contains("channel=empty"),
+        "{error}"
+    );
+    tx.send(()).expect("send cleanup arrival");
+    wait_cleanup_barrier(&rx, Duration::from_millis(500))
+        .await
+        .expect("arrived cleanup barrier succeeds");
+    drop(tx);
+    let error = wait_cleanup_barrier(&rx, Duration::from_millis(50))
+        .await
+        .unwrap_err();
+    assert!(error.contains("channel=disconnected"), "{error}");
 }

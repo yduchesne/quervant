@@ -2008,6 +2008,28 @@ impl GuardedObjectStore {
             self.deletes.load(Ordering::SeqCst),
         )
     }
+
+    async fn wait_pause(slot: &Mutex<Option<StorePause>>) -> Result<(), ConditionalWriteError> {
+        let pause = slot.lock().unwrap().take();
+        let Some(pause) = pause else {
+            return Ok(());
+        };
+        crate::host::test_support::await_stage_release(
+            pause.arrived,
+            pause.release,
+            Duration::from_secs(10),
+        )
+        .await
+        .map_err(|failure| {
+            let error = match failure {
+                crate::host::test_support::StageGateError::SenderLost => {
+                    ObjectStoreError::Cancelled
+                }
+                crate::host::test_support::StageGateError::Expired => ObjectStoreError::Timeout,
+            };
+            ConditionalWriteError::OutcomeUnknown(error)
+        })
+    }
 }
 
 impl ObjectStore for GuardedObjectStore {
@@ -2084,23 +2106,18 @@ impl ConditionalObjectStore for GuardedObjectStore {
     ) -> Result<(), ConditionalWriteError> {
         // Take the pause out of the lock before awaiting so a parked call
         // never holds the mutex across a suspension point.
-        let pause = self.pre_cas.lock().unwrap().take();
-        if let Some(pause) = pause {
-            let _ = pause.arrived.send(());
-            let _ = tokio::time::timeout(Duration::from_secs(10), pause.release).await;
-        }
+        Self::wait_pause(&self.pre_cas).await?;
         // Count only forwarded provider submissions, never a parked call.
         self.swaps.fetch_add(1, Ordering::SeqCst);
         let result = self
             .inner
             .compare_and_swap(key, expected_version, content, body, limits)
             .await;
-        let pause = self.post_cas.lock().unwrap().take();
-        if let Some(pause) = pause {
-            let _ = pause.arrived.send(());
-            let _ = tokio::time::timeout(Duration::from_secs(10), pause.release).await;
+        let gate = Self::wait_pause(&self.post_cas).await;
+        match gate {
+            Ok(()) => result,
+            Err(error) => Err(error),
         }
-        result
     }
 }
 
@@ -2939,7 +2956,7 @@ async fn installation_t7_cancellation_before_and_after_possible_submission() {
         arrived = arrived => arrived.expect("pre-CAS arrival"),
     }
     drop(future);
-    let _ = release.send(());
+    drop(release);
     assert_eq!(store.swaps(), 0);
     assert_eq!(
         fixture.pointer_object(0),
@@ -2982,7 +2999,7 @@ async fn installation_t7_cancellation_before_and_after_possible_submission() {
         arrived = arrived => arrived.expect("post-CAS arrival"),
     }
     drop(future);
-    let _ = release.send(());
+    drop(release);
     assert_eq!(store.swaps(), 1);
     let applied = installed_pointer(shard, 1, 1, 1).encode().unwrap();
     assert_eq!(fixture.pointer_object(0), applied);
@@ -3666,5 +3683,443 @@ async fn writer_observation_returns_typed_grant_binding_and_refuses_missing_or_r
             .await
             .unwrap_err(),
         ControlError::Revoked
+    );
+}
+
+fn poll_pending<F: std::future::Future>(mut future: std::pin::Pin<&mut F>, label: &str) {
+    let waker = std::task::Waker::noop();
+    let mut context = std::task::Context::from_waker(waker);
+    assert!(
+        matches!(
+            std::future::Future::poll(future.as_mut(), &mut context),
+            std::task::Poll::Pending
+        ),
+        "{label}: expected Pending while parked at its stage gate"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn installation_stage_gates_pre_and_post_cas_never_fall_through() {
+    let fixture = Fixture::ready(1).await;
+    let key = pointer_key(fixture.shard(0)).unwrap();
+    let limits = TransferLimits::new(512);
+    let base = fixture.objects.object(&key).expect("base pointer");
+    let store = std::sync::Arc::new(fixture.guarded());
+
+    // Pre-CAS sender loss: exact arrival, zero forwarded calls, no effect.
+    let next = {
+        let mut bytes = base.clone();
+        bytes.push(0x01);
+        bytes
+    };
+    let descriptor = ContentDescriptor::of(&next);
+    let version = store
+        .read_versioned(&key, &limits)
+        .await
+        .expect("version")
+        .version;
+    let (arrived, release) = store.arm_pre_cas();
+    let mut future = Box::pin(store.compare_and_swap(&key, &version, &descriptor, &next, &limits));
+    tokio::select! {
+        result = &mut future => panic!(
+            "stage=pre-cas case=sender-loss fell through before arrival: {result:?}"
+        ),
+        arrived = arrived => arrived.expect("pre-CAS arrival"),
+    }
+    assert_eq!(
+        store.swaps(),
+        0,
+        "stage=pre-cas case=sender-loss parked swaps"
+    );
+    assert_eq!(
+        fixture.objects.object(&key).unwrap(),
+        base,
+        "stage=pre-cas case=sender-loss parked raw bytes"
+    );
+    poll_pending(
+        future.as_mut(),
+        &format!(
+            "stage=pre-cas case=sender-loss swaps={} raw_unchanged={}",
+            store.swaps(),
+            fixture.objects.object(&key).as_deref() == Some(base.as_slice())
+        ),
+    );
+    drop(release);
+    let error = match future.await {
+        Ok(()) => panic!(
+            "stage=pre-cas case=sender-loss returned ordinary success; swaps={}; raw_unchanged={}",
+            store.swaps(),
+            fixture.objects.object(&key).as_deref() == Some(base.as_slice())
+        ),
+        Err(error) => error,
+    };
+    assert!(
+        matches!(
+            &error,
+            ConditionalWriteError::OutcomeUnknown(ObjectStoreError::Cancelled)
+        ),
+        "stage=pre-cas case=sender-loss expected OutcomeUnknown(Cancelled), got {error:?}; swaps={}; raw_unchanged={}",
+        store.swaps(),
+        fixture.objects.object(&key).as_deref() == Some(base.as_slice())
+    );
+    assert_eq!(
+        store.swaps(),
+        0,
+        "stage=pre-cas case=sender-loss final swaps"
+    );
+    assert_eq!(
+        fixture.objects.object(&key).unwrap(),
+        base,
+        "stage=pre-cas case=sender-loss final raw bytes"
+    );
+
+    // Pre-CAS expiry: same typed failure and zero effect.
+    let version = store
+        .read_versioned(&key, &limits)
+        .await
+        .expect("version")
+        .version;
+    let (arrived, release) = store.arm_pre_cas();
+    let mut future = Box::pin(store.compare_and_swap(&key, &version, &descriptor, &next, &limits));
+    tokio::select! {
+        result = &mut future => panic!(
+            "stage=pre-cas case=expiry fell through before arrival: {result:?}"
+        ),
+        arrived = arrived => arrived.expect("pre-CAS arrival"),
+    }
+    assert_eq!(store.swaps(), 0, "stage=pre-cas case=expiry parked swaps");
+    assert_eq!(
+        fixture.objects.object(&key).unwrap(),
+        base,
+        "stage=pre-cas case=expiry parked raw bytes"
+    );
+    poll_pending(
+        future.as_mut(),
+        &format!(
+            "stage=pre-cas case=expiry swaps={} raw_unchanged={}",
+            store.swaps(),
+            fixture.objects.object(&key).as_deref() == Some(base.as_slice())
+        ),
+    );
+    assert!(
+        !release.is_closed(),
+        "stage=pre-cas case=expiry sender must remain live until completion"
+    );
+    tokio::time::advance(Duration::from_secs(10)).await;
+    let error = match future.await {
+        Ok(()) => panic!(
+            "stage=pre-cas case=expiry returned ordinary success; swaps={}; raw_unchanged={}",
+            store.swaps(),
+            fixture.objects.object(&key).as_deref() == Some(base.as_slice())
+        ),
+        Err(error) => error,
+    };
+    assert!(
+        matches!(
+            &error,
+            ConditionalWriteError::OutcomeUnknown(ObjectStoreError::Timeout)
+        ),
+        "stage=pre-cas case=expiry expected OutcomeUnknown(Timeout), got {error:?}; swaps={}; raw_unchanged={}",
+        store.swaps(),
+        fixture.objects.object(&key).as_deref() == Some(base.as_slice())
+    );
+    assert_eq!(store.swaps(), 0, "stage=pre-cas case=expiry final swaps");
+    assert_eq!(
+        fixture.objects.object(&key).unwrap(),
+        base,
+        "stage=pre-cas case=expiry final raw bytes"
+    );
+    drop(release);
+
+    // Post-CAS sender loss after application: exactly one effect, uncertain
+    // failure, never ordinary success.
+    let applied = {
+        let mut bytes = base.clone();
+        bytes.push(0x02);
+        bytes
+    };
+    let applied_descriptor = ContentDescriptor::of(&applied);
+    let version = store
+        .read_versioned(&key, &limits)
+        .await
+        .expect("version")
+        .version;
+    let (arrived, release) = store.arm_post_cas();
+    let mut future =
+        Box::pin(store.compare_and_swap(&key, &version, &applied_descriptor, &applied, &limits));
+    tokio::select! {
+        result = &mut future => panic!(
+            "stage=post-cas case=sender-loss fell through before arrival: {result:?}"
+        ),
+        arrived = arrived => arrived.expect("post-CAS arrival"),
+    }
+    assert_eq!(
+        store.swaps(),
+        1,
+        "stage=post-cas case=sender-loss one applied CAS before gate settlement"
+    );
+    assert_eq!(
+        fixture.objects.object(&key).unwrap(),
+        applied,
+        "stage=post-cas case=sender-loss parked raw bytes"
+    );
+    poll_pending(
+        future.as_mut(),
+        &format!(
+            "stage=post-cas case=sender-loss swaps={} raw_applied={}",
+            store.swaps(),
+            fixture.objects.object(&key).as_deref() == Some(applied.as_slice())
+        ),
+    );
+    drop(release);
+    let error = match future.await {
+        Ok(()) => panic!(
+            "stage=post-cas case=sender-loss returned ordinary success; swaps={}; raw_applied={}",
+            store.swaps(),
+            fixture.objects.object(&key).as_deref() == Some(applied.as_slice())
+        ),
+        Err(error) => error,
+    };
+    assert!(
+        matches!(
+            &error,
+            ConditionalWriteError::OutcomeUnknown(ObjectStoreError::Cancelled)
+        ),
+        "stage=post-cas case=sender-loss expected OutcomeUnknown(Cancelled), got {error:?}; swaps={}; raw_applied={}",
+        store.swaps(),
+        fixture.objects.object(&key).as_deref() == Some(applied.as_slice())
+    );
+    assert_eq!(
+        store.swaps(),
+        1,
+        "stage=post-cas case=sender-loss no duplicate post-gate CAS"
+    );
+    assert_eq!(
+        fixture.objects.object(&key).unwrap(),
+        applied,
+        "stage=post-cas case=sender-loss final raw bytes"
+    );
+
+    // Post-CAS expiry after application: same one effect and typed failure.
+    let expired = {
+        let mut bytes = base.clone();
+        bytes.push(0x03);
+        bytes
+    };
+    let expired_descriptor = ContentDescriptor::of(&expired);
+    let version = store
+        .read_versioned(&key, &limits)
+        .await
+        .expect("version")
+        .version;
+    let (arrived, release) = store.arm_post_cas();
+    let mut future =
+        Box::pin(store.compare_and_swap(&key, &version, &expired_descriptor, &expired, &limits));
+    tokio::select! {
+        result = &mut future => panic!(
+            "stage=post-cas case=expiry fell through before arrival: {result:?}"
+        ),
+        arrived = arrived => arrived.expect("post-CAS arrival"),
+    }
+    assert_eq!(store.swaps(), 2, "stage=post-cas case=expiry parked swaps");
+    assert_eq!(
+        fixture.objects.object(&key).unwrap(),
+        expired,
+        "stage=post-cas case=expiry parked raw bytes"
+    );
+    poll_pending(
+        future.as_mut(),
+        &format!(
+            "stage=post-cas case=expiry swaps={} raw_applied={}",
+            store.swaps(),
+            fixture.objects.object(&key).as_deref() == Some(expired.as_slice())
+        ),
+    );
+    assert!(
+        !release.is_closed(),
+        "stage=post-cas case=expiry sender must remain live until completion"
+    );
+    tokio::time::advance(Duration::from_secs(10)).await;
+    let error = match future.await {
+        Ok(()) => panic!(
+            "stage=post-cas case=expiry returned ordinary success; swaps={}; raw_applied={}",
+            store.swaps(),
+            fixture.objects.object(&key).as_deref() == Some(expired.as_slice())
+        ),
+        Err(error) => error,
+    };
+    assert!(
+        matches!(
+            &error,
+            ConditionalWriteError::OutcomeUnknown(ObjectStoreError::Timeout)
+        ),
+        "stage=post-cas case=expiry expected OutcomeUnknown(Timeout), got {error:?}; swaps={}; raw_applied={}",
+        store.swaps(),
+        fixture.objects.object(&key).as_deref() == Some(expired.as_slice())
+    );
+    assert_eq!(
+        store.swaps(),
+        2,
+        "stage=post-cas case=expiry no duplicate post-gate CAS"
+    );
+    assert_eq!(
+        fixture.objects.object(&key).unwrap(),
+        expired,
+        "stage=post-cas case=expiry final raw bytes"
+    );
+    drop(release);
+}
+
+#[tokio::test(start_paused = true)]
+async fn installation_stage_gate_pre_cas_release_completes_single_cas() {
+    let fixture = Fixture::ready(1).await;
+    let key = pointer_key(fixture.shard(0)).unwrap();
+    let limits = TransferLimits::new(512);
+    let base = fixture.objects.object(&key).expect("base pointer");
+    let store = fixture.guarded();
+    let version = store
+        .read_versioned(&key, &limits)
+        .await
+        .expect("version")
+        .version;
+    let mut proposed = base.clone();
+    proposed.push(0x21);
+    let descriptor = ContentDescriptor::of(&proposed);
+    let (arrived, release) = store.arm_pre_cas();
+    let mut future =
+        Box::pin(store.compare_and_swap(&key, &version, &descriptor, &proposed, &limits));
+    tokio::select! {
+        result = &mut future => panic!(
+            "stage=pre-cas-release case=normal completed before arrival: {result:?}"
+        ),
+        arrived = arrived => arrived.expect("pre-cas-release arrival"),
+    }
+    assert_eq!(
+        store.swaps(),
+        0,
+        "stage=pre-cas-release case=normal parked swaps"
+    );
+    assert_eq!(
+        store.mutation_counts(),
+        (0, 0, 0),
+        "stage=pre-cas-release case=normal parked mutation counts"
+    );
+    assert_eq!(
+        fixture.objects.object(&key).unwrap(),
+        base,
+        "stage=pre-cas-release case=normal parked raw bytes"
+    );
+    poll_pending(
+        future.as_mut(),
+        &format!(
+            "stage=pre-cas-release case=normal swaps={} mutations={:?} raw_unchanged={}",
+            store.swaps(),
+            store.mutation_counts(),
+            fixture.objects.object(&key).as_deref() == Some(base.as_slice())
+        ),
+    );
+    release
+        .send(())
+        .expect("stage=pre-cas-release case=normal release send");
+    match future.await {
+        Ok(()) => {}
+        Err(error) => panic!(
+            "stage=pre-cas-release case=normal expected Ok(()), got {error:?}; swaps={}; mutations={:?}; raw_unchanged={}",
+            store.swaps(),
+            store.mutation_counts(),
+            fixture.objects.object(&key).as_deref() == Some(base.as_slice())
+        ),
+    }
+    assert_eq!(
+        store.swaps(),
+        1,
+        "stage=pre-cas-release case=normal exactly one forwarded CAS"
+    );
+    assert_eq!(
+        store.mutation_counts(),
+        (0, 0, 0),
+        "stage=pre-cas-release case=normal final mutation counts"
+    );
+    assert_eq!(
+        fixture.objects.object(&key).unwrap(),
+        proposed,
+        "stage=pre-cas-release case=normal exact resulting bytes"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn installation_stage_gate_post_cas_release_completes_single_cas() {
+    let fixture = Fixture::ready(1).await;
+    let key = pointer_key(fixture.shard(0)).unwrap();
+    let limits = TransferLimits::new(512);
+    let base = fixture.objects.object(&key).expect("base pointer");
+    let store = fixture.guarded();
+    let version = store
+        .read_versioned(&key, &limits)
+        .await
+        .expect("version")
+        .version;
+    let mut applied = base.clone();
+    applied.push(0x22);
+    let descriptor = ContentDescriptor::of(&applied);
+    let (arrived, release) = store.arm_post_cas();
+    let mut future =
+        Box::pin(store.compare_and_swap(&key, &version, &descriptor, &applied, &limits));
+    tokio::select! {
+        result = &mut future => panic!(
+            "stage=post-cas-release case=normal completed before arrival: {result:?}"
+        ),
+        arrived = arrived => arrived.expect("post-cas-release arrival"),
+    }
+    assert_eq!(
+        store.swaps(),
+        1,
+        "stage=post-cas-release case=normal parked swaps show one forwarded CAS"
+    );
+    assert_eq!(
+        store.mutation_counts(),
+        (0, 0, 0),
+        "stage=post-cas-release case=normal parked mutation counts"
+    );
+    assert_eq!(
+        fixture.objects.object(&key).unwrap(),
+        applied,
+        "stage=post-cas-release case=normal parked raw bytes already applied"
+    );
+    poll_pending(
+        future.as_mut(),
+        &format!(
+            "stage=post-cas-release case=normal swaps={} mutations={:?} raw_applied={}",
+            store.swaps(),
+            store.mutation_counts(),
+            fixture.objects.object(&key).as_deref() == Some(applied.as_slice())
+        ),
+    );
+    release
+        .send(())
+        .expect("stage=post-cas-release case=normal release send");
+    match future.await {
+        Ok(()) => {}
+        Err(error) => panic!(
+            "stage=post-cas-release case=normal expected Ok(()), got {error:?}; swaps={}; mutations={:?}; raw_applied={}",
+            store.swaps(),
+            store.mutation_counts(),
+            fixture.objects.object(&key).as_deref() == Some(applied.as_slice())
+        ),
+    }
+    assert_eq!(
+        store.swaps(),
+        1,
+        "stage=post-cas-release case=normal no duplicate post-gate CAS"
+    );
+    assert_eq!(
+        store.mutation_counts(),
+        (0, 0, 0),
+        "stage=post-cas-release case=normal final mutation counts"
+    );
+    assert_eq!(
+        fixture.objects.object(&key).unwrap(),
+        applied,
+        "stage=post-cas-release case=normal exact resulting bytes"
     );
 }

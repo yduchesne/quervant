@@ -1029,31 +1029,34 @@ fn workspace_names(workspace: &std::path::Path) -> Vec<String> {
     names
 }
 
-/// Wait, bounded by yields, until the predicate observes the owned state.
-async fn wait_for(label: &str, mut predicate: impl FnMut() -> bool) {
-    for _ in 0..4096 {
-        if predicate() {
-            return;
-        }
-        tokio::task::yield_now().await;
-    }
-    panic!("{label} was not observed");
-}
-
 async fn wait_records(world: &World, expected: usize) {
-    wait_for("retained reader records", || {
-        world.lifecycle.owner().snapshot().records == expected
-    })
-    .await;
+    super::test_wait::wait_records(
+        world.lifecycle.owner(),
+        expected,
+        super::test_wait::LOCAL_WAIT_BOUND,
+    )
+    .await
+    .unwrap_or_else(|error| panic!("{error}"));
 }
 
 async fn owner_wait_settled(world: &World, operation: super::LocalOperationId) {
-    world
-        .lifecycle
-        .owner()
-        .wait_settled(operation)
-        .await
-        .unwrap();
+    super::test_wait::wait_settled(
+        world.lifecycle.owner(),
+        operation,
+        super::test_wait::LOCAL_WAIT_BOUND,
+    )
+    .await
+    .unwrap_or_else(|error| panic!("{error}"));
+}
+
+async fn owner_wait_released(world: &World, operation: super::LocalOperationId) {
+    super::test_wait::wait_released(
+        world.lifecycle.owner(),
+        operation,
+        super::test_wait::LOCAL_WAIT_BOUND,
+    )
+    .await
+    .unwrap_or_else(|error| panic!("{error}"));
 }
 
 /// One deterministic witness of the admission/drain transition boundary.
@@ -1681,18 +1684,16 @@ async fn reader_n5_capacity_overlap_drain_cleanup_and_release() {
         ReaderObservation::Unavailable
     );
     assert_eq!(world.lifecycle.core_opens(), 1, "no overlapped open");
+    let old_operation = old_pin.operation();
     drop(old_pin);
-    // Actual release of the predecessor is observed before the successor opens.
-    let mut released = false;
-    for _ in 0..32 {
-        let snapshot = world.lifecycle.owner().snapshot();
-        if snapshot.records == 0 {
-            released = true;
-            break;
-        }
-        tokio::task::yield_now().await;
-    }
-    assert!(released, "predecessor charge was actually released");
+    // Actual release of the exact predecessor is observed before the successor
+    // opens, including its charge and private workspace.
+    owner_wait_released(&world, old_operation).await;
+    assert!(world.lifecycle.owner().operation(old_operation).is_none());
+    assert_eq!(world.lifecycle.owner().snapshot().records, 0);
+    assert_eq!(world.lifecycle.owner().snapshot().held.reader_slots(), 0);
+    assert_eq!(workspace_entries(&world.workspace), 0);
+    assert!(!world.lifecycle.owner().snapshot().cleanup_pending);
     assert_eq!(
         world.lifecycle.reconcile(assignment(0)).await.unwrap(),
         ReaderObservation::Ready
@@ -1764,8 +1765,10 @@ async fn reader_n5_pinned_empty_blocks_first_commit_until_release() {
 
     // Actual release of the Empty pin is observed before the exact first commit
     // is selected and opened from fresh proof and QPUB.
+    let empty_operation = empty_pin.operation();
     drop(empty_pin);
-    wait_records(&world, 0).await;
+    owner_wait_released(&world, empty_operation).await;
+    assert_eq!(world.lifecycle.owner().snapshot().records, 0);
     assert_eq!(
         world.lifecycle.reconcile(assignment(0)).await.unwrap(),
         ReaderObservation::Ready
@@ -1789,18 +1792,42 @@ async fn reader_n5_interrupted_get_and_cleanup_failure_quarantine() {
         crate::publication::manifest_key(shard(0), committed.generation(), committed.manifest())
             .unwrap();
     world.store.set_missing(manifest_key.as_str().to_owned());
+    let admitted_id = Arc::new(Mutex::new(None));
+    let owner = Arc::clone(world.lifecycle.owner());
+    let witness = Arc::clone(&admitted_id);
+    world.lifecycle.set_transition_probes(TransitionProbes {
+        after_admission: Some(Box::new(move || {
+            let operations = owner.assignment_operations(assignment(0));
+            assert_eq!(operations.len(), 1, "one admitted failed-open identity");
+            let id = operations[0];
+            assert!(
+                owner.operation(id).is_some(),
+                "the failed-open identity is observed while retained"
+            );
+            *witness.lock().expect("failed-open witness lock") = Some(id);
+        })),
+        ..TransitionProbes::default()
+    });
     assert_eq!(
         world.lifecycle.reconcile(assignment(0)).await.unwrap_err(),
         ReaderError::OpenFailed
     );
+    let failed_operation = admitted_id
+        .lock()
+        .expect("failed-open witness lock")
+        .take()
+        .expect("after-admission witness captured the exact failed-open identity");
     assert_eq!(workspace_entries(&world.workspace), 0);
-    for _ in 0..32 {
-        if world.lifecycle.owner().snapshot().records == 0 {
-            break;
-        }
-        tokio::task::yield_now().await;
-    }
+    owner_wait_released(&world, failed_operation).await;
+    assert!(
+        world
+            .lifecycle
+            .owner()
+            .operation(failed_operation)
+            .is_none()
+    );
     assert_eq!(world.lifecycle.owner().snapshot().records, 0);
+    assert!(!world.lifecycle.owner().snapshot().cleanup_pending);
 
     // A failed cleanup quarantines admission and never reports Released early.
     let cleanup = World::new("n5-cleanup", 0, false, 2).await;
@@ -1820,6 +1847,127 @@ async fn reader_n5_interrupted_get_and_cleanup_failure_quarantine() {
         ReaderObservation::Released
     );
     assert!(cleanup.lifecycle.owner().snapshot().records == 0);
+}
+
+#[tokio::test]
+async fn reader_n5_delayed_cleanup_and_retained_pin_require_exact_release() {
+    // A controlled cleanup refusal retains the exact predecessor record, its
+    // charge and its private parent until an explicit verified retry.
+    let world = World::new("n5-delayed-cleanup", 0, true, 1).await;
+    assert_eq!(
+        world.lifecycle.reconcile(assignment(0)).await.unwrap(),
+        ReaderObservation::Ready
+    );
+    let pin = world.lifecycle.pin(assignment(0)).await.unwrap();
+    let predecessor = pin.operation();
+    assert_eq!(world.lifecycle.owner().snapshot().held.reader_slots(), 1);
+    assert_eq!(workspace_entries(&world.workspace), 1);
+    let next = world.prepare_next(0, "b", "beta").await;
+    world.set_pointer(&successor_pointer(&world.pointer(0), &next, 0xb8));
+    assert_eq!(
+        world.lifecycle.reconcile(assignment(0)).await.unwrap_err(),
+        ReaderError::Capacity,
+        "the pinned predecessor blocks the successor before cleanup"
+    );
+    assert_eq!(world.lifecycle.core_opens(), 1);
+    world.lifecycle.fail_next_cleanup();
+    drop(pin);
+    assert_eq!(
+        world.lifecycle.owner().pending_cleanup(assignment(0)),
+        Some(predecessor),
+        "the exact predecessor remains quarantined"
+    );
+    assert!(world.lifecycle.owner().operation(predecessor).is_some());
+    assert_eq!(world.lifecycle.owner().snapshot().held.reader_slots(), 1);
+    assert_eq!(workspace_entries(&world.workspace), 1);
+    assert!(world.lifecycle.owner().snapshot().cleanup_pending);
+
+    // The successor cannot consume the retained charge or parent while the
+    // refused cleanup remains unresolved.
+    assert_eq!(
+        world.lifecycle.reconcile(assignment(0)).await.unwrap_err(),
+        ReaderError::CleanupPending
+    );
+    assert_eq!(world.lifecycle.core_opens(), 1);
+
+    let error = super::test_wait::wait_released(
+        world.lifecycle.owner(),
+        predecessor,
+        Duration::from_millis(50),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        error.contains("wait_released")
+            && error.contains(&format!("operation={predecessor:?}"))
+            && error.contains("expected=released")
+            && error.contains("last_record=Some")
+            && error.contains("CleanupPending")
+            && error.contains("last_owner_snapshot"),
+        "{error}"
+    );
+    assert!(world.lifecycle.owner().operation(predecessor).is_some());
+    assert_eq!(workspace_entries(&world.workspace), 1);
+
+    world.lifecycle.retry_cleanup(assignment(0)).unwrap();
+    owner_wait_released(&world, predecessor).await;
+    assert!(world.lifecycle.owner().operation(predecessor).is_none());
+    assert_eq!(world.lifecycle.owner().snapshot().records, 0);
+    assert_eq!(world.lifecycle.owner().snapshot().held.reader_slots(), 0);
+    assert_eq!(workspace_entries(&world.workspace), 0);
+    assert!(!world.lifecycle.owner().snapshot().cleanup_pending);
+    assert_eq!(
+        world.lifecycle.reconcile(assignment(0)).await.unwrap(),
+        ReaderObservation::Ready
+    );
+    assert_eq!(world.lifecycle.core_opens(), 2);
+    let successor = world.lifecycle.pin(assignment(0)).await.unwrap();
+    assert_eq!(
+        query(successor.snapshot().unwrap(), "beta"),
+        vec!["b".to_owned()]
+    );
+    drop(successor);
+
+    // A retained pin separately prevents release, names the same exact record
+    // in the bounded wait diagnostic and releases only after it is dropped.
+    let held = World::new("n5-retained-pin-release", 0, true, 1).await;
+    assert_eq!(
+        held.lifecycle.reconcile(assignment(0)).await.unwrap(),
+        ReaderObservation::Ready
+    );
+    let retained = held.lifecycle.pin(assignment(0)).await.unwrap();
+    let retained_id = retained.operation();
+    held.lifecycle.cancel(assignment(0)).unwrap();
+    let record = held
+        .lifecycle
+        .owner()
+        .operation(retained_id)
+        .expect("retained pin keeps the exact record");
+    assert_eq!(record.phase, super::Phase::Retiring);
+    assert_eq!(record.pins, 1);
+    let error = super::test_wait::wait_released(
+        held.lifecycle.owner(),
+        retained_id,
+        Duration::from_millis(50),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        error.contains("wait_released")
+            && error.contains(&format!("operation={retained_id:?}"))
+            && error.contains("expected=released")
+            && error.contains("pins: 1")
+            && error.contains("last_owner_snapshot"),
+        "{error}"
+    );
+    assert_eq!(held.lifecycle.owner().snapshot().held.reader_slots(), 1);
+    assert_eq!(workspace_entries(&held.workspace), 1);
+    drop(retained);
+    owner_wait_released(&held, retained_id).await;
+    assert!(held.lifecycle.owner().operation(retained_id).is_none());
+    assert_eq!(held.lifecycle.owner().snapshot().records, 0);
+    assert_eq!(held.lifecycle.owner().snapshot().held.reader_slots(), 0);
+    assert_eq!(workspace_entries(&held.workspace), 0);
 }
 
 // ---------------------------------------------------------------------------
@@ -1950,8 +2098,10 @@ async fn reader_n7_pin_owns_charge_and_workspace_for_its_lifetime() {
     );
 
     // Physical release follows the pin, never precedes its reader use.
+    let pin_operation = pin.operation();
     drop(pin);
-    wait_records(&world, 0).await;
+    owner_wait_released(&world, pin_operation).await;
+    assert_eq!(world.lifecycle.owner().snapshot().records, 0);
     assert_eq!(world.lifecycle.owner().snapshot().held.reader_slots(), 0);
     assert_eq!(
         workspace_entries(&world.workspace),
@@ -1999,13 +2149,15 @@ async fn reader_n5_workspace_cleanup_is_verified_and_retried_exactly() {
 
     // Releasing the predecessor attempts the verified removal and retains its
     // quarantine, charge and physical parent when the boundary refuses.
+    let old_operation = old_pin.operation();
     drop(old_pin);
-    wait_for("quarantined predecessor cleanup", || {
-        world.lifecycle.owner().snapshot().cleanup_pending
-    })
-    .await;
     let pending = world.lifecycle.owner().pending_cleanup(assignment(0));
-    assert!(pending.is_some(), "the exact predecessor is quarantined");
+    assert_eq!(
+        pending,
+        Some(old_operation),
+        "the exact predecessor is quarantined"
+    );
+    assert!(world.lifecycle.owner().snapshot().cleanup_pending);
     assert_eq!(
         workspace_entries(&world.workspace),
         3,
@@ -2043,6 +2195,7 @@ async fn reader_n5_workspace_cleanup_is_verified_and_retried_exactly() {
     // The retry addresses that exact retiring operation and verifies absence
     // without disturbing the active successor.
     world.lifecycle.retry_cleanup(assignment(0)).unwrap();
+    owner_wait_released(&world, old_operation).await;
     assert_eq!(
         workspace_entries(&world.workspace),
         2,
@@ -2059,11 +2212,13 @@ async fn reader_n5_workspace_cleanup_is_verified_and_retried_exactly() {
     assert_eq!(world.lifecycle.core_opens(), opens_before_refusal + 1);
     let pin = world.lifecycle.pin(assignment(0)).await.unwrap();
     assert_eq!(query(pin.snapshot().unwrap(), "beta"), vec!["b".to_owned()]);
+    let successor_operation = pin.operation();
     drop(pin);
 
     // The drained successor removes only its own parent.
     world.lifecycle.shutdown();
-    wait_records(&world, 0).await;
+    owner_wait_released(&world, successor_operation).await;
+    assert_eq!(world.lifecycle.owner().snapshot().records, 0);
     assert_eq!(workspace_names(&world.workspace), vec!["operator-notes"]);
     assert!(sibling.join("keep").exists());
 }
@@ -2163,11 +2318,10 @@ async fn reader_n5_two_slot_overlap_charges_both_physical_readers() {
     );
 
     // Releasing the predecessor returns exactly its own charge and parent.
+    let old_operation = old_pin.operation();
     drop(old_pin);
-    wait_for("predecessor release", || {
-        world.lifecycle.owner().snapshot().held.reader_slots() == 1
-    })
-    .await;
+    owner_wait_released(&world, old_operation).await;
+    assert_eq!(world.lifecycle.owner().snapshot().held.reader_slots(), 1);
     assert_eq!(workspace_entries(&world.workspace), 1);
     let pin = world.lifecycle.pin(assignment(0)).await.unwrap();
     assert_eq!(query(pin.snapshot().unwrap(), "beta"), vec!["b".to_owned()]);
@@ -2232,14 +2386,18 @@ async fn reader_n11_status_requires_active_state_and_complete_release() {
         ReaderObservation::Draining,
         "an owned successor is never Released"
     );
+    let old_operation = old_pin.operation();
+    let new_operation = new_pin.operation();
     drop(old_pin);
+    owner_wait_released(&roll, old_operation).await;
     assert_eq!(
         roll.lifecycle.status(assignment(0)).observation,
         ReaderObservation::Draining
     );
     drop(new_pin);
     roll.lifecycle.shutdown();
-    wait_records(&roll, 0).await;
+    owner_wait_released(&roll, new_operation).await;
+    assert_eq!(roll.lifecycle.owner().snapshot().records, 0);
     assert_eq!(
         roll.lifecycle.status(assignment(0)).observation,
         ReaderObservation::Released,
@@ -2343,11 +2501,10 @@ async fn reader_n11_recovered_replacement_is_ready_before_pin() {
     );
 
     // Releasing the predecessor returns exactly its own charge and parent.
+    let old_operation = old_pin.operation();
     drop(old_pin);
-    wait_for("predecessor release", || {
-        world.lifecycle.owner().snapshot().held.reader_slots() == 1
-    })
-    .await;
+    owner_wait_released(&world, old_operation).await;
+    assert_eq!(world.lifecycle.owner().snapshot().held.reader_slots(), 1);
     assert_eq!(workspace_entries(&world.workspace), 1);
     drop(new_pin);
 }
@@ -4007,27 +4164,16 @@ async fn reader_report_bridge_drain_requires_actual_release() {
     );
 
     // A refused cleanup is retained and still is not a release proof.
+    let pin_operation = pin.operation();
     world.lifecycle.fail_next_cleanup();
     drop(pin);
-    for _ in 0..128 {
-        if world
-            .lifecycle
-            .owner()
-            .pending_cleanup(assignment)
-            .is_some()
-        {
-            break;
-        }
-        tokio::task::yield_now().await;
-    }
-    assert!(
-        world
-            .lifecycle
-            .owner()
-            .pending_cleanup(assignment)
-            .is_some(),
-        "the injected cleanup refusal is retained as a real quarantine"
+    let pending = world.lifecycle.owner().pending_cleanup(assignment);
+    assert_eq!(
+        pending,
+        Some(pin_operation),
+        "the injected cleanup refusal retains the exact pending record"
     );
+    assert!(world.lifecycle.owner().snapshot().cleanup_pending);
     assert_ne!(
         world.lifecycle.status(assignment).observation,
         ReaderObservation::Released
@@ -4046,7 +4192,9 @@ async fn reader_report_bridge_drain_requires_actual_release() {
 
     // Only the exact verified cleanup yields one Released report.
     world.lifecycle.retry_cleanup(assignment).unwrap();
-    wait_records(&world, 0).await;
+    owner_wait_released(&world, pin_operation).await;
+    assert_eq!(world.lifecycle.owner().pending_cleanup(assignment), None);
+    assert_eq!(world.lifecycle.owner().snapshot().records, 0);
     assert_eq!(
         world.lifecycle.status(assignment).observation,
         ReaderObservation::Released
@@ -4270,16 +4418,15 @@ async fn reader_two_phase_fence_closes_admission_before_exact_retire() {
         ReaderObservation::Released
     );
 
+    let pin_operation = pin.operation();
+    assert!(world.lifecycle.owner().operation(pin_operation).is_some());
     drop(pin);
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while world.lifecycle.status(reader).observation != ReaderObservation::Released {
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "pinned operation did not release after pin drop"
-        );
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    owner_wait_released(&world, pin_operation).await;
     assert_eq!(world.lifecycle.owner().snapshot().records, 0);
+    assert_eq!(
+        world.lifecycle.status(reader).observation,
+        ReaderObservation::Released
+    );
     assert_eq!(
         world
             .lifecycle

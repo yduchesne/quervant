@@ -1054,6 +1054,81 @@ mod cache_tests {
         }
     }
 
+    const CACHE_OBSERVATION_BOUND: Duration = Duration::from_secs(5);
+
+    fn cache_slot_diagnostic(
+        cache: &ChannelCache<TestClient>,
+        index: usize,
+        dials: &AtomicU64,
+        stage: &str,
+    ) -> String {
+        let slot = match cache.cached(index) {
+            Some((client, generation)) => {
+                format!("cached_client={client:?} cached_generation={generation}")
+            }
+            None => "cached_client=none cached_generation=none".to_owned(),
+        };
+        format!(
+            "stage={stage} slot_index={index} {slot} dials={}",
+            dials.load(Ordering::SeqCst),
+        )
+    }
+
+    async fn try_bounded_cache_wait<F: std::future::Future>(
+        limit: Duration,
+        stage: &str,
+        diagnostic: impl FnOnce() -> String,
+        future: F,
+    ) -> Result<F::Output, String> {
+        let mut deadline = crate::local::test_wait::Deadline::new(limit);
+        let future = future;
+        tokio::pin!(future);
+        tokio::select! {
+            output = &mut future => Ok(output),
+            () = deadline.expired() => Err(format!(
+                "bounded cache wait timed out after {limit:?}: stage={stage} {}",
+                diagnostic()
+            )),
+        }
+    }
+
+    async fn bounded_cache_wait<F: std::future::Future>(
+        limit: Duration,
+        stage: &str,
+        diagnostic: impl FnOnce() -> String,
+        future: F,
+    ) -> F::Output {
+        try_bounded_cache_wait(limit, stage, diagnostic, future)
+            .await
+            .unwrap_or_else(|error| panic!("{error}"))
+    }
+
+    async fn abort_and_reap_cache_task<T: Send + 'static>(
+        handle: &mut tokio::task::JoinHandle<T>,
+        stage: &str,
+        diagnostic: impl FnOnce() -> String,
+    ) {
+        handle.abort();
+        let mut deadline = crate::local::test_wait::Deadline::new(CACHE_OBSERVATION_BOUND);
+        tokio::select! {
+            outcome = &mut *handle => match outcome {
+                Err(error) if error.is_cancelled() => {}
+                Err(error) => panic!(
+                    "{stage}: checked abort join failed: {error:?} ({})",
+                    diagnostic()
+                ),
+                Ok(_) => panic!(
+                    "{stage}: expected an aborted task but it completed ({})",
+                    diagnostic()
+                ),
+            },
+            () = deadline.expired() => panic!(
+                "{stage}: aborted task did not terminate within {CACHE_OBSERVATION_BOUND:?} ({})",
+                diagnostic()
+            ),
+        }
+    }
+
     #[tokio::test]
     async fn cache_cold_miss_warm_reuse_matching_eviction_and_stale_non_eviction() {
         let cache = ChannelCache::<TestClient>::new(2);
@@ -1123,6 +1198,9 @@ mod cache_tests {
 
     #[tokio::test]
     async fn cache_serializes_only_one_cold_miss_per_slot() {
+        use std::future::Future;
+        use std::task::{Context, Poll};
+
         let cache = ChannelCache::<TestClient>::new(1);
         let dials = Arc::new(AtomicU64::new(0));
         let (arrived_tx, arrived_rx) = tokio::sync::oneshot::channel();
@@ -1134,42 +1212,105 @@ mod cache_tests {
         let first_dials = Arc::clone(&dials);
         let first_arrived = Arc::clone(&arrived_tx);
         let first_release = Arc::clone(&release_rx);
-        let first = tokio::spawn(async move {
+        let mut first = tokio::spawn(async move {
             first_cache
                 .acquire(0, deadline(), || async move {
                     let id = first_dials.fetch_add(1, Ordering::SeqCst) + 1;
                     if let Some(tx) = first_arrived.lock().unwrap().take() {
-                        let _ = tx.send(());
+                        tx.send(()).expect("first dial arrival");
                     }
-                    let mut guard = first_release.lock().await;
-                    let _ = guard.take();
+                    let receiver = first_release
+                        .lock()
+                        .await
+                        .take()
+                        .expect("first dial release receiver");
+                    receiver.await.map_err(|_| ControlError::Unavailable)?;
                     Ok(TestClient(id))
                 })
                 .await
         });
-        arrived_rx.await.expect("first dial started");
+        match try_bounded_cache_wait(
+            CACHE_OBSERVATION_BOUND,
+            "cold-miss arrival",
+            || cache_slot_diagnostic(&cache, 0, &dials, "cold-miss arrival"),
+            arrived_rx,
+        )
+        .await
+        {
+            Ok(arrived) => {
+                arrived.expect("first dial started");
+            }
+            Err(error) => {
+                abort_and_reap_cache_task(&mut first, "cold-miss owner", || {
+                    cache_slot_diagnostic(&cache, 0, &dials, "cold-miss owner reap")
+                })
+                .await;
+                panic!("{error}");
+            }
+        }
         assert_eq!(dials.load(Ordering::SeqCst), 1);
+        assert!(
+            cache.cached(0).is_none(),
+            "first dial has not installed yet"
+        );
 
         let second_cache = Arc::clone(&cache);
         let second_dials = Arc::clone(&dials);
-        let second = tokio::spawn(async move {
-            second_cache
-                .acquire(0, deadline(), || async move {
-                    let id = second_dials.fetch_add(1, Ordering::SeqCst) + 1;
-                    Ok(TestClient(id))
-                })
-                .await
-        });
-        tokio::task::yield_now().await;
+        let mut second = Box::pin(second_cache.acquire(0, deadline(), || async move {
+            let id = second_dials.fetch_add(1, Ordering::SeqCst) + 1;
+            Ok(TestClient(id))
+        }));
+        let waker = std::task::Waker::noop();
+        let mut context = Context::from_waker(waker);
+        assert!(
+            matches!(second.as_mut().poll(&mut context), Poll::Pending),
+            "waiter must be directly Pending at the empty slot initialization lock"
+        );
         assert_eq!(
             dials.load(Ordering::SeqCst),
             1,
             "waiter must not begin a second dial while the slot initializes"
         );
-        let _ = release_tx.send(());
-        let (first_client, first_handle) = first.await.unwrap().expect("first acquire");
-        let (second_client, second_handle) = second.await.unwrap().expect("second acquire");
+        assert!(
+            matches!(second.as_mut().poll(&mut context), Poll::Pending),
+            "waiter remains Pending while the first dial owns initialization"
+        );
         assert_eq!(dials.load(Ordering::SeqCst), 1);
+
+        release_tx.send(()).expect("release first dial");
+        let (first_client, first_handle) = match try_bounded_cache_wait(
+            CACHE_OBSERVATION_BOUND,
+            "cold-miss first completion",
+            || cache_slot_diagnostic(&cache, 0, &dials, "cold-miss first completion"),
+            &mut first,
+        )
+        .await
+        {
+            Ok(joined) => joined.unwrap().expect("first acquire"),
+            Err(error) => {
+                abort_and_reap_cache_task(&mut first, "cold-miss first owner", || {
+                    cache_slot_diagnostic(&cache, 0, &dials, "cold-miss first owner reap")
+                })
+                .await;
+                drop(second);
+                panic!("{error}");
+            }
+        };
+        let (second_client, second_handle) = match try_bounded_cache_wait(
+            CACHE_OBSERVATION_BOUND,
+            "cold-miss second completion",
+            || cache_slot_diagnostic(&cache, 0, &dials, "cold-miss second completion"),
+            second.as_mut(),
+        )
+        .await
+        {
+            Ok(acquired) => acquired.expect("second acquire"),
+            Err(error) => {
+                drop(second);
+                panic!("{error}");
+            }
+        };
+        assert_eq!(dials.load(Ordering::SeqCst), 1, "exactly one cold dial");
         assert_eq!(first_client, second_client);
         assert_eq!(first_handle.generation, second_handle.generation);
     }
@@ -1232,7 +1373,7 @@ mod cache_tests {
 
         let first_cache = Arc::clone(&cache);
         let first_dials = Arc::clone(&dials);
-        let first = tokio::spawn(async move {
+        let mut first = tokio::spawn(async move {
             first_cache
                 .acquire(
                     0,
@@ -1248,19 +1389,44 @@ mod cache_tests {
                 )
                 .await
         });
-        arrived_rx.await.expect("dial started");
+        match try_bounded_cache_wait(
+            CACHE_OBSERVATION_BOUND,
+            "paused cold-miss arrival",
+            || cache_slot_diagnostic(&cache, 0, &dials, "paused cold-miss arrival"),
+            arrived_rx,
+        )
+        .await
+        {
+            Ok(arrived) => arrived.expect("dial started"),
+            Err(error) => {
+                abort_and_reap_cache_task(&mut first, "paused cold-miss owner", || {
+                    cache_slot_diagnostic(&cache, 0, &dials, "paused cold-miss owner reap")
+                })
+                .await;
+                panic!("{error}");
+            }
+        }
         let waiter_deadline = tokio::time::Instant::now() + Duration::from_millis(500);
         let waiter = cache.acquire(0, waiter_deadline, || async { Ok(TestClient(99)) });
+        let waiter_result = bounded_cache_wait(
+            CACHE_OBSERVATION_BOUND,
+            "paused waiter deadline completion",
+            || cache_slot_diagnostic(&cache, 0, &dials, "paused waiter deadline completion"),
+            waiter,
+        )
+        .await;
         assert_eq!(
-            waiter.await.err(),
+            waiter_result.err(),
             Some(ControlError::Deadline),
             "a waiter behind a hung miss is bounded by its own absolute deadline"
         );
         assert!(tokio::time::Instant::now() >= waiter_deadline);
         assert_eq!(dials.load(Ordering::SeqCst), 1);
 
-        first.abort();
-        let _ = first.await;
+        abort_and_reap_cache_task(&mut first, "paused cold-miss owner abort", || {
+            cache_slot_diagnostic(&cache, 0, &dials, "paused cold-miss owner abort reap")
+        })
+        .await;
         // Dropping the cancelled owner released the slot initialization lock;
         // a subsequent fresh operation can dial exactly once.
         let (client, _) = cache
@@ -1276,6 +1442,70 @@ mod cache_tests {
             .expect("dial after cancellation");
         assert_eq!(client, TestClient(11));
         assert_eq!(dials.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn cache_withheld_arrival_and_completion_fail_bounded_with_slot_state() {
+        let cache = ChannelCache::<TestClient>::new(1);
+        let dials = Arc::new(AtomicU64::new(0));
+        let (_withheld_arrival, arrived_rx) = tokio::sync::oneshot::channel::<()>();
+        let mut owner = tokio::spawn(std::future::pending::<()>());
+        let error = try_bounded_cache_wait(
+            Duration::from_millis(50),
+            "withheld cold-miss arrival",
+            || cache_slot_diagnostic(&cache, 0, &dials, "withheld cold-miss arrival"),
+            arrived_rx,
+        )
+        .await
+        .expect_err("withheld arrival must time out with slot state");
+        abort_and_reap_cache_task(&mut owner, "withheld arrival owner", || {
+            cache_slot_diagnostic(&cache, 0, &dials, "withheld arrival owner reap")
+        })
+        .await;
+        assert!(
+            error.contains("stage=withheld cold-miss arrival")
+                && error.contains("cached_client=none cached_generation=none")
+                && error.contains("dials=0"),
+            "{error}"
+        );
+
+        let (installed, handle) = cache
+            .acquire(0, deadline(), || async {
+                dials.fetch_add(1, Ordering::SeqCst);
+                Ok(TestClient(2))
+            })
+            .await
+            .expect("installed cached client");
+        assert_eq!(installed, TestClient(2));
+        assert_eq!(handle.generation, 1);
+        assert_eq!(dials.load(Ordering::SeqCst), 1);
+        let mut pending_owner = tokio::spawn(std::future::pending::<()>());
+        let error = try_bounded_cache_wait(
+            Duration::from_millis(50),
+            "withheld post-release completion",
+            || cache_slot_diagnostic(&cache, 0, &dials, "withheld post-release completion"),
+            &mut pending_owner,
+        )
+        .await
+        .expect_err("withheld completion must time out with cached generation");
+        abort_and_reap_cache_task(&mut pending_owner, "withheld completion owner", || {
+            cache_slot_diagnostic(&cache, 0, &dials, "withheld completion owner reap")
+        })
+        .await;
+        assert!(
+            error.contains("stage=withheld post-release completion")
+                && error.contains("cached_client=TestClient(2)")
+                && error.contains("cached_generation=1")
+                && error.contains("dials=1"),
+            "{error}"
+        );
+        let (reused, reused_handle) = cache
+            .acquire(0, deadline(), || async { Ok(TestClient(99)) })
+            .await
+            .expect("healthy cached client remains usable");
+        assert_eq!(reused, TestClient(2));
+        assert_eq!(reused_handle.generation, 1);
+        assert_eq!(dials.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

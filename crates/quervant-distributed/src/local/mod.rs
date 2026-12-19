@@ -92,6 +92,332 @@ mod writer_real;
 #[cfg(test)]
 mod writer_tests;
 
+#[cfg(test)]
+pub(crate) mod test_wait {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    use super::{LocalOperationId, LocalOwner};
+
+    pub(crate) const LOCAL_WAIT_BOUND: Duration = Duration::from_secs(10);
+
+    /// One absolute real-clock deadline that also wakes under paused Tokio
+    /// time. Dropping it cancels the watchdog thread before its deadline.
+    pub(crate) struct Deadline {
+        expired: tokio::sync::oneshot::Receiver<()>,
+        cancel: Option<mpsc::Sender<()>>,
+    }
+
+    impl Deadline {
+        pub(crate) fn new(limit: Duration) -> Self {
+            let deadline = std::time::Instant::now() + limit;
+            let (expired_tx, expired) = tokio::sync::oneshot::channel();
+            let (cancel_tx, cancel_rx) = mpsc::channel::<()>();
+            std::thread::spawn(move || {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if cancel_rx.recv_timeout(remaining).is_err() {
+                    let _ = expired_tx.send(());
+                }
+            });
+            Self {
+                expired,
+                cancel: Some(cancel_tx),
+            }
+        }
+
+        pub(crate) async fn expired(&mut self) {
+            let _ = (&mut self.expired).await;
+        }
+    }
+
+    impl Drop for Deadline {
+        fn drop(&mut self) {
+            if let Some(cancel) = self.cancel.take() {
+                let _ = cancel.send(());
+            }
+        }
+    }
+
+    /// Abort-on-drop ownership for one spawned test task. Ordinary failure
+    /// paths explicitly abort and reap before panicking; unexpected unwinding
+    /// still requests cancellation during Drop.
+    pub(crate) struct OwnedTask<T> {
+        handle: Option<tokio::task::JoinHandle<T>>,
+    }
+
+    impl<T> OwnedTask<T> {
+        pub(crate) fn new(handle: tokio::task::JoinHandle<T>) -> Self {
+            Self {
+                handle: Some(handle),
+            }
+        }
+
+        pub(crate) fn handle_mut(&mut self) -> &mut tokio::task::JoinHandle<T> {
+            self.handle
+                .as_mut()
+                .expect("owned task handle remains available until completion")
+        }
+
+        pub(crate) fn is_finished(&self) -> bool {
+            self.handle
+                .as_ref()
+                .is_some_and(tokio::task::JoinHandle::is_finished)
+        }
+    }
+
+    impl<T> Drop for OwnedTask<T> {
+        fn drop(&mut self) {
+            if let Some(handle) = self.handle.take() {
+                handle.abort();
+            }
+        }
+    }
+
+    /// Bound one exact test stage with a real-clock deadline that still wakes
+    /// under paused Tokio time. The deadline starts once and is not reset by
+    /// intermediate notifications.
+    pub(crate) async fn try_bounded_stage_wait<F: std::future::Future>(
+        limit: Duration,
+        stage: &str,
+        diagnostic: impl FnOnce() -> String,
+        future: F,
+    ) -> Result<F::Output, String> {
+        let mut deadline = Deadline::new(limit);
+        let future = future;
+        tokio::pin!(future);
+        tokio::select! {
+            output = &mut future => Ok(output),
+            () = deadline.expired() => Err(format!(
+                "stage wait timed out after {limit:?}: stage={stage} last_state={}",
+                diagnostic()
+            )),
+        }
+    }
+
+    pub(crate) async fn bounded_stage_wait<F: std::future::Future>(
+        limit: Duration,
+        stage: &str,
+        diagnostic: impl FnOnce() -> String,
+        future: F,
+    ) -> F::Output {
+        try_bounded_stage_wait(limit, stage, diagnostic, future)
+            .await
+            .unwrap_or_else(|error| panic!("{error}"))
+    }
+
+    /// Wait for one exact stage arrival while selecting against premature
+    /// completion of the same owned future and one real-clock deadline.
+    pub(crate) async fn try_stage_arrival<F>(
+        limit: Duration,
+        stage: &str,
+        diagnostic: impl FnOnce() -> String,
+        mut arrived: tokio::sync::oneshot::Receiver<()>,
+        future: F,
+    ) -> Result<(), String>
+    where
+        F: std::future::Future,
+        F::Output: std::fmt::Debug,
+    {
+        let mut deadline = Deadline::new(limit);
+        let future = future;
+        tokio::pin!(future);
+        tokio::select! {
+            biased;
+            completion = &mut future => Err(format!(
+                "stage completed before arrival: stage={stage} completion={completion:?} last_state={}",
+                diagnostic()
+            )),
+            arrived = &mut arrived => match arrived {
+                Ok(()) => Ok(()),
+                Err(_) => Err(format!(
+                    "stage arrival sender lost: stage={stage} last_state={}",
+                    diagnostic()
+                )),
+            },
+            () = deadline.expired() => Err(format!(
+                "stage wait timed out after {limit:?}: stage={stage} last_state={}",
+                diagnostic()
+            )),
+        }
+    }
+
+    pub(crate) async fn abort_and_reap_stage_task<T: Send + 'static>(
+        handle: &mut tokio::task::JoinHandle<T>,
+        limit: Duration,
+        stage: &str,
+        diagnostic: impl FnOnce() -> String,
+    ) {
+        handle.abort();
+        let mut deadline = Deadline::new(limit);
+        tokio::select! {
+            outcome = &mut *handle => match outcome {
+                Err(error) if error.is_cancelled() => {}
+                Err(error) => panic!(
+                    "{stage}: checked abort join failed: {error:?} last_state={}",
+                    diagnostic()
+                ),
+                Ok(_) => panic!(
+                    "{stage}: expected an aborted stage task but it completed last_state={}",
+                    diagnostic()
+                ),
+            },
+            () = deadline.expired() => panic!(
+                "{stage}: aborted stage task did not terminate within {limit:?} last_state={}",
+                diagnostic()
+            ),
+        }
+    }
+
+    pub(crate) async fn wait_settled(
+        owner: &LocalOwner,
+        id: LocalOperationId,
+        limit: Duration,
+    ) -> Result<(), String> {
+        wait_settled_with(owner, id, limit, || {}).await
+    }
+
+    pub(crate) async fn wait_settled_hooked<F: FnOnce()>(
+        owner: &LocalOwner,
+        id: LocalOperationId,
+        limit: Duration,
+        before_await: F,
+    ) -> Result<(), String> {
+        wait_settled_with(owner, id, limit, before_await).await
+    }
+
+    async fn wait_settled_with<F: FnOnce()>(
+        owner: &LocalOwner,
+        id: LocalOperationId,
+        limit: Duration,
+        before_await: F,
+    ) -> Result<(), String> {
+        let mut before_await = Some(before_await);
+        let mut deadline = Deadline::new(limit);
+        loop {
+            let notified = owner.inner.settled.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            match owner.operation(id) {
+                None => return Ok(()),
+                Some(record) if record.settled => return Ok(()),
+                Some(_) => {}
+            }
+            if let Some(hook) = before_await.take() {
+                hook();
+            }
+            tokio::select! {
+                biased;
+                () = deadline.expired() => {
+                    let record = owner.operation(id);
+                    if record.is_none() || record.is_some_and(|record| record.settled) {
+                        return Ok(());
+                    }
+                    let snapshot = owner.snapshot();
+                    return Err(format!(
+                        "wait_settled timed out after {limit:?}: operation={id:?} expected=settled last_record={record:?} last_owner_snapshot={snapshot:?}"
+                    ));
+                }
+                () = notified => {}
+            }
+        }
+    }
+
+    pub(crate) async fn wait_released(
+        owner: &LocalOwner,
+        id: LocalOperationId,
+        limit: Duration,
+    ) -> Result<(), String> {
+        let mut deadline = Deadline::new(limit);
+        loop {
+            let notified = owner.inner.released.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if owner.operation(id).is_none() {
+                return Ok(());
+            }
+            tokio::select! {
+                biased;
+                () = deadline.expired() => {
+                    let record = owner.operation(id);
+                    if record.is_none() {
+                        return Ok(());
+                    }
+                    let snapshot = owner.snapshot();
+                    return Err(format!(
+                        "wait_released timed out after {limit:?}: operation={id:?} expected=released last_record={record:?} last_owner_snapshot={snapshot:?}"
+                    ));
+                }
+                () = notified => {}
+            }
+        }
+    }
+
+    pub(crate) async fn wait_records(
+        owner: &LocalOwner,
+        expected: usize,
+        limit: Duration,
+    ) -> Result<(), String> {
+        let mut deadline = Deadline::new(limit);
+        loop {
+            let settled = owner.inner.settled.notified();
+            let released = owner.inner.released.notified();
+            tokio::pin!(settled);
+            tokio::pin!(released);
+            settled.as_mut().enable();
+            released.as_mut().enable();
+            let snapshot = owner.snapshot();
+            if snapshot.records == expected {
+                return Ok(());
+            }
+            tokio::select! {
+                biased;
+                () = deadline.expired() => {
+                    let snapshot = owner.snapshot();
+                    if snapshot.records == expected {
+                        return Ok(());
+                    }
+                    return Err(format!(
+                        "wait_records timed out after {limit:?}: operation=records expected={expected} last_owner_snapshot={snapshot:?}"
+                    ));
+                }
+                () = settled => {}
+                () = released => {}
+            }
+        }
+    }
+
+    pub(crate) async fn wait_uncertain(
+        owner: &LocalOwner,
+        id: LocalOperationId,
+        limit: Duration,
+    ) -> Result<(), String> {
+        let mut deadline = Deadline::new(limit);
+        loop {
+            let settled = owner.inner.settled.notified();
+            tokio::pin!(settled);
+            settled.as_mut().enable();
+            let record = owner.operation(id);
+            if record.is_some_and(|record| record.uncertain) {
+                return Ok(());
+            }
+            tokio::select! {
+                biased;
+                () = deadline.expired() => {
+                    let record = owner.operation(id);
+                    if record.is_some_and(|record| record.uncertain) {
+                        return Ok(());
+                    }
+                    let snapshot = owner.snapshot();
+                    return Err(format!(
+                        "wait_operation_uncertain timed out after {limit:?}: operation={id:?} expected=uncertain last_record={record:?} last_owner_snapshot={snapshot:?}"
+                    ));
+                }
+                () = settled => {}
+            }
+        }
+    }
+}
+
 use std::collections::VecDeque;
 use std::fmt;
 use std::future::Future;
@@ -793,6 +1119,133 @@ impl Drop for PinGuard {
 // Owned state.
 // ---------------------------------------------------------------------------
 
+#[cfg(test)]
+#[derive(Clone)]
+pub(crate) struct LifecycleWatch {
+    inner: Arc<LifecycleWatchInner>,
+}
+
+#[cfg(test)]
+struct LifecycleWatchInner {
+    state: Mutex<LifecycleWatchState>,
+    changed: Notify,
+}
+
+#[cfg(test)]
+#[derive(Default)]
+struct LifecycleWatchState {
+    cancelled_at: Option<Instant>,
+    released_at: Option<Instant>,
+    hold_notifications: bool,
+    pending_notification: bool,
+}
+
+#[cfg(test)]
+impl LifecycleWatch {
+    fn new() -> Self {
+        Self {
+            inner: Arc::new(LifecycleWatchInner {
+                state: Mutex::new(LifecycleWatchState::default()),
+                changed: Notify::new(),
+            }),
+        }
+    }
+
+    fn record_cancellation(&self, at: Instant) {
+        let notify = {
+            let mut state = self.inner.state.lock().expect("lifecycle watch lock");
+            if state.cancelled_at.is_some() {
+                return;
+            }
+            state.cancelled_at = Some(at);
+            if state.hold_notifications {
+                state.pending_notification = true;
+                false
+            } else {
+                true
+            }
+        };
+        if notify {
+            self.inner.changed.notify_waiters();
+        }
+    }
+
+    fn record_release(&self, at: Instant) {
+        let notify = {
+            let mut state = self.inner.state.lock().expect("lifecycle watch lock");
+            if state.released_at.is_some() {
+                return;
+            }
+            state.released_at = Some(at);
+            if state.hold_notifications {
+                state.pending_notification = true;
+                false
+            } else {
+                true
+            }
+        };
+        if notify {
+            self.inner.changed.notify_waiters();
+        }
+    }
+
+    pub(crate) fn cancelled_at(&self) -> Option<Instant> {
+        self.inner
+            .state
+            .lock()
+            .expect("lifecycle watch lock")
+            .cancelled_at
+    }
+
+    pub(crate) fn released_at(&self) -> Option<Instant> {
+        self.inner
+            .state
+            .lock()
+            .expect("lifecycle watch lock")
+            .released_at
+    }
+
+    pub(crate) async fn wait_cancellation(&self) -> Instant {
+        loop {
+            let notified = self.inner.changed.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if let Some(at) = self.cancelled_at() {
+                return at;
+            }
+            notified.await;
+        }
+    }
+
+    pub(crate) async fn wait_release(&self) -> Instant {
+        loop {
+            let notified = self.inner.changed.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if let Some(at) = self.released_at() {
+                return at;
+            }
+            notified.await;
+        }
+    }
+
+    pub(crate) fn hold_notifications(&self) {
+        let mut state = self.inner.state.lock().expect("lifecycle watch lock");
+        state.hold_notifications = true;
+    }
+
+    pub(crate) fn release_notifications(&self) {
+        let notify = {
+            let mut state = self.inner.state.lock().expect("lifecycle watch lock");
+            state.hold_notifications = false;
+            std::mem::take(&mut state.pending_notification)
+        };
+        if notify {
+            self.inner.changed.notify_waiters();
+        }
+    }
+}
+
 struct OperationRecord {
     id: LocalOperationId,
     /// The complete local target identity, when the operation was admitted by
@@ -825,6 +1278,8 @@ struct OperationRecord {
     cleanup_done: bool,
     cleanup_running: bool,
     task: Option<JoinHandle<()>>,
+    #[cfg(test)]
+    lifecycle_watch: Option<LifecycleWatch>,
 }
 
 impl OperationRecord {
@@ -868,6 +1323,8 @@ impl OperationRecord {
             cleanup_done: false,
             cleanup_running: false,
             task: None,
+            #[cfg(test)]
+            lifecycle_watch: None,
         }
     }
 
@@ -895,6 +1352,10 @@ impl OperationRecord {
     fn retire(&mut self) {
         self.live.store(false, Ordering::Release);
         self.cancellation.cancel();
+        #[cfg(test)]
+        if let Some(watch) = &self.lifecycle_watch {
+            watch.record_cancellation(Instant::now());
+        }
         self.phase = Phase::Retiring;
     }
 
@@ -1171,7 +1632,17 @@ impl OwnerState {
     }
 
     fn release(&mut self, id: LocalOperationId) {
+        #[cfg(test)]
+        let watch = self
+            .records
+            .iter()
+            .find(|record| record.id == id)
+            .and_then(|record| record.lifecycle_watch.clone());
         self.records.retain(|record| record.id != id);
+        #[cfg(test)]
+        if let Some(watch) = watch {
+            watch.record_release(Instant::now());
+        }
         self.released = self.released.saturating_add(1);
     }
 
@@ -3831,6 +4302,34 @@ impl LocalOwner {
     #[cfg(test)]
     pub(crate) fn credit_commit_samples(&self) -> u32 {
         self.inner.gate.commit_samples()
+    }
+
+    /// Arm one test-only lifecycle witness for an existing retained operation.
+    ///
+    /// Registration happens under the owner lock before any drain, deadline or
+    /// explicit cancellation can transition the target. The witness records the
+    /// source instants of the first cancellation and exact record removal.
+    #[cfg(test)]
+    pub(crate) fn watch_lifecycle(
+        &self,
+        id: LocalOperationId,
+    ) -> Result<LifecycleWatch, LocalError> {
+        let mut state = self.inner.lock();
+        let record = state.record_mut(id).ok_or(LocalError::UnknownOperation)?;
+        match record.phase {
+            Phase::Opening | Phase::Active => {}
+            Phase::Queued => return Err(LocalError::Stale(id)),
+            Phase::Retiring => return Err(LocalError::Cancelled(id)),
+        }
+        if record.cancellation.is_cancelled() || !record.live.load(Ordering::Acquire) {
+            return Err(LocalError::Cancelled(id));
+        }
+        if record.lifecycle_watch.is_some() {
+            return Err(LocalError::InvalidConfiguration);
+        }
+        let watch = LifecycleWatch::new();
+        record.lifecycle_watch = Some(watch.clone());
+        Ok(watch)
     }
 
     /// Shorten one opening boundary so the acquisition deadline branch can be

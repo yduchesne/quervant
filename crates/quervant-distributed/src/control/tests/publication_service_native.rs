@@ -63,12 +63,16 @@ fn fingerprint_of(leaf: &[u8]) -> [u8; 32] {
 }
 
 fn header(capability: u32, id: u8) -> HeaderInput {
+    header_with_timeout(capability, id, 5_000)
+}
+
+fn header_with_timeout(capability: u32, id: u8, timeout_ms: u32) -> HeaderInput {
     HeaderInput {
         request_id: vec![id; 16],
         supported_versions: vec![1],
         required_capabilities: vec![capability],
         optional_capabilities: Vec::new(),
-        timeout_ms: 5_000,
+        timeout_ms,
     }
 }
 
@@ -428,6 +432,25 @@ impl NativeRig {
             .unwrap()
             .current(key)
             .map(|version| version.value.clone())
+    }
+
+    /// Safe numeric leader-key observation for child-side proof diagnostics.
+    pub(super) fn leader_key_observation(&self) -> (u64, u64, u64, u64) {
+        let key = leader_key();
+        let model = self.model.lock().unwrap();
+        let Some(version) = model.current(&key) else {
+            return (0, 0, 0, 0);
+        };
+        let lease = u64::try_from(version.lease).unwrap_or(0);
+        match crate::control::decode_leader(&version.value, cid().as_bytes(), NATIVE) {
+            Ok(record) => (
+                1,
+                lease,
+                u64::try_from(record.lease_id).unwrap_or(0),
+                record.term.get(),
+            ),
+            Err(_) => (1, lease, 0, 0),
+        }
     }
 
     pub(super) fn seed_model(&self, key: &[u8], bytes: &[u8]) {
@@ -1880,7 +1903,7 @@ async fn publication_service_f1_overlapping_renewal_cannot_reopen_newer_due() {
         matches!(second, RenewalOutcome::Deferred),
         "overlapping renewal is deferred, got {second:?}"
     );
-    let _ = release.send(());
+    release.send(()).expect("release renewal gate");
     let first = first.await.expect("first renewal task");
     assert!(
         matches!(first, RenewalOutcome::Deferred),
@@ -1968,7 +1991,7 @@ async fn publication_service_f1_superseded_failure_cannot_open_reconciliation() 
     // Mutate the durable leader identity while the first snapshot is parked so
     // its completed turn returns the typed NotLeader failure, not a live proof.
     rig.overwrite_leader_coordinator(2);
-    let _ = release.send(());
+    release.send(()).expect("release renewal gate");
     let first = first.await.expect("first renewal task");
     assert!(
         matches!(&first, RenewalOutcome::Failed(ControlError::NotLeader)),
@@ -2434,7 +2457,7 @@ async fn publication_service_n4_submitted_outcomes_are_typed_and_bound() {
                 &crate::publication::pointer_key(shard()).unwrap(),
                 &winner.encode().unwrap(),
             );
-            let _ = release.send(());
+            release.send(()).expect("release CAS gate");
         }
     );
     let outcome = result.expect("outer acceptance");
@@ -2464,7 +2487,7 @@ async fn publication_service_n4_submitted_outcomes_are_typed_and_bound() {
         async {
             arrived.await.expect("pre-CAS barrier");
             cancelled.service.close();
-            let _ = release.send(());
+            release.send(()).expect("release cancelled CAS gate");
         }
     );
     let outcome = result.expect("cancellation is a typed outcome");
@@ -2496,7 +2519,7 @@ async fn publication_service_n4_deadline_after_submission_is_unknown() {
         async {
             arrived.await.expect("pre-CAS barrier");
             tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-            let _ = release.send(());
+            drop(release);
         }
     );
     let outcome = result.expect("deadline is a typed outcome");
@@ -2564,7 +2587,7 @@ async fn publication_service_n5_exclusive_turn_renewal_and_cleanup() {
                 .await
                 .expect_err("renewal due");
             assert_eq!(refused.code(), crate::service::ErrorCode::Unavailable);
-            let _ = release.send(());
+            release.send(()).expect("release publication gate");
         }
     );
     let outcome = first_result.expect("first publication");
@@ -2602,7 +2625,7 @@ async fn publication_service_n5_exclusive_turn_renewal_and_cleanup() {
         async {
             arrived.await.expect("pre-dispatch barrier");
             cancelled.service.close();
-            let _ = release.send(());
+            release.send(()).expect("release pre-dispatch gate");
         }
     );
     let error = result.expect_err("pre-dispatch cancellation");
@@ -2739,6 +2762,608 @@ async fn publication_service_n5_expired_proof_failed_renewal_keeps_admission_clo
         attempt.publication_id()
     );
     assert_eq!(rig.service.active_work(), 0);
+}
+
+#[tokio::test]
+async fn publication_service_t6_local_proof_validity_boundary_refuses_then_fresh_proof_renews() {
+    let mut rig = NativeRig::ready("t6-proof-boundary").await;
+    let live_before = {
+        let coordinator = rig.service.coordinator_for_test().lock().await;
+        coordinator.has_live_session()
+    };
+    assert!(live_before, "service must start with a live local proof");
+    let leader_key = leader_key();
+    let leader_before_bytes = rig.model_value(&leader_key).expect("leader key exists");
+    let leader_before =
+        crate::control::decode_leader(&leader_before_bytes, cid().as_bytes(), NATIVE)
+            .expect("valid leader record");
+    let prepared = rig.prepare(RemoteBaseGeneration::Empty, "a", 1).await;
+    let attempt = rig.attempt(
+        rig.pointer().revision().get(),
+        RemoteBaseGeneration::Empty,
+        &prepared,
+        0xa1,
+    );
+    let pointer_before = rig.pointer_bytes();
+    let etcd_before = rig.etcd_image();
+    rig.objects.reset();
+
+    // Cross the exact local proof validity bound (15s lease minus 3s margin).
+    tokio::time::pause();
+    tokio::time::advance(std::time::Duration::from_secs(12) + std::time::Duration::from_nanos(1))
+        .await;
+    let live_after_advance = {
+        let coordinator = rig.service.coordinator_for_test().lock().await;
+        coordinator.has_live_session()
+    };
+    assert!(
+        !live_after_advance,
+        "the 12-second local validity bound must have expired"
+    );
+    assert_eq!(
+        rig.model_value(&leader_key).as_deref(),
+        Some(leader_before_bytes.as_slice()),
+        "aged local proof leaves the authoritative leader key identity unchanged"
+    );
+    let refused = rig.service.renew().await;
+    assert!(
+        matches!(&refused, RenewalOutcome::Failed(ControlError::LeaseLost)),
+        "aged local proof must refuse renewal with exact LeaseLost, got {refused:?}"
+    );
+    assert_eq!(
+        rig.service.stats().renewals(),
+        0,
+        "aged refusal is not counted as an established proof"
+    );
+    let publish_before = rig.service.stats().publish_dispatched();
+    let publish_error = rig
+        .publish(
+            &rig.leaves[0].clone(),
+            &header(CAP_PUBLISH_GENERATION_V1, 0x57),
+            attempt.clone(),
+        )
+        .await
+        .expect_err("aged proof keeps publication fenced before dispatch");
+    assert_eq!(publish_error.code(), crate::service::ErrorCode::Unavailable);
+    assert_eq!(
+        rig.service.stats().publish_dispatched(),
+        publish_before,
+        "aged proof refusal reaches no D04 dispatch"
+    );
+    assert_eq!(rig.objects.counts(), (0, 0, 0));
+    assert_eq!(rig.pointer_bytes(), pointer_before);
+    assert_eq!(rig.etcd_image(), etcd_before);
+
+    // Fresh-proof positive pair: expire only the remote leader lease, acquire
+    // a new distinct live proof, then publish the original candidate once.
+    rig.expire_leader_lease();
+    let fresh = rig.service.renew().await;
+    assert!(
+        matches!(
+            &fresh,
+            RenewalOutcome::Renewed(CoordinatorTick::Acquired { .. })
+        ),
+        "fresh leader lease must acquire a new proof, got {fresh:?}"
+    );
+    assert_eq!(rig.service.stats().renewals(), 1);
+    let live_after_fresh = {
+        let coordinator = rig.service.coordinator_for_test().lock().await;
+        coordinator.has_live_session()
+    };
+    assert!(
+        live_after_fresh,
+        "fresh renewal must leave a live local proof"
+    );
+    let leader_after_bytes = rig
+        .model_value(&leader_key)
+        .expect("fresh leader key exists");
+    let leader_after = crate::control::decode_leader(&leader_after_bytes, cid().as_bytes(), NATIVE)
+        .expect("fresh leader record");
+    assert_ne!(
+        leader_after.lease_id, leader_before.lease_id,
+        "fresh proof carries a distinct newly granted leader lease identity"
+    );
+    tokio::time::resume();
+    let outcome = rig
+        .publish(
+            &rig.leaves[0].clone(),
+            &header(CAP_PUBLISH_GENERATION_V1, 0x58),
+            attempt.clone(),
+        )
+        .await
+        .expect("fresh proof admits publication");
+    assert!(matches!(
+        completed(&outcome),
+        PublicationCallResult::Completed(ReconcileOutcome::CommittedCurrent)
+    ));
+    assert_eq!(rig.service.stats().publish_dispatched(), 1);
+    assert_eq!(rig.objects.counts().1, 1);
+    assert_eq!(
+        rig.pointer()
+            .committed()
+            .expect("committed generation")
+            .publication_id(),
+        attempt.publication_id()
+    );
+    assert_eq!(rig.service.active_work(), 0);
+
+    // Stage-matched negative control: hold a real admitted publish at the
+    // pre-dispatch barrier across its eight-second deadline and the remaining
+    // cleanup interval. A two-second pre-age makes that observed interval cross
+    // the twelve-second local validity bound without an in-phase renewal.
+    let mut negative = NativeRig::ready("t6-held-negative").await;
+    let negative_prepared = negative.prepare(RemoteBaseGeneration::Empty, "a", 1).await;
+    let negative_attempt = negative.attempt(
+        negative.pointer().revision().get(),
+        RemoteBaseGeneration::Empty,
+        &negative_prepared,
+        0xa1,
+    );
+    let negative_leader_before = negative
+        .model_value(&leader_key)
+        .expect("negative leader key exists");
+    let negative_pointer_before = negative.pointer_bytes();
+    let negative_etcd_before = negative.etcd_image();
+    negative.objects.reset();
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(2)).await;
+    let negative_live_after_pre_age = {
+        let coordinator = negative.service.coordinator_for_test().lock().await;
+        coordinator.has_live_session()
+    };
+    assert!(
+        negative_live_after_pre_age,
+        "two-second pre-age must leave the local proof live"
+    );
+    let (negative_arrived, negative_release) = negative.service.arm_pre_dispatch_releasing_turn();
+    let negative_service = Arc::clone(&negative.service);
+    let negative_leaf = negative.leaves[0].clone();
+    let negative_header = header_with_timeout(CAP_PUBLISH_GENERATION_V1, 0x59, 8_000);
+    let mut negative_task = tokio::spawn(async move {
+        negative_service
+            .publish_generation(
+                Some(&negative_leaf),
+                &negative_header,
+                None,
+                negative_attempt,
+            )
+            .await
+    });
+    tokio::select! {
+        biased;
+        arrived = negative_arrived => arrived.expect("negative pre-dispatch arrival"),
+        outcome = &mut negative_task => {
+            panic!("negative held publish completed before pre-dispatch arrival: {outcome:?}");
+        }
+    }
+    assert_eq!(
+        negative.service.active_work(),
+        1,
+        "negative held publish is admitted at pre-dispatch arrival"
+    );
+    assert_eq!(negative.stats().publish_dispatched(), 0);
+    assert_eq!(negative.objects.counts(), (0, 0, 0));
+    assert_eq!(negative.objects.mutations(), (0, 0, 0));
+    assert_eq!(negative.pointer_bytes(), negative_pointer_before);
+    assert_eq!(negative.etcd_image(), negative_etcd_before);
+    assert_eq!(
+        negative.model_value(&leader_key).as_deref(),
+        Some(negative_leader_before.as_slice())
+    );
+    tokio::time::advance(Duration::from_secs(8) + Duration::from_millis(1)).await;
+    let negative_error = negative_task
+        .await
+        .expect("negative held publish task join")
+        .expect_err("held publish deadline must refuse before D04 dispatch");
+    assert_eq!(
+        negative_error.code(),
+        crate::service::ErrorCode::DeadlineExceeded,
+        "held pre-dispatch deadline must be typed DeadlineExceeded"
+    );
+    assert_eq!(negative.service.active_work(), 0);
+    assert_eq!(negative.stats().publish_dispatched(), 0);
+    assert_eq!(negative.stats().reconcile_dispatched(), 0);
+    assert_eq!(negative.objects.counts(), (0, 0, 0));
+    assert_eq!(negative.objects.mutations(), (0, 0, 0));
+    assert_eq!(negative.pointer_bytes(), negative_pointer_before);
+    assert_eq!(negative.etcd_image(), negative_etcd_before);
+    // Model the remaining cleanup interval up to the observed eleven-second
+    // cutoff. Together with the two-second pre-age the local proof is now
+    // beyond its twelve-second validity boundary.
+    tokio::time::advance(Duration::from_secs(3)).await;
+    let negative_live_after_interval = {
+        let coordinator = negative.service.coordinator_for_test().lock().await;
+        coordinator.has_live_session()
+    };
+    assert!(
+        !negative_live_after_interval,
+        "pre-aged local proof must expire across the observed held plus cleanup interval"
+    );
+    let negative_renewal = negative.service.renew().await;
+    assert!(
+        matches!(
+            &negative_renewal,
+            RenewalOutcome::Failed(ControlError::LeaseLost)
+        ),
+        "post-phase renewal without an in-phase renewal must fail with exact LeaseLost, got {negative_renewal:?}"
+    );
+    assert_eq!(
+        negative.stats().renewals(),
+        0,
+        "failed post-phase renewal is not an established proof"
+    );
+    assert_eq!(negative.objects.counts(), (0, 0, 0));
+    assert_eq!(negative.objects.mutations(), (0, 0, 0));
+    assert_eq!(negative.pointer_bytes(), negative_pointer_before);
+    assert_eq!(negative.etcd_image(), negative_etcd_before);
+    assert_eq!(
+        negative.model_value(&leader_key).as_deref(),
+        Some(negative_leader_before.as_slice()),
+        "aged local proof leaves the authoritative leader key identity unchanged"
+    );
+    assert_eq!(negative.service.active_work(), 0);
+    drop(negative_release);
+    tokio::time::resume();
+
+    // Stage-matched positive control: the same held pre-dispatch stage and
+    // interval, but one typed in-phase renewal preserves a live proof through
+    // the deadline and cleanup interval and permits one subsequent publication.
+    let mut positive = NativeRig::ready("t6-held-positive").await;
+    let positive_prepared = positive.prepare(RemoteBaseGeneration::Empty, "a", 1).await;
+    let positive_attempt = positive.attempt(
+        positive.pointer().revision().get(),
+        RemoteBaseGeneration::Empty,
+        &positive_prepared,
+        0xa1,
+    );
+    let positive_leader_before = positive
+        .model_value(&leader_key)
+        .expect("positive leader key exists");
+    let positive_pointer_before = positive.pointer_bytes();
+    positive.objects.reset();
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(2)).await;
+    let positive_live_after_pre_age = {
+        let coordinator = positive.service.coordinator_for_test().lock().await;
+        coordinator.has_live_session()
+    };
+    assert!(
+        positive_live_after_pre_age,
+        "positive pre-age leaves the local proof live"
+    );
+    let (positive_arrived, positive_release) = positive.service.arm_pre_dispatch_releasing_turn();
+    let positive_service = Arc::clone(&positive.service);
+    let positive_leaf = positive.leaves[0].clone();
+    let positive_header = header_with_timeout(CAP_PUBLISH_GENERATION_V1, 0x5a, 8_000);
+    let positive_task_attempt = positive_attempt.clone();
+    let mut positive_task = tokio::spawn(async move {
+        positive_service
+            .publish_generation(
+                Some(&positive_leaf),
+                &positive_header,
+                None,
+                positive_task_attempt,
+            )
+            .await
+    });
+    tokio::select! {
+        biased;
+        arrived = positive_arrived => arrived.expect("positive pre-dispatch arrival"),
+        outcome = &mut positive_task => {
+            panic!("positive held publish completed before pre-dispatch arrival: {outcome:?}");
+        }
+    }
+    tokio::time::advance(Duration::from_secs(4)).await;
+    assert_eq!(
+        positive.service.active_work(),
+        1,
+        "positive held publish remains admitted at the in-phase renewal point"
+    );
+    let positive_live_before_renewal = {
+        let coordinator = positive.service.coordinator_for_test().lock().await;
+        coordinator.has_live_session()
+    };
+    assert!(
+        positive_live_before_renewal,
+        "local proof is still live before the in-phase renewal"
+    );
+    let positive_stats_before_renewal = positive.stats();
+    let positive_in_phase = positive.service.renew().await;
+    assert!(
+        matches!(&positive_in_phase, RenewalOutcome::Renewed(_)),
+        "in-phase renewal while the same request is held must succeed, got {positive_in_phase:?}"
+    );
+    assert_eq!(
+        positive.service.active_work(),
+        1,
+        "in-phase renewal leaves the held publish admitted"
+    );
+    assert_eq!(
+        positive.stats().renewals(),
+        positive_stats_before_renewal.renewals() + 1
+    );
+    assert_eq!(
+        positive.stats().renewal_refusals(),
+        positive_stats_before_renewal.renewal_refusals()
+    );
+    assert_eq!(positive.stats().publish_dispatched(), 0);
+    assert_eq!(positive.stats().reconcile_dispatched(), 0);
+    assert_eq!(
+        positive.objects.counts(),
+        (0, 0, 0),
+        "in-phase renewal causes no publication or pointer side effect"
+    );
+    assert_eq!(positive.objects.mutations(), (0, 0, 0));
+    assert_eq!(positive.pointer_bytes(), positive_pointer_before);
+    assert_eq!(
+        positive.model_value(&leader_key).as_deref(),
+        Some(positive_leader_before.as_slice()),
+        "in-phase renewal preserves the authoritative leader key identity"
+    );
+    tokio::time::advance(Duration::from_secs(4) + Duration::from_millis(1)).await;
+    let positive_error = positive_task
+        .await
+        .expect("positive held publish task join")
+        .expect_err("held publish deadline must refuse before D04 dispatch");
+    assert_eq!(
+        positive_error.code(),
+        crate::service::ErrorCode::DeadlineExceeded
+    );
+    assert_eq!(positive.service.active_work(), 0);
+    assert_eq!(positive.stats().publish_dispatched(), 0);
+    assert_eq!(positive.objects.counts(), (0, 0, 0));
+    assert_eq!(positive.objects.mutations(), (0, 0, 0));
+    assert_eq!(positive.pointer_bytes(), positive_pointer_before);
+    tokio::time::advance(Duration::from_secs(3)).await;
+    let positive_live_after_interval = {
+        let coordinator = positive.service.coordinator_for_test().lock().await;
+        coordinator.has_live_session()
+    };
+    assert!(
+        positive_live_after_interval,
+        "in-phase renewal must keep the proof live across the held plus cleanup interval"
+    );
+    let positive_post_phase = positive.service.renew().await;
+    assert!(
+        matches!(&positive_post_phase, RenewalOutcome::Renewed(_)),
+        "post-phase renewal after an in-phase renewal must establish fresh proof, got {positive_post_phase:?}"
+    );
+    assert_eq!(positive.stats().renewals(), 2);
+    assert_eq!(positive.objects.counts(), (0, 0, 0));
+    assert_eq!(positive.objects.mutations(), (0, 0, 0));
+    assert_eq!(positive.pointer_bytes(), positive_pointer_before);
+    assert_eq!(
+        positive.model_value(&leader_key).as_deref(),
+        Some(positive_leader_before.as_slice())
+    );
+    drop(positive_release);
+    tokio::time::resume();
+    let subsequent = positive
+        .publish(
+            &positive.leaves[0].clone(),
+            &header(CAP_PUBLISH_GENERATION_V1, 0x5b),
+            positive_attempt.clone(),
+        )
+        .await
+        .expect("post-phase renewed proof admits one legitimate publication");
+    assert!(matches!(
+        completed(&subsequent),
+        PublicationCallResult::Completed(ReconcileOutcome::CommittedCurrent)
+    ));
+    assert_eq!(positive.stats().publish_dispatched(), 1);
+    assert_eq!(positive.objects.counts().1, 1);
+    assert_eq!(
+        positive
+            .pointer()
+            .committed()
+            .expect("committed generation")
+            .publication_id(),
+        positive_attempt.publication_id()
+    );
+    assert_eq!(positive.service.active_work(), 0);
+}
+
+#[tokio::test]
+async fn publication_service_t6_ordinary_publish_guard_defers_renewal() {
+    let mut rig = NativeRig::ready("t6-ordinary-paused").await;
+    let prepared = rig.prepare(RemoteBaseGeneration::Empty, "a", 1).await;
+    let attempt = rig.attempt(
+        rig.pointer().revision().get(),
+        RemoteBaseGeneration::Empty,
+        &prepared,
+        0xa1,
+    );
+    let leader_key = leader_key();
+    let leader_before = rig.model_value(&leader_key).expect("leader key exists");
+    let pointer_before = rig.pointer_bytes();
+    let etcd_before = rig.etcd_image();
+    rig.objects.reset();
+    let (arrived, release) = rig.service.arm_pre_dispatch();
+    let service = Arc::clone(&rig.service);
+    let leaf = rig.leaves[0].clone();
+    let request = header_with_timeout(CAP_PUBLISH_GENERATION_V1, 0x5c, 5_000);
+    let mut task = tokio::spawn(async move {
+        service
+            .publish_generation(Some(&leaf), &request, None, attempt)
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::select! {
+            biased;
+            arrived = arrived => arrived.expect("ordinary pre-dispatch arrival"),
+            outcome = &mut task => {
+                panic!("ordinary paused publish completed before arrival: {outcome:?}");
+            }
+        }
+    })
+    .await
+    .expect("ordinary pre-dispatch arrival bounded");
+    assert_eq!(
+        rig.service.active_work(),
+        1,
+        "one real admitted publish is held at the ordinary pre-dispatch gate"
+    );
+    assert_eq!(rig.stats().publish_dispatched(), 0);
+    assert_eq!(rig.stats().reconcile_dispatched(), 0);
+    assert_eq!(rig.objects.counts(), (0, 0, 0));
+    assert_eq!(rig.objects.mutations(), (0, 0, 0));
+    assert_eq!(rig.pointer_bytes(), pointer_before);
+    assert_eq!(rig.etcd_image(), etcd_before);
+    assert_eq!(
+        rig.model_value(&leader_key).as_deref(),
+        Some(leader_before.as_slice())
+    );
+    let renewals_before = rig.stats().renewals();
+    let refusals_before = rig.stats().renewal_refusals();
+    let renewal = rig.service.renew().await;
+    assert!(
+        matches!(renewal, RenewalOutcome::Deferred),
+        "renewal must defer while the ordinary publish holds the Coordinator turn, got {renewal:?}"
+    );
+    assert_eq!(
+        rig.stats().renewals(),
+        renewals_before,
+        "a deferred renewal establishes no proof"
+    );
+    assert_eq!(
+        rig.stats().renewal_refusals(),
+        refusals_before,
+        "a deferred renewal is not counted as an admission refusal"
+    );
+    assert_eq!(
+        rig.service.active_work(),
+        1,
+        "deferred renewal leaves the same admitted publish held"
+    );
+    assert_eq!(
+        rig.stats().publish_dispatched(),
+        0,
+        "deferred renewal never lets the held publish dispatch"
+    );
+    assert_eq!(rig.stats().reconcile_dispatched(), 0);
+    assert_eq!(rig.objects.counts(), (0, 0, 0));
+    assert_eq!(rig.objects.mutations(), (0, 0, 0));
+    assert_eq!(rig.pointer_bytes(), pointer_before);
+    assert_eq!(rig.etcd_image(), etcd_before);
+    assert_eq!(
+        rig.model_value(&leader_key).as_deref(),
+        Some(leader_before.as_slice())
+    );
+    rig.service.close();
+    let outcome = tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("cancelled ordinary publish joined")
+        .expect("ordinary publish task");
+    let error = outcome.expect_err("cancellation refuses the held publish before D04");
+    assert_eq!(error.code(), crate::service::ErrorCode::Cancelled);
+    drop(release);
+    assert_eq!(rig.service.active_work(), 0);
+    assert_eq!(rig.stats().publish_dispatched(), 0);
+    assert_eq!(rig.stats().reconcile_dispatched(), 0);
+    assert_eq!(rig.objects.counts(), (0, 0, 0));
+    assert_eq!(rig.objects.mutations(), (0, 0, 0));
+    assert_eq!(rig.pointer_bytes(), pointer_before);
+    assert_eq!(rig.etcd_image(), etcd_before);
+}
+
+#[tokio::test]
+async fn publication_service_t6_release_turn_hook_fails_closed_on_early_release() {
+    // Explicit release already waiting before the request reaches the pause.
+    let mut pre_sent = NativeRig::ready("t6-release-turn-pre-sent").await;
+    let prepared = pre_sent.prepare(RemoteBaseGeneration::Empty, "a", 1).await;
+    let attempt = pre_sent.attempt(
+        pre_sent.pointer().revision().get(),
+        RemoteBaseGeneration::Empty,
+        &prepared,
+        0xa1,
+    );
+    let leader_key = leader_key();
+    let leader_before = pre_sent
+        .model_value(&leader_key)
+        .expect("pre-sent leader key exists");
+    let pointer_before = pre_sent.pointer_bytes();
+    let etcd_before = pre_sent.etcd_image();
+    pre_sent.objects.reset();
+    let (arrived, release) = pre_sent.service.arm_pre_dispatch_releasing_turn();
+    release.send(()).expect("send explicit early release");
+    let request = header_with_timeout(CAP_PUBLISH_GENERATION_V1, 0x5d, 5_000);
+    let error = pre_sent
+        .publish(&pre_sent.leaves[0].clone(), &request, attempt)
+        .await
+        .expect_err("pre-sent explicit release must fail closed before D04 dispatch");
+    arrived.await.expect("pre-dispatch arrival observed");
+    assert_eq!(error.code(), crate::service::ErrorCode::Cancelled);
+    assert_eq!(pre_sent.service.active_work(), 0);
+    assert_eq!(pre_sent.stats().publish_dispatched(), 0);
+    assert_eq!(pre_sent.stats().reconcile_dispatched(), 0);
+    assert_eq!(pre_sent.objects.counts(), (0, 0, 0));
+    assert_eq!(pre_sent.objects.mutations(), (0, 0, 0));
+    assert_eq!(pre_sent.pointer_bytes(), pointer_before);
+    assert_eq!(pre_sent.etcd_image(), etcd_before);
+    assert_eq!(
+        pre_sent.model_value(&leader_key).as_deref(),
+        Some(leader_before.as_slice())
+    );
+
+    // Explicit release after the observed pre-dispatch arrival but while the
+    // request is still live and before its deadline.
+    let mut held = NativeRig::ready("t6-release-turn-held").await;
+    let prepared = held.prepare(RemoteBaseGeneration::Empty, "a", 1).await;
+    let attempt = held.attempt(
+        held.pointer().revision().get(),
+        RemoteBaseGeneration::Empty,
+        &prepared,
+        0xa1,
+    );
+    let leader_before = held
+        .model_value(&leader_key)
+        .expect("held leader key exists");
+    let pointer_before = held.pointer_bytes();
+    let etcd_before = held.etcd_image();
+    held.objects.reset();
+    let (arrived, release) = held.service.arm_pre_dispatch_releasing_turn();
+    let service = Arc::clone(&held.service);
+    let leaf = held.leaves[0].clone();
+    let request = header_with_timeout(CAP_PUBLISH_GENERATION_V1, 0x5e, 5_000);
+    let mut task = tokio::spawn(async move {
+        service
+            .publish_generation(Some(&leaf), &request, None, attempt)
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::select! {
+            biased;
+            arrived = arrived => arrived.expect("release-turn pre-dispatch arrival"),
+            outcome = &mut task => {
+                panic!("release-turn publish completed before arrival: {outcome:?}");
+            }
+        }
+    })
+    .await
+    .expect("release-turn pre-dispatch arrival bounded");
+    assert_eq!(held.service.active_work(), 1);
+    assert_eq!(held.stats().publish_dispatched(), 0);
+    assert_eq!(held.objects.counts(), (0, 0, 0));
+    release
+        .send(())
+        .expect("send explicit early release after arrival");
+    let outcome = tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("early-released request joined")
+        .expect("release-turn publish task");
+    let error = outcome.expect_err("early release must fail closed before D04 dispatch");
+    assert_eq!(error.code(), crate::service::ErrorCode::Cancelled);
+    assert_eq!(held.service.active_work(), 0);
+    assert_eq!(held.stats().publish_dispatched(), 0);
+    assert_eq!(held.stats().reconcile_dispatched(), 0);
+    assert_eq!(held.objects.counts(), (0, 0, 0));
+    assert_eq!(held.objects.mutations(), (0, 0, 0));
+    assert_eq!(held.pointer_bytes(), pointer_before);
+    assert_eq!(held.etcd_image(), etcd_before);
+    assert_eq!(
+        held.model_value(&leader_key).as_deref(),
+        Some(leader_before.as_slice())
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -4207,14 +4832,96 @@ async fn host_trusted_turn_rechecks_due_renewal_after_acquiring_the_guard() {
     }
 }
 
+async fn enrollment_pre_due_absence(
+    connector: &FakeConnector,
+    expected_count: usize,
+    pre_due: tokio::time::Instant,
+    label: &str,
+) -> Result<(), String> {
+    let notified = connector.enrollment_wait_notify().notified();
+    tokio::pin!(notified);
+    notified.as_mut().enable();
+    tokio::select! {
+        biased;
+        () = &mut notified => {
+            let attempts = connector.enrollment_attempt_instants();
+            Err(format!(
+                "{label}: early enrollment attempt before pre-due {pre_due:?}: expected_count={expected_count} observed={} last_attempt={:?}",
+                attempts.len(),
+                attempts.last(),
+            ))
+        }
+        () = tokio::time::sleep_until(pre_due) => {
+            let attempts = connector.enrollment_attempt_instants();
+            if attempts.len() != expected_count {
+                Err(format!(
+                    "{label}: enrollment attempt count changed before pre-due {pre_due:?}: expected_count={expected_count} observed={} last_attempt={:?}",
+                    attempts.len(),
+                    attempts.last(),
+                ))
+            } else {
+                Ok(())
+            }
+        }
+    }
+}
+
+async fn enrollment_attempt_at_due(
+    connector: &FakeConnector,
+    expected_count: usize,
+    due: tokio::time::Instant,
+    label: &str,
+) -> Result<Vec<tokio::time::Instant>, String> {
+    let notified = connector.enrollment_wait_notify().notified();
+    tokio::pin!(notified);
+    notified.as_mut().enable();
+    tokio::select! {
+        biased;
+        () = &mut notified => {
+            let attempts = connector.enrollment_attempt_instants();
+            if attempts.len() < expected_count {
+                return Err(format!(
+                    "{label}: notification without expected attempts: expected_count={expected_count} observed={} last_attempt={:?}",
+                    attempts.len(),
+                    attempts.last(),
+                ));
+            }
+            let instant = attempts[expected_count - 1];
+            if instant != due {
+                return Err(format!(
+                    "{label}: attempt at {instant:?} did not match due {due:?}; attempts={attempts:?}"
+                ));
+            }
+            Ok(attempts)
+        }
+        () = tokio::time::sleep_until(due + Duration::from_millis(1)) => {
+            let attempts = connector.enrollment_attempt_instants();
+            Err(format!(
+                "{label}: no enrollment attempt by due {due:?}: expected_count={expected_count} observed={} last_attempt={:?}",
+                attempts.len(),
+                attempts.last(),
+            ))
+        }
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn host_instruction_worker_retries_1_2_4_5_without_resetting_on_successful_renewal() {
     use crate::host::LocalInstruction;
-    use crate::host::coordinator::{InstructionState, instruction_loop};
+    use crate::host::coordinator::instruction_loop;
 
-    let rig = NativeRig::ready("host-instruction-backoff").await;
+    let _schedule = crate::host::test_support::arm_instruction_schedule_witness();
+    let mut rig = NativeRig::ready("host-instruction-backoff").await;
     let node = NodeId::new(1).unwrap();
     let incarnation = Incarnation::new(1).unwrap();
+    let next_incarnation = Incarnation::new(2).unwrap();
+    // Move the live identity to the second roster incarnation so the second
+    // instruction is a distinct valid enrollment bind after instruction one.
+    rig.node.leave().await.expect("leave inc1");
+    assert!(matches!(
+        rig.node.tick().await.expect("register inc2"),
+        crate::control::NodeTick::Registered { incarnation } if incarnation == next_incarnation
+    ));
     for _ in 0..4 {
         rig.connector.script().push(
             ScriptInvocation::AnyEnrollmentTxn,
@@ -4224,9 +4931,14 @@ async fn host_instruction_worker_retries_1_2_4_5_without_resetting_on_successful
     rig.connector
         .script()
         .push(ScriptInvocation::AnyEnrollmentTxn, ScriptAction::Delegate);
-    let before = count_invocations(&rig.connector, |inv| {
-        matches!(inv, ScriptInvocation::EnrollmentTxn(_))
-    });
+    rig.connector.script().push(
+        ScriptInvocation::AnyEnrollmentTxn,
+        ScriptAction::KvFailure(crate::catalog::kv::KvFailure::Unavailable),
+    );
+    rig.connector
+        .script()
+        .push(ScriptInvocation::AnyEnrollmentTxn, ScriptAction::Delegate);
+    let before = rig.connector.enrollment_attempt_instants().len();
     let cancel = tokio_util::sync::CancellationToken::new();
     let (fatal_tx, mut fatal_rx) = tokio::sync::mpsc::channel(4);
     let service = Arc::clone(&rig.service);
@@ -4234,54 +4946,261 @@ async fn host_instruction_worker_retries_1_2_4_5_without_resetting_on_successful
     let task = tokio::spawn(async move {
         instruction_loop(
             service,
-            vec![LocalInstruction::RevokeNode(node, incarnation)],
+            vec![
+                LocalInstruction::RevokeNode(node, incarnation),
+                LocalInstruction::EnrolNode(node, next_incarnation),
+            ],
             stop,
             fatal_tx,
         )
         .await;
     });
-    let enrollment_calls = || {
-        count_invocations(&rig.connector, |inv| {
-            matches!(inv, ScriptInvocation::EnrollmentTxn(_))
-        }) - before
-    };
-    for _ in 0..1000 {
-        tokio::task::yield_now().await;
-    }
+    let attempts = rig
+        .connector
+        .wait_enrollment_attempts(before + 1, Duration::from_secs(2))
+        .await
+        .expect("initial scripted enrollment attempt");
+    let origin = attempts[before];
     assert_eq!(
-        enrollment_calls(),
-        1,
-        "first attempt at the initial time; fatal={:?}",
-        fatal_rx.try_recv()
+        origin.duration_since(tokio::time::Instant::now()),
+        Duration::ZERO,
+        "first scripted enrollment attempt occurs at the initial instant"
     );
-    // Each recoverable instruction failure waits exactly 1, 2, 4 then 5s,
-    // and the independent renewal refreshes the same proof without resetting
-    // the consecutive instruction-failure backoff.
-    for (delay, expected) in [(1u64, 2usize), (2, 3), (4, 4)] {
-        tokio::time::advance(Duration::from_secs(delay)).await;
-        for _ in 0..10 {
-            tokio::task::yield_now().await;
+    let mut count = 1usize;
+    let mut schedule_count = 0usize;
+    for (delay, cumulative) in [(1u64, 1u64), (2, 3), (4, 7), (5, 12)] {
+        schedule_count += 1;
+        let (scheduled_at, actual_delay) =
+            crate::host::test_support::wait_instruction_retry_schedule(
+                schedule_count,
+                Duration::from_secs(2),
+            )
+            .await
+            .expect("worker schedules exact retry backoff");
+        assert_eq!(
+            actual_delay,
+            Duration::from_secs(delay),
+            "retry {schedule_count} schedules the exact delay"
+        );
+        assert_eq!(
+            scheduled_at,
+            origin + Duration::from_secs(cumulative - delay),
+            "retry {schedule_count} starts from the preceding attempt instant"
+        );
+        let due = scheduled_at + actual_delay;
+        assert_eq!(
+            due,
+            origin + Duration::from_secs(cumulative),
+            "retry {schedule_count} due instant"
+        );
+        let pre_due = due - Duration::from_millis(1);
+        enrollment_pre_due_absence(
+            &rig.connector,
+            before + count,
+            pre_due,
+            &format!("retry {schedule_count}"),
+        )
+        .await
+        .expect("no attempt before the due backoff instant");
+        if delay == 4 {
+            // A successful renewal during the backoff sequence refreshes the
+            // local proof without resetting the consecutive failure schedule.
+            let notified = rig.connector.enrollment_wait_notify().notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            assert!(matches!(
+                rig.service.renew().await,
+                RenewalOutcome::Renewed(_)
+            ));
+            assert_eq!(
+                rig.connector.enrollment_attempt_instants().len(),
+                before + count,
+                "renewal itself submits no enrollment attempt"
+            );
         }
-        assert_eq!(enrollment_calls(), expected, "retry after {delay}s");
+        let attempts = enrollment_attempt_at_due(
+            &rig.connector,
+            before + count + 1,
+            due,
+            &format!("retry {schedule_count}"),
+        )
+        .await
+        .expect("attempt occurs at exact due instant");
+        assert_eq!(
+            attempts[before + count].duration_since(origin),
+            Duration::from_secs(cumulative),
+            "attempt {count} occurs at the exact cumulative backoff instant"
+        );
+        count += 1;
     }
-    // Refresh the original unexpired session before the 5s retry would cross
-    // the original 12-second local proof boundary.
-    assert!(matches!(
-        rig.service.renew().await,
-        RenewalOutcome::Renewed(_)
-    ));
-    tokio::time::advance(Duration::from_secs(5)).await;
-    for _ in 0..20 {
-        tokio::task::yield_now().await;
-    }
-    assert_eq!(enrollment_calls(), 5, "fifth attempt succeeds after 5s cap");
-    assert!(fatal_rx.try_recv().is_err());
-    // The next instruction (already-bootstrapped enrollment) completes without
-    // a failure backoff from the previous instruction.
+    // Instruction one completed at 12 seconds and reset the backoff. The
+    // second distinct instruction immediately reaches one more enrollment
+    // transaction, fails once, and retries after exactly one second.
+    let immediate = enrollment_attempt_at_due(
+        &rig.connector,
+        before + count + 1,
+        origin + Duration::from_secs(12),
+        "second instruction immediate attempt",
+    )
+    .await
+    .expect("second instruction begins without inherited delay");
+    assert_eq!(
+        immediate[before + count].duration_since(origin),
+        Duration::from_secs(12),
+        "second instruction begins at the completion instant"
+    );
+    count += 1;
+    schedule_count += 1;
+    let (scheduled_at, actual_delay) = crate::host::test_support::wait_instruction_retry_schedule(
+        schedule_count,
+        Duration::from_secs(2),
+    )
+    .await
+    .expect("second instruction schedules reset retry backoff");
+    assert_eq!(
+        actual_delay,
+        Duration::from_secs(1),
+        "second instruction resets to one second"
+    );
+    let due = scheduled_at + actual_delay;
+    assert_eq!(
+        scheduled_at,
+        origin + Duration::from_secs(12),
+        "reset delay starts at the second instruction failure instant"
+    );
+    assert_eq!(due, origin + Duration::from_secs(13));
+    enrollment_pre_due_absence(
+        &rig.connector,
+        before + count,
+        due - Duration::from_millis(1),
+        "second instruction reset retry",
+    )
+    .await
+    .expect("second instruction waits its reset one-second delay");
+    let attempts = enrollment_attempt_at_due(
+        &rig.connector,
+        before + count + 1,
+        due,
+        "second instruction reset retry",
+    )
+    .await
+    .expect("second instruction retry occurs at due instant");
+    assert_eq!(
+        attempts[before + count].duration_since(origin),
+        Duration::from_secs(13),
+        "second instruction retry occurs after one second"
+    );
+    count += 1;
+    assert_eq!(
+        rig.connector.enrollment_attempt_instants().len(),
+        before + count
+    );
+    assert!(
+        fatal_rx.try_recv().is_err(),
+        "no fatal instruction worker result"
+    );
     cancel.cancel();
-    let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+    tokio::time::timeout(Duration::from_secs(2), task)
+        .await
+        .expect("instruction worker joins")
+        .expect("instruction task");
     rig.connector.script().assert_done();
-    let _ = InstructionState::new(vec![]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn host_instruction_retry_pre_due_oracle_rejects_scripted_early_attempt() {
+    let _schedule = crate::host::test_support::arm_instruction_schedule_witness();
+    let connector = FakeConnector::new(Arc::new(Mutex::new(Model::new())));
+    let withheld = connector
+        .wait_enrollment_attempts(1, Duration::from_millis(25))
+        .await
+        .unwrap_err();
+    assert!(
+        withheld.contains("wait_enrollment_attempts")
+            && withheld.contains("operation=enrollment_attempts")
+            && withheld.contains("expected=1")
+            && withheld.contains("observed=0"),
+        "{withheld}"
+    );
+
+    let origin = tokio::time::Instant::now();
+    crate::host::test_support::record_instruction_retry_schedule(Duration::from_secs(1));
+    let (scheduled_at, delay) =
+        crate::host::test_support::wait_instruction_retry_schedule(1, Duration::from_secs(1))
+            .await
+            .expect("synthetic schedule entry");
+    assert_eq!(scheduled_at, origin);
+    assert_eq!(delay, Duration::from_secs(1));
+    let due = scheduled_at + delay;
+    let early_connector = connector.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep_until(origin + Duration::from_millis(500)).await;
+        early_connector.record_synthetic_enrollment_attempt_at(tokio::time::Instant::now());
+    });
+    let error = enrollment_pre_due_absence(
+        &connector,
+        0,
+        due - Duration::from_millis(1),
+        "scripted early-attempt control",
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        error.contains("early enrollment attempt")
+            && error.contains("scripted early-attempt control")
+            && error.contains("expected_count=0")
+            && error.contains("observed=1"),
+        "{error}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn enrollment_attempt_timestamp_records_poll_not_construction() {
+    use crate::control::Connector as _;
+    use crate::control::backend::ControlBackend as _;
+
+    let rig = NativeRig::ready("enrollment-recorder-boundary").await;
+    let spec = rig
+        .connector
+        .calls()
+        .into_iter()
+        .find_map(|call| match call {
+            Call::EnrollmentTxn(spec) => Some(spec),
+            _ => None,
+        })
+        .expect("setup recorded a valid enrollment transaction");
+    let mut backend = rig
+        .connector
+        .connect(0, deadline())
+        .await
+        .expect("connect recorder boundary");
+    let before_attempts = rig.connector.enrollment_attempt_instants().len();
+    let before_constructions = rig.connector.enrollment_construction_instants().len();
+    let origin = tokio::time::Instant::now();
+    let future = backend.enrollment_txn(spec);
+    assert_eq!(
+        rig.connector.enrollment_attempt_instants().len(),
+        before_attempts,
+        "constructing the future must not record an attempt"
+    );
+    assert_eq!(
+        rig.connector.enrollment_construction_instants().len(),
+        before_constructions + 1,
+        "future construction remains recorded separately"
+    );
+    tokio::time::advance(Duration::from_secs(2)).await;
+    let _ = future.await;
+    let attempts = rig.connector.enrollment_attempt_instants();
+    assert_eq!(
+        attempts.len(),
+        before_attempts + 1,
+        "polling records exactly one polled backend attempt"
+    );
+    assert_eq!(
+        attempts[before_attempts].duration_since(origin),
+        Duration::from_secs(2),
+        "attempt timestamp is taken at poll time, not construction time"
+    );
 }
 
 #[tokio::test]

@@ -497,8 +497,16 @@ impl ConditionalObjectStore for AuthorityStore {
 }
 
 struct FaultPause {
-    arrived: tokio::sync::oneshot::Sender<()>,
+    entered: Option<tokio::sync::oneshot::Sender<()>>,
+    arrived: Option<tokio::sync::oneshot::Sender<()>>,
+    withhold_arrival: bool,
     release: tokio::sync::oneshot::Receiver<()>,
+}
+
+struct FaultControl {
+    entered: tokio::sync::oneshot::Receiver<()>,
+    arrived: tokio::sync::oneshot::Receiver<()>,
+    release: tokio::sync::oneshot::Sender<()>,
 }
 
 struct AuthorityFaultState {
@@ -531,19 +539,35 @@ impl AuthorityFaultState {
         *self.pause_after_publish.lock().unwrap() = None;
     }
 
+    fn arm_before_publish_with(&self, withhold_arrival: bool) -> FaultControl {
+        let (entered, entered_rx) = tokio::sync::oneshot::channel();
+        let (arrived, arrived_rx) = tokio::sync::oneshot::channel();
+        let (release, release_rx) = tokio::sync::oneshot::channel();
+        *self.pause_before_publish.lock().unwrap() = Some(FaultPause {
+            entered: Some(entered),
+            arrived: Some(arrived),
+            withhold_arrival,
+            release: release_rx,
+        });
+        FaultControl {
+            entered: entered_rx,
+            arrived: arrived_rx,
+            release,
+        }
+    }
+
     fn arm_before_publish(
         &self,
     ) -> (
         tokio::sync::oneshot::Receiver<()>,
         tokio::sync::oneshot::Sender<()>,
     ) {
-        let (arrived, arrived_rx) = tokio::sync::oneshot::channel();
-        let (release, release_rx) = tokio::sync::oneshot::channel();
-        *self.pause_before_publish.lock().unwrap() = Some(FaultPause {
+        let FaultControl {
+            entered: _,
             arrived,
-            release: release_rx,
-        });
-        (arrived_rx, release)
+            release,
+        } = self.arm_before_publish_with(false);
+        (arrived, release)
     }
 
     fn arm_after_publish(
@@ -555,7 +579,9 @@ impl AuthorityFaultState {
         let (arrived, arrived_rx) = tokio::sync::oneshot::channel();
         let (release, release_rx) = tokio::sync::oneshot::channel();
         *self.pause_after_publish.lock().unwrap() = Some(FaultPause {
-            arrived,
+            entered: None,
+            arrived: Some(arrived),
+            withhold_arrival: false,
             release: release_rx,
         });
         (arrived_rx, release)
@@ -621,9 +647,23 @@ impl<C: crate::control::Connector + 'static, S: ConditionalObjectStore + 'static
             ));
         }
         let pause = self.state.pause_before_publish.lock().unwrap().take();
-        if let Some(pause) = pause {
-            let _ = pause.arrived.send(());
-            let _ = pause.release.await;
+        if let Some(mut pause) = pause {
+            if let Some(entered) = pause.entered.take() {
+                let _ = entered.send(());
+            }
+            if !pause.withhold_arrival
+                && let Some(arrived) = pause.arrived.take()
+            {
+                let _ = arrived.send(());
+            }
+            let release_result = pause.release.await;
+            drop(pause.arrived);
+            if release_result.is_err() {
+                return Err(tonic::Status::new(
+                    tonic::Code::Cancelled,
+                    "publication pause sender lost before dispatch",
+                ));
+            }
         }
         if self.state.false_success.load(Ordering::SeqCst) {
             let message = request.get_ref();
@@ -651,8 +691,10 @@ impl<C: crate::control::Connector + 'static, S: ConditionalObjectStore + 'static
         let response = self.inner.publish_generation(request).await;
         if response.is_ok() {
             let pause = self.state.pause_after_publish.lock().unwrap().take();
-            if let Some(pause) = pause {
-                let _ = pause.arrived.send(());
+            if let Some(mut pause) = pause {
+                if let Some(arrived) = pause.arrived.take() {
+                    let _ = arrived.send(());
+                }
                 let _ = pause.release.await;
             }
             if self.state.withhold_publish_reply.load(Ordering::SeqCst) {
@@ -1100,16 +1142,32 @@ impl RealWriterRig {
         raw.try_put(key, value).await.expect("root put");
     }
 
+    async fn wait_records_gone_for(&self, limit: Duration) -> Result<(), String> {
+        let owner = self.lifecycle.owner();
+        super::test_wait::wait_records(owner, 0, limit)
+            .await
+            .map_err(|error| {
+                let snapshot = owner.snapshot();
+                let retained_operations: Vec<_> = owner
+                    .assignment_operations(self.assignment)
+                    .into_iter()
+                    .map(|id| (id, owner.operation(id)))
+                    .collect();
+                format!(
+                    "{error} target_assignment={:?} shard={:?} retained_operations={retained_operations:?} resampled_owner_snapshot={snapshot:?}",
+                    self.assignment, self.shard
+                )
+            })
+    }
+
+    async fn wait_records_gone_result(&self) -> Result<(), String> {
+        self.wait_records_gone_for(Duration::from_secs(30)).await
+    }
+
     async fn wait_records_gone(&self) {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-        while tokio::time::Instant::now() < deadline {
-            let snapshot = self.lifecycle.owner().snapshot();
-            if snapshot.records == 0 {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        panic!("writer resources did not actually release");
+        self.wait_records_gone_result()
+            .await
+            .unwrap_or_else(|error| panic!("{error}"));
     }
 
     async fn finish(self) {
@@ -1137,7 +1195,7 @@ struct F2RealRig {
     client: Arc<AuthorityClient>,
     fault: Arc<AuthorityFaultState>,
     server_shutdown: tokio_util::sync::CancellationToken,
-    server_task: Option<tokio::task::JoinHandle<()>>,
+    server_task: Option<tokio::task::JoinHandle<Result<(), crate::rpc::server::ServerError>>>,
     authority_workspace: PathBuf,
 }
 
@@ -1230,9 +1288,8 @@ impl F2RealRig {
         );
         let server = AuthorityServer::new(tls, Arc::clone(&service)).expect("authority server");
         let child_shutdown = server_shutdown.clone();
-        let server_task = tokio::spawn(async move {
-            let _ = server.serve_with(listener, child_shutdown, adapter).await;
-        });
+        let server_task =
+            tokio::spawn(async move { server.serve_with(listener, child_shutdown, adapter).await });
         let client_tls = ClientTlsMaterial::new(
             std::fs::read(&pki.nodes[0].cert).expect("node client cert"),
             std::fs::read(&pki.nodes[0].key).expect("node client key"),
@@ -1483,18 +1540,64 @@ impl F2RealRig {
         .expect("independent fresh reader")
     }
 
+    async fn shutdown_authority_server(&mut self) -> Result<(), String> {
+        self.server_shutdown.cancel();
+        let Some(mut task) = self.server_task.take() else {
+            return Ok(());
+        };
+        match tokio::time::timeout(Duration::from_secs(10), &mut task).await {
+            Ok(Ok(Ok(()))) => Ok(()),
+            Ok(Ok(Err(error))) => Err(format!("F2 authority server shutdown failed: {error:?}")),
+            Ok(Err(error)) => Err(format!("F2 authority server task join failed: {error:?}")),
+            Err(_) => {
+                task.abort();
+                match tokio::time::timeout(Duration::from_secs(10), task).await {
+                    Ok(Err(error)) if error.is_cancelled() => Ok(()),
+                    Ok(other) => Err(format!("F2 authority server abort/reap failed: {other:?}")),
+                    Err(_) => Err("F2 authority server did not terminate after abort".to_owned()),
+                }
+            }
+        }
+    }
+
     async fn finish(mut self) {
         let assignment = self.assignment();
         let _ = self.writer.lifecycle.cancel(assignment);
         if self.writer.lifecycle.owner().snapshot().records != 0 {
             let _ = self.writer.lifecycle.retry_cleanup(assignment);
         }
-        self.server_shutdown.cancel();
-        if let Some(task) = self.server_task.take() {
-            let _ = task.await;
+        let wait_result = self.writer.wait_records_gone_result().await;
+        let owner = self.writer.lifecycle.owner().snapshot();
+        if let Err(error) = &wait_result {
+            // Preserve the first owner-wait diagnostic before any fixture
+            // teardown that could itself fail or mask it.
+            eprintln!("F2 fixture owner-wait failure before teardown: {error}");
+        }
+        let server_result = self.shutdown_authority_server().await;
+        if let Err(error) = &server_result {
+            eprintln!("F2 fixture authority teardown failure: {error}");
         }
         let _ = std::fs::remove_dir_all(&self.authority_workspace);
         self.writer.finish().await;
+        if let Err(error) = wait_result {
+            panic!("{error}");
+        }
+        assert_eq!(
+            owner.records, 0,
+            "F2 fixture writer records must be released: {owner:?}"
+        );
+        assert_eq!(
+            owner.held.materialization_slots(),
+            0,
+            "F2 fixture materialization charge must be released: {owner:?}"
+        );
+        assert!(
+            !owner.cleanup_pending,
+            "F2 fixture pending cleanup must be clear: {owner:?}"
+        );
+        if let Err(error) = server_result {
+            panic!("{error}");
+        }
     }
 }
 
@@ -3572,9 +3675,471 @@ async fn writer_real_f2_r15_recovery_barrier_invalidates_grant_and_preserves_sta
     rig.finish().await;
 }
 
+const F2_R13_STAGE_WAIT_BOUND: Duration = Duration::from_secs(30);
+
+fn f2_r13_stage_state(rig: &F2RealRig, assignment: Assignment, stage: &str) -> String {
+    let owner = rig.writer.lifecycle.owner().snapshot();
+    let counts = rig.authority_store.counts();
+    let stats = rig.service.stats();
+    format!(
+        "stage={stage} shard={:?} assignment={assignment:?} last_owner_snapshot={owner:?} core_opens={} uploads={} creates={} cas_swaps={} authority_puts={} authority_deletes={} publish_dispatched={} reconcile_dispatched={}",
+        rig.shard(),
+        rig.writer.lifecycle.core_opens(),
+        rig.writer.store.puts(),
+        counts.0,
+        counts.1,
+        counts.2,
+        counts.3,
+        stats.publish_dispatched(),
+        stats.reconcile_dispatched(),
+    )
+}
+
+async fn await_f2_r13_arrival<T: std::fmt::Debug + Send + 'static>(
+    owner: &mut super::test_wait::OwnedTask<T>,
+    arrived: tokio::sync::oneshot::Receiver<()>,
+    stage: &str,
+    limit: Duration,
+    diagnostic: impl FnOnce() -> String,
+) -> Result<(), String> {
+    super::test_wait::try_stage_arrival(limit, stage, diagnostic, arrived, owner.handle_mut()).await
+}
+
+async fn wait_f2_r13_stage<F: std::future::Future>(
+    limit: Duration,
+    stage: &str,
+    diagnostic: impl FnOnce() -> String,
+    future: F,
+) -> Result<F::Output, String> {
+    super::test_wait::try_bounded_stage_wait(limit, stage, diagnostic, future).await
+}
+
+async fn settle_f2_r13_negative(
+    rig: &F2RealRig,
+    assignment: Assignment,
+    operation: super::LocalOperationId,
+) {
+    let _ = rig.writer.lifecycle.cancel(assignment);
+    if rig.writer.lifecycle.owner().snapshot().records != 0 {
+        let _ = rig.writer.lifecycle.retry_cleanup(assignment);
+    }
+    super::test_wait::wait_settled(
+        rig.writer.lifecycle.owner(),
+        operation,
+        F2_R13_STAGE_WAIT_BOUND,
+    )
+    .await
+    .unwrap_or_else(|error| panic!("{error}"));
+    super::test_wait::wait_released(
+        rig.writer.lifecycle.owner(),
+        operation,
+        F2_R13_STAGE_WAIT_BOUND,
+    )
+    .await
+    .unwrap_or_else(|error| panic!("{error}"));
+    let deadline = tokio::time::Instant::now() + F2_R13_STAGE_WAIT_BOUND;
+    loop {
+        let snapshot = rig.writer.lifecycle.owner().snapshot();
+        if snapshot.records == 0
+            && snapshot.queued == 0
+            && snapshot.unsettled_tasks == 0
+            && snapshot.pins == 0
+            && snapshot.held.materialization_slots() == 0
+            && !snapshot.cleanup_pending
+        {
+            return;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            panic!(
+                "r13 negative cleanup did not settle: operation={operation:?} last_owner_snapshot={snapshot:?} state={}",
+                f2_r13_stage_state(rig, assignment, "r13 negative cleanup")
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+async fn run_r13_withheld_arrival_negative_control() {
+    let rig = F2RealRig::start_with_materializations("d05f2-r13-withheld-arrival", 1).await;
+    let assignment = rig.assignment();
+    let pointer_path = rig.pointer_path();
+    rig.renew_authority().await;
+    assert_eq!(
+        rig.writer.lifecycle.reconcile(assignment).await.unwrap(),
+        WriterObservation::Empty
+    );
+    let pointer_before = rig.writer.fixture.root_get(&pointer_path).body;
+    let opens_before = rig.writer.lifecycle.core_opens();
+    let puts_before = rig.writer.store.puts();
+    let authority_before = rig.authority_store.counts();
+    let control = rig.fault.arm_before_publish_with(true);
+    let first_lifecycle = Arc::clone(&rig.writer.lifecycle);
+    let target = assignment;
+    let mut first = super::test_wait::OwnedTask::new(tokio::spawn(async move {
+        first_lifecycle
+            .operate_write(target, Some(real_insert_batch("a", "alpha")))
+            .await
+    }));
+    if let Err(error) = await_f2_r13_arrival(
+        &mut first,
+        control.entered,
+        "r13 withheld arrival adapter entry",
+        F2_R13_STAGE_WAIT_BOUND,
+        || f2_r13_stage_state(&rig, target, "r13 withheld arrival adapter entry"),
+    )
+    .await
+    {
+        if !first.is_finished() {
+            super::test_wait::abort_and_reap_stage_task(
+                first.handle_mut(),
+                super::test_wait::LOCAL_WAIT_BOUND,
+                "r13 withheld arrival entry cleanup",
+                || f2_r13_stage_state(&rig, target, "r13 withheld arrival entry cleanup"),
+            )
+            .await;
+        }
+        drop(control.release);
+        panic!("{error}");
+    }
+    let operation = rig
+        .writer
+        .lifecycle
+        .owner()
+        .assignment_operations(target)
+        .into_iter()
+        .next()
+        .expect("live withheld-arrival operation identity must be available");
+    assert!(
+        rig.writer.lifecycle.owner().operation(operation).is_some(),
+        "the live owner record must exist before the short inner timeout"
+    );
+    let puts_at_stage = rig.writer.store.puts();
+    let authority_at_stage = rig.authority_store.counts();
+    let stats_at_stage = rig.service.stats();
+    assert_eq!(
+        rig.writer.lifecycle.core_opens(),
+        opens_before,
+        "no extra Core open before withheld arrival"
+    );
+    assert!(
+        puts_at_stage > puts_before,
+        "prepared candidate uploads reached publish: before={puts_before} stage={puts_at_stage}"
+    );
+    assert_eq!(
+        authority_at_stage, authority_before,
+        "no authority write before withheld arrival"
+    );
+    assert_eq!(authority_at_stage.1, 0, "no authority CAS before arrival");
+    assert_eq!(
+        stats_at_stage.publish_dispatched(),
+        0,
+        "adapter entry precedes D04 dispatch"
+    );
+    assert_eq!(stats_at_stage.reconcile_dispatched(), 0);
+    let owner = rig.writer.lifecycle.owner().snapshot();
+    assert_eq!(owner.held.materialization_slots(), 1);
+    assert!(owner.peak.materialization_slots() <= 1);
+
+    let limit = Duration::from_millis(100);
+    let error = tokio::time::timeout(
+        Duration::from_secs(5),
+        await_f2_r13_arrival(
+            &mut first,
+            control.arrived,
+            "r13 withheld arrival",
+            limit,
+            || f2_r13_stage_state(&rig, target, "r13 withheld arrival"),
+        ),
+    )
+    .await
+    .expect("outer disposable safety watchdog must not fire before the inner stage bound")
+    .expect_err("retained arrival sender must not satisfy arrival");
+    assert!(
+        error.contains("timed out")
+            && error.contains("stage=r13 withheld arrival")
+            && error.contains("last_owner_snapshot=")
+            && error.contains("materialization_slots: 1")
+            && error.contains(&format!("core_opens={opens_before}"))
+            && error.contains(&format!("uploads={puts_at_stage}"))
+            && error.contains("creates=0")
+            && error.contains("cas_swaps=0")
+            && error.contains("publish_dispatched=0")
+            && error.contains("reconcile_dispatched=0"),
+        "{error}"
+    );
+    assert!(
+        !first.is_finished(),
+        "withheld arrival operation remains live until cleanup"
+    );
+    assert_eq!(
+        rig.writer
+            .lifecycle
+            .owner()
+            .snapshot()
+            .held
+            .materialization_slots(),
+        1
+    );
+    assert_eq!(rig.authority_store.counts(), authority_at_stage);
+    assert_eq!(rig.writer.store.puts(), puts_at_stage);
+    assert_eq!(rig.writer.lifecycle.core_opens(), opens_before);
+    assert_eq!(
+        rig.service.stats().publish_dispatched(),
+        stats_at_stage.publish_dispatched()
+    );
+    assert_eq!(
+        rig.service.stats().reconcile_dispatched(),
+        stats_at_stage.reconcile_dispatched()
+    );
+    assert_eq!(
+        rig.writer.fixture.root_get(&pointer_path).body,
+        pointer_before,
+        "held publication leaves the authoritative pointer unchanged"
+    );
+
+    // The shared owner-record wait must time out on the retained live record
+    // and name the exact target assignment, operation and nonzero owner state.
+    // This invokes the inner wait directly; no outer watchdog supplies it.
+    let retained_error = rig
+        .writer
+        .wait_records_gone_for(Duration::from_millis(100))
+        .await
+        .expect_err("retained withheld-arrival record must time out the owner-record wait");
+    assert!(
+        retained_error.contains("wait_records timed out")
+            && retained_error.contains("operation=records expected=0")
+            && retained_error.contains(&format!("target_assignment={target:?}"))
+            && retained_error.contains(&format!("{operation:?}"))
+            && retained_error.contains("target: Some(OperationTarget(")
+            && retained_error.contains("last_owner_snapshot=")
+            && retained_error.contains("records: 1"),
+        "{retained_error}"
+    );
+    let retained_owner = rig.writer.lifecycle.owner();
+    assert!(
+        retained_owner.operation(operation).is_some(),
+        "the negative control observes the exact retained record"
+    );
+    assert_eq!(retained_owner.snapshot().records, 1);
+    assert!(
+        !first.is_finished(),
+        "the retained operation remains live after the bounded wait"
+    );
+
+    super::test_wait::abort_and_reap_stage_task(
+        first.handle_mut(),
+        super::test_wait::LOCAL_WAIT_BOUND,
+        "r13 withheld arrival cleanup",
+        || f2_r13_stage_state(&rig, target, "r13 withheld arrival cleanup"),
+    )
+    .await;
+    assert!(first.is_finished());
+    drop(control.release);
+    settle_f2_r13_negative(&rig, target, operation).await;
+    assert_eq!(
+        rig.authority_store.counts(),
+        authority_at_stage,
+        "abort/cleanup adds no authority write"
+    );
+    assert_eq!(
+        rig.writer.store.puts(),
+        puts_at_stage,
+        "abort/cleanup adds no upload"
+    );
+    assert_eq!(
+        rig.service.stats().publish_dispatched(),
+        stats_at_stage.publish_dispatched(),
+        "abort/cleanup adds no D04 dispatch"
+    );
+    assert_eq!(
+        rig.service.stats().reconcile_dispatched(),
+        stats_at_stage.reconcile_dispatched()
+    );
+    assert_eq!(
+        rig.writer.fixture.root_get(&pointer_path).body,
+        pointer_before,
+        "aborted withheld publication writes no pointer"
+    );
+    assert!(rig.pointer().committed().is_none());
+    rig.finish().await;
+}
+
+async fn run_r13_withheld_completion_negative_control() {
+    let rig = F2RealRig::start_with_materializations("d05f2-r13-withheld-completion", 1).await;
+    let assignment = rig.assignment();
+    let pointer_path = rig.pointer_path();
+    rig.renew_authority().await;
+    assert_eq!(
+        rig.writer.lifecycle.reconcile(assignment).await.unwrap(),
+        WriterObservation::Empty
+    );
+    let pointer_before = rig.writer.fixture.root_get(&pointer_path).body;
+    let opens_before = rig.writer.lifecycle.core_opens();
+    let puts_before = rig.writer.store.puts();
+    let authority_before = rig.authority_store.counts();
+    let FaultControl {
+        entered: _,
+        arrived,
+        release,
+    } = rig.fault.arm_before_publish_with(false);
+    let first_lifecycle = Arc::clone(&rig.writer.lifecycle);
+    let target = assignment;
+    let mut first = super::test_wait::OwnedTask::new(tokio::spawn(async move {
+        first_lifecycle
+            .operate_write(target, Some(real_insert_batch("a", "alpha")))
+            .await
+    }));
+    if let Err(error) = await_f2_r13_arrival(
+        &mut first,
+        arrived,
+        "r13 stalled completion arrival",
+        F2_R13_STAGE_WAIT_BOUND,
+        || f2_r13_stage_state(&rig, target, "r13 stalled completion arrival"),
+    )
+    .await
+    {
+        if !first.is_finished() {
+            super::test_wait::abort_and_reap_stage_task(
+                first.handle_mut(),
+                super::test_wait::LOCAL_WAIT_BOUND,
+                "r13 stalled completion arrival cleanup",
+                || f2_r13_stage_state(&rig, target, "r13 stalled completion arrival cleanup"),
+            )
+            .await;
+        }
+        drop(release);
+        panic!("{error}");
+    }
+    let operation = rig
+        .writer
+        .lifecycle
+        .owner()
+        .assignment_operations(target)
+        .into_iter()
+        .next()
+        .expect("live stalled-completion operation identity must be available");
+    let puts_at_stage = rig.writer.store.puts();
+    let authority_at_stage = rig.authority_store.counts();
+    let stats_at_stage = rig.service.stats();
+    assert_eq!(
+        rig.writer.lifecycle.core_opens(),
+        opens_before,
+        "no extra Core open before stalled completion"
+    );
+    assert!(
+        puts_at_stage > puts_before,
+        "prepared candidate uploads reached publish: before={puts_before} stage={puts_at_stage}"
+    );
+    assert_eq!(
+        authority_at_stage, authority_before,
+        "no authority write before stalled completion"
+    );
+    assert_eq!(authority_at_stage.1, 0, "no authority CAS before release");
+    assert_eq!(stats_at_stage.publish_dispatched(), 0);
+    assert_eq!(stats_at_stage.reconcile_dispatched(), 0);
+    let owner = rig.writer.lifecycle.owner().snapshot();
+    assert_eq!(owner.held.materialization_slots(), 1);
+    assert!(owner.peak.materialization_slots() <= 1);
+
+    let limit = Duration::from_millis(100);
+    let error = tokio::time::timeout(
+        Duration::from_secs(5),
+        wait_f2_r13_stage(
+            limit,
+            "r13 stalled completion",
+            || f2_r13_stage_state(&rig, target, "r13 stalled completion"),
+            first.handle_mut(),
+        ),
+    )
+    .await
+    .expect("outer disposable safety watchdog must not fire before the inner stage bound")
+    .expect_err("retained release must stall completion");
+    assert!(
+        error.contains("timed out")
+            && error.contains("stage=r13 stalled completion")
+            && error.contains("last_owner_snapshot=")
+            && error.contains("materialization_slots: 1")
+            && error.contains(&format!("core_opens={opens_before}"))
+            && error.contains(&format!("uploads={puts_at_stage}"))
+            && error.contains("creates=0")
+            && error.contains("cas_swaps=0")
+            && error.contains("publish_dispatched=0")
+            && error.contains("reconcile_dispatched=0"),
+        "{error}"
+    );
+    assert!(
+        !first.is_finished(),
+        "stalled completion operation remains live until cleanup"
+    );
+    assert_eq!(
+        rig.writer
+            .lifecycle
+            .owner()
+            .snapshot()
+            .held
+            .materialization_slots(),
+        1
+    );
+    assert_eq!(rig.authority_store.counts(), authority_at_stage);
+    assert_eq!(rig.writer.store.puts(), puts_at_stage);
+    assert_eq!(rig.writer.lifecycle.core_opens(), opens_before);
+    assert_eq!(
+        rig.service.stats().publish_dispatched(),
+        stats_at_stage.publish_dispatched()
+    );
+    assert_eq!(
+        rig.service.stats().reconcile_dispatched(),
+        stats_at_stage.reconcile_dispatched()
+    );
+    assert_eq!(
+        rig.writer.fixture.root_get(&pointer_path).body,
+        pointer_before,
+        "stalled publication leaves the authoritative pointer unchanged"
+    );
+
+    super::test_wait::abort_and_reap_stage_task(
+        first.handle_mut(),
+        super::test_wait::LOCAL_WAIT_BOUND,
+        "r13 stalled completion cleanup",
+        || f2_r13_stage_state(&rig, target, "r13 stalled completion cleanup"),
+    )
+    .await;
+    assert!(first.is_finished());
+    drop(release);
+    settle_f2_r13_negative(&rig, target, operation).await;
+    assert_eq!(
+        rig.authority_store.counts(),
+        authority_at_stage,
+        "abort/cleanup adds no authority write"
+    );
+    assert_eq!(
+        rig.writer.store.puts(),
+        puts_at_stage,
+        "abort/cleanup adds no upload"
+    );
+    assert_eq!(
+        rig.service.stats().publish_dispatched(),
+        stats_at_stage.publish_dispatched(),
+        "abort/cleanup adds no D04 dispatch"
+    );
+    assert_eq!(
+        rig.service.stats().reconcile_dispatched(),
+        stats_at_stage.reconcile_dispatched()
+    );
+    assert_eq!(
+        rig.writer.fixture.root_get(&pointer_path).body,
+        pointer_before,
+        "aborted stalled publication writes no pointer"
+    );
+    assert!(rig.pointer().committed().is_none());
+    rig.finish().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires owned three-member etcd and pinned RustFS; run tests/distributed/run-publication.sh"]
 async fn writer_real_f2_r13_materialization_limit_and_same_shard_serialization() {
+    run_r13_withheld_arrival_negative_control().await;
+    run_r13_withheld_completion_negative_control().await;
     let rig = F2RealRig::start_with_materializations("d05f2-r13", 1).await;
     let assignment = rig.assignment();
     let pointer_path = rig.pointer_path();
@@ -3587,12 +4152,31 @@ async fn writer_real_f2_r13_materialization_limit_and_same_shard_serialization()
     let (arrived, release) = rig.fault.arm_before_publish();
     let first_lifecycle = Arc::clone(&rig.writer.lifecycle);
     let target = assignment;
-    let first = tokio::spawn(async move {
+    let mut first = super::test_wait::OwnedTask::new(tokio::spawn(async move {
         first_lifecycle
             .operate_write(target, Some(real_insert_batch("a", "alpha")))
             .await
-    });
-    arrived.await.expect("first publish parked");
+    }));
+    if let Err(error) = await_f2_r13_arrival(
+        &mut first,
+        arrived,
+        "r13 first publication arrival",
+        F2_R13_STAGE_WAIT_BOUND,
+        || f2_r13_stage_state(&rig, target, "first publication arrival"),
+    )
+    .await
+    {
+        if !first.is_finished() {
+            super::test_wait::abort_and_reap_stage_task(
+                first.handle_mut(),
+                F2_R13_STAGE_WAIT_BOUND,
+                "r13 first publication arrival cleanup",
+                || f2_r13_stage_state(&rig, target, "first publication arrival cleanup"),
+            )
+            .await;
+        }
+        panic!("{error}");
+    }
     rig.renew_authority().await;
     assert_eq!(
         rig.writer
@@ -3614,29 +4198,78 @@ async fn writer_real_f2_r13_materialization_limit_and_same_shard_serialization()
     );
     assert_eq!(rig.authority_store.counts().1, 0);
     let puts_before = rig.writer.store.puts();
-    let second_lifecycle = Arc::clone(&rig.writer.lifecycle);
-    let mut second = tokio::spawn(async move {
-        second_lifecycle
-            .operate_write(target, Some(real_insert_batch("a2", "alpha2")))
-            .await
-    });
-    tokio::select! {
-        result = &mut second => panic!("second same-shard candidate progressed: {result:?}"),
-        _ = tokio::task::yield_now() => {}
-    }
-    assert_eq!(rig.writer.lifecycle.core_opens(), opens);
-    assert_eq!(rig.writer.store.puts(), puts_before);
-    assert_eq!(rig.authority_store.counts().1, 0);
+    use std::future::Future;
+    use std::task::{Context, Poll};
+    let waker = std::task::Waker::noop();
+    let mut context = Context::from_waker(waker);
+    let mut second = Box::pin(
+        rig.writer
+            .lifecycle
+            .operate_write(target, Some(real_insert_batch("a2", "alpha2"))),
+    );
+    assert!(
+        matches!(second.as_mut().poll(&mut context), Poll::Pending),
+        "second same-shard operation must block at the lane lock"
+    );
+    assert_eq!(
+        rig.writer.lifecycle.core_opens(),
+        opens,
+        "no extra Core open"
+    );
+    assert_eq!(
+        rig.writer.store.puts(),
+        puts_before,
+        "no extra local upload"
+    );
+    assert_eq!(
+        rig.authority_store.counts().1,
+        0,
+        "no extra authority CAS before release"
+    );
+    let authority_bytes_before = rig.writer.fixture.root_get(&pointer_path).body;
     release.send(()).expect("release first publish");
-    let first_result = first.await.expect("first join").unwrap();
+    let first_join = match wait_f2_r13_stage(
+        F2_R13_STAGE_WAIT_BOUND,
+        "r13 first publication completion",
+        || f2_r13_stage_state(&rig, target, "first publication completion"),
+        first.handle_mut(),
+    )
+    .await
+    {
+        Ok(joined) => joined,
+        Err(error) => {
+            drop(second);
+            if !first.is_finished() {
+                super::test_wait::abort_and_reap_stage_task(
+                    first.handle_mut(),
+                    F2_R13_STAGE_WAIT_BOUND,
+                    "r13 first publication completion cleanup",
+                    || f2_r13_stage_state(&rig, target, "first publication completion cleanup"),
+                )
+                .await;
+            }
+            panic!("{error}");
+        }
+    };
+    let first_result = first_join.expect("first join").unwrap();
     assert!(matches!(
         first_result,
         WriterOperationOutcome::Confirmed { generation: 1, .. }
     ));
-    let second_result = second.await.expect("second join").unwrap();
+    let second_result = match wait_f2_r13_stage(
+        F2_R13_STAGE_WAIT_BOUND,
+        "r13 second publication completion",
+        || f2_r13_stage_state(&rig, target, "second publication completion"),
+        second,
+    )
+    .await
+    {
+        Ok(result) => result,
+        Err(error) => panic!("{error}"),
+    };
     assert!(matches!(
         second_result,
-        WriterOperationOutcome::Confirmed { generation: 2, .. }
+        Ok(WriterOperationOutcome::Confirmed { generation: 2, .. })
     ));
     assert_eq!(rig.authority_store.counts().1, 2);
     assert_eq!(
@@ -3658,6 +4291,11 @@ async fn writer_real_f2_r13_materialization_limit_and_same_shard_serialization()
     assert_eq!(
         rig.writer.fixture.root_get(&pointer_path).body,
         pointer.encode().unwrap()
+    );
+    assert_ne!(
+        rig.writer.fixture.root_get(&pointer_path).body,
+        authority_bytes_before,
+        "two publications advanced the authoritative pointer bytes"
     );
     rig.finish().await;
 }

@@ -383,7 +383,21 @@ impl<S: quervant_objectstore::ObjectStore + 'static, R: NodeReportAuthority> Nod
         for (key, (assignment, mode)) in &work.readers {
             if *mode == ReaderMode::Assign {
                 self.known_readers.insert(*key, *assignment);
-                match self.reader.reconcile(*assignment).await {
+                let reader_result = self.reader.reconcile(*assignment).await;
+                #[cfg(test)]
+                super::test_support::record_assignment_reconcile(
+                    "READER",
+                    *assignment,
+                    match &reader_result {
+                        Ok(_) => "OK",
+                        Err(crate::local::ReaderError::WorkspaceResidue) => "WORKSPACE_RESIDUE",
+                        Err(crate::local::ReaderError::EnrollmentUnavailable) => {
+                            "ENROLLMENT_UNAVAILABLE"
+                        }
+                        Err(_) => "REFUSED",
+                    },
+                );
+                match reader_result {
                     Ok(_) => {
                         self.enrolled_once = true;
                         self.report_attempts = self.report_attempts.saturating_add(1);
@@ -422,7 +436,21 @@ impl<S: quervant_objectstore::ObjectStore + 'static, R: NodeReportAuthority> Nod
         }
         for (key, assignment) in &work.writers {
             self.known_writers.insert(*key, *assignment);
-            match self.writer.reconcile(*assignment).await {
+            let writer_result = self.writer.reconcile(*assignment).await;
+            #[cfg(test)]
+            super::test_support::record_assignment_reconcile(
+                "WRITER",
+                *assignment,
+                match &writer_result {
+                    Ok(_) => "OK",
+                    Err(crate::local::WriterError::WorkspaceResidue) => "WORKSPACE_RESIDUE",
+                    Err(crate::local::WriterError::EnrollmentUnavailable) => {
+                        "ENROLLMENT_UNAVAILABLE"
+                    }
+                    Err(_) => "REFUSED",
+                },
+            );
+            match writer_result {
                 Ok(_) => self.enrolled_once = true,
                 Err(WriterError::EnrollmentUnavailable) if self.enrolled_once => {
                     return Err(HostError::ControlFatal);
@@ -758,6 +786,10 @@ async fn quarantine_owned_work<
 ) {
     if early_drop_lock {
         drop(state.lock.take());
+        #[cfg(test)]
+        super::test_support::record_quarantine_decision(
+            super::test_support::QuarantineDecision::EarlyDrop,
+        );
     }
     let mut joined_clean = true;
     if let Some(task) = state.server_task.take()
@@ -789,12 +821,20 @@ async fn quarantine_owned_work<
                 event_kind = "search_node_quarantine_settled"
             );
             drop(state.lock.take());
+            #[cfg(test)]
+            super::test_support::record_quarantine_decision(
+                super::test_support::QuarantineDecision::Settled,
+            );
             return;
         }
     }
     // Keep the lock owned by this process-owned task until process
     // termination; do not poll, retry, leave or claim successful shutdown.
     let _retained_lock = state.lock.take();
+    #[cfg(test)]
+    super::test_support::record_quarantine_decision(
+        super::test_support::QuarantineDecision::Retained,
+    );
     std::future::pending::<()>().await;
 }
 
@@ -1755,26 +1795,42 @@ mod tests {
             }
             let path = root.path().to_path_buf();
             let lock = NodeRootLock::acquire(path.clone()).expect("first root lock");
-            let pending = tokio::spawn(async {
-                std::future::pending::<()>().await;
-            });
+            // A completed owned task lets the quarantine reach its explicit
+            // retained-ownership decision; no fixed yield count is used.
+            let joined = tokio::spawn(async {});
             let state = QuarantineState::<FakeObjectStore, RecordingReports> {
                 lock: Some(lock),
                 server_task: None,
-                membership_task: Some(pending),
+                membership_task: Some(joined),
                 reconcile_task: None,
                 runtime: None,
                 service: None,
             };
+            let baseline = crate::host::test_support::quarantine_observation_sequence();
             let quarantine = tokio::spawn(quarantine_owned_work(state, early_drop));
-            for _ in 0..8 {
-                tokio::task::yield_now().await;
-            }
+            let after_early = if early_drop {
+                crate::host::test_support::wait_quarantine_decision(
+                    baseline,
+                    crate::host::test_support::QuarantineDecision::EarlyDrop,
+                    Duration::from_secs(2),
+                )
+                .await
+                .expect("early-drop quarantine decision")
+            } else {
+                baseline
+            };
+            crate::host::test_support::wait_quarantine_decision(
+                after_early,
+                crate::host::test_support::QuarantineDecision::Retained,
+                Duration::from_secs(2),
+            )
+            .await
+            .expect("retained quarantine decision");
             let contested = NodeRootLock::acquire(path.clone());
             quarantine.abort();
             let _ = quarantine.await;
-            // The quarantine future retains the lock in a pending await; the
-            // temporary acquire result is returned after aborting the owner.
+            // The quarantine future has emitted its decision and retains the
+            // lock in a pending await when ownership was not dropped.
             (contested.err(), root)
         };
         let (retained, _root) = run(false).await;
@@ -1981,6 +2037,7 @@ mod tests {
         clears: Arc<AtomicU64>,
         done: Arc<tokio::sync::Notify>,
         cancel: CancellationToken,
+        pending_entered: Option<tokio::sync::oneshot::Sender<()>>,
     }
 
     impl MembershipSource for ScriptedMembership {
@@ -1990,6 +2047,9 @@ mod tests {
                 self.max_in_flight.fetch_max(current, Ordering::SeqCst);
                 let Some(result) = self.results.pop_front() else {
                     self.in_flight.fetch_sub(1, Ordering::SeqCst);
+                    if let Some(entered) = self.pending_entered.take() {
+                        let _ = entered.send(());
+                    }
                     self.cancel.cancelled().await;
                     return Err(crate::control::ControlError::Unavailable);
                 };
@@ -2036,6 +2096,7 @@ mod tests {
             clears: Arc::clone(&clears),
             done: Arc::clone(&done),
             cancel: cancel.clone(),
+            pending_entered: None,
         };
         let (fatal_tx, mut fatal_rx) = mpsc::channel(2);
         let stop = cancel.clone();
@@ -2090,6 +2151,7 @@ mod tests {
             clears: Arc::clone(&clears),
             done: Arc::new(tokio::sync::Notify::new()),
             cancel: cancel.clone(),
+            pending_entered: None,
         };
         let (fatal_tx, mut fatal_rx) = mpsc::channel(2);
         membership_loop(source, cancel.clone(), fatal_tx).await;
@@ -2101,33 +2163,48 @@ mod tests {
         let started = tokio::time::Instant::now();
         let times = Arc::new(Mutex::new(Vec::new()));
         let cancel = CancellationToken::new();
+        let (pending_entered_tx, pending_entered_rx) = tokio::sync::oneshot::channel();
+        let done = Arc::new(tokio::sync::Notify::new());
+        let in_flight = Arc::new(AtomicU64::new(0));
         let source = ScriptedMembership {
             results: std::collections::VecDeque::from([Ok(NodeTick::Renewed {
                 incarnation: inc(),
             })]),
             started,
             times: Arc::clone(&times),
-            in_flight: Arc::new(AtomicU64::new(0)),
+            in_flight: Arc::clone(&in_flight),
             max_in_flight: Arc::new(AtomicU64::new(0)),
             clears: Arc::new(AtomicU64::new(0)),
-            done: Arc::new(tokio::sync::Notify::new()),
+            done: Arc::clone(&done),
             cancel: cancel.clone(),
+            pending_entered: Some(pending_entered_tx),
         };
         let (fatal_tx, mut fatal_rx) = mpsc::channel(2);
         let stop = cancel.clone();
         let task = tokio::spawn(async move {
             membership_loop(source, stop, fatal_tx).await;
         });
-        loop {
-            if !times.lock().unwrap().is_empty() {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
-        cancel.cancel();
-        task.await.expect("membership cancel");
-        assert!(fatal_rx.try_recv().is_err());
+        tokio::time::timeout(Duration::from_secs(2), done.notified())
+            .await
+            .expect("first membership tick completed");
         assert_eq!(times.lock().unwrap().len(), 1);
+        tokio::time::advance(Duration::from_secs(1)).await;
+        tokio::time::timeout(Duration::from_secs(2), pending_entered_rx)
+            .await
+            .expect("scripted pending membership tick entered")
+            .expect("pending membership signal");
+        cancel.cancel();
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("membership worker joins after cancel")
+            .expect("membership cancel");
+        assert!(fatal_rx.try_recv().is_err());
+        assert_eq!(
+            times.lock().unwrap().len(),
+            1,
+            "no extra tick after cancellation"
+        );
+        assert_eq!(in_flight.load(Ordering::SeqCst), 0);
     }
 
     struct ScriptedView {

@@ -419,6 +419,7 @@ pub(super) struct GuardedStore<S> {
     versioned_reads: AtomicU64,
     get_keys: Mutex<Vec<String>>,
     pre_cas: Mutex<Option<Pause>>,
+    post_cas: Mutex<Option<Pause>>,
     put_override: Mutex<Option<Arc<S>>>,
 }
 
@@ -443,6 +444,7 @@ impl<S> GuardedStore<S> {
             versioned_reads: AtomicU64::new(0),
             get_keys: Mutex::new(Vec::new()),
             pre_cas: Mutex::new(None),
+            post_cas: Mutex::new(None),
             put_override: Mutex::new(None),
         }
     }
@@ -496,10 +498,52 @@ impl<S> GuardedStore<S> {
         tokio::sync::oneshot::Receiver<()>,
         tokio::sync::oneshot::Sender<()>,
     ) {
+        Self::arm_pause(&self.pre_cas)
+    }
+
+    fn arm_post_cas(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        Self::arm_pause(&self.post_cas)
+    }
+
+    fn arm_pause(
+        slot: &Mutex<Option<Pause>>,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
         let (arrived, arrived_rx) = tokio::sync::oneshot::channel();
         let (release_tx, release) = tokio::sync::oneshot::channel();
-        *self.pre_cas.lock().unwrap() = Some(Pause { arrived, release });
+        let mut slot = slot.lock().unwrap();
+        assert!(slot.is_none(), "only one stage pause may be armed");
+        *slot = Some(Pause { arrived, release });
         (arrived_rx, release_tx)
+    }
+
+    async fn wait_pause(slot: &Mutex<Option<Pause>>) -> Result<(), ConditionalWriteError> {
+        let pause = slot.lock().unwrap().take();
+        let Some(pause) = pause else {
+            return Ok(());
+        };
+        crate::host::test_support::await_stage_release(
+            pause.arrived,
+            pause.release,
+            Duration::from_secs(10),
+        )
+        .await
+        .map_err(|failure| {
+            let error = match failure {
+                crate::host::test_support::StageGateError::SenderLost => {
+                    ObjectStoreError::Cancelled
+                }
+                crate::host::test_support::StageGateError::Expired => ObjectStoreError::Timeout,
+            };
+            ConditionalWriteError::OutcomeUnknown(error)
+        })
     }
 }
 
@@ -579,11 +623,7 @@ impl<S: ConditionalObjectStore> ConditionalObjectStore for GuardedStore<S> {
         body: &[u8],
         limits: &TransferLimits,
     ) -> Result<(), ConditionalWriteError> {
-        let pause = self.pre_cas.lock().unwrap().take();
-        if let Some(pause) = pause {
-            let _ = pause.arrived.send(());
-            let _ = tokio::time::timeout(Duration::from_secs(10), pause.release).await;
-        }
+        Self::wait_pause(&self.pre_cas).await?;
         self.swaps.fetch_add(1, Ordering::SeqCst);
         if self.uncertain_cas_not_applied.swap(false, Ordering::SeqCst) {
             return Err(ConditionalWriteError::OutcomeUnknown(
@@ -594,6 +634,9 @@ impl<S: ConditionalObjectStore> ConditionalObjectStore for GuardedStore<S> {
             .inner
             .compare_and_swap(key, expected_version, content, body, limits)
             .await;
+        if result.is_ok() {
+            Self::wait_pause(&self.post_cas).await?;
+        }
         if self.fail_read_after_cas.swap(false, Ordering::SeqCst) {
             self.fail_next_read.store(true, Ordering::SeqCst);
         }
@@ -1384,9 +1427,29 @@ async fn publication_g2_real_r02_takeover_and_closed_gate_fence_the_single_cas()
             rig.coord
                 .publish_generation(&caller, attempt, &verifier, Arc::clone(&rig.store)),
         );
-    tokio::select! {
-        result = &mut parked => panic!("completed before the CAS boundary: {result:?}"),
-        arrived = arrived => arrived.expect("pre-CAS arrival"),
+    {
+        let arrival_stage = "pre-CAS boundary arrival";
+        let arrival = bounded_gate_wait(
+            RECOVERY_GATE_WAIT_BOUND,
+            arrival_stage,
+            || format!("counts={:?}", rig.store.counts()),
+            async {
+                tokio::select! {
+                    result = &mut parked => Err(format!(
+                        "completed before the CAS boundary: {result:?}"
+                    )),
+                    arrived = arrived => arrived
+                        .map_err(|_| "pre-CAS arrival sender lost".to_owned()),
+                }
+            },
+        )
+        .await;
+        if let Err(message) = arrival {
+            panic!(
+                "{message}: stage={arrival_stage} counts={:?}",
+                rig.store.counts()
+            );
+        }
     }
     assert_eq!(rig.store.counts().1, 0, "a parked call forwards no CAS");
     assert_eq!(
@@ -1414,9 +1477,14 @@ async fn publication_g2_real_r02_takeover_and_closed_gate_fence_the_single_cas()
     rig.store.reset();
 
     release.send(()).expect("release the parked CAS");
-    let outcome = parked
-        .await
-        .expect("a fenced request is definitively rejected");
+    let outcome = bounded_gate_wait(
+        RECOVERY_GATE_WAIT_BOUND,
+        "r2 fenced publication completion",
+        || format!("counts={:?}", rig.store.counts()),
+        parked,
+    )
+    .await
+    .expect("a fenced request is definitively rejected");
     assert_eq!(outcome, ReconcileOutcome::Rejected);
     assert_eq!(
         rig.store.counts().1,
@@ -1452,9 +1520,29 @@ async fn publication_g2_real_r02_takeover_and_closed_gate_fence_the_single_cas()
         &verifier,
         Arc::clone(&rig.store),
     ));
-    tokio::select! {
-        result = &mut parked => panic!("completed before the CAS boundary: {result:?}"),
-        arrived = arrived => arrived.expect("pre-CAS arrival"),
+    {
+        let arrival_stage = "pre-CAS boundary arrival";
+        let arrival = bounded_gate_wait(
+            RECOVERY_GATE_WAIT_BOUND,
+            arrival_stage,
+            || format!("counts={:?}", rig.store.counts()),
+            async {
+                tokio::select! {
+                    result = &mut parked => Err(format!(
+                        "completed before the CAS boundary: {result:?}"
+                    )),
+                    arrived = arrived => arrived
+                        .map_err(|_| "pre-CAS arrival sender lost".to_owned()),
+                }
+            },
+        )
+        .await;
+        if let Err(message) = arrival {
+            panic!(
+                "{message}: stage={arrival_stage} counts={:?}",
+                rig.store.counts()
+            );
+        }
     }
     revoke_leader(&mut rig.cluster).await;
     let mut successor = acquire(&mut rig.cluster, 3).await;
@@ -1472,7 +1560,14 @@ async fn publication_g2_real_r02_takeover_and_closed_gate_fence_the_single_cas()
     let winner_bytes = rig.fixture.root_get(&pointer_path).body;
     rig.store.reset();
     release.send(()).expect("release the parked CAS");
-    let outcome = parked.await.expect("the stale request never confirms");
+    let outcome = bounded_gate_wait(
+        RECOVERY_GATE_WAIT_BOUND,
+        "r2 stale publication completion",
+        || format!("counts={:?}", rig.store.counts()),
+        parked,
+    )
+    .await
+    .expect("the stale request never confirms");
     assert_eq!(
         outcome,
         ReconcileOutcome::Conflict {
@@ -2163,9 +2258,29 @@ async fn publication_g2_real_r06_publication_before_begin_preserves_the_winner()
             rig.coord
                 .publish_generation(&caller, attempt, &verifier, Arc::clone(&rig.store)),
         );
-    tokio::select! {
-        result = &mut publication => panic!("publication completed before its CAS: {result:?}"),
-        arrived = publication_arrived => arrived.expect("publication pre-CAS arrival"),
+    {
+        let arrival_stage = "publication pre-CAS arrival";
+        let arrival = bounded_gate_wait(
+            RECOVERY_GATE_WAIT_BOUND,
+            arrival_stage,
+            || format!("counts={:?}", rig.store.counts()),
+            async {
+                tokio::select! {
+                    result = &mut publication => Err(format!(
+                        "publication completed before its CAS: {result:?}"
+                    )),
+                    arrived = publication_arrived => arrived
+                        .map_err(|_| "publication pre-CAS arrival sender lost".to_owned()),
+                }
+            },
+        )
+        .await;
+        if let Err(message) = arrival {
+            panic!(
+                "{message}: stage={arrival_stage} counts={:?}",
+                rig.store.counts()
+            );
+        }
     }
 
     // An elected successor closes admission and parks at the Begin CAS.
@@ -2179,9 +2294,29 @@ async fn publication_g2_real_r06_publication_before_begin_preserves_the_winner()
         &verifier,
         Arc::clone(&rig.store),
     ));
-    tokio::select! {
-        result = &mut recovery_run => panic!("recovery completed before Begin: {result:?}"),
-        arrived = begin_arrived => arrived.expect("Begin pre-CAS arrival"),
+    {
+        let arrival_stage = "recovery Begin pre-CAS arrival";
+        let arrival = bounded_gate_wait(
+            RECOVERY_GATE_WAIT_BOUND,
+            arrival_stage,
+            || format!("counts={:?}", rig.store.counts()),
+            async {
+                tokio::select! {
+                    result = &mut recovery_run => Err(format!(
+                        "recovery completed before Begin: {result:?}"
+                    )),
+                    arrived = begin_arrived => arrived
+                        .map_err(|_| "Begin pre-CAS arrival sender lost".to_owned()),
+                }
+            },
+        )
+        .await;
+        if let Err(message) = arrival {
+            panic!(
+                "{message}: stage={arrival_stage} counts={:?}",
+                rig.store.counts()
+            );
+        }
     }
     let closed = rig
         .cluster
@@ -2198,12 +2333,24 @@ async fn publication_g2_real_r06_publication_before_begin_preserves_the_winner()
     publication_release
         .send(())
         .expect("release publication CAS");
-    assert_eq!(
-        publication.await.expect("publication outcome"),
-        ReconcileOutcome::CommittedCurrent
-    );
+    let publication_outcome = bounded_gate_wait(
+        RECOVERY_GATE_WAIT_BOUND,
+        "r6 publication completion after release",
+        || format!("counts={:?}", rig.store.counts()),
+        publication,
+    )
+    .await
+    .expect("publication outcome");
+    assert_eq!(publication_outcome, ReconcileOutcome::CommittedCurrent);
     begin_release.send(()).expect("release Begin CAS");
-    assert_eq!(recovery_run.await.unwrap_err(), ControlError::Conflict);
+    let recovery_outcome = bounded_gate_wait(
+        RECOVERY_GATE_WAIT_BOUND,
+        "r6 Begin recovery completion after release",
+        || format!("counts={:?}", rig.store.counts()),
+        recovery_run,
+    )
+    .await;
+    assert_eq!(recovery_outcome.unwrap_err(), ControlError::Conflict);
     let winner = rig
         .pointer()
         .committed()
@@ -2417,20 +2564,114 @@ enum ReconcileFault {
     None,
     BeforeSubmit,
     AckAfterApply,
+    PauseBeforeSubmit,
     PauseAfterApply,
 }
 
-type FaultPause = (
-    tokio::sync::oneshot::Sender<()>,
-    tokio::sync::oneshot::Receiver<()>,
-);
+struct FaultPause {
+    arrived: tokio::sync::oneshot::Sender<()>,
+    release: tokio::sync::oneshot::Receiver<()>,
+    expiry: Duration,
+    expiry_trigger: Option<tokio::sync::oneshot::Receiver<()>>,
+}
+
+struct RecoveryGateControl {
+    arrived: tokio::sync::oneshot::Receiver<()>,
+    release: tokio::sync::oneshot::Sender<()>,
+    expiry_trigger: Option<tokio::sync::oneshot::Sender<()>>,
+}
+
+async fn await_recovery_gate(
+    arrived: tokio::sync::oneshot::Sender<()>,
+    release: tokio::sync::oneshot::Receiver<()>,
+    expiry: Duration,
+) -> Result<(), quervant_distributed::catalog::kv::KvFailure> {
+    crate::host::test_support::await_stage_release(arrived, release, expiry)
+        .await
+        .map_err(|_| quervant_distributed::catalog::kv::KvFailure::Unavailable)
+}
+
+const RECOVERY_GATE_WAIT_BOUND: Duration = Duration::from_secs(15);
+
+async fn try_bounded_gate_wait<F: std::future::Future>(
+    limit: Duration,
+    stage: &str,
+    diagnostic: impl FnOnce() -> String,
+    future: F,
+) -> Result<F::Output, String> {
+    let mut deadline = crate::local::test_wait::Deadline::new(limit);
+    let future = future;
+    tokio::pin!(future);
+    tokio::select! {
+        output = &mut future => Ok(output),
+        () = deadline.expired() => Err(format!(
+            "gate wait timed out after {limit:?}: stage={stage} last_state={}",
+            diagnostic()
+        )),
+    }
+}
+
+async fn bounded_gate_wait<F: std::future::Future>(
+    limit: Duration,
+    stage: &str,
+    diagnostic: impl FnOnce() -> String,
+    future: F,
+) -> F::Output {
+    try_bounded_gate_wait(limit, stage, diagnostic, future)
+        .await
+        .unwrap_or_else(|error| panic!("{error}"))
+}
+
+async fn abort_and_reap_gate_task<T: Send + 'static>(
+    handle: &mut tokio::task::JoinHandle<T>,
+    stage: &str,
+    diagnostic: impl FnOnce() -> String,
+) {
+    handle.abort();
+    let mut deadline = crate::local::test_wait::Deadline::new(RECOVERY_GATE_WAIT_BOUND);
+    tokio::select! {
+        outcome = &mut *handle => match outcome {
+            Err(error) if error.is_cancelled() => {}
+            Err(error) => panic!(
+                "{stage}: checked abort join failed: {error:?} ({})",
+                diagnostic()
+            ),
+            Ok(_) => panic!(
+                "{stage}: expected an aborted gate task but it completed ({})",
+                diagnostic()
+            ),
+        },
+        () = deadline.expired() => panic!(
+            "{stage}: aborted gate task did not terminate within {RECOVERY_GATE_WAIT_BOUND:?} ({})",
+            diagnostic()
+        ),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RecoveryWrapperResult {
+    OkCommitted,
+    OkConflict,
+    ErrUnavailable,
+}
+
+#[derive(Clone, Debug, Default)]
+struct ReconcileObservation {
+    reconcile_requests: u64,
+    inner_reconcile_submissions: u64,
+    inner_reconcile_applied: u64,
+    forwarded_kinds: Vec<crate::control::backend::RecoveryKind>,
+    applied_kinds: Vec<crate::control::backend::RecoveryKind>,
+    gate_result: Option<Result<(), crate::host::test_support::StageGateError>>,
+    wrapper_result: Option<RecoveryWrapperResult>,
+}
 
 #[derive(Clone)]
 struct ReconcileFaultConnector {
     inner: Arc<crate::control::etcd::EtcdFactory>,
     fault: Arc<Mutex<ReconcileFault>>,
     pause: Arc<Mutex<Option<FaultPause>>>,
-    reconciles: Arc<AtomicU64>,
+    observation: Arc<Mutex<ReconcileObservation>>,
 }
 
 impl ReconcileFaultConnector {
@@ -2439,7 +2680,7 @@ impl ReconcileFaultConnector {
             inner: Arc::new(crate::control::etcd::EtcdFactory::new(endpoints)),
             fault: Arc::new(Mutex::new(ReconcileFault::None)),
             pause: Arc::new(Mutex::new(None)),
-            reconciles: Arc::new(AtomicU64::new(0)),
+            observation: Arc::new(Mutex::new(ReconcileObservation::default())),
         }
     }
 
@@ -2453,14 +2694,40 @@ impl ReconcileFaultConnector {
         tokio::sync::oneshot::Receiver<()>,
         tokio::sync::oneshot::Sender<()>,
     ) {
+        let control = self.arm_gate_control(Duration::from_secs(60), false);
+        (control.arrived, control.release)
+    }
+
+    fn arm_gate_control(&self, expiry: Duration, with_expiry_trigger: bool) -> RecoveryGateControl {
         let (arrived, arrived_rx) = tokio::sync::oneshot::channel();
         let (release_tx, release_rx) = tokio::sync::oneshot::channel();
-        *self.pause.lock().unwrap() = Some((arrived, release_rx));
-        (arrived_rx, release_tx)
+        let (expiry_trigger, expiry_trigger_tx) = if with_expiry_trigger {
+            let (trigger_tx, trigger_rx) = tokio::sync::oneshot::channel();
+            (Some(trigger_rx), Some(trigger_tx))
+        } else {
+            (None, None)
+        };
+        let mut slot = self.pause.lock().unwrap();
+        assert!(slot.is_none(), "only one recovery pause may be armed");
+        *slot = Some(FaultPause {
+            arrived,
+            release: release_rx,
+            expiry,
+            expiry_trigger,
+        });
+        RecoveryGateControl {
+            arrived: arrived_rx,
+            release: release_tx,
+            expiry_trigger: expiry_trigger_tx,
+        }
     }
 
     fn reconciles(&self) -> u64 {
-        self.reconciles.load(Ordering::SeqCst)
+        self.observation.lock().unwrap().reconcile_requests
+    }
+
+    fn observation(&self) -> ReconcileObservation {
+        self.observation.lock().unwrap().clone()
     }
 }
 
@@ -2468,7 +2735,36 @@ struct ReconcileFaultBackend {
     inner: crate::control::etcd::EtcdControlBackend,
     fault: Arc<Mutex<ReconcileFault>>,
     pause: Arc<Mutex<Option<FaultPause>>>,
-    reconciles: Arc<AtomicU64>,
+    observation: Arc<Mutex<ReconcileObservation>>,
+}
+
+async fn forward_recovery_txn(
+    inner: &mut crate::control::etcd::EtcdControlBackend,
+    spec: crate::control::backend::RecoveryTxn,
+    observation: &Arc<Mutex<ReconcileObservation>>,
+) -> Result<quervant_distributed::catalog::kv::TxnReply, quervant_distributed::catalog::kv::KvFailure>
+{
+    use crate::control::backend::{ControlBackend as _, RecoveryKind};
+    let kind = spec.kind;
+    {
+        let mut observed = observation.lock().unwrap();
+        observed.forwarded_kinds.push(kind);
+        if kind == RecoveryKind::Reconcile {
+            observed.inner_reconcile_submissions =
+                observed.inner_reconcile_submissions.saturating_add(1);
+        }
+    }
+    let result = inner.recovery_txn(spec).await;
+    if let Ok(reply) = &result
+        && reply.succeeded
+    {
+        let mut observed = observation.lock().unwrap();
+        observed.applied_kinds.push(kind);
+        if kind == RecoveryKind::Reconcile {
+            observed.inner_reconcile_applied = observed.inner_reconcile_applied.saturating_add(1);
+        }
+    }
+    result
 }
 
 impl quervant_distributed::catalog::kv::Kv for ReconcileFaultBackend {
@@ -2609,30 +2905,95 @@ impl crate::control::backend::ControlBackend for ReconcileFaultBackend {
     > {
         let fault = *self.fault.lock().unwrap();
         let is_reconcile = spec.kind == crate::control::backend::RecoveryKind::Reconcile;
+        let observation = Arc::clone(&self.observation);
         if is_reconcile {
-            self.reconciles.fetch_add(1, Ordering::SeqCst);
+            let mut observed = observation.lock().unwrap();
+            observed.reconcile_requests = observed.reconcile_requests.saturating_add(1);
         }
         Box::pin(async move {
             if !is_reconcile {
-                return self.inner.recovery_txn(spec).await;
+                return forward_recovery_txn(&mut self.inner, spec, &observation).await;
             }
+            let record_wrapper = |result: &Result<
+                quervant_distributed::catalog::kv::TxnReply,
+                quervant_distributed::catalog::kv::KvFailure,
+            >| {
+                let wrapper = match result {
+                    Ok(reply) if reply.succeeded => RecoveryWrapperResult::OkCommitted,
+                    Ok(_) => RecoveryWrapperResult::OkConflict,
+                    Err(_) => RecoveryWrapperResult::ErrUnavailable,
+                };
+                observation.lock().unwrap().wrapper_result = Some(wrapper);
+            };
             match fault {
-                ReconcileFault::None => self.inner.recovery_txn(spec).await,
+                ReconcileFault::None => {
+                    let result = forward_recovery_txn(&mut self.inner, spec, &observation).await;
+                    record_wrapper(&result);
+                    result
+                }
                 ReconcileFault::BeforeSubmit => {
+                    observation.lock().unwrap().wrapper_result =
+                        Some(RecoveryWrapperResult::ErrUnavailable);
                     Err(quervant_distributed::catalog::kv::KvFailure::Unavailable)
                 }
                 ReconcileFault::AckAfterApply => {
-                    let _reply = self.inner.recovery_txn(spec).await?;
+                    let _reply = forward_recovery_txn(&mut self.inner, spec, &observation).await?;
+                    observation.lock().unwrap().wrapper_result =
+                        Some(RecoveryWrapperResult::ErrUnavailable);
                     Err(quervant_distributed::catalog::kv::KvFailure::Unavailable)
                 }
-                ReconcileFault::PauseAfterApply => {
-                    let reply = self.inner.recovery_txn(spec).await?;
+                ReconcileFault::PauseBeforeSubmit => {
                     let pause = self.pause.lock().unwrap().take();
-                    if let Some((arrived, release)) = pause {
-                        let _ = arrived.send(());
-                        let _ = tokio::time::timeout(Duration::from_secs(60), release).await;
+                    if let Some(pause) = pause {
+                        let gate =
+                            crate::host::test_support::await_stage_release_with_expiry_trigger(
+                                pause.arrived,
+                                pause.release,
+                                pause.expiry,
+                                pause.expiry_trigger,
+                            )
+                            .await;
+                        let mut observed = observation.lock().unwrap();
+                        observed.gate_result = Some(gate);
+                        if gate.is_err() {
+                            observed.wrapper_result = Some(RecoveryWrapperResult::ErrUnavailable);
+                            return Err(quervant_distributed::catalog::kv::KvFailure::Unavailable);
+                        }
                     }
-                    Ok(reply)
+                    let result = forward_recovery_txn(&mut self.inner, spec, &observation).await;
+                    record_wrapper(&result);
+                    result
+                }
+                ReconcileFault::PauseAfterApply => {
+                    let result = match forward_recovery_txn(&mut self.inner, spec, &observation)
+                        .await
+                    {
+                        Ok(reply) => {
+                            let pause = self.pause.lock().unwrap().take();
+                            if let Some(pause) = pause {
+                                let gate = crate::host::test_support::await_stage_release_with_expiry_trigger(
+                                    pause.arrived,
+                                    pause.release,
+                                    pause.expiry,
+                                    pause.expiry_trigger,
+                                )
+                                .await;
+                                let mut observed = observation.lock().unwrap();
+                                observed.gate_result = Some(gate);
+                                if gate.is_err() {
+                                    observed.wrapper_result =
+                                        Some(RecoveryWrapperResult::ErrUnavailable);
+                                    return Err(
+                                        quervant_distributed::catalog::kv::KvFailure::Unavailable,
+                                    );
+                                }
+                            }
+                            Ok(reply)
+                        }
+                        Err(error) => Err(error),
+                    };
+                    record_wrapper(&result);
+                    result
                 }
             }
         })
@@ -2713,13 +3074,13 @@ impl crate::control::backend::Connector for ReconcileFaultConnector {
         let inner = crate::control::backend::Connector::connect(&*self.inner, index, deadline);
         let fault = self.fault.clone();
         let pause = self.pause.clone();
-        let reconciles = self.reconciles.clone();
+        let observation = self.observation.clone();
         Box::pin(async move {
             Ok(ReconcileFaultBackend {
                 inner: inner.await?,
                 fault,
                 pause,
-                reconciles,
+                observation,
             })
         })
     }
@@ -2917,9 +3278,29 @@ async fn publication_g2_real_r08_closed_phases_refuse_and_resume() {
         &verifier,
         Arc::clone(&rig.store),
     ));
-    tokio::select! {
-        result = &mut parked => panic!("recovery completed before the Finish CAS: {result:?}"),
-        arrived = arrived => arrived.expect("Finish pre-CAS arrival"),
+    {
+        let arrival_stage = "recovery Finish pre-CAS arrival";
+        let arrival = bounded_gate_wait(
+            RECOVERY_GATE_WAIT_BOUND,
+            arrival_stage,
+            || format!("counts={:?}", rig.store.counts()),
+            async {
+                tokio::select! {
+                    result = &mut parked => Err(format!(
+                        "recovery completed before the Finish CAS: {result:?}"
+                    )),
+                    arrived = arrived => arrived
+                        .map_err(|_| "Finish pre-CAS arrival sender lost".to_owned()),
+                }
+            },
+        )
+        .await;
+        if let Err(message) = arrival {
+            panic!(
+                "{message}: stage={arrival_stage} counts={:?}",
+                rig.store.counts()
+            );
+        }
     }
     let records = rig.cluster.root().snapshot(b"/quervant/v1/").await.records;
     let finishing = records
@@ -2950,9 +3331,34 @@ async fn publication_g2_real_r08_closed_phases_refuse_and_resume() {
         &verifier,
         Arc::clone(&rig.store),
     ));
-    tokio::select! {
-        result = &mut parked => panic!("recovery completed before reconciliation pause: {result:?}"),
-        arrived = arrived => arrived.expect("Reconcile pause arrival"),
+    {
+        let arrival_stage = "r8 fault=PauseAfterApply gate=after-apply Reconcile pause arrival";
+        let arrival = bounded_gate_wait(
+            RECOVERY_GATE_WAIT_BOUND,
+            arrival_stage,
+            || {
+                format!(
+                    "fault=PauseAfterApply gate=after-apply observation={:?}",
+                    connector.observation()
+                )
+            },
+            async {
+                tokio::select! {
+                    result = &mut parked => Err(format!(
+                        "recovery completed before reconciliation pause: {result:?}"
+                    )),
+                    arrived = arrived => arrived
+                        .map_err(|_| "Reconcile pause arrival sender lost".to_owned()),
+                }
+            },
+        )
+        .await;
+        if let Err(message) = arrival {
+            panic!(
+                "{message}: stage={arrival_stage} observation={:?}",
+                connector.observation()
+            );
+        }
     }
     assert_eq!(connector.reconciles(), 1);
     let records = rig.cluster.root().snapshot(b"/quervant/v1/").await.records;
@@ -3053,18 +3459,42 @@ async fn publication_g2_real_r09_begin_and_finish_acknowledgment_loss() {
         &verifier,
         Arc::clone(&rig.store),
     ));
-    tokio::select! {
-        result = &mut parked => panic!("recovery completed before the Finish CAS: {result:?}"),
-        arrived = arrived => arrived.expect("Finish pre-CAS arrival"),
+    {
+        let arrival_stage = "recovery Finish pre-CAS arrival";
+        let arrival = bounded_gate_wait(
+            RECOVERY_GATE_WAIT_BOUND,
+            arrival_stage,
+            || format!("counts={:?}", rig.store.counts()),
+            async {
+                tokio::select! {
+                    result = &mut parked => Err(format!(
+                        "recovery completed before the Finish CAS: {result:?}"
+                    )),
+                    arrived = arrived => arrived
+                        .map_err(|_| "Finish pre-CAS arrival sender lost".to_owned()),
+                }
+            },
+        )
+        .await;
+        if let Err(message) = arrival {
+            panic!(
+                "{message}: stage={arrival_stage} counts={:?}",
+                rig.store.counts()
+            );
+        }
     }
     rig.store
         .uncertain_cas_applied
         .store(true, Ordering::SeqCst);
     release.send(()).expect("release Finish CAS");
-    assert_eq!(
-        parked.await.unwrap(),
-        crate::control::RecoveryOutcome::Reopened
-    );
+    let result = bounded_gate_wait(
+        RECOVERY_GATE_WAIT_BOUND,
+        "r9c Finish post-CAS recovery completion",
+        || format!("counts={:?}", rig.store.counts()),
+        parked,
+    )
+    .await;
+    assert_eq!(result.unwrap(), crate::control::RecoveryOutcome::Reopened);
     assert_eq!(
         rig.pointer().state(),
         quervant_distributed::publication::PointerState::Normal
@@ -3093,15 +3523,42 @@ async fn publication_g2_real_r09_begin_and_finish_acknowledgment_loss() {
         &verifier,
         Arc::clone(&rig.store),
     ));
-    tokio::select! {
-        result = &mut parked => panic!("recovery completed before the Finish CAS: {result:?}"),
-        arrived = arrived => arrived.expect("Finish pre-CAS arrival"),
+    {
+        let arrival_stage = "recovery Finish pre-CAS arrival";
+        let arrival = bounded_gate_wait(
+            RECOVERY_GATE_WAIT_BOUND,
+            arrival_stage,
+            || format!("counts={:?}", rig.store.counts()),
+            async {
+                tokio::select! {
+                    result = &mut parked => Err(format!(
+                        "recovery completed before the Finish CAS: {result:?}"
+                    )),
+                    arrived = arrived => arrived
+                        .map_err(|_| "Finish pre-CAS arrival sender lost".to_owned()),
+                }
+            },
+        )
+        .await;
+        if let Err(message) = arrival {
+            panic!(
+                "{message}: stage={arrival_stage} counts={:?}",
+                rig.store.counts()
+            );
+        }
     }
     rig.store
         .uncertain_cas_not_applied
         .store(true, Ordering::SeqCst);
     release.send(()).expect("release Finish CAS");
-    assert_eq!(parked.await.unwrap_err(), ControlError::AmbiguousWrite);
+    let result = bounded_gate_wait(
+        RECOVERY_GATE_WAIT_BOUND,
+        "r9d Finish post-CAS recovery completion",
+        || format!("counts={:?}", rig.store.counts()),
+        parked,
+    )
+    .await;
+    assert_eq!(result.unwrap_err(), ControlError::AmbiguousWrite);
     assert_eq!(
         rig.gate().await.phase,
         crate::catalog::codec::PHASE_FINISHING
@@ -3311,9 +3768,34 @@ async fn publication_g2_real_r12_reconciling_requires_exact_recovering_authority
         &verifier,
         Arc::clone(&rig.store),
     ));
-    tokio::select! {
-        result = &mut parked => panic!("recovery completed before the Reconcile pause: {result:?}"),
-        arrived = arrived => arrived.expect("Reconcile pause arrival"),
+    {
+        let arrival_stage = "r12 fault=PauseAfterApply gate=after-apply Reconcile pause arrival";
+        let arrival = bounded_gate_wait(
+            RECOVERY_GATE_WAIT_BOUND,
+            arrival_stage,
+            || {
+                format!(
+                    "fault=PauseAfterApply gate=after-apply observation={:?}",
+                    connector.observation()
+                )
+            },
+            async {
+                tokio::select! {
+                    result = &mut parked => Err(format!(
+                        "recovery completed before the Reconcile pause: {result:?}"
+                    )),
+                    arrived = arrived => arrived
+                        .map_err(|_| "Reconcile pause arrival sender lost".to_owned()),
+                }
+            },
+        )
+        .await;
+        if let Err(message) = arrival {
+            panic!(
+                "{message}: stage={arrival_stage} observation={:?}",
+                connector.observation()
+            );
+        }
     }
     assert_eq!(connector.reconciles(), 1);
     let records = rig.cluster.root().snapshot(b"/quervant/v1/").await.records;
@@ -3431,6 +3913,419 @@ async fn publication_g2_real_r12_reconciling_requires_exact_recovering_authority
     rig.finish().await;
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RecoveryLiveGateCase {
+    Released,
+    SenderLost,
+    Expired,
+}
+
+async fn run_r10_live_reconcile_gate_case(
+    label: &str,
+    fault: ReconcileFault,
+    case: RecoveryLiveGateCase,
+) {
+    use crate::control::backend::RecoveryKind;
+    use crate::host::test_support::StageGateError;
+
+    assert!(
+        matches!(
+            fault,
+            ReconcileFault::PauseBeforeSubmit | ReconcileFault::PauseAfterApply
+        ),
+        "live recovery gate case requires a Reconcile pause"
+    );
+    let mut rig = real_rig(label).await;
+    let shard = rig.shard();
+    let prepared = rig
+        .prepare(RemoteBaseGeneration::Empty, "r10-live-doc", 1)
+        .await;
+    let attempt = rig.attempt(2, RemoteBaseGeneration::Empty, &prepared, 0xa1, 1);
+    let caller = rig.caller(1, 1);
+    assert_eq!(
+        rig.publish(&caller, attempt).await.unwrap(),
+        ReconcileOutcome::CommittedCurrent
+    );
+    let committed = rig.pointer().committed().expect("committed generation");
+    let manifest_before = rig.manifest_bytes(prepared.candidate());
+    let operation = RecoveryOperationId::from_source(recovery(1)).unwrap();
+    let gate_key = recovery_key(rig.index, 0);
+    let allocation_key = grant_key(rig.index, 0);
+    let source_allocation = rig.allocation().await;
+    let pointer_path = rig.pointer_path();
+    let connector = ReconcileFaultConnector::new(rig.cluster.endpoints(&rig.cluster.pki.coord_a));
+    connector.set_fault(fault);
+    let RecoveryGateControl {
+        arrived,
+        release,
+        expiry_trigger,
+    } = connector.arm_gate_control(
+        Duration::from_secs(5),
+        case == RecoveryLiveGateCase::Expired,
+    );
+    let mut coord = acquire_fault_driver(&mut rig, connector.clone(), 2).await;
+    let authorization = RealRig::authority();
+    let verifier = rig.verifier.clone();
+    let mut parked = Box::pin(coord.recover_generation(
+        &authorization,
+        shard,
+        operation,
+        &verifier,
+        Arc::clone(&rig.store),
+    ));
+    let gate_stage_label = match fault {
+        ReconcileFault::PauseBeforeSubmit => "before-submit",
+        ReconcileFault::PauseAfterApply => "after-apply",
+        _ => unreachable!(),
+    };
+    let arrival_stage =
+        format!("r10 {label} fault={fault:?} case={case:?} gate={gate_stage_label} arrival");
+    let arrival = bounded_gate_wait(
+        RECOVERY_GATE_WAIT_BOUND,
+        &arrival_stage,
+        || {
+            format!(
+                "fault={fault:?} case={case:?} gate={gate_stage_label} observation={:?}",
+                connector.observation()
+            )
+        },
+        async {
+            tokio::select! {
+                biased;
+                arrived = arrived => arrived
+                    .map_err(|_| "Reconcile gate arrival sender lost".to_owned()),
+                result = &mut parked => Err(format!(
+                    "recovery completed before Reconcile gate: {result:?}"
+                )),
+            }
+        },
+    )
+    .await;
+    if let Err(message) = arrival {
+        panic!(
+            "{message}: stage={arrival_stage} fault={fault:?} case={case:?} gate={gate_stage_label} observation={:?}",
+            connector.observation()
+        );
+    }
+    let parked_observation = connector.observation();
+    assert_eq!(
+        parked_observation.reconcile_requests, 1,
+        "{parked_observation:?}"
+    );
+    assert_eq!(
+        parked_observation.gate_result, None,
+        "{parked_observation:?}"
+    );
+    assert_eq!(
+        parked_observation.wrapper_result, None,
+        "{parked_observation:?}"
+    );
+    let records = rig.cluster.root().snapshot(b"/quervant/v1/").await.records;
+    let parked_gate_record = records.get(&gate_key).expect("parked gate").clone();
+    let parked_allocation_record = records
+        .get(&allocation_key)
+        .expect("parked allocation")
+        .clone();
+    let parked_gate =
+        crate::catalog::codec::RecoveryControl::decode(&parked_gate_record.value).unwrap();
+    let parked_allocation =
+        crate::catalog::codec::GrantAllocation::decode(&parked_allocation_record.value).unwrap();
+    let parked_pointer_response = rig.fixture.root_get(&pointer_path);
+    let parked_pointer = PublicationPointer::decode(&parked_pointer_response.body, shard)
+        .expect("canonical RECOVERING pointer");
+    assert_eq!(parked_pointer.state(), PointerState::Recovering);
+    assert_eq!(parked_pointer.recovery_generation(), recovery(2));
+    assert_eq!(parked_pointer.recovery_operation(), Some(operation));
+    assert_eq!(parked_pointer.owner(), None);
+    assert_eq!(parked_pointer.committed(), Some(committed));
+    let parked_etag = parked_pointer_response.etag();
+    match fault {
+        ReconcileFault::PauseBeforeSubmit => {
+            assert_eq!(parked_gate.phase, crate::catalog::codec::PHASE_FENCING);
+            assert_eq!(parked_gate.effective_generation, 1);
+            assert_eq!(parked_gate.operation(), Some(*operation.as_bytes()));
+            assert_eq!(parked_allocation, source_allocation);
+            assert_eq!(
+                parked_observation.inner_reconcile_submissions, 0,
+                "{parked_observation:?}"
+            );
+            assert_eq!(parked_observation.inner_reconcile_applied, 0);
+            assert!(
+                !parked_observation
+                    .forwarded_kinds
+                    .contains(&RecoveryKind::Reconcile),
+                "{parked_observation:?}"
+            );
+        }
+        ReconcileFault::PauseAfterApply => {
+            assert_eq!(parked_gate.phase, crate::catalog::codec::PHASE_RECONCILING);
+            assert_eq!(parked_gate.effective_generation, 2);
+            assert_eq!(parked_gate.operation(), Some(*operation.as_bytes()));
+            assert_eq!(parked_allocation.recovery_generation, 2);
+            assert!(parked_allocation.is_empty());
+            assert_eq!(
+                parked_gate_record.mod_revision, parked_allocation_record.mod_revision,
+                "RECONCILING gate and empty target allocation share one etcd revision"
+            );
+            assert_eq!(
+                parked_observation.inner_reconcile_submissions, 1,
+                "{parked_observation:?}"
+            );
+            assert_eq!(parked_observation.inner_reconcile_applied, 1);
+            assert_eq!(
+                parked_observation
+                    .forwarded_kinds
+                    .iter()
+                    .filter(|kind| **kind == RecoveryKind::Reconcile)
+                    .count(),
+                1,
+                "{parked_observation:?}"
+            );
+            assert_eq!(
+                parked_observation
+                    .forwarded_kinds
+                    .iter()
+                    .filter(|kind| **kind == RecoveryKind::Finishing)
+                    .count(),
+                0,
+                "{parked_observation:?}"
+            );
+            assert_eq!(
+                parked_observation
+                    .forwarded_kinds
+                    .iter()
+                    .filter(|kind| **kind == RecoveryKind::Reopen)
+                    .count(),
+                0,
+                "{parked_observation:?}"
+            );
+        }
+        _ => unreachable!(),
+    }
+
+    let expect_gate_error = match case {
+        RecoveryLiveGateCase::Released => None,
+        RecoveryLiveGateCase::SenderLost => Some(StageGateError::SenderLost),
+        RecoveryLiveGateCase::Expired => Some(StageGateError::Expired),
+    };
+    let result = match case {
+        RecoveryLiveGateCase::Released => {
+            release.send(()).expect("release Reconcile gate");
+            bounded_gate_wait(
+                RECOVERY_GATE_WAIT_BOUND,
+                &format!(
+                    "r10 {label} fault={fault:?} case={case:?} gate={gate_stage_label} wrapper-completion after release"
+                ),
+                || {
+                    format!(
+                        "fault={fault:?} case={case:?} gate={gate_stage_label} observation={:?}",
+                        connector.observation()
+                    )
+                },
+                parked,
+            )
+            .await
+        }
+        RecoveryLiveGateCase::SenderLost => {
+            drop(release);
+            bounded_gate_wait(
+                RECOVERY_GATE_WAIT_BOUND,
+                &format!(
+                    "r10 {label} fault={fault:?} case={case:?} gate={gate_stage_label} wrapper-completion after sender-loss"
+                ),
+                || {
+                    format!(
+                        "fault={fault:?} case={case:?} gate={gate_stage_label} observation={:?}",
+                        connector.observation()
+                    )
+                },
+                parked,
+            )
+            .await
+        }
+        RecoveryLiveGateCase::Expired => {
+            expiry_trigger
+                .expect("expiry trigger channel")
+                .send(())
+                .expect("trigger Reconcile gate expiry");
+            let result = bounded_gate_wait(
+                RECOVERY_GATE_WAIT_BOUND,
+                &format!(
+                    "r10 {label} fault={fault:?} case={case:?} gate={gate_stage_label} wrapper-completion after expiry"
+                ),
+                || {
+                    format!(
+                        "fault={fault:?} case={case:?} gate={gate_stage_label} observation={:?}",
+                        connector.observation()
+                    )
+                },
+                parked,
+            )
+            .await;
+            drop(release);
+            result
+        }
+    };
+    let final_observation = connector.observation();
+    let count_kind = |kinds: &[RecoveryKind], kind: RecoveryKind| {
+        kinds.iter().filter(|entry| **entry == kind).count()
+    };
+    let expect_no_reconcile =
+        expect_gate_error.is_some() && fault == ReconcileFault::PauseBeforeSubmit;
+    let expected_reconcile_count = if expect_no_reconcile { 0u64 } else { 1u64 };
+    assert_eq!(
+        final_observation.reconcile_requests, 1,
+        "{final_observation:?}"
+    );
+    assert_eq!(
+        final_observation.inner_reconcile_applied, expected_reconcile_count,
+        "Reconcile applications match the reached boundary: {final_observation:?}"
+    );
+    assert_eq!(
+        count_kind(&final_observation.forwarded_kinds, RecoveryKind::Reconcile) as u64,
+        expected_reconcile_count,
+        "no duplicate Reconcile reset: {final_observation:?}"
+    );
+    assert_eq!(
+        count_kind(&final_observation.applied_kinds, RecoveryKind::Reconcile) as u64,
+        expected_reconcile_count,
+        "{final_observation:?}"
+    );
+    assert_eq!(
+        count_kind(&final_observation.forwarded_kinds, RecoveryKind::Close),
+        1,
+        "{final_observation:?}"
+    );
+    match expect_gate_error {
+        None => {
+            assert_eq!(
+                final_observation.gate_result,
+                Some(Ok(())),
+                "{final_observation:?}"
+            );
+            assert_eq!(
+                final_observation.wrapper_result,
+                Some(RecoveryWrapperResult::OkCommitted),
+                "{final_observation:?}"
+            );
+            assert_eq!(
+                result.expect("released recovery completes"),
+                crate::control::RecoveryOutcome::Reopened
+            );
+            assert_eq!(
+                count_kind(&final_observation.forwarded_kinds, RecoveryKind::Finishing),
+                1,
+                "{final_observation:?}"
+            );
+            assert_eq!(
+                count_kind(&final_observation.forwarded_kinds, RecoveryKind::Reopen),
+                1,
+                "{final_observation:?}"
+            );
+        }
+        Some(expected) if fault == ReconcileFault::PauseBeforeSubmit => {
+            assert_eq!(
+                final_observation.gate_result,
+                Some(Err(expected)),
+                "{final_observation:?}"
+            );
+            assert_eq!(
+                final_observation.wrapper_result,
+                Some(RecoveryWrapperResult::ErrUnavailable),
+                "gate failure returns a backend error, never a success ack: {final_observation:?}"
+            );
+            assert_eq!(
+                final_observation.inner_reconcile_submissions, 0,
+                "{final_observation:?}"
+            );
+            assert_eq!(
+                final_observation.inner_reconcile_applied, 0,
+                "{final_observation:?}"
+            );
+            assert_eq!(
+                count_kind(&final_observation.forwarded_kinds, RecoveryKind::Finishing),
+                0,
+                "{final_observation:?}"
+            );
+            assert_eq!(
+                count_kind(&final_observation.forwarded_kinds, RecoveryKind::Reopen),
+                0,
+                "{final_observation:?}"
+            );
+            assert_eq!(
+                result.unwrap_err(),
+                ControlError::AmbiguousWrite,
+                "pre-submit gate failure cannot acknowledge success"
+            );
+            let after_records = rig.cluster.root().snapshot(b"/quervant/v1/").await.records;
+            assert_eq!(
+                after_records.get(&gate_key),
+                Some(&parked_gate_record),
+                "FENCING gate remains exact"
+            );
+            assert_eq!(
+                after_records.get(&allocation_key),
+                Some(&parked_allocation_record),
+                "source allocation remains exact"
+            );
+            let after_pointer = rig.fixture.root_get(&pointer_path);
+            assert_eq!(after_pointer.body, parked_pointer_response.body);
+            assert_eq!(after_pointer.etag(), parked_etag);
+        }
+        Some(expected) => {
+            assert_eq!(
+                final_observation.gate_result,
+                Some(Err(expected)),
+                "{final_observation:?}"
+            );
+            assert_eq!(
+                final_observation.wrapper_result,
+                Some(RecoveryWrapperResult::ErrUnavailable),
+                "post-apply gate failure returns a backend error, never a success ack: {final_observation:?}"
+            );
+            assert_eq!(
+                final_observation.inner_reconcile_submissions, 1,
+                "{final_observation:?}"
+            );
+            assert_eq!(
+                result.expect("exact fresh confirmation and remaining D04-H steps reopen"),
+                crate::control::RecoveryOutcome::Reopened
+            );
+            assert_eq!(
+                count_kind(&final_observation.forwarded_kinds, RecoveryKind::Finishing),
+                1,
+                "{final_observation:?}"
+            );
+            assert_eq!(
+                count_kind(&final_observation.forwarded_kinds, RecoveryKind::Reopen),
+                1,
+                "{final_observation:?}"
+            );
+        }
+    }
+    if expect_gate_error.is_some() && fault == ReconcileFault::PauseBeforeSubmit {
+        let _ = coord;
+        rig.finish().await;
+        return;
+    }
+    let final_gate = rig.gate().await;
+    assert_eq!(final_gate.phase, crate::catalog::codec::PHASE_NORMAL);
+    assert_eq!(final_gate.effective_generation, 2);
+    assert_eq!(final_gate.operation(), Some(*operation.as_bytes()));
+    let final_allocation = rig.allocation().await;
+    assert_eq!(final_allocation.recovery_generation, 2);
+    assert!(final_allocation.is_empty());
+    let final_pointer = rig.pointer();
+    assert_eq!(final_pointer.state(), PointerState::Normal);
+    assert_eq!(final_pointer.recovery_generation(), recovery(2));
+    assert_eq!(final_pointer.recovery_operation(), Some(operation));
+    assert_eq!(final_pointer.owner(), None);
+    assert_eq!(final_pointer.committed(), Some(committed));
+    assert_eq!(rig.manifest_bytes(prepared.candidate()), manifest_before);
+    let _ = coord;
+    rig.finish().await;
+}
+
 #[tokio::test]
 #[ignore = "requires owned three-member etcd and pinned RustFS; run tests/distributed/run-publication.sh"]
 async fn publication_g2_real_r10_reconcile_acknowledgment_loss() {
@@ -3514,6 +4409,42 @@ async fn publication_g2_real_r10_reconcile_acknowledgment_loss() {
     );
     assert!(rig.allocation().await.is_empty());
     rig.finish().await;
+
+    // Live operation-level gate controls for both Reconcile boundaries.
+    for (label, fault, case) in [
+        (
+            "g2-real-r10-pre-release",
+            ReconcileFault::PauseBeforeSubmit,
+            RecoveryLiveGateCase::Released,
+        ),
+        (
+            "g2-real-r10-pre-loss",
+            ReconcileFault::PauseBeforeSubmit,
+            RecoveryLiveGateCase::SenderLost,
+        ),
+        (
+            "g2-real-r10-pre-expiry",
+            ReconcileFault::PauseBeforeSubmit,
+            RecoveryLiveGateCase::Expired,
+        ),
+        (
+            "g2-real-r10-post-release",
+            ReconcileFault::PauseAfterApply,
+            RecoveryLiveGateCase::Released,
+        ),
+        (
+            "g2-real-r10-post-loss",
+            ReconcileFault::PauseAfterApply,
+            RecoveryLiveGateCase::SenderLost,
+        ),
+        (
+            "g2-real-r10-post-expiry",
+            ReconcileFault::PauseAfterApply,
+            RecoveryLiveGateCase::Expired,
+        ),
+    ] {
+        run_r10_live_reconcile_gate_case(label, fault, case).await;
+    }
 }
 
 // ===========================================================================
@@ -4286,9 +5217,29 @@ async fn publication_i_real_r03_single_winner_per_base_in_both_legal_orders() {
         &verifier,
         Arc::clone(&rig.store),
     ));
-    tokio::select! {
-        result = &mut parked => panic!("completed before the CAS boundary: {result:?}"),
-        arrived = arrived => arrived.expect("pre-CAS arrival"),
+    {
+        let arrival_stage = "pre-CAS boundary arrival";
+        let arrival = bounded_gate_wait(
+            RECOVERY_GATE_WAIT_BOUND,
+            arrival_stage,
+            || format!("counts={:?}", rig.store.counts()),
+            async {
+                tokio::select! {
+                    result = &mut parked => Err(format!(
+                        "completed before the CAS boundary: {result:?}"
+                    )),
+                    arrived = arrived => arrived
+                        .map_err(|_| "pre-CAS arrival sender lost".to_owned()),
+                }
+            },
+        )
+        .await;
+        if let Err(message) = arrival {
+            panic!(
+                "{message}: stage={arrival_stage} counts={:?}",
+                rig.store.counts()
+            );
+        }
     }
     assert_eq!(rig.store.counts().1, 0, "a parked call forwards no CAS");
 
@@ -4308,12 +5259,15 @@ async fn publication_i_real_r03_single_winner_per_base_in_both_legal_orders() {
     let takeover_etag = rig.fixture.root_etag(&pointer_path);
     rig.store.reset();
     release.send(()).expect("release the parked CAS");
-    assert_eq!(
-        parked
-            .await
-            .expect("the fenced request is definitively rejected"),
-        ReconcileOutcome::Rejected
-    );
+    let outcome = bounded_gate_wait(
+        RECOVERY_GATE_WAIT_BOUND,
+        "i3 fenced publication completion",
+        || format!("counts={:?}", rig.store.counts()),
+        parked,
+    )
+    .await
+    .expect("the fenced request is definitively rejected");
+    assert_eq!(outcome, ReconcileOutcome::Rejected);
     assert_eq!(rig.store.counts().1, 1, "exactly one forwarded loser CAS");
     assert_eq!(
         rig.fixture.root_get(&pointer_path).body,
@@ -4410,9 +5364,29 @@ async fn publication_i_real_r03_single_winner_per_base_in_both_legal_orders() {
         &verifier,
         Arc::clone(&rig.store),
     ));
-    tokio::select! {
-        result = &mut parked => panic!("completed before the CAS boundary: {result:?}"),
-        arrived = arrived => arrived.expect("pre-CAS arrival"),
+    {
+        let arrival_stage = "pre-CAS boundary arrival";
+        let arrival = bounded_gate_wait(
+            RECOVERY_GATE_WAIT_BOUND,
+            arrival_stage,
+            || format!("counts={:?}", rig.store.counts()),
+            async {
+                tokio::select! {
+                    result = &mut parked => Err(format!(
+                        "completed before the CAS boundary: {result:?}"
+                    )),
+                    arrived = arrived => arrived
+                        .map_err(|_| "pre-CAS arrival sender lost".to_owned()),
+                }
+            },
+        )
+        .await;
+        if let Err(message) = arrival {
+            panic!(
+                "{message}: stage={arrival_stage} counts={:?}",
+                rig.store.counts()
+            );
+        }
     }
 
     revoke_leader(&mut rig.cluster).await;
@@ -4433,8 +5407,16 @@ async fn publication_i_real_r03_single_winner_per_base_in_both_legal_orders() {
     let winner_bytes = rig.fixture.root_get(&pointer_path).body;
     rig.store.reset();
     release.send(()).expect("release the parked CAS");
+    let outcome = bounded_gate_wait(
+        RECOVERY_GATE_WAIT_BOUND,
+        "i3 losing publication completion",
+        || format!("counts={:?}", rig.store.counts()),
+        parked,
+    )
+    .await
+    .expect("the losing candidate never confirms");
     assert_eq!(
-        parked.await.expect("the losing candidate never confirms"),
+        outcome,
         ReconcileOutcome::Conflict {
             winner: winner_intent.committed().unwrap()
         }
@@ -4920,9 +5902,29 @@ async fn publication_i_real_r06_barrier_fences_both_orders_and_reopens_exactly()
             rig.coord
                 .publish_generation(&caller, attempt, &verifier, Arc::clone(&rig.store)),
         );
-    tokio::select! {
-        result = &mut parked_publication => panic!("publication completed before its CAS: {result:?}"),
-        arrived = publication_arrived => arrived.expect("publication pre-CAS arrival"),
+    {
+        let arrival_stage = "publication pre-CAS arrival";
+        let arrival = bounded_gate_wait(
+            RECOVERY_GATE_WAIT_BOUND,
+            arrival_stage,
+            || format!("counts={:?}", rig.store.counts()),
+            async {
+                tokio::select! {
+                    result = &mut parked_publication => Err(format!(
+                        "publication completed before its CAS: {result:?}"
+                    )),
+                    arrived = publication_arrived => arrived
+                        .map_err(|_| "publication pre-CAS arrival sender lost".to_owned()),
+                }
+            },
+        )
+        .await;
+        if let Err(message) = arrival {
+            panic!(
+                "{message}: stage={arrival_stage} counts={:?}",
+                rig.store.counts()
+            );
+        }
     }
 
     let mut successor = acquire(&mut rig.cluster, 2).await;
@@ -4935,9 +5937,29 @@ async fn publication_i_real_r06_barrier_fences_both_orders_and_reopens_exactly()
         &verifier,
         Arc::clone(&rig.store),
     ));
-    tokio::select! {
-        result = &mut recovery_run => panic!("recovery completed before Begin: {result:?}"),
-        arrived = begin_arrived => arrived.expect("Begin pre-CAS arrival"),
+    {
+        let arrival_stage = "recovery Begin pre-CAS arrival";
+        let arrival = bounded_gate_wait(
+            RECOVERY_GATE_WAIT_BOUND,
+            arrival_stage,
+            || format!("counts={:?}", rig.store.counts()),
+            async {
+                tokio::select! {
+                    result = &mut recovery_run => Err(format!(
+                        "recovery completed before Begin: {result:?}"
+                    )),
+                    arrived = begin_arrived => arrived
+                        .map_err(|_| "Begin pre-CAS arrival sender lost".to_owned()),
+                }
+            },
+        )
+        .await;
+        if let Err(message) = arrival {
+            panic!(
+                "{message}: stage={arrival_stage} counts={:?}",
+                rig.store.counts()
+            );
+        }
     }
     let closed = rig
         .cluster
@@ -4955,12 +5977,24 @@ async fn publication_i_real_r06_barrier_fences_both_orders_and_reopens_exactly()
     publication_release
         .send(())
         .expect("release publication CAS");
-    assert_eq!(
-        parked_publication.await.expect("publication outcome"),
-        ReconcileOutcome::CommittedCurrent
-    );
+    let publication_outcome = bounded_gate_wait(
+        RECOVERY_GATE_WAIT_BOUND,
+        "i6 publication completion after release",
+        || format!("counts={:?}", rig.store.counts()),
+        parked_publication,
+    )
+    .await
+    .expect("publication outcome");
+    assert_eq!(publication_outcome, ReconcileOutcome::CommittedCurrent);
     begin_release.send(()).expect("release Begin CAS");
-    assert_eq!(recovery_run.await.unwrap_err(), ControlError::Conflict);
+    let recovery_outcome = bounded_gate_wait(
+        RECOVERY_GATE_WAIT_BOUND,
+        "i6 Begin recovery completion after release",
+        || format!("counts={:?}", rig.store.counts()),
+        recovery_run,
+    )
+    .await;
+    assert_eq!(recovery_outcome.unwrap_err(), ControlError::Conflict);
     let winner = rig.pointer().committed().expect("winning descriptor");
     assert_eq!(winner.generation().get(), 1);
     rig.coord = successor;
@@ -5120,9 +6154,29 @@ async fn publication_i_real_r06_barrier_fences_both_orders_and_reopens_exactly()
         &verifier,
         Arc::clone(&rig.store),
     ));
-    tokio::select! {
-        result = &mut parked_publication => panic!("publication completed before its CAS: {result:?}"),
-        arrived = publication_arrived => arrived.expect("publication pre-CAS arrival"),
+    {
+        let arrival_stage = "publication pre-CAS arrival";
+        let arrival = bounded_gate_wait(
+            RECOVERY_GATE_WAIT_BOUND,
+            arrival_stage,
+            || format!("counts={:?}", rig.store.counts()),
+            async {
+                tokio::select! {
+                    result = &mut parked_publication => Err(format!(
+                        "publication completed before its CAS: {result:?}"
+                    )),
+                    arrived = publication_arrived => arrived
+                        .map_err(|_| "publication pre-CAS arrival sender lost".to_owned()),
+                }
+            },
+        )
+        .await;
+        if let Err(message) = arrival {
+            panic!(
+                "{message}: stage={arrival_stage} counts={:?}",
+                rig.store.counts()
+            );
+        }
     }
 
     let mut successor = acquire(&mut rig.cluster, 3).await;
@@ -5173,12 +6227,15 @@ async fn publication_i_real_r06_barrier_fences_both_orders_and_reopens_exactly()
 
     rig.store.reset();
     publication_release.send(()).expect("release the late CAS");
-    assert_eq!(
-        parked_publication
-            .await
-            .expect("the late publication never confirms"),
-        ReconcileOutcome::Rejected
-    );
+    let outcome = bounded_gate_wait(
+        RECOVERY_GATE_WAIT_BOUND,
+        "i6b late publication completion",
+        || format!("counts={:?}", rig.store.counts()),
+        parked_publication,
+    )
+    .await
+    .expect("the late publication never confirms");
+    assert_eq!(outcome, ReconcileOutcome::Rejected);
     assert_eq!(rig.store.counts().1, 1, "the late publication submits once");
     assert_eq!(
         rig.fixture.root_get(&pointer_path).body,
@@ -5197,3 +6254,750 @@ async fn publication_i_real_r06_barrier_fences_both_orders_and_reopens_exactly()
 
 #[path = "publication_service_real.rs"]
 mod publication_service_real;
+
+#[tokio::test(start_paused = true)]
+async fn recovery_stage_gate_normal_loss_and_expiry_are_typed() {
+    let (arrived_tx, arrived_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    let mut waiter = tokio::spawn(await_recovery_gate(
+        arrived_tx,
+        release_rx,
+        Duration::from_secs(60),
+    ));
+    match try_bounded_gate_wait(
+        RECOVERY_GATE_WAIT_BOUND,
+        "native stage-gate normal arrival",
+        || "fault=None case=normal arrival".to_owned(),
+        arrived_rx,
+    )
+    .await
+    {
+        Ok(arrived) => arrived.expect("arrival"),
+        Err(error) => {
+            abort_and_reap_gate_task(&mut waiter, "native normal gate owner", || {
+                "fault=None case=normal arrival".to_owned()
+            })
+            .await;
+            panic!("{error}");
+        }
+    }
+    release_tx.send(()).expect("release");
+    let outcome = match try_bounded_gate_wait(
+        RECOVERY_GATE_WAIT_BOUND,
+        "native stage-gate normal completion",
+        || "fault=None case=normal completion".to_owned(),
+        &mut waiter,
+    )
+    .await
+    {
+        Ok(joined) => joined.unwrap(),
+        Err(error) => {
+            abort_and_reap_gate_task(&mut waiter, "native normal gate completion owner", || {
+                "fault=None case=normal completion".to_owned()
+            })
+            .await;
+            panic!("{error}");
+        }
+    };
+    assert_eq!(outcome, Ok(()));
+
+    let (arrived_tx, arrived_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    let mut waiter = tokio::spawn(await_recovery_gate(
+        arrived_tx,
+        release_rx,
+        Duration::from_secs(60),
+    ));
+    match try_bounded_gate_wait(
+        RECOVERY_GATE_WAIT_BOUND,
+        "native stage-gate sender-loss arrival",
+        || "fault=SenderLost case=sender-loss arrival".to_owned(),
+        arrived_rx,
+    )
+    .await
+    {
+        Ok(arrived) => arrived.expect("arrival"),
+        Err(error) => {
+            abort_and_reap_gate_task(&mut waiter, "native sender-loss gate owner", || {
+                "fault=SenderLost case=sender-loss arrival".to_owned()
+            })
+            .await;
+            panic!("{error}");
+        }
+    }
+    drop(release_tx);
+    let outcome = match try_bounded_gate_wait(
+        RECOVERY_GATE_WAIT_BOUND,
+        "native stage-gate sender-loss completion",
+        || "fault=SenderLost case=sender-loss completion".to_owned(),
+        &mut waiter,
+    )
+    .await
+    {
+        Ok(joined) => joined.unwrap(),
+        Err(error) => {
+            abort_and_reap_gate_task(
+                &mut waiter,
+                "native sender-loss gate completion owner",
+                || "fault=SenderLost case=sender-loss completion".to_owned(),
+            )
+            .await;
+            panic!("{error}");
+        }
+    };
+    assert_eq!(
+        outcome,
+        Err(quervant_distributed::catalog::kv::KvFailure::Unavailable)
+    );
+
+    let (arrived_tx, arrived_rx) = tokio::sync::oneshot::channel();
+    let (_release_tx, release_rx) = tokio::sync::oneshot::channel();
+    let mut waiter = tokio::spawn(await_recovery_gate(
+        arrived_tx,
+        release_rx,
+        Duration::from_secs(60),
+    ));
+    match try_bounded_gate_wait(
+        RECOVERY_GATE_WAIT_BOUND,
+        "native stage-gate expiry arrival",
+        || "fault=Expired case=expiry arrival".to_owned(),
+        arrived_rx,
+    )
+    .await
+    {
+        Ok(arrived) => arrived.expect("arrival"),
+        Err(error) => {
+            abort_and_reap_gate_task(&mut waiter, "native expiry gate owner", || {
+                "fault=Expired case=expiry arrival".to_owned()
+            })
+            .await;
+            panic!("{error}");
+        }
+    }
+    tokio::time::advance(Duration::from_secs(60)).await;
+    let outcome = match try_bounded_gate_wait(
+        RECOVERY_GATE_WAIT_BOUND,
+        "native stage-gate expiry completion",
+        || "fault=Expired case=expiry completion".to_owned(),
+        &mut waiter,
+    )
+    .await
+    {
+        Ok(joined) => joined.unwrap(),
+        Err(error) => {
+            abort_and_reap_gate_task(&mut waiter, "native expiry gate completion owner", || {
+                "fault=Expired case=expiry completion".to_owned()
+            })
+            .await;
+            panic!("{error}");
+        }
+    };
+    assert_eq!(
+        outcome,
+        Err(quervant_distributed::catalog::kv::KvFailure::Unavailable)
+    );
+}
+
+#[tokio::test]
+async fn recovery_stage_gate_withheld_arrival_and_completion_fail_bounded() {
+    let (arrived_tx, arrived_rx) = tokio::sync::oneshot::channel::<()>();
+    let mut owner = tokio::spawn(std::future::pending::<()>());
+    let error = try_bounded_gate_wait(
+        Duration::from_millis(50),
+        "native withheld arrival",
+        || "fault=None case=withheld-arrival".to_owned(),
+        arrived_rx,
+    )
+    .await
+    .expect_err("withheld arrival must time out at its stage");
+    abort_and_reap_gate_task(&mut owner, "withheld arrival owner", || {
+        "fault=None case=withheld-arrival".to_owned()
+    })
+    .await;
+    assert!(
+        error.contains("stage=native withheld arrival")
+            && error.contains("fault=None case=withheld-arrival"),
+        "{error}"
+    );
+    drop(arrived_tx);
+
+    let (arrived_tx, arrived_rx) = tokio::sync::oneshot::channel();
+    let (_release_tx, release_rx) = tokio::sync::oneshot::channel();
+    let mut waiter = tokio::spawn(await_recovery_gate(
+        arrived_tx,
+        release_rx,
+        Duration::from_secs(60),
+    ));
+    bounded_gate_wait(
+        RECOVERY_GATE_WAIT_BOUND,
+        "native withheld completion arrival",
+        || "fault=None case=withheld-completion".to_owned(),
+        arrived_rx,
+    )
+    .await
+    .expect("gate arrival precedes completion");
+    let error = try_bounded_gate_wait(
+        Duration::from_millis(50),
+        "native withheld completion",
+        || "fault=None case=withheld-completion".to_owned(),
+        &mut waiter,
+    )
+    .await
+    .expect_err("withheld completion must time out at its stage");
+    abort_and_reap_gate_task(&mut waiter, "withheld completion owner", || {
+        "fault=None case=withheld-completion".to_owned()
+    })
+    .await;
+    assert!(
+        error.contains("stage=native withheld completion")
+            && error.contains("fault=None case=withheld-completion"),
+        "{error}"
+    );
+}
+
+fn poll_pending<F: std::future::Future>(mut future: std::pin::Pin<&mut F>, label: &str) {
+    let waker = std::task::Waker::noop();
+    let mut context = std::task::Context::from_waker(waker);
+    assert!(
+        matches!(
+            std::future::Future::poll(future.as_mut(), &mut context),
+            std::task::Poll::Pending
+        ),
+        "{label}: expected Pending while parked at its stage gate"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn g2_real_guarded_store_stage_gates_never_fall_through() {
+    use quervant_objectstore::FakeObjectStore;
+
+    let inner = FakeObjectStore::new(
+        ObjectStoreCapabilities::IMMUTABLE_BASELINE.with_conditional_versioned_update(true),
+    );
+    let key = quervant_distributed::publication::pointer_key(logical_shard(index_id(), 0)).unwrap();
+    inner.insert_raw(&key, b"base");
+    let store = GuardedStore::new(inner);
+    let limits = TransferLimits::new(512);
+    let version = store
+        .read_versioned(&key, &limits)
+        .await
+        .expect("base version")
+        .version;
+    let proposed = ContentDescriptor::of(b"proposed");
+
+    // Pre-CAS sender loss and expiry: zero forwarded calls, unchanged raw state.
+    for (case, sender_loss) in [("sender-loss", true), ("expiry", false)] {
+        let (arrived, release) = store.arm_pre_cas();
+        let mut future =
+            Box::pin(store.compare_and_swap(&key, &version, &proposed, b"proposed", &limits));
+        {
+            let arrival_stage = format!("stage=g2-store pre-cas case={case} arrival");
+            let arrival = bounded_gate_wait(
+                RECOVERY_GATE_WAIT_BOUND,
+                &arrival_stage,
+                || {
+                    format!(
+                        "counts={:?} puts={} get_keys={}",
+                        store.counts(),
+                        store.puts(),
+                        store.get_keys().len()
+                    )
+                },
+                async {
+                    tokio::select! {
+                        result = &mut future => Err(format!(
+                            "stage=g2-store pre-cas case={case} fell through before arrival: {result:?}"
+                        )),
+                        arrived = arrived => arrived
+                            .map_err(|_| "pre-CAS arrival sender lost".to_owned()),
+                    }
+                },
+            )
+            .await;
+            if let Err(message) = arrival {
+                panic!(
+                    "{message}: stage=g2-store pre-cas case={case} counts={:?} puts={}",
+                    store.counts(),
+                    store.puts()
+                );
+            }
+        }
+        assert_eq!(
+            store.counts(),
+            (0, 0, 0),
+            "stage=g2-store pre-cas case={case} parked counts"
+        );
+        assert_eq!(
+            store.puts(),
+            0,
+            "stage=g2-store pre-cas case={case} parked puts"
+        );
+        assert!(
+            store.get_keys().is_empty(),
+            "stage=g2-store pre-cas case={case} parked get_keys"
+        );
+        let parked_bytes = store
+            .read_versioned(&key, &limits)
+            .await
+            .expect("parked base bytes")
+            .bytes;
+        let parked_unchanged = parked_bytes == b"base";
+        assert!(
+            parked_unchanged,
+            "stage=g2-store pre-cas case={case} parked raw bytes changed"
+        );
+        assert_eq!(
+            store.counts(),
+            (0, 0, 0),
+            "stage=g2-store pre-cas case={case} read does not forward a CAS"
+        );
+        poll_pending(
+            future.as_mut(),
+            &format!(
+                "stage=g2-store pre-cas case={case} counts={:?} puts={} bytes_unchanged={parked_unchanged}",
+                store.counts(),
+                store.puts()
+            ),
+        );
+        let expected_outcome = if sender_loss { "Cancelled" } else { "Timeout" };
+        if sender_loss {
+            drop(release);
+        } else {
+            assert!(
+                !release.is_closed(),
+                "stage=g2-store pre-cas case={case} sender must remain live until completion"
+            );
+            tokio::time::advance(Duration::from_secs(10)).await;
+        }
+        let result = bounded_gate_wait(
+            RECOVERY_GATE_WAIT_BOUND,
+            &format!("stage=g2-store pre-cas case={case} completion"),
+            || {
+                format!(
+                    "counts={:?} puts={} get_keys={}",
+                    store.counts(),
+                    store.puts(),
+                    store.get_keys().len()
+                )
+            },
+            future,
+        )
+        .await;
+        let exact = matches!(
+            (&result, sender_loss),
+            (
+                Err(ConditionalWriteError::OutcomeUnknown(
+                    ObjectStoreError::Cancelled
+                )),
+                true
+            ) | (
+                Err(ConditionalWriteError::OutcomeUnknown(
+                    ObjectStoreError::Timeout
+                )),
+                false
+            )
+        );
+        assert!(
+            exact,
+            "stage=g2-store pre-cas case={case} expected OutcomeUnknown({expected_outcome}), got {result:?}; counts={:?}; puts={}",
+            store.counts(),
+            store.puts()
+        );
+        assert_eq!(
+            store.counts(),
+            (0, 0, 0),
+            "stage=g2-store pre-cas case={case} final counts"
+        );
+        assert_eq!(
+            store.puts(),
+            0,
+            "stage=g2-store pre-cas case={case} final puts"
+        );
+        let final_bytes = store
+            .read_versioned(&key, &limits)
+            .await
+            .expect("unchanged base")
+            .bytes;
+        assert_eq!(
+            final_bytes, b"base",
+            "stage=g2-store pre-cas case={case} final raw bytes"
+        );
+    }
+
+    // Post-CAS sender loss and expiry after application: one effect only and
+    // a typed uncertain failure, never ordinary success.
+    for (sender_loss, label) in [(true, "sender-loss"), (false, "expiry")] {
+        let body = format!("applied-{label}");
+        let descriptor = ContentDescriptor::of(body.as_bytes());
+        store.reset();
+        let version = store
+            .read_versioned(&key, &limits)
+            .await
+            .expect("current version")
+            .version;
+        let (arrived, release) = store.arm_post_cas();
+        let mut future =
+            Box::pin(store.compare_and_swap(&key, &version, &descriptor, body.as_bytes(), &limits));
+        {
+            let arrival_stage = format!("stage=g2-store post-cas case={label} arrival");
+            let arrival = bounded_gate_wait(
+                RECOVERY_GATE_WAIT_BOUND,
+                &arrival_stage,
+                || {
+                    format!(
+                        "counts={:?} puts={} get_keys={}",
+                        store.counts(),
+                        store.puts(),
+                        store.get_keys().len()
+                    )
+                },
+                async {
+                    tokio::select! {
+                        result = &mut future => Err(format!(
+                            "stage=g2-store post-cas case={label} fell through before arrival: {result:?}"
+                        )),
+                        arrived = arrived => arrived
+                            .map_err(|_| "post-CAS arrival sender lost".to_owned()),
+                    }
+                },
+            )
+            .await;
+            if let Err(message) = arrival {
+                panic!(
+                    "{message}: stage=g2-store post-cas case={label} counts={:?} puts={}",
+                    store.counts(),
+                    store.puts()
+                );
+            }
+        }
+        assert_eq!(
+            store.counts(),
+            (0, 1, 0),
+            "stage=g2-store post-cas case={label} parked counts"
+        );
+        assert_eq!(
+            store.puts(),
+            0,
+            "stage=g2-store post-cas case={label} parked puts"
+        );
+        let parked_bytes = store
+            .read_versioned(&key, &limits)
+            .await
+            .expect("post-CAS applied bytes")
+            .bytes;
+        let parked_applied = parked_bytes == body.as_bytes();
+        assert!(
+            parked_applied,
+            "stage=g2-store post-cas case={label} parked raw bytes not applied"
+        );
+        assert_eq!(
+            store.counts(),
+            (0, 1, 0),
+            "stage=g2-store post-cas case={label} read does not forward another CAS"
+        );
+        poll_pending(
+            future.as_mut(),
+            &format!(
+                "stage=g2-store post-cas case={label} counts={:?} puts={} bytes_applied={parked_applied}",
+                store.counts(),
+                store.puts()
+            ),
+        );
+        let expected_outcome = if sender_loss { "Cancelled" } else { "Timeout" };
+        if sender_loss {
+            drop(release);
+        } else {
+            assert!(
+                !release.is_closed(),
+                "stage=g2-store post-cas case={label} sender must remain live until completion"
+            );
+            tokio::time::advance(Duration::from_secs(10)).await;
+        }
+        let result = bounded_gate_wait(
+            RECOVERY_GATE_WAIT_BOUND,
+            &format!("stage=g2-store post-cas case={label} completion"),
+            || {
+                format!(
+                    "counts={:?} puts={} get_keys={}",
+                    store.counts(),
+                    store.puts(),
+                    store.get_keys().len()
+                )
+            },
+            future,
+        )
+        .await;
+        let exact = matches!(
+            (&result, sender_loss),
+            (
+                Err(ConditionalWriteError::OutcomeUnknown(
+                    ObjectStoreError::Cancelled
+                )),
+                true
+            ) | (
+                Err(ConditionalWriteError::OutcomeUnknown(
+                    ObjectStoreError::Timeout
+                )),
+                false
+            )
+        );
+        assert!(
+            exact,
+            "stage=g2-store post-cas case={label} expected OutcomeUnknown({expected_outcome}), got {result:?}; counts={:?}; puts={}",
+            store.counts(),
+            store.puts()
+        );
+        assert_eq!(
+            store.counts(),
+            (0, 1, 0),
+            "stage=g2-store post-cas case={label} no duplicate post-gate CAS"
+        );
+        assert_eq!(
+            store.puts(),
+            0,
+            "stage=g2-store post-cas case={label} final puts"
+        );
+        let final_bytes = store
+            .read_versioned(&key, &limits)
+            .await
+            .expect("final applied bytes")
+            .bytes;
+        assert_eq!(
+            final_bytes,
+            body.as_bytes(),
+            "stage=g2-store post-cas case={label} final raw bytes"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn g2_real_guarded_store_pre_cas_release_completes_single_cas() {
+    use quervant_objectstore::FakeObjectStore;
+
+    let inner = FakeObjectStore::new(
+        ObjectStoreCapabilities::IMMUTABLE_BASELINE.with_conditional_versioned_update(true),
+    );
+    let key = quervant_distributed::publication::pointer_key(logical_shard(index_id(), 0)).unwrap();
+    inner.insert_raw(&key, b"base");
+    let store = GuardedStore::new(inner);
+    let limits = TransferLimits::new(512);
+    let version = store
+        .read_versioned(&key, &limits)
+        .await
+        .expect("base version")
+        .version;
+    let proposed: &[u8] = b"pre-cas-release";
+    let descriptor = ContentDescriptor::of(proposed);
+    let (arrived, release) = store.arm_pre_cas();
+    let mut future =
+        Box::pin(store.compare_and_swap(&key, &version, &descriptor, proposed, &limits));
+    let arrival_stage = "stage=g2-store pre-cas-release case=normal arrival";
+    let arrival = bounded_gate_wait(
+        RECOVERY_GATE_WAIT_BOUND,
+        arrival_stage,
+        || format!("counts={:?} puts={}", store.counts(), store.puts()),
+        async {
+            tokio::select! {
+                result = &mut future => Err(format!(
+                    "stage=g2-store pre-cas-release case=normal fell through before arrival: {result:?}"
+                )),
+                arrived = arrived => arrived
+                    .map_err(|_| "pre-CAS release arrival sender lost".to_owned()),
+            }
+        },
+    )
+    .await;
+    if let Err(message) = arrival {
+        panic!(
+            "{message}: stage={arrival_stage} counts={:?} puts={}",
+            store.counts(),
+            store.puts()
+        );
+    }
+    assert_eq!(
+        store.counts(),
+        (0, 0, 0),
+        "stage=g2-store pre-cas-release case=normal parked counts"
+    );
+    assert_eq!(
+        store.puts(),
+        0,
+        "stage=g2-store pre-cas-release case=normal parked puts"
+    );
+    let parked_bytes = store
+        .read_versioned(&key, &limits)
+        .await
+        .expect("parked base bytes")
+        .bytes;
+    let parked_unchanged = parked_bytes == b"base";
+    assert!(
+        parked_unchanged,
+        "stage=g2-store pre-cas-release case=normal parked raw bytes changed"
+    );
+    assert_eq!(
+        store.counts(),
+        (0, 0, 0),
+        "stage=g2-store pre-cas-release case=normal parked read forwards no CAS"
+    );
+    poll_pending(
+        future.as_mut(),
+        &format!(
+            "stage=g2-store pre-cas-release case=normal counts={:?} puts={} bytes_unchanged={parked_unchanged}",
+            store.counts(),
+            store.puts()
+        ),
+    );
+    release
+        .send(())
+        .expect("stage=g2-store pre-cas-release case=normal release send");
+    let result = bounded_gate_wait(
+        RECOVERY_GATE_WAIT_BOUND,
+        "stage=g2-store pre-cas-release case=normal completion",
+        || format!("counts={:?} puts={}", store.counts(), store.puts()),
+        future,
+    )
+    .await;
+    match result {
+        Ok(()) => {}
+        Err(error) => panic!(
+            "stage=g2-store pre-cas-release case=normal expected Ok(()), got {error:?}; counts={:?}; puts={}",
+            store.counts(),
+            store.puts()
+        ),
+    }
+    assert_eq!(
+        store.counts(),
+        (0, 1, 0),
+        "stage=g2-store pre-cas-release case=normal exactly one forwarded CAS"
+    );
+    assert_eq!(
+        store.puts(),
+        0,
+        "stage=g2-store pre-cas-release case=normal final puts"
+    );
+    let final_bytes = store
+        .read_versioned(&key, &limits)
+        .await
+        .expect("final bytes")
+        .bytes;
+    assert_eq!(
+        final_bytes, proposed,
+        "stage=g2-store pre-cas-release case=normal exact resulting bytes"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn g2_real_guarded_store_post_cas_release_completes_single_cas() {
+    use quervant_objectstore::FakeObjectStore;
+
+    let inner = FakeObjectStore::new(
+        ObjectStoreCapabilities::IMMUTABLE_BASELINE.with_conditional_versioned_update(true),
+    );
+    let key = quervant_distributed::publication::pointer_key(logical_shard(index_id(), 0)).unwrap();
+    inner.insert_raw(&key, b"base");
+    let store = GuardedStore::new(inner);
+    let limits = TransferLimits::new(512);
+    let version = store
+        .read_versioned(&key, &limits)
+        .await
+        .expect("base version")
+        .version;
+    let applied: &[u8] = b"post-cas-release";
+    let descriptor = ContentDescriptor::of(applied);
+    let (arrived, release) = store.arm_post_cas();
+    let mut future =
+        Box::pin(store.compare_and_swap(&key, &version, &descriptor, applied, &limits));
+    let arrival_stage = "stage=g2-store post-cas-release case=normal arrival";
+    let arrival = bounded_gate_wait(
+        RECOVERY_GATE_WAIT_BOUND,
+        arrival_stage,
+        || format!("counts={:?} puts={}", store.counts(), store.puts()),
+        async {
+            tokio::select! {
+                result = &mut future => Err(format!(
+                    "stage=g2-store post-cas-release case=normal fell through before arrival: {result:?}"
+                )),
+                arrived = arrived => arrived
+                    .map_err(|_| "post-CAS release arrival sender lost".to_owned()),
+            }
+        },
+    )
+    .await;
+    if let Err(message) = arrival {
+        panic!(
+            "{message}: stage={arrival_stage} counts={:?} puts={}",
+            store.counts(),
+            store.puts()
+        );
+    }
+    assert_eq!(
+        store.counts(),
+        (0, 1, 0),
+        "stage=g2-store post-cas-release case=normal parked counts show one forwarded CAS"
+    );
+    assert_eq!(
+        store.puts(),
+        0,
+        "stage=g2-store post-cas-release case=normal parked puts"
+    );
+    let parked_bytes = store
+        .read_versioned(&key, &limits)
+        .await
+        .expect("parked applied bytes")
+        .bytes;
+    let parked_applied = parked_bytes == applied;
+    assert!(
+        parked_applied,
+        "stage=g2-store post-cas-release case=normal parked raw bytes not applied"
+    );
+    assert_eq!(
+        store.counts(),
+        (0, 1, 0),
+        "stage=g2-store post-cas-release case=normal parked read forwards no CAS"
+    );
+    poll_pending(
+        future.as_mut(),
+        &format!(
+            "stage=g2-store post-cas-release case=normal counts={:?} puts={} bytes_applied={parked_applied}",
+            store.counts(),
+            store.puts()
+        ),
+    );
+    release
+        .send(())
+        .expect("stage=g2-store post-cas-release case=normal release send");
+    let result = bounded_gate_wait(
+        RECOVERY_GATE_WAIT_BOUND,
+        "stage=g2-store post-cas-release case=normal completion",
+        || format!("counts={:?} puts={}", store.counts(), store.puts()),
+        future,
+    )
+    .await;
+    match result {
+        Ok(()) => {}
+        Err(error) => panic!(
+            "stage=g2-store post-cas-release case=normal expected Ok(()), got {error:?}; counts={:?}; puts={}",
+            store.counts(),
+            store.puts()
+        ),
+    }
+    assert_eq!(
+        store.counts(),
+        (0, 1, 0),
+        "stage=g2-store post-cas-release case=normal no duplicate post-gate CAS"
+    );
+    assert_eq!(
+        store.puts(),
+        0,
+        "stage=g2-store post-cas-release case=normal final puts"
+    );
+    let final_bytes = store
+        .read_versioned(&key, &limits)
+        .await
+        .expect("final applied bytes")
+        .bytes;
+    assert_eq!(
+        final_bytes, applied,
+        "stage=g2-store post-cas-release case=normal exact resulting bytes"
+    );
+}

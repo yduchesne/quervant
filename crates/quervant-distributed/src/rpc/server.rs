@@ -963,6 +963,29 @@ mod tests {
         .expect("service")
     }
 
+    const PROBE_OBSERVATION_BOUND: Duration = Duration::from_secs(2);
+
+    async fn try_bounded_terminal_next(
+        stream: &mut ResultStream<ProbeEvent>,
+        limit: Duration,
+        stage: &str,
+        cancelled: ErrorCode,
+        service: &FoundationService,
+    ) -> Result<Option<ServiceResult<ProbeEvent>>, String> {
+        let mut deadline = crate::local::test_wait::Deadline::new(limit);
+        tokio::select! {
+            item = stream.next() => Ok(item),
+            () = deadline.expired() => {
+                let stats = service.stats();
+                Err(format!(
+                    "terminal stream wait timed out after {limit:?}: stage={stage} cancelled={cancelled:?} active_producers={} active_work={} stats={stats:?}",
+                    stats.active_producers(),
+                    stats.active_work(),
+                ))
+            }
+        }
+    }
+
     fn probe_request() -> (crate::service::ValidatedHeader, ProbeInput) {
         (
             crate::service::ValidatedHeader {
@@ -993,14 +1016,27 @@ mod tests {
             .admission()
             .admit_probe(peer, &header, &spec, None)
             .expect("admitted");
-        let stream = <FoundationService as InternalControlService>::probe_transport(
+        let mut stream = <FoundationService as InternalControlService>::probe_transport(
             service.as_ref(),
             context,
             probe_spec,
         )
         .expect("stream");
-        // The producer runs as a tracked task; let it start before observing.
-        tokio::task::yield_now().await;
+        let first = tokio::time::timeout(Duration::from_secs(2), stream.next())
+            .await
+            .expect("F1-S08 producer Start within the bound")
+            .expect("F1-S08 producer stream item")
+            .expect("F1-S08 producer Start frame");
+        assert!(
+            matches!(
+                first,
+                ProbeEvent::Start {
+                    sample_count: 64,
+                    ..
+                }
+            ),
+            "F1-S08 producer emitted its exact Start before cancellation"
+        );
         assert_eq!(
             service.stats().active_producers(),
             1,
@@ -1026,6 +1062,28 @@ mod tests {
             "F1-S08 no new registration"
         );
 
+        // The tracked producer observes cancellation and the consumer stream
+        // reports that exact terminal failure.
+        let cancelled = tokio::time::timeout(PROBE_OBSERVATION_BOUND, stream.next())
+            .await
+            .expect("F1-S08 producer cancellation within the bound")
+            .expect("F1-S08 cancellation item")
+            .expect_err("F1-S08 cancelled producer must not yield another frame");
+        let cancelled_code = cancelled.code();
+        assert_eq!(cancelled_code, ErrorCode::Cancelled);
+        let terminal = try_bounded_terminal_next(
+            &mut stream,
+            PROBE_OBSERVATION_BOUND,
+            "f1_s08 cancelled stream terminal EOF",
+            cancelled_code,
+            service.as_ref(),
+        )
+        .await
+        .unwrap_or_else(|error| panic!("{error}"));
+        assert!(
+            terminal.is_none(),
+            "F1-S08 cancelled stream is terminal: {terminal:?}"
+        );
         // Bounded tracker wait proves the producer released its permits.
         tokio::time::timeout(SHUTDOWN_WAIT, service.wait_for_producers())
             .await
@@ -1033,7 +1091,51 @@ mod tests {
             .expect("F1-S08 checked tracker");
         assert_eq!(service.stats().active_producers(), 0, "F1-S08");
         assert_eq!(service.stats().active_work(), 0, "F1-S08");
-        drop(stream);
+    }
+
+    #[tokio::test]
+    async fn f1_s08_pending_terminal_stream_is_bounded_with_cancellation_and_work_state() {
+        let service = probe_service();
+        let mut pending: ResultStream<ProbeEvent> =
+            Box::pin(futures::stream::pending::<ServiceResult<ProbeEvent>>());
+        let error = try_bounded_terminal_next(
+            &mut pending,
+            Duration::from_millis(50),
+            "withheld pending terminal stream",
+            ErrorCode::Cancelled,
+            service.as_ref(),
+        )
+        .await
+        .expect_err("pending terminal stream must time out with state");
+        assert!(error.contains("terminal stream wait timed out"), "{error}");
+        assert!(
+            error.contains("stage=withheld pending terminal stream"),
+            "{error}"
+        );
+        assert!(error.contains("cancelled=Cancelled"), "{error}");
+        assert!(error.contains("active_producers=0"), "{error}");
+        assert!(error.contains("active_work=0"), "{error}");
+        assert!(error.contains("stats=ServiceStatsSnapshot"), "{error}");
+        assert_eq!(service.stats().active_producers(), 0);
+        assert_eq!(service.stats().active_work(), 0);
+
+        // Positive control: an ordinary terminal stream completes and drains.
+        let mut normal: ResultStream<ProbeEvent> = Box::pin(futures::stream::empty());
+        let terminal = try_bounded_terminal_next(
+            &mut normal,
+            Duration::from_millis(50),
+            "normal terminal stream",
+            ErrorCode::Cancelled,
+            service.as_ref(),
+        )
+        .await
+        .expect("normal terminal stream terminates");
+        assert!(terminal.is_none());
+        service.close();
+        service
+            .wait_for_producers()
+            .await
+            .expect("no producer remains after normal terminal stream");
     }
 
     // ------------------------------------------------------------- F1-S10

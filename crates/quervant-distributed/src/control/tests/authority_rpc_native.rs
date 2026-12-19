@@ -109,6 +109,75 @@ fn parse_stats(line: &str) -> BTreeMap<String, u64> {
     out
 }
 
+#[derive(Debug)]
+struct RenewObservation {
+    renewed: bool,
+    live: bool,
+    outcome: String,
+    pre_live: u64,
+    post_live: u64,
+    leader_present: u64,
+    leader_lease: u64,
+    leader_record_lease: u64,
+    leader_term: u64,
+}
+
+fn local_live_code(rig: &NativeRig) -> u64 {
+    match rig.service.coordinator_for_test().try_lock() {
+        Ok(coordinator) => u64::from(coordinator.has_live_session()),
+        Err(_) => 2,
+    }
+}
+
+fn parse_renew_observation(lines: &[String]) -> RenewObservation {
+    let mut observation = RenewObservation {
+        renewed: false,
+        live: false,
+        outcome: "MissingRenewalMarker".to_owned(),
+        pre_live: 0,
+        post_live: 0,
+        leader_present: 0,
+        leader_lease: 0,
+        leader_record_lease: 0,
+        leader_term: 0,
+    };
+    for line in lines {
+        if let Some(index) = line.find(RENEWAL_MARKER) {
+            observation.outcome.clear();
+            for token in line[index + RENEWAL_MARKER.len()..].split_whitespace() {
+                if let Some(value) = token.strip_prefix("renewed=") {
+                    observation.renewed = value == "1";
+                }
+                if let Some(value) = token.strip_prefix("live=") {
+                    observation.live = value == "1";
+                }
+                if let Some(value) = token.strip_prefix("outcome=") {
+                    observation.outcome = value.to_owned();
+                }
+                if let Some(value) = token.strip_prefix("pre_live=") {
+                    observation.pre_live = value.parse().unwrap_or(0);
+                }
+                if let Some(value) = token.strip_prefix("post_live=") {
+                    observation.post_live = value.parse().unwrap_or(0);
+                }
+                if let Some(value) = token.strip_prefix("leader_present=") {
+                    observation.leader_present = value.parse().unwrap_or(0);
+                }
+                if let Some(value) = token.strip_prefix("leader_lease=") {
+                    observation.leader_lease = value.parse().unwrap_or(0);
+                }
+                if let Some(value) = token.strip_prefix("leader_record_lease=") {
+                    observation.leader_record_lease = value.parse().unwrap_or(0);
+                }
+                if let Some(value) = token.strip_prefix("leader_term=") {
+                    observation.leader_term = value.parse().unwrap_or(0);
+                }
+            }
+        }
+    }
+    observation
+}
+
 fn write_child_env(command: &mut Command, dir: &std::path::Path, fixture: &pki::TestPki) {
     command
         .env(ENV_DIR, dir)
@@ -266,6 +335,51 @@ impl AuthorityChild {
         }
     }
 
+    async fn command_until(
+        &mut self,
+        command: &str,
+        cutoff: tokio::time::Instant,
+    ) -> Result<Vec<String>, String> {
+        self.stdin
+            .write_all(format!("{command}\n").as_bytes())
+            .await
+            .map_err(|error| format!("write command {command:?}: {error}"))?;
+        self.stdin
+            .flush()
+            .await
+            .map_err(|error| format!("flush command {command:?}: {error}"))?;
+        let mut lines = Vec::new();
+        loop {
+            let remaining = cutoff.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(format!(
+                    "command {command:?} cutoff exhausted; transcript: {:?}",
+                    self.transcript
+                ));
+            }
+            match tokio::time::timeout(remaining, self.next_line()).await {
+                Ok(Some(line)) => {
+                    lines.push(line.clone());
+                    if line.contains(OK_MARKER) {
+                        return Ok(lines);
+                    }
+                }
+                Ok(None) => {
+                    return Err(format!(
+                        "child stdout closed during {command:?}; transcript: {:?}",
+                        self.transcript
+                    ));
+                }
+                Err(_) => {
+                    return Err(format!(
+                        "command {command:?} timed out; transcript: {:?}",
+                        self.transcript
+                    ));
+                }
+            }
+        }
+    }
+
     async fn stats(&mut self) -> BTreeMap<String, u64> {
         let lines = self.command("STATS").await;
         for line in lines {
@@ -330,27 +444,22 @@ impl AuthorityChild {
         }
     }
 
-    async fn renew_typed(&mut self) -> (bool, bool, String) {
+    async fn renew_typed_observation(&mut self) -> RenewObservation {
         let lines = self.command("RENEW").await;
-        let mut renewed = false;
-        let mut live = false;
-        let mut outcome = String::new();
-        for line in &lines {
-            if let Some(index) = line.find(RENEWAL_MARKER) {
-                for token in line[index + RENEWAL_MARKER.len()..].split_whitespace() {
-                    if let Some(value) = token.strip_prefix("renewed=") {
-                        renewed = value == "1";
-                    }
-                    if let Some(value) = token.strip_prefix("live=") {
-                        live = value == "1";
-                    }
-                    if let Some(value) = token.strip_prefix("outcome=") {
-                        outcome = value.to_owned();
-                    }
-                }
-            }
-        }
-        (renewed, live, outcome)
+        parse_renew_observation(&lines)
+    }
+
+    async fn renew_typed_observation_until(
+        &mut self,
+        cutoff: tokio::time::Instant,
+    ) -> Result<RenewObservation, String> {
+        let lines = self.command_until("RENEW", cutoff).await?;
+        Ok(parse_renew_observation(&lines))
+    }
+
+    async fn renew_typed(&mut self) -> (bool, bool, String) {
+        let observation = self.renew_typed_observation().await;
+        (observation.renewed, observation.live, observation.outcome)
     }
 
     async fn renew(&mut self) -> bool {
@@ -1018,9 +1127,16 @@ fn authority_rpc_native_child_server() {
                     let shared = rig.service.shared_stats().snapshot();
                     let pointer_len = rig.pointer_bytes().len();
                     let pointer_rev = rig.pointer().revision().get();
+                    let local_live = local_live_code(&rig);
+                    let (
+                        leader_present,
+                        leader_lease,
+                        leader_record_lease,
+                        leader_term,
+                    ) = rig.leader_key_observation();
                     let _ = last_attempt.as_ref();
                     println!(
-                        "{STATS_MARKER}publish={} reconcile={} active_work={} gate_busy={} renewal_refusals={} rejections={} renewals={} creates={} swaps={} deletes={} puts={} pointer_len={} pointer_rev={} entry_arrivals={} pre_arrived={} hold_arrived={} hold_active={} inner_current={} inner_other={} inner_error={} connections={} peak_connections={} {OK_MARKER}",
+                        "{STATS_MARKER}publish={} reconcile={} active_work={} gate_busy={} renewal_refusals={} rejections={} renewals={} creates={} swaps={} deletes={} puts={} pointer_len={} pointer_rev={} entry_arrivals={} pre_arrived={} hold_arrived={} hold_active={} inner_current={} inner_other={} inner_error={} connections={} peak_connections={} local_live={} leader_present={} leader_lease={} leader_record_lease={} leader_term={} {OK_MARKER}",
                         stats.publish_dispatched(),
                         stats.reconcile_dispatched(),
                         rig.active_work(),
@@ -1043,18 +1159,26 @@ fn authority_rpc_native_child_server() {
                         inner_error,
                         shared.active_connections(),
                         shared.peak_accepted_connections(),
+                        local_live,
+                        leader_present,
+                        leader_lease,
+                        leader_record_lease,
+                        leader_term,
                     );
                 }
                 "RENEW" => {
+                    let pre_live = local_live_code(&rig);
+                    let (
+                        leader_present,
+                        leader_lease,
+                        leader_record_lease,
+                        leader_term,
+                    ) = rig.leader_key_observation();
                     let outcome = rig.service.renew().await;
+                    let post_live = local_live_code(&rig);
                     let (renewed, live, kind) = match outcome {
                         RenewalOutcome::Renewed(_) => {
-                            let live = rig
-                                .service
-                                .coordinator_for_test()
-                                .try_lock()
-                                .is_ok_and(|coordinator| coordinator.has_live_session());
-                            (true, live, "Renewed".to_owned())
+                            (true, post_live == 1, "Renewed".to_owned())
                         }
                         RenewalOutcome::Deferred => (false, false, "Deferred".to_owned()),
                         RenewalOutcome::Failed(error) => {
@@ -1062,7 +1186,7 @@ fn authority_rpc_native_child_server() {
                         }
                     };
                     println!(
-                        "{RENEWAL_MARKER}renewed={} live={} outcome={kind}",
+                        "{RENEWAL_MARKER}renewed={} live={} outcome={kind} pre_live={pre_live} post_live={post_live} leader_present={leader_present} leader_lease={leader_lease} leader_record_lease={leader_record_lease} leader_term={leader_term}",
                         u8::from(renewed),
                         u8::from(live)
                     );
@@ -1108,6 +1232,13 @@ fn authority_rpc_native_child_server() {
                 }
                 "ARM_PRE_DISPATCH" => {
                     let (rx, tx) = rig.service.arm_pre_dispatch();
+                    pre_arrived = Some(rx);
+                    pre_arrived_seen = 0;
+                    pre_release = Some(tx);
+                    println!("{OK_MARKER}");
+                }
+                "ARM_PRE_DISPATCH_RELEASING_TURN" => {
+                    let (rx, tx) = rig.service.arm_pre_dispatch_releasing_turn();
                     pre_arrived = Some(rx);
                     pre_arrived_seen = 0;
                     pre_release = Some(tx);
@@ -2855,10 +2986,50 @@ async fn authority_rpc_native_t6_deadline_cancellation_uncertainty_and_cleanup()
     // require the explicit arrival witness, then allow the 8-second deadline to
     // expire with zero provider work. Observe child cleanup before releasing the
     // barrier under a cutoff that precedes the independent 12-second handler timeout.
-    child.command("ARM_PRE_DISPATCH").await;
+    child.command("ARM_PRE_DISPATCH_RELEASING_TURN").await;
     let deadline_baseline = child.stats().await;
     let mut short = header(CAP_PUBLISH_GENERATION_V1, 0xc2);
     short.timeout_ms = 8_000;
+    // Refresh the same owned leader proof immediately before the deliberate
+    // eight-second pre-dispatch phase. The original proof is valid for at most
+    // 12 local seconds, so setup plus the phase can otherwise age it out before
+    // the post-phase renewal even though no D04 publication was dispatched.
+    let pre_phase_renewal = child.renew_typed_observation().await;
+    let pre_phase_stats = child.stats().await;
+    assert!(
+        pre_phase_renewal.renewed
+            && pre_phase_renewal.live
+            && pre_phase_renewal.outcome == "Renewed"
+            && pre_phase_renewal.post_live == 1
+            && pre_phase_renewal.leader_present == 1
+            && pre_phase_renewal.leader_lease > 0
+            && pre_phase_renewal.leader_record_lease == pre_phase_renewal.leader_lease,
+        "T6 pre-phase renewal must establish a fresh live leader proof: renewal={pre_phase_renewal:?} stats={pre_phase_stats:?}"
+    );
+    for key in [
+        "publish",
+        "reconcile",
+        "creates",
+        "puts",
+        "swaps",
+        "deletes",
+        "pointer_len",
+        "pointer_rev",
+    ] {
+        assert_eq!(
+            pre_phase_stats[key], deadline_baseline[key],
+            "T6 pre-phase renewal changed {key}"
+        );
+    }
+    assert_eq!(
+        pre_phase_stats["renewals"],
+        deadline_baseline["renewals"] + 1,
+        "T6 pre-phase renewal established exactly one fresh proof"
+    );
+    assert_eq!(
+        pre_phase_stats["renewal_refusals"], deadline_baseline["renewal_refusals"],
+        "T6 pre-phase renewal was not refused"
+    );
     let deadline_started = tokio::time::Instant::now();
     let deadline_cutoff = deadline_started + DEADLINE_CLEANUP_CUTOFF;
     let deadline_client = Arc::clone(&client);
@@ -2906,6 +3077,114 @@ async fn authority_rpc_native_t6_deadline_cancellation_uncertainty_and_cleanup()
             "deadline witness changed {key}"
         );
     }
+    // Pace one production renewal toward the middle of the held eight-second
+    // phase using the real clock. Timing only schedules the command; the
+    // request must still be held before, during and after that single renewal.
+    let renewal_at = deadline_started + Duration::from_secs(4);
+    tokio::time::sleep_until(renewal_at).await;
+    let renewal_cutoff = deadline_started + Duration::from_secs(7);
+    let before_in_phase = child.stats().await;
+    for key in [
+        "publish",
+        "reconcile",
+        "creates",
+        "puts",
+        "swaps",
+        "deletes",
+        "pointer_len",
+        "pointer_rev",
+    ] {
+        assert_eq!(
+            before_in_phase[key], deadline_baseline[key],
+            "T6 in-phase renewal precondition changed {key}: stats={before_in_phase:?}"
+        );
+    }
+    assert_eq!(
+        before_in_phase["pre_arrived"], 1,
+        "in-phase renewal requires the latched arrival witness: {before_in_phase:?}"
+    );
+    assert_eq!(
+        before_in_phase["active_work"], 1,
+        "in-phase renewal requires the exact request still held: {before_in_phase:?}"
+    );
+    assert_eq!(
+        before_in_phase["local_live"], 1,
+        "in-phase renewal requires a live local proof before the command: {before_in_phase:?}"
+    );
+    assert!(
+        before_in_phase["leader_present"] == 1
+            && before_in_phase["leader_lease"] > 0
+            && before_in_phase["leader_record_lease"] == before_in_phase["leader_lease"],
+        "in-phase renewal requires the original positive leader identity: {before_in_phase:?}"
+    );
+    assert!(
+        tokio::time::Instant::now() < renewal_cutoff,
+        "T6 in-phase renewal window was exhausted before the command: before_stats={before_in_phase:?} phase_started={deadline_started:?}"
+    );
+    let in_phase_renewal = child
+        .renew_typed_observation_until(renewal_cutoff)
+        .await
+        .unwrap_or_else(|error| {
+            panic!(
+                "T6 in-phase renewal did not complete inside the held phase: {error} before_stats={before_in_phase:?} phase_started={deadline_started:?}"
+            )
+        });
+    let after_in_phase = child.stats().await;
+    assert!(
+        in_phase_renewal.renewed
+            && in_phase_renewal.live
+            && in_phase_renewal.outcome == "Renewed"
+            && in_phase_renewal.post_live == 1
+            && in_phase_renewal.leader_present == 1
+            && in_phase_renewal.leader_lease > 0
+            && in_phase_renewal.leader_record_lease == in_phase_renewal.leader_lease,
+        "T6 in-phase renewal must establish a live typed Renewed proof: renewal={in_phase_renewal:?} before_stats={before_in_phase:?} after_stats={after_in_phase:?} phase_started={deadline_started:?}"
+    );
+    assert_eq!(
+        after_in_phase["pre_arrived"], 1,
+        "in-phase renewal must preserve the latched arrival witness: renewal={in_phase_renewal:?} after_stats={after_in_phase:?}"
+    );
+    assert_eq!(
+        after_in_phase["active_work"], 1,
+        "in-phase renewal must leave the same request held (a command completing after drain is not in phase): renewal={in_phase_renewal:?} after_stats={after_in_phase:?}"
+    );
+    assert_eq!(
+        after_in_phase["local_live"], 1,
+        "in-phase renewal must leave the live local proof: after_stats={after_in_phase:?}"
+    );
+    assert!(
+        after_in_phase["leader_present"] == 1
+            && after_in_phase["leader_lease"] > 0
+            && after_in_phase["leader_record_lease"] == after_in_phase["leader_lease"]
+            && after_in_phase["leader_lease"] == before_in_phase["leader_lease"]
+            && after_in_phase["leader_record_lease"] == before_in_phase["leader_record_lease"]
+            && after_in_phase["leader_term"] == before_in_phase["leader_term"],
+        "in-phase renewal must preserve the original positive leader identity: before_stats={before_in_phase:?} after_stats={after_in_phase:?}"
+    );
+    for key in [
+        "publish",
+        "reconcile",
+        "creates",
+        "puts",
+        "swaps",
+        "deletes",
+        "pointer_len",
+        "pointer_rev",
+    ] {
+        assert_eq!(
+            after_in_phase[key], deadline_baseline[key],
+            "T6 in-phase renewal changed {key}: renewal={in_phase_renewal:?} after_stats={after_in_phase:?}"
+        );
+    }
+    assert_eq!(
+        after_in_phase["renewals"],
+        before_in_phase["renewals"] + 1,
+        "T6 in-phase renewal established exactly one fresh proof: renewal={in_phase_renewal:?} after_stats={after_in_phase:?}"
+    );
+    assert_eq!(
+        after_in_phase["renewal_refusals"], before_in_phase["renewal_refusals"],
+        "T6 in-phase renewal was not refused: renewal={in_phase_renewal:?} after_stats={after_in_phase:?}"
+    );
     let deadline_drained = child
         .wait_stats_until(
             "T6 deadline cleanup before barrier release",
@@ -2970,6 +3249,7 @@ async fn authority_rpc_native_t6_deadline_cancellation_uncertainty_and_cleanup()
             |stats| stats["active_work"] == 0,
         )
         .await;
+    let deadline_phase_finished = tokio::time::Instant::now();
     for key in [
         "publish",
         "reconcile",
@@ -2990,16 +3270,22 @@ async fn authority_rpc_native_t6_deadline_cancellation_uncertainty_and_cleanup()
     assert_eq!(after_deadline["creates"], 0);
     assert_eq!(after_deadline["active_work"], 0);
 
-    // The deliberate eight-second deadline wait consumes most of the original
-    // local lease proof. Renew through the production service after the first
-    // phase has drained and the barrier is released so the next publication is
-    // authorized by a fresh live proof.
+    // Renew through the production service after the first phase has drained
+    // and the barrier is released so the next publication is authorized by a
+    // typed fresh live proof observed at the exact failing boundary.
     let before_renew = child.stats().await;
-    assert!(
-        child.renew().await,
-        "T6 renewal must establish a live leader proof"
-    );
+    let post_phase_renewal = child.renew_typed_observation().await;
     let after_renew = child.stats().await;
+    assert!(
+        post_phase_renewal.renewed
+            && post_phase_renewal.live
+            && post_phase_renewal.outcome == "Renewed"
+            && post_phase_renewal.post_live == 1
+            && post_phase_renewal.leader_present == 1
+            && post_phase_renewal.leader_lease > 0
+            && post_phase_renewal.leader_record_lease == post_phase_renewal.leader_lease,
+        "T6 renewal must establish a live leader proof: renewal={post_phase_renewal:?} before_stats={before_renew:?} after_stats={after_renew:?} phase_started={deadline_started:?} phase_finished={deadline_phase_finished:?}"
+    );
     assert_eq!(
         after_renew["renewals"],
         before_renew["renewals"] + 1,

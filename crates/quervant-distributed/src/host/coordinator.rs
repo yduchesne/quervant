@@ -369,6 +369,8 @@ async fn instruction_loop_with<I: InstructionSource>(
             }
             InstructionPhaseOutcome::Retryable => {
                 let delay = source.next_retry_delay();
+                #[cfg(test)]
+                crate::host::test_support::record_instruction_retry_schedule(delay);
                 wait_or_cancel(&cancel, delay).await;
             }
             InstructionPhaseOutcome::Fatal => {
@@ -735,6 +737,8 @@ pub async fn run_coordinator(
     )
     .map_err(|_| HostError::InvalidConfig)?;
     let probe = transport.reader_slot_probe();
+    #[cfg(test)]
+    let probe = crate::host::test_support::wrap_reader_slot_probe(probe);
     let pointer: Arc<dyn PointerReader> =
         Arc::new(ObjectStorePointerReader::new(Arc::clone(&authority_store)));
     let activation_probe: Arc<dyn ActivationProbe> = transport;

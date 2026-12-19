@@ -203,6 +203,7 @@ struct CountingStore {
     cas_mode: Mutex<CasMode>,
     pre_create: Mutex<Option<Pause>>,
     pre_cas: Mutex<Option<Pause>>,
+    post_cas: Mutex<Option<Pause>>,
 }
 
 impl CountingStore {
@@ -224,6 +225,7 @@ impl CountingStore {
             cas_mode: Mutex::new(CasMode::Normal),
             pre_create: Mutex::new(None),
             pre_cas: Mutex::new(None),
+            post_cas: Mutex::new(None),
         }
     }
 
@@ -288,6 +290,15 @@ impl CountingStore {
         armed(&self.pre_cas)
     }
 
+    fn arm_post_cas(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        armed(&self.post_cas)
+    }
+
     fn set_create_mode(&self, mode: CreateMode) {
         *self.create_mode.lock().unwrap() = mode;
     }
@@ -309,16 +320,30 @@ fn armed(
 ) {
     let (arrived, arrived_rx) = tokio::sync::oneshot::channel();
     let (release_tx, release) = tokio::sync::oneshot::channel();
-    *slot.lock().unwrap() = Some(Pause { arrived, release });
+    let mut slot = slot.lock().unwrap();
+    assert!(slot.is_none(), "only one stage pause may be armed");
+    *slot = Some(Pause { arrived, release });
     (arrived_rx, release_tx)
 }
 
-async fn hold(slot: &Mutex<Option<Pause>>) {
+async fn hold(slot: &Mutex<Option<Pause>>) -> Result<(), ConditionalWriteError> {
     let pause = slot.lock().unwrap().take();
-    if let Some(pause) = pause {
-        let _ = pause.arrived.send(());
-        let _ = tokio::time::timeout(Duration::from_secs(10), pause.release).await;
-    }
+    let Some(pause) = pause else {
+        return Ok(());
+    };
+    crate::host::test_support::await_stage_release(
+        pause.arrived,
+        pause.release,
+        Duration::from_secs(10),
+    )
+    .await
+    .map_err(|failure| {
+        let error = match failure {
+            crate::host::test_support::StageGateError::SenderLost => ObjectStoreError::Cancelled,
+            crate::host::test_support::StageGateError::Expired => ObjectStoreError::Timeout,
+        };
+        ConditionalWriteError::OutcomeUnknown(error)
+    })
 }
 
 impl ObjectStore for CountingStore {
@@ -389,7 +414,7 @@ impl ConditionalObjectStore for CountingStore {
         body: &[u8],
         limits: &TransferLimits,
     ) -> Result<(), ConditionalWriteError> {
-        hold(&self.pre_create).await;
+        hold(&self.pre_create).await?;
         let mode = *self.create_mode.lock().unwrap();
         if mode == CreateMode::UnknownNoApply {
             return Err(ConditionalWriteError::OutcomeUnknown(
@@ -417,7 +442,7 @@ impl ConditionalObjectStore for CountingStore {
         body: &[u8],
         limits: &TransferLimits,
     ) -> Result<(), ConditionalWriteError> {
-        hold(&self.pre_cas).await;
+        hold(&self.pre_cas).await?;
         let mode = *self.cas_mode.lock().unwrap();
         self.swaps.fetch_add(1, Ordering::SeqCst);
         if mode == CasMode::UnknownNoApply {
@@ -437,6 +462,9 @@ impl ConditionalObjectStore for CountingStore {
             .inner
             .compare_and_swap(key, expected_version, content, body, limits)
             .await;
+        if result.is_ok() {
+            hold(&self.post_cas).await?;
+        }
         if self.fail_read_after_cas.swap(false, Ordering::SeqCst) {
             self.fail_next_read.store(true, Ordering::SeqCst);
         }
@@ -1908,7 +1936,7 @@ async fn publication_g2_t5_cancellation_never_yields_a_durable_acknowledgment() 
         arrived = arrived => arrived.expect("pre-create arrival"),
     }
     drop(parked);
-    let _ = release.send(());
+    drop(release);
     assert_eq!(rig.objects.counts(), (0, 0, 0));
     assert_eq!(rig.pointer_bytes(), bytes_before);
 
@@ -1931,7 +1959,7 @@ async fn publication_g2_t5_cancellation_never_yields_a_durable_acknowledgment() 
         arrived = arrived => arrived.expect("pre-CAS arrival"),
     }
     drop(parked);
-    let _ = release.send(());
+    drop(release);
     assert_eq!(rig.objects.counts().1, 0, "no CAS was submitted");
     assert_eq!(rig.pointer_bytes(), bytes_before);
     assert_eq!(rig.pointer().committed(), None);
@@ -4220,3 +4248,545 @@ mod authority_rpc_native;
 mod authority_rpc_real;
 #[path = "publication_service_native.rs"]
 mod publication_service_native;
+
+fn poll_pending<F: std::future::Future>(mut future: std::pin::Pin<&mut F>, label: &str) {
+    let waker = std::task::Waker::noop();
+    let mut context = std::task::Context::from_waker(waker);
+    assert!(
+        matches!(
+            std::future::Future::poll(future.as_mut(), &mut context),
+            std::task::Poll::Pending
+        ),
+        "{label}: expected Pending while parked at its stage gate"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn publication_g2_stage_gates_create_and_pre_post_cas_never_fall_through() {
+    let rig = Rig::ready("stage-gates").await;
+    let key = pointer_key(shard()).unwrap();
+    let limits = TransferLimits::new(512);
+    let base = rig.raw.object(&key).expect("base pointer");
+    rig.objects.reset();
+    let version = rig
+        .objects
+        .read_versioned(&key, &limits)
+        .await
+        .expect("base version")
+        .version;
+
+    // Pre-create sender loss and expiry: exact arrival, zero creates, no effect.
+    let proposed = {
+        let mut bytes = base.clone();
+        bytes.push(0x01);
+        bytes
+    };
+    let descriptor = ContentDescriptor::of(&proposed);
+    for (case, sender_loss) in [("sender-loss", true), ("expiry", false)] {
+        let (arrived, release) = rig.objects.arm_pre_create();
+        let mut future =
+            Box::pin(
+                rig.objects
+                    .create_if_absent(&key, &descriptor, &proposed, &limits),
+            );
+        tokio::select! {
+            result = &mut future => panic!(
+                "stage=pre-create case={case} fell through before arrival: {result:?}"
+            ),
+            arrived = arrived => arrived.expect("pre-create arrival"),
+        }
+        assert_eq!(
+            rig.objects.counts(),
+            (0, 0, 0),
+            "stage=pre-create case={case} parked counts"
+        );
+        assert_eq!(
+            rig.raw.object(&key).unwrap(),
+            base,
+            "stage=pre-create case={case} parked raw bytes"
+        );
+        poll_pending(
+            future.as_mut(),
+            &format!(
+                "stage=pre-create case={case} counts={:?} raw_unchanged={}",
+                rig.objects.counts(),
+                rig.raw.object(&key).as_deref() == Some(base.as_slice())
+            ),
+        );
+        let expected_outcome = if sender_loss { "Cancelled" } else { "Timeout" };
+        if sender_loss {
+            drop(release);
+        } else {
+            assert!(
+                !release.is_closed(),
+                "stage=pre-create case={case} sender must remain live until completion"
+            );
+            tokio::time::advance(Duration::from_secs(10)).await;
+        }
+        let error = match future.await {
+            Ok(()) => panic!(
+                "stage=pre-create case={case} returned ordinary success; counts={:?}; raw_unchanged={}",
+                rig.objects.counts(),
+                rig.raw.object(&key).as_deref() == Some(base.as_slice())
+            ),
+            Err(error) => error,
+        };
+        let exact = matches!(
+            (&error, sender_loss),
+            (
+                ConditionalWriteError::OutcomeUnknown(ObjectStoreError::Cancelled),
+                true
+            ) | (
+                ConditionalWriteError::OutcomeUnknown(ObjectStoreError::Timeout),
+                false
+            )
+        );
+        assert!(
+            exact,
+            "stage=pre-create case={case} expected OutcomeUnknown({expected_outcome}), got {error:?}; counts={:?}; raw_unchanged={}",
+            rig.objects.counts(),
+            rig.raw.object(&key).as_deref() == Some(base.as_slice())
+        );
+        assert_eq!(
+            rig.objects.counts(),
+            (0, 0, 0),
+            "stage=pre-create case={case} final counts"
+        );
+        assert_eq!(
+            rig.raw.object(&key).unwrap(),
+            base,
+            "stage=pre-create case={case} final raw bytes"
+        );
+    }
+
+    // Pre-CAS sender loss and expiry.
+    let proposed = {
+        let mut bytes = base.clone();
+        bytes.push(0x02);
+        bytes
+    };
+    let descriptor = ContentDescriptor::of(&proposed);
+    for (case, sender_loss) in [("sender-loss", true), ("expiry", false)] {
+        let (arrived, release) = rig.objects.arm_pre_cas();
+        let mut future =
+            Box::pin(
+                rig.objects
+                    .compare_and_swap(&key, &version, &descriptor, &proposed, &limits),
+            );
+        tokio::select! {
+            result = &mut future => panic!(
+                "stage=pre-cas case={case} fell through before arrival: {result:?}"
+            ),
+            arrived = arrived => arrived.expect("pre-CAS arrival"),
+        }
+        assert_eq!(
+            rig.objects.counts(),
+            (0, 0, 0),
+            "stage=pre-cas case={case} parked counts"
+        );
+        assert_eq!(
+            rig.raw.object(&key).unwrap(),
+            base,
+            "stage=pre-cas case={case} parked raw bytes"
+        );
+        poll_pending(
+            future.as_mut(),
+            &format!(
+                "stage=pre-cas case={case} counts={:?} raw_unchanged={}",
+                rig.objects.counts(),
+                rig.raw.object(&key).as_deref() == Some(base.as_slice())
+            ),
+        );
+        let expected_outcome = if sender_loss { "Cancelled" } else { "Timeout" };
+        if sender_loss {
+            drop(release);
+        } else {
+            assert!(
+                !release.is_closed(),
+                "stage=pre-cas case={case} sender must remain live until completion"
+            );
+            tokio::time::advance(Duration::from_secs(10)).await;
+        }
+        let error = match future.await {
+            Ok(()) => panic!(
+                "stage=pre-cas case={case} returned ordinary success; counts={:?}; raw_unchanged={}",
+                rig.objects.counts(),
+                rig.raw.object(&key).as_deref() == Some(base.as_slice())
+            ),
+            Err(error) => error,
+        };
+        let exact = matches!(
+            (&error, sender_loss),
+            (
+                ConditionalWriteError::OutcomeUnknown(ObjectStoreError::Cancelled),
+                true
+            ) | (
+                ConditionalWriteError::OutcomeUnknown(ObjectStoreError::Timeout),
+                false
+            )
+        );
+        assert!(
+            exact,
+            "stage=pre-cas case={case} expected OutcomeUnknown({expected_outcome}), got {error:?}; counts={:?}; raw_unchanged={}",
+            rig.objects.counts(),
+            rig.raw.object(&key).as_deref() == Some(base.as_slice())
+        );
+        assert_eq!(
+            rig.objects.counts(),
+            (0, 0, 0),
+            "stage=pre-cas case={case} final counts"
+        );
+        assert_eq!(
+            rig.raw.object(&key).unwrap(),
+            base,
+            "stage=pre-cas case={case} final raw bytes"
+        );
+    }
+
+    // Post-CAS sender loss and expiry: one applied effect, uncertain failure.
+    let applied = {
+        let mut bytes = base.clone();
+        bytes.push(0x03);
+        bytes
+    };
+    let applied_descriptor = ContentDescriptor::of(&applied);
+    let (arrived, release) = rig.objects.arm_post_cas();
+    let mut future = Box::pin(rig.objects.compare_and_swap(
+        &key,
+        &version,
+        &applied_descriptor,
+        &applied,
+        &limits,
+    ));
+    tokio::select! {
+        result = &mut future => panic!(
+            "stage=post-cas case=sender-loss fell through before arrival: {result:?}"
+        ),
+        arrived = arrived => arrived.expect("post-CAS arrival"),
+    }
+    assert_eq!(
+        rig.objects.counts(),
+        (0, 1, 0),
+        "stage=post-cas case=sender-loss parked counts"
+    );
+    assert_eq!(
+        rig.raw.object(&key).unwrap(),
+        applied,
+        "stage=post-cas case=sender-loss parked raw bytes"
+    );
+    poll_pending(
+        future.as_mut(),
+        &format!(
+            "stage=post-cas case=sender-loss counts={:?} raw_applied={}",
+            rig.objects.counts(),
+            rig.raw.object(&key).as_deref() == Some(applied.as_slice())
+        ),
+    );
+    drop(release);
+    let error = match future.await {
+        Ok(()) => panic!(
+            "stage=post-cas case=sender-loss returned ordinary success; counts={:?}; raw_applied={}",
+            rig.objects.counts(),
+            rig.raw.object(&key).as_deref() == Some(applied.as_slice())
+        ),
+        Err(error) => error,
+    };
+    assert!(
+        matches!(
+            &error,
+            ConditionalWriteError::OutcomeUnknown(ObjectStoreError::Cancelled)
+        ),
+        "stage=post-cas case=sender-loss expected OutcomeUnknown(Cancelled), got {error:?}; counts={:?}; raw_applied={}",
+        rig.objects.counts(),
+        rig.raw.object(&key).as_deref() == Some(applied.as_slice())
+    );
+    assert_eq!(
+        rig.objects.counts(),
+        (0, 1, 0),
+        "stage=post-cas case=sender-loss no duplicate post-gate CAS"
+    );
+    assert_eq!(
+        rig.raw.object(&key).unwrap(),
+        applied,
+        "stage=post-cas case=sender-loss final raw bytes"
+    );
+
+    let version = rig
+        .objects
+        .read_versioned(&key, &limits)
+        .await
+        .expect("applied version")
+        .version;
+    let expired = {
+        let mut bytes = base.clone();
+        bytes.push(0x04);
+        bytes
+    };
+    let expired_descriptor = ContentDescriptor::of(&expired);
+    let (arrived, release) = rig.objects.arm_post_cas();
+    let mut future = Box::pin(rig.objects.compare_and_swap(
+        &key,
+        &version,
+        &expired_descriptor,
+        &expired,
+        &limits,
+    ));
+    tokio::select! {
+        result = &mut future => panic!(
+            "stage=post-cas case=expiry fell through before arrival: {result:?}"
+        ),
+        arrived = arrived => arrived.expect("post-CAS arrival"),
+    }
+    assert_eq!(
+        rig.objects.counts(),
+        (0, 2, 0),
+        "stage=post-cas case=expiry parked counts"
+    );
+    assert_eq!(
+        rig.raw.object(&key).unwrap(),
+        expired,
+        "stage=post-cas case=expiry parked raw bytes"
+    );
+    poll_pending(
+        future.as_mut(),
+        &format!(
+            "stage=post-cas case=expiry counts={:?} raw_applied={}",
+            rig.objects.counts(),
+            rig.raw.object(&key).as_deref() == Some(expired.as_slice())
+        ),
+    );
+    assert!(
+        !release.is_closed(),
+        "stage=post-cas case=expiry sender must remain live until completion"
+    );
+    tokio::time::advance(Duration::from_secs(10)).await;
+    let error = match future.await {
+        Ok(()) => panic!(
+            "stage=post-cas case=expiry returned ordinary success; counts={:?}; raw_applied={}",
+            rig.objects.counts(),
+            rig.raw.object(&key).as_deref() == Some(expired.as_slice())
+        ),
+        Err(error) => error,
+    };
+    assert!(
+        matches!(
+            &error,
+            ConditionalWriteError::OutcomeUnknown(ObjectStoreError::Timeout)
+        ),
+        "stage=post-cas case=expiry expected OutcomeUnknown(Timeout), got {error:?}; counts={:?}; raw_applied={}",
+        rig.objects.counts(),
+        rig.raw.object(&key).as_deref() == Some(expired.as_slice())
+    );
+    assert_eq!(
+        rig.objects.counts(),
+        (0, 2, 0),
+        "stage=post-cas case=expiry no duplicate post-gate CAS"
+    );
+    assert_eq!(
+        rig.raw.object(&key).unwrap(),
+        expired,
+        "stage=post-cas case=expiry final raw bytes"
+    );
+    drop(release);
+}
+
+#[tokio::test(start_paused = true)]
+async fn publication_g2_stage_gate_pre_create_release_completes_single_create() {
+    let rig = Rig::ready("stage-gate-release-create").await;
+    let key = ObjectKey::parse("stage-gate/pre-create-release").expect("valid disposable key");
+    let limits = TransferLimits::new(512);
+    assert!(
+        rig.raw.object(&key).is_none(),
+        "disposable key must start absent"
+    );
+    rig.objects.reset();
+    let body: &[u8] = b"pre-create-release-body";
+    let descriptor = ContentDescriptor::of(body);
+    let (arrived, release) = rig.objects.arm_pre_create();
+    let mut future = Box::pin(
+        rig.objects
+            .create_if_absent(&key, &descriptor, body, &limits),
+    );
+    tokio::select! {
+        result = &mut future => panic!(
+            "stage=pre-create-release case=normal completed before arrival: {result:?}"
+        ),
+        arrived = arrived => arrived.expect("pre-create-release arrival"),
+    }
+    assert_eq!(
+        rig.objects.counts(),
+        (0, 0, 0),
+        "stage=pre-create-release case=normal parked counts"
+    );
+    assert!(
+        rig.raw.object(&key).is_none(),
+        "stage=pre-create-release case=normal parked key must remain absent"
+    );
+    poll_pending(
+        future.as_mut(),
+        &format!(
+            "stage=pre-create-release case=normal counts={:?} absent={}",
+            rig.objects.counts(),
+            rig.raw.object(&key).is_none()
+        ),
+    );
+    release
+        .send(())
+        .expect("stage=pre-create-release case=normal release send");
+    match future.await {
+        Ok(()) => {}
+        Err(error) => panic!(
+            "stage=pre-create-release case=normal expected Ok(()), got {error:?}; counts={:?}; absent={}",
+            rig.objects.counts(),
+            rig.raw.object(&key).is_none()
+        ),
+    }
+    assert_eq!(
+        rig.objects.counts(),
+        (1, 0, 0),
+        "stage=pre-create-release case=normal exactly one forwarded create"
+    );
+    assert_eq!(
+        rig.raw.object(&key).as_deref(),
+        Some(body),
+        "stage=pre-create-release case=normal exact resulting bytes"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn publication_g2_stage_gate_pre_cas_release_completes_single_cas() {
+    let rig = Rig::ready("stage-gate-release-pre-cas").await;
+    let key = pointer_key(shard()).unwrap();
+    let limits = TransferLimits::new(512);
+    let base = rig.raw.object(&key).expect("base pointer");
+    let version = rig
+        .objects
+        .read_versioned(&key, &limits)
+        .await
+        .expect("base version")
+        .version;
+    rig.objects.reset();
+    let mut proposed = base.clone();
+    proposed.push(0x11);
+    let descriptor = ContentDescriptor::of(&proposed);
+    let (arrived, release) = rig.objects.arm_pre_cas();
+    let mut future =
+        Box::pin(
+            rig.objects
+                .compare_and_swap(&key, &version, &descriptor, &proposed, &limits),
+        );
+    tokio::select! {
+        result = &mut future => panic!(
+            "stage=pre-cas-release case=normal completed before arrival: {result:?}"
+        ),
+        arrived = arrived => arrived.expect("pre-cas-release arrival"),
+    }
+    assert_eq!(
+        rig.objects.counts(),
+        (0, 0, 0),
+        "stage=pre-cas-release case=normal parked counts"
+    );
+    assert_eq!(
+        rig.raw.object(&key).unwrap(),
+        base,
+        "stage=pre-cas-release case=normal parked raw bytes"
+    );
+    poll_pending(
+        future.as_mut(),
+        &format!(
+            "stage=pre-cas-release case=normal counts={:?} raw_unchanged={}",
+            rig.objects.counts(),
+            rig.raw.object(&key).as_deref() == Some(base.as_slice())
+        ),
+    );
+    release
+        .send(())
+        .expect("stage=pre-cas-release case=normal release send");
+    match future.await {
+        Ok(()) => {}
+        Err(error) => panic!(
+            "stage=pre-cas-release case=normal expected Ok(()), got {error:?}; counts={:?}; raw_unchanged={}",
+            rig.objects.counts(),
+            rig.raw.object(&key).as_deref() == Some(base.as_slice())
+        ),
+    }
+    assert_eq!(
+        rig.objects.counts(),
+        (0, 1, 0),
+        "stage=pre-cas-release case=normal exactly one forwarded CAS"
+    );
+    assert_eq!(
+        rig.raw.object(&key).unwrap(),
+        proposed,
+        "stage=pre-cas-release case=normal exact resulting bytes"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn publication_g2_stage_gate_post_cas_release_completes_single_cas() {
+    let rig = Rig::ready("stage-gate-release-post-cas").await;
+    let key = pointer_key(shard()).unwrap();
+    let limits = TransferLimits::new(512);
+    let base = rig.raw.object(&key).expect("base pointer");
+    let version = rig
+        .objects
+        .read_versioned(&key, &limits)
+        .await
+        .expect("base version")
+        .version;
+    rig.objects.reset();
+    let mut applied = base.clone();
+    applied.push(0x12);
+    let descriptor = ContentDescriptor::of(&applied);
+    let (arrived, release) = rig.objects.arm_post_cas();
+    let mut future =
+        Box::pin(
+            rig.objects
+                .compare_and_swap(&key, &version, &descriptor, &applied, &limits),
+        );
+    tokio::select! {
+        result = &mut future => panic!(
+            "stage=post-cas-release case=normal completed before arrival: {result:?}"
+        ),
+        arrived = arrived => arrived.expect("post-cas-release arrival"),
+    }
+    assert_eq!(
+        rig.objects.counts(),
+        (0, 1, 0),
+        "stage=post-cas-release case=normal parked counts show one forwarded CAS"
+    );
+    assert_eq!(
+        rig.raw.object(&key).unwrap(),
+        applied,
+        "stage=post-cas-release case=normal parked raw bytes already applied"
+    );
+    poll_pending(
+        future.as_mut(),
+        &format!(
+            "stage=post-cas-release case=normal counts={:?} raw_applied={}",
+            rig.objects.counts(),
+            rig.raw.object(&key).as_deref() == Some(applied.as_slice())
+        ),
+    );
+    release
+        .send(())
+        .expect("stage=post-cas-release case=normal release send");
+    match future.await {
+        Ok(()) => {}
+        Err(error) => panic!(
+            "stage=post-cas-release case=normal expected Ok(()), got {error:?}; counts={:?}; raw_applied={}",
+            rig.objects.counts(),
+            rig.raw.object(&key).as_deref() == Some(applied.as_slice())
+        ),
+    }
+    assert_eq!(
+        rig.objects.counts(),
+        (0, 1, 0),
+        "stage=post-cas-release case=normal no duplicate post-gate CAS"
+    );
+    assert_eq!(
+        rig.raw.object(&key).unwrap(),
+        applied,
+        "stage=post-cas-release case=normal exact resulting bytes"
+    );
+}
