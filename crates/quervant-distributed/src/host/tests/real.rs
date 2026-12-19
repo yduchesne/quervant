@@ -48,7 +48,7 @@ use quervant_core::remote::{
 };
 use quervant_core::search::{LexicalSearcher, SearchLimits};
 use quervant_objectstore::{ObjectStore, S3ObjectStore};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader};
 use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout};
 
 use cluster_fixture::{ClusterFixture, ExactKeyEvent, ExactKeyEventKind, RawRecord};
@@ -251,6 +251,376 @@ fn host_binary(name: &str, env_name: &str) -> PathBuf {
     path
 }
 
+const MAX_SELF_CHILD_FRAME_BYTES: usize = 4 * 1024;
+const MAX_SELF_CHILD_STDERR_BYTES: usize = 64 * 1024;
+const MAX_CAPTURE_FRAMES: usize = 2 * super::test_support::MAX_CAPTURE_ATTEMPTS;
+const CHILD_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+const CHILD_STDERR_TIMEOUT: Duration = Duration::from_secs(5);
+const CHILD_REAP_TIMEOUT: Duration = Duration::from_secs(5);
+
+const ALLOWED_DIAGNOSTIC_MARKERS: &[&str] = &[
+    "HOST_CONTROL_FATAL",
+    "HOST_ROOT_LOCK_BUSY",
+    "HOST_ROOT_LOCK_FAILED",
+    "HOST_TASK_FAILED",
+    "HOST_SERVER_FAILED",
+    "HOST_INVALID_CONFIG",
+    "HOST_ENVIRONMENT_REJECTED",
+    "HOST_LISTENER_BIND",
+    "HOST_STORE_CONFIG",
+    "HOST_TLS_CONFIG",
+    "HOST_UNSAFE_FILE",
+    "HOST_CONFIG_UNAVAILABLE",
+    "HOST_INVALID_ARGUMENTS",
+];
+
+fn safe_frame_kind_from_bytes<I>(bytes: I) -> String
+where
+    I: Iterator<Item = u8>,
+{
+    let mut kind = String::new();
+    for byte in bytes.take(64) {
+        if byte == b'\t' || byte == b'\r' || byte == b'\n' || byte == b' ' {
+            break;
+        }
+        if (byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.')) && kind.len() < 32 {
+            kind.push(char::from(byte));
+        }
+    }
+    if kind.is_empty() {
+        "unknown".to_owned()
+    } else {
+        kind
+    }
+}
+
+fn safe_frame_kind(line: &str) -> String {
+    safe_frame_kind_from_bytes(line.bytes())
+}
+
+fn request_deadline(outer: Option<tokio::time::Instant>, cap: Duration) -> tokio::time::Instant {
+    let capped = tokio::time::Instant::now() + cap;
+    match outer {
+        Some(deadline) if deadline < capped => deadline,
+        _ => capped,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum FrameReadError {
+    Timeout {
+        bytes: usize,
+    },
+    Io {
+        bytes: usize,
+        message: String,
+    },
+    Oversized {
+        bytes: usize,
+        cap: usize,
+        kind: String,
+    },
+}
+
+impl std::fmt::Display for FrameReadError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Timeout { bytes } => {
+                write!(
+                    formatter,
+                    "deadline expired reading frame after {bytes} bytes"
+                )
+            }
+            Self::Io { bytes, message } => {
+                write!(
+                    formatter,
+                    "read child stdout failed after {bytes} bytes: {message}"
+                )
+            }
+            Self::Oversized { bytes, cap, kind } => write!(
+                formatter,
+                "oversized child frame kind={kind} bytes={bytes} cap={cap}"
+            ),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PrefixedLineError {
+    Eof {
+        prefix: String,
+        skipped: usize,
+    },
+    Read {
+        prefix: String,
+        skipped: usize,
+        error: FrameReadError,
+    },
+}
+
+impl std::fmt::Display for PrefixedLineError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Eof { prefix, skipped } => write!(
+                formatter,
+                "child stdout closed before {prefix} after {skipped} skipped lines"
+            ),
+            Self::Read {
+                prefix,
+                skipped,
+                error,
+            } => write!(
+                formatter,
+                "failed before {prefix} after {skipped} skipped lines: {error}"
+            ),
+        }
+    }
+}
+
+struct BoundedFrameReader<R> {
+    reader: R,
+    max_frame_bytes: usize,
+}
+
+impl<R: AsyncBufRead + Unpin> BoundedFrameReader<R> {
+    fn new(reader: R, max_frame_bytes: usize) -> Self {
+        Self {
+            reader,
+            max_frame_bytes,
+        }
+    }
+
+    async fn next_line_at(
+        &mut self,
+        deadline: tokio::time::Instant,
+    ) -> Result<Option<String>, FrameReadError> {
+        if tokio::time::Instant::now() >= deadline {
+            return Err(FrameReadError::Timeout { bytes: 0 });
+        }
+        let mut bytes = Vec::with_capacity(128);
+        loop {
+            let available = match tokio::time::timeout_at(deadline, self.reader.fill_buf()).await {
+                Err(_) => {
+                    return Err(FrameReadError::Timeout { bytes: bytes.len() });
+                }
+                Ok(Err(error)) => {
+                    return Err(FrameReadError::Io {
+                        bytes: bytes.len(),
+                        message: error.to_string(),
+                    });
+                }
+                Ok(Ok(available)) => available,
+            };
+            if available.is_empty() {
+                if bytes.is_empty() {
+                    return Ok(None);
+                }
+                if bytes.last() == Some(&b'\r') {
+                    bytes.pop();
+                }
+                return Ok(Some(String::from_utf8_lossy(&bytes).into_owned()));
+            }
+            let mut consumed = 0usize;
+            let mut completed = false;
+            let mut oversized = None;
+            if let Some(position) = available.iter().position(|byte| *byte == b'\n') {
+                let content = &available[..position];
+                let total = bytes.len().saturating_add(content.len());
+                if total > self.max_frame_bytes {
+                    let kind =
+                        safe_frame_kind_from_bytes(bytes.iter().chain(content.iter()).copied());
+                    oversized = Some(FrameReadError::Oversized {
+                        bytes: total,
+                        cap: self.max_frame_bytes,
+                        kind,
+                    });
+                } else {
+                    bytes.extend_from_slice(content);
+                    consumed = position + 1;
+                    if bytes.last() == Some(&b'\r') {
+                        bytes.pop();
+                    }
+                    completed = true;
+                }
+            } else {
+                let total = bytes.len().saturating_add(available.len());
+                if total > self.max_frame_bytes {
+                    let kind =
+                        safe_frame_kind_from_bytes(bytes.iter().chain(available.iter()).copied());
+                    oversized = Some(FrameReadError::Oversized {
+                        bytes: total,
+                        cap: self.max_frame_bytes,
+                        kind,
+                    });
+                } else {
+                    bytes.extend_from_slice(available);
+                    consumed = available.len();
+                }
+            }
+            if let Some(error) = oversized {
+                return Err(error);
+            }
+            self.reader.consume(consumed);
+            if completed {
+                return Ok(Some(String::from_utf8_lossy(&bytes).into_owned()));
+            }
+        }
+    }
+}
+
+async fn read_prefixed_line<R: AsyncBufRead + Unpin>(
+    reader: &mut BoundedFrameReader<R>,
+    prefix: &str,
+    deadline: tokio::time::Instant,
+) -> Result<String, PrefixedLineError> {
+    let mut skipped = 0usize;
+    loop {
+        match reader.next_line_at(deadline).await {
+            Ok(Some(line)) => {
+                if line.starts_with(prefix) {
+                    return Ok(line);
+                }
+                skipped = skipped.saturating_add(1);
+            }
+            Ok(None) => {
+                return Err(PrefixedLineError::Eof {
+                    prefix: prefix.to_owned(),
+                    skipped,
+                });
+            }
+            Err(error) => {
+                return Err(PrefixedLineError::Read {
+                    prefix: prefix.to_owned(),
+                    skipped,
+                    error,
+                });
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DiagnosticOutcome {
+    Complete,
+    TimedOut,
+    ExceededCap,
+    IoError,
+}
+
+impl std::fmt::Display for DiagnosticOutcome {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Complete => formatter.write_str("complete"),
+            Self::TimedOut => formatter.write_str("timed_out"),
+            Self::ExceededCap => formatter.write_str("exceeded_cap"),
+            Self::IoError => formatter.write_str("io_error"),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ChildDiagnostics {
+    text: String,
+    outcome: DiagnosticOutcome,
+    bytes: usize,
+}
+
+impl ChildDiagnostics {
+    fn complete(&self) -> bool {
+        self.outcome == DiagnosticOutcome::Complete
+    }
+
+    fn markers(&self) -> Vec<&'static str> {
+        ALLOWED_DIAGNOSTIC_MARKERS
+            .iter()
+            .copied()
+            .filter(|marker| self.text.contains(marker))
+            .collect()
+    }
+
+    fn safe_summary(&self) -> String {
+        format!(
+            "status={} bytes={} markers=[{}]",
+            self.outcome,
+            self.bytes,
+            self.markers().join(",")
+        )
+    }
+
+    fn require_complete(&self, context: &str) -> &str {
+        assert!(
+            self.complete(),
+            "{context}: child stderr diagnostics incomplete: {}",
+            self.safe_summary()
+        );
+        &self.text
+    }
+}
+
+async fn collect_child_diagnostics<R: AsyncRead + Unpin>(
+    reader: Option<R>,
+    deadline: tokio::time::Instant,
+) -> ChildDiagnostics {
+    let Some(mut reader) = reader else {
+        return ChildDiagnostics {
+            text: String::new(),
+            outcome: DiagnosticOutcome::Complete,
+            bytes: 0,
+        };
+    };
+    let mut retained = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        let read = match tokio::time::timeout_at(deadline, reader.read(&mut chunk)).await {
+            Err(_) => {
+                return ChildDiagnostics {
+                    text: String::from_utf8_lossy(&retained).into_owned(),
+                    outcome: DiagnosticOutcome::TimedOut,
+                    bytes: retained.len(),
+                };
+            }
+            Ok(Err(_)) => {
+                return ChildDiagnostics {
+                    text: String::from_utf8_lossy(&retained).into_owned(),
+                    outcome: DiagnosticOutcome::IoError,
+                    bytes: retained.len(),
+                };
+            }
+            Ok(Ok(0)) => {
+                return ChildDiagnostics {
+                    text: String::from_utf8_lossy(&retained).into_owned(),
+                    outcome: DiagnosticOutcome::Complete,
+                    bytes: retained.len(),
+                };
+            }
+            Ok(Ok(read)) => read,
+        };
+        let room = MAX_SELF_CHILD_STDERR_BYTES.saturating_sub(retained.len());
+        if read > room {
+            retained.extend_from_slice(&chunk[..room]);
+            return ChildDiagnostics {
+                text: String::from_utf8_lossy(&retained).into_owned(),
+                outcome: DiagnosticOutcome::ExceededCap,
+                bytes: retained.len(),
+            };
+        }
+        retained.extend_from_slice(&chunk[..read]);
+    }
+}
+
+async fn kill_and_reap(child: &mut Child, label: &str) -> std::process::ExitStatus {
+    let _ = child.start_kill();
+    let deadline = tokio::time::Instant::now() + CHILD_REAP_TIMEOUT;
+    match tokio::time::timeout_at(deadline, child.wait()).await {
+        Ok(Ok(status)) => status,
+        Ok(Err(error)) => panic!("{label}: failed to reap killed child: {error}"),
+        Err(_) => panic!(
+            "{label}: killed child was not reaped within {}s",
+            CHILD_REAP_TIMEOUT.as_secs()
+        ),
+    }
+}
+
 struct HostChild {
     child: Child,
     stderr: Option<ChildStderr>,
@@ -276,13 +646,13 @@ impl HostChild {
         self.child.id().expect("child pid")
     }
 
-    async fn read_stderr(&mut self) -> String {
-        let Some(mut stderr) = self.stderr.take() else {
-            return String::new();
-        };
-        let mut text = String::new();
-        let _ = stderr.read_to_string(&mut text).await;
-        text
+    async fn read_stderr_at(&mut self, deadline: tokio::time::Instant) -> ChildDiagnostics {
+        collect_child_diagnostics(self.stderr.take(), deadline).await
+    }
+
+    async fn read_stderr(&mut self) -> ChildDiagnostics {
+        let deadline = tokio::time::Instant::now() + CHILD_STDERR_TIMEOUT;
+        self.read_stderr_at(deadline).await
     }
 
     async fn wait_timeout(&mut self, limit: Duration) -> Option<std::process::ExitStatus> {
@@ -293,8 +663,7 @@ impl HostChild {
     }
 
     async fn kill_abrupt(mut self) -> std::process::ExitStatus {
-        let _ = self.child.start_kill();
-        self.child.wait().await.expect("kill host")
+        kill_and_reap(&mut self.child, "host child").await
     }
 
     async fn stop_graceful(mut self) -> std::process::ExitStatus {
@@ -306,11 +675,10 @@ impl HostChild {
         if let Some(status) = self.wait_timeout(Duration::from_secs(20)).await {
             return status;
         }
-        let _ = self.child.start_kill();
-        self.child.wait().await.expect("kill host")
+        kill_and_reap(&mut self.child, "host child graceful stop").await
     }
 
-    async fn stop_graceful_with_stderr(mut self) -> (std::process::ExitStatus, String) {
+    async fn stop_graceful_with_stderr(mut self) -> (std::process::ExitStatus, ChildDiagnostics) {
         let pid = self.pid();
         let _ = rustix::process::kill_process(
             rustix::process::Pid::from_raw(pid as i32).expect("valid pid"),
@@ -319,8 +687,7 @@ impl HostChild {
         let status = if let Some(status) = self.wait_timeout(Duration::from_secs(20)).await {
             status
         } else {
-            let _ = self.child.start_kill();
-            self.child.wait().await.expect("kill host")
+            kill_and_reap(&mut self.child, "host child graceful stop").await
         };
         let stderr = self.read_stderr().await;
         (status, stderr)
@@ -329,7 +696,7 @@ impl HostChild {
 
 struct SelfChild {
     child: Child,
-    stdout: tokio::io::Lines<BufReader<ChildStdout>>,
+    stdout: BoundedFrameReader<BufReader<ChildStdout>>,
     stdin: Option<ChildStdin>,
     stderr: Option<ChildStderr>,
 }
@@ -354,13 +721,17 @@ impl SelfChild {
         for (name, value) in extra_env {
             command.env(name, value);
         }
-        let mut child = command.spawn().expect("spawn self child");
+        let child = command.spawn().expect("spawn self child");
+        Self::from_child(child)
+    }
+
+    fn from_child(mut child: Child) -> Self {
         let stdin = child.stdin.take();
         let stdout = child.stdout.take().expect("child stdout");
         let stderr = child.stderr.take();
         Self {
             child,
-            stdout: BufReader::new(stdout).lines(),
+            stdout: BoundedFrameReader::new(BufReader::new(stdout), MAX_SELF_CHILD_FRAME_BYTES),
             stdin,
             stderr,
         }
@@ -378,21 +749,72 @@ impl SelfChild {
         );
     }
 
-    async fn send_line(&mut self, line: &str) {
+    async fn send_line_at(
+        &mut self,
+        line: &str,
+        deadline: tokio::time::Instant,
+    ) -> Result<(), String> {
         use tokio::io::AsyncWriteExt;
-        let stdin = self.stdin.as_mut().expect("child stdin");
-        stdin.write_all(line.as_bytes()).await.expect("write frame");
-        stdin.write_all(b"\n").await.expect("write frame newline");
-        stdin.flush().await.expect("flush frame");
+        let kind = safe_frame_kind(line);
+        let write = async {
+            let stdin = self
+                .stdin
+                .as_mut()
+                .ok_or_else(|| "child stdin closed".to_owned())?;
+            stdin
+                .write_all(line.as_bytes())
+                .await
+                .map_err(|error| format!("write child command kind={kind} failed: {error}"))?;
+            stdin.write_all(b"\n").await.map_err(|error| {
+                format!("write child command newline kind={kind} failed: {error}")
+            })?;
+            stdin
+                .flush()
+                .await
+                .map_err(|error| format!("flush child command kind={kind} failed: {error}"))?;
+            Ok::<(), String>(())
+        };
+        match tokio::time::timeout_at(deadline, write).await {
+            Ok(result) => result,
+            Err(_) => Err(format!(
+                "deadline expired sending child command kind={kind}"
+            )),
+        }
+    }
+
+    async fn send_line(&mut self, line: &str) {
+        let deadline = tokio::time::Instant::now() + CHILD_REQUEST_TIMEOUT;
+        self.send_line_at(line, deadline)
+            .await
+            .unwrap_or_else(|error| panic!("{error}"));
+    }
+
+    async fn next_line_result_at(
+        &mut self,
+        deadline: tokio::time::Instant,
+    ) -> Result<String, String> {
+        match self.stdout.next_line_at(deadline).await {
+            Ok(Some(line)) => Ok(line),
+            Ok(None) => {
+                let diagnostics = self.read_stderr_at(deadline).await;
+                Err(format!(
+                    "child stdout closed; stderr={}",
+                    diagnostics.safe_summary()
+                ))
+            }
+            Err(error) => Err(format!("read child stdout failed: {error}")),
+        }
+    }
+
+    async fn next_line_at(&mut self, deadline: tokio::time::Instant) -> Result<String, String> {
+        self.next_line_result_at(deadline).await
     }
 
     async fn next_line(&mut self, limit: Duration) -> String {
         let deadline = tokio::time::Instant::now() + limit;
-        tokio::time::timeout_at(deadline, self.stdout.next_line())
+        self.next_line_result_at(deadline)
             .await
-            .expect("timed out waiting for child line")
-            .expect("read child stdout")
-            .expect("child stdout closed")
+            .unwrap_or_else(|error| panic!("{error}"))
     }
 
     async fn next_prefixed_line(&mut self, prefix: &str, limit: Duration) -> String {
@@ -407,41 +829,42 @@ impl SelfChild {
         limit: Duration,
     ) -> Result<String, String> {
         let deadline = tokio::time::Instant::now() + limit;
-        let mut skipped = 0usize;
-        loop {
-            let line = match tokio::time::timeout_at(deadline, self.stdout.next_line()).await {
-                Ok(Ok(Some(line))) => line,
-                Ok(Ok(None)) => {
-                    let stderr = self.read_stderr().await;
-                    return Err(format!(
-                        "child stdout closed before {prefix} after {skipped} skipped lines; stderr: {stderr}"
-                    ));
-                }
-                Ok(Err(error)) => {
-                    return Err(format!(
-                        "read child stdout failed before {prefix} after {skipped} skipped lines: {error}"
-                    ));
-                }
-                Err(_) => {
-                    return Err(format!(
-                        "timed out waiting for {prefix} frame after {skipped} skipped lines"
-                    ));
-                }
-            };
-            if line.starts_with(prefix) {
-                return Ok(line);
+        self.next_prefixed_line_result_at(prefix, deadline).await
+    }
+
+    async fn next_prefixed_line_result_at(
+        &mut self,
+        prefix: &str,
+        deadline: tokio::time::Instant,
+    ) -> Result<String, String> {
+        match read_prefixed_line(&mut self.stdout, prefix, deadline).await {
+            Ok(line) => Ok(line),
+            Err(PrefixedLineError::Eof { prefix, skipped }) => {
+                let diagnostics = self.read_stderr_at(deadline).await;
+                Err(format!(
+                    "child stdout closed before {prefix} after {skipped} skipped lines; stderr={}",
+                    diagnostics.safe_summary()
+                ))
             }
-            skipped = skipped.saturating_add(1);
+            Err(error @ PrefixedLineError::Read { .. }) => Err(error.to_string()),
         }
     }
 
-    async fn read_stderr(&mut self) -> String {
-        let Some(mut stderr) = self.stderr.take() else {
-            return String::new();
-        };
-        let mut out = String::new();
-        let _ = stderr.read_to_string(&mut out).await;
-        out
+    async fn next_prefixed_line_at(
+        &mut self,
+        prefix: &str,
+        deadline: tokio::time::Instant,
+    ) -> Result<String, String> {
+        self.next_prefixed_line_result_at(prefix, deadline).await
+    }
+
+    async fn read_stderr_at(&mut self, deadline: tokio::time::Instant) -> ChildDiagnostics {
+        collect_child_diagnostics(self.stderr.take(), deadline).await
+    }
+
+    async fn read_stderr(&mut self) -> ChildDiagnostics {
+        let deadline = tokio::time::Instant::now() + CHILD_STDERR_TIMEOUT;
+        self.read_stderr_at(deadline).await
     }
 
     async fn wait_timeout(&mut self, limit: Duration) -> Option<std::process::ExitStatus> {
@@ -452,8 +875,7 @@ impl SelfChild {
     }
 
     async fn kill_abrupt(&mut self) -> std::process::ExitStatus {
-        let _ = self.child.start_kill();
-        self.child.wait().await.expect("kill self child")
+        kill_and_reap(&mut self.child, "self child").await
     }
 
     async fn stop_graceful(mut self) -> std::process::ExitStatus {
@@ -465,11 +887,10 @@ impl SelfChild {
         if let Some(status) = self.wait_timeout(Duration::from_secs(20)).await {
             return status;
         }
-        let _ = self.child.start_kill();
-        self.child.wait().await.expect("kill self child")
+        kill_and_reap(&mut self.child, "self child graceful stop").await
     }
 
-    async fn stop_graceful_with_stderr(mut self) -> (std::process::ExitStatus, String) {
+    async fn stop_graceful_with_stderr(mut self) -> (std::process::ExitStatus, ChildDiagnostics) {
         let pid = self.pid();
         let _ = rustix::process::kill_process(
             rustix::process::Pid::from_raw(pid as i32).expect("valid pid"),
@@ -478,8 +899,7 @@ impl SelfChild {
         let status = if let Some(status) = self.wait_timeout(Duration::from_secs(20)).await {
             status
         } else {
-            let _ = self.child.start_kill();
-            self.child.wait().await.expect("kill self child")
+            kill_and_reap(&mut self.child, "self child graceful stop").await
         };
         let stderr = self.read_stderr().await;
         (status, stderr)
@@ -630,6 +1050,20 @@ fn desired_state_observation_control() {
         !revision_error.contains("secret-encoded-desired-state-bytes"),
         "guard failure must not expose encoded desired-state bytes: {revision_error}"
     );
+}
+
+async fn resign_fixture_coordinator(coord: &mut Coordinator, context: &str) {
+    match coord.resign().await {
+        Ok(ChangeOutcome::Changed) => {}
+        Ok(ChangeOutcome::Unchanged) => panic!("{context}: resign unexpectedly unchanged"),
+        Err(ControlError::LeaseLost) => {
+            // A fixture coordinator held across independent host-child waits may
+            // outlive its local validity bound. Its session is already lost; any
+            // remaining lease-bound leader key expires independently and the next
+            // acquire waits for it.
+        }
+        Err(error) => panic!("{context}: {error:?}"),
+    }
 }
 
 async fn acquire(coord: &mut Coordinator) {
@@ -985,7 +1419,7 @@ async fn allocate_writer_grant_ready(
 }
 
 async fn enrol_live_node(rig: &ParentRig, coord: &mut Coordinator, incarnation: Incarnation) {
-    coord.resign().await.expect("resign for enrollment");
+    resign_fixture_coordinator(coord, "resign for enrollment").await;
     let mut enrollment = Coordinator::with_enrollment(
         rig.cluster().endpoints(&rig.cluster().pki.coord_a),
         CoordinatorId::new(8).unwrap(),
@@ -1796,7 +2230,7 @@ async fn host_real_r01_node_reader_empty_commit_and_probe() {
     assert_eq!(assignment_pointer_after, assignment_pointer_before);
     assert_eq!(rig.fixture.list_keys(), assignment_objects_before);
 
-    coord.resign().await.expect("resign parent coordinator");
+    resign_fixture_coordinator(&mut coord, "resign parent coordinator").await;
     let coord_child = HostChild::spawn(&coord_bin, &coord_config);
     wait_leader(&rig, CoordinatorId::new(1).unwrap()).await;
     wait_pointer_owner(&rig).await;
@@ -1867,7 +2301,7 @@ async fn host_real_r01_node_reader_empty_commit_and_probe() {
     .await;
     let (qpub_one, etag_one, _) = read_qpub(&rig);
     assert!(qpub_one.len() <= 512 && etag_one.is_some());
-    coord.resign().await.expect("resign after publish");
+    resign_fixture_coordinator(&mut coord, "resign after publish").await;
 
     let coord_child = HostChild::spawn(&coord_bin, &coord_config);
     wait_leader(&rig, CoordinatorId::new(1).unwrap()).await;
@@ -1964,8 +2398,13 @@ async fn host_real_r02_root_contention_proof_loss_and_successor() {
         .await
         .expect("contender exit");
     assert!(!status.success());
-    let stderr = contender.read_stderr().await;
-    assert!(stderr.contains("HOST_ROOT_LOCK_BUSY"), "{stderr}");
+    let diagnostics = contender.read_stderr().await;
+    let stderr = diagnostics.require_complete("R02 root-contention child stderr");
+    assert!(
+        stderr.contains("HOST_ROOT_LOCK_BUSY"),
+        "missing HOST_ROOT_LOCK_BUSY: {}",
+        diagnostics.safe_summary()
+    );
     let after_contend = rig.raw(b"/quervant/v1/").await;
     assert_eq!(after_contend.get(&epoch_key), Some(&epoch_before));
     assert_eq!(enrollment_records(&after_contend), enrollment_before);
@@ -1986,7 +2425,6 @@ async fn host_real_r02_root_contention_proof_loss_and_successor() {
         .await
         .expect("host did not terminate after proof loss");
     assert!(!status.success());
-    let _ = first.read_stderr().await;
     tokio::time::sleep(Duration::from_secs(2)).await;
     let after_loss = rig.raw(b"/quervant/v1/").await;
     assert_eq!(after_loss.get(&epoch_key), Some(&epoch_before));
@@ -2016,7 +2454,7 @@ async fn host_real_r02_root_contention_proof_loss_and_successor() {
     );
     let second = HostChild::spawn(&node_bin, &config2);
     wait_node_live(&rig, Incarnation::new(2).unwrap()).await;
-    coord.resign().await.expect("resign for successor enroll");
+    resign_fixture_coordinator(&mut coord, "resign for successor enroll").await;
     let mut enrollment = Coordinator::with_enrollment(
         rig.cluster().endpoints(&rig.cluster().pki.coord_a),
         CoordinatorId::new(8).unwrap(),
@@ -2080,7 +2518,7 @@ async fn host_real_r03_revocation_closes_admission_and_releases_owned_cleanup() 
     let (qpub_before, etag_before, _) = read_qpub(&rig);
     let objects_before = rig.fixture.list_keys();
 
-    coord.resign().await.expect("resign parent coordinator");
+    resign_fixture_coordinator(&mut coord, "resign parent coordinator").await;
     let mut enrollment = Coordinator::with_enrollment(
         rig.cluster().endpoints(&rig.cluster().pki.coord_a),
         CoordinatorId::new(9).unwrap(),
@@ -2102,8 +2540,13 @@ async fn host_real_r03_revocation_closes_admission_and_releases_owned_cleanup() 
         .await
         .expect("node host did not terminate on revocation");
     assert!(!status.success());
-    let stderr = node_host.read_stderr().await;
-    assert!(stderr.contains("HOST_CONTROL_FATAL"), "{stderr}");
+    let diagnostics = node_host.read_stderr().await;
+    let stderr = diagnostics.require_complete("R03 revocation child stderr");
+    assert!(
+        stderr.contains("HOST_CONTROL_FATAL"),
+        "missing HOST_CONTROL_FATAL: {}",
+        diagnostics.safe_summary()
+    );
 
     // Owned temporary workspaces were cleaned; remote data and QPUB unchanged.
     assert_eq!(directory_entry_count(&workspace.join("reader")), 0);
@@ -2464,7 +2907,7 @@ async fn host_real_r04_coordinator_restart_requires_fresh_probes() {
         "reader empty r04",
     )
     .await;
-    coord.resign().await.expect("resign parent");
+    resign_fixture_coordinator(&mut coord, "resign parent").await;
     let coord_child = HostChild::spawn(&coord_bin, &coord_config);
     wait_leader(&rig, CoordinatorId::new(1).unwrap()).await;
     let status = coord_child.stop_graceful().await;
@@ -2795,29 +3238,266 @@ const R05_EXTRA_DIAL_CASE: &str =
 const R05_SKIP_WAIT_CASE: &str =
     "host::tests_real::host_real_r05_skipped_wait_control_rejected_after_retry";
 
-async fn send_child_command(child: &mut SelfChild, command: &str) -> String {
-    child.send_line(command).await;
+async fn send_child_command_at(
+    child: &mut SelfChild,
+    command: &str,
+    outer: Option<tokio::time::Instant>,
+) -> String {
+    let deadline = request_deadline(outer, CHILD_REQUEST_TIMEOUT);
     child
-        .next_prefixed_line("QVCMD", Duration::from_secs(5))
+        .send_line_at(command, deadline)
         .await
+        .unwrap_or_else(|error| panic!("{error}"));
+    child
+        .next_prefixed_line_result_at("QVCMD", deadline)
+        .await
+        .unwrap_or_else(|error| panic!("{error}"))
 }
 
-async fn receive_capture(child: &mut SelfChild) -> super::test_support::HostCaptureSnapshot {
-    child.send_line("SNAP").await;
-    let header = child
-        .next_prefixed_line("QVCAP", Duration::from_secs(5))
-        .await;
-    let mut attempts = Vec::new();
+async fn send_child_command(child: &mut SelfChild, command: &str) -> String {
+    send_child_command_at(child, command, None).await
+}
+
+#[allow(async_fn_in_trait)]
+trait FrameSource {
+    async fn next_line_at(&mut self, deadline: tokio::time::Instant) -> Result<String, String>;
+
+    async fn next_prefixed_line_at(
+        &mut self,
+        prefix: &str,
+        deadline: tokio::time::Instant,
+    ) -> Result<String, String>;
+}
+
+impl FrameSource for SelfChild {
+    async fn next_line_at(&mut self, deadline: tokio::time::Instant) -> Result<String, String> {
+        self.next_line_result_at(deadline).await
+    }
+
+    async fn next_prefixed_line_at(
+        &mut self,
+        prefix: &str,
+        deadline: tokio::time::Instant,
+    ) -> Result<String, String> {
+        self.next_prefixed_line_result_at(prefix, deadline).await
+    }
+}
+
+fn describe_last_cycle(snapshot: Option<&super::test_support::HostCycleSnapshot>) -> String {
+    snapshot.map_or_else(
+        || "none".to_owned(),
+        |snapshot| format!("{{{}}}", describe_cycle_snapshot(snapshot)),
+    )
+}
+
+async fn wait_for_cycle_snapshot<S: FrameSource>(
+    source: &mut S,
+    target: &str,
+    deadline: tokio::time::Instant,
+    mut predicate: impl FnMut(&super::test_support::HostCycleSnapshot) -> Result<bool, String>,
+) -> Result<super::test_support::HostCycleSnapshot, String> {
+    let mut last = None;
+    let mut frames = 0usize;
     loop {
-        let line = child.next_line(Duration::from_secs(5)).await;
-        if line.starts_with("QVATT\t") {
-            attempts.push(line);
-        } else if line.starts_with("QVEND\t") {
-            break;
+        if tokio::time::Instant::now() >= deadline {
+            return Err(format!(
+                "target={target} frames={frames} last_snapshot={} error=deadline expired",
+                describe_last_cycle(last.as_ref())
+            ));
+        }
+        let frame = match source.next_prefixed_line_at("QVCYCLE", deadline).await {
+            Ok(frame) => frame,
+            Err(error) => {
+                return Err(format!(
+                    "target={target} frames={frames} last_snapshot={} error={error}",
+                    describe_last_cycle(last.as_ref())
+                ));
+            }
+        };
+        if tokio::time::Instant::now() >= deadline {
+            return Err(format!(
+                "target={target} frames={frames} last_snapshot={} error=deadline expired before accepting frame",
+                describe_last_cycle(last.as_ref())
+            ));
+        }
+        frames = frames.saturating_add(1);
+        let kind = safe_frame_kind(&frame);
+        let snapshot = match super::test_support::HostCycleSnapshot::parse_frame(&frame) {
+            Some(snapshot) => snapshot,
+            None => {
+                return Err(format!(
+                    "target={target} frames={frames} kind={kind} last_snapshot={} error=malformed cycle frame",
+                    describe_last_cycle(last.as_ref())
+                ));
+            }
+        };
+        match predicate(&snapshot) {
+            Ok(true) => return Ok(snapshot),
+            Ok(false) => {
+                last = Some(snapshot);
+            }
+            Err(error) => {
+                return Err(format!(
+                    "target={target} frames={frames} kind={kind} last_snapshot={{{}}} error={error}",
+                    describe_cycle_snapshot(&snapshot)
+                ));
+            }
         }
     }
-    super::test_support::HostCaptureSnapshot::parse_frames(&header, &attempts)
-        .expect("valid bounded capture frames")
+}
+
+fn capture_error(
+    stage: &str,
+    frames: usize,
+    attempts: usize,
+    ignored_frames: usize,
+    last_kind: &str,
+    detail: impl std::fmt::Display,
+) -> String {
+    format!(
+        "capture stage={stage} frames={frames} attempts={attempts} ignored_frames={ignored_frames} last_kind={last_kind} error={detail}"
+    )
+}
+
+async fn receive_capture_from<S: FrameSource>(
+    source: &mut S,
+    deadline: tokio::time::Instant,
+) -> Result<super::test_support::HostCaptureSnapshot, String> {
+    let mut header: Option<String> = None;
+    let mut attempts: Vec<String> = Vec::new();
+    let mut frames = 0usize;
+    let mut ignored_frames = 0usize;
+    let mut last_kind = "none".to_owned();
+    loop {
+        let line = match source.next_line_at(deadline).await {
+            Ok(line) => line,
+            Err(error) => {
+                return Err(capture_error(
+                    if header.is_some() { "body" } else { "header" },
+                    frames,
+                    attempts.len(),
+                    ignored_frames,
+                    &last_kind,
+                    error,
+                ));
+            }
+        };
+        if tokio::time::Instant::now() >= deadline {
+            return Err(capture_error(
+                if header.is_some() { "body" } else { "header" },
+                frames,
+                attempts.len(),
+                ignored_frames,
+                &last_kind,
+                "deadline expired before accepting capture frame",
+            ));
+        }
+        frames = frames.saturating_add(1);
+        let kind = safe_frame_kind(&line);
+        last_kind = kind.clone();
+        if header.is_none() {
+            if line.starts_with("QVCAP") {
+                if super::test_support::HostCaptureSnapshot::parse_frames(&line, &[]).is_none() {
+                    return Err(capture_error(
+                        "header",
+                        frames,
+                        0,
+                        ignored_frames,
+                        &kind,
+                        "malformed QVCAP header",
+                    ));
+                }
+                header = Some(line);
+            } else {
+                ignored_frames = ignored_frames.saturating_add(1);
+            }
+            continue;
+        }
+        if line.starts_with("QVATT") {
+            if attempts.len() >= MAX_CAPTURE_FRAMES {
+                return Err(format!(
+                    "{} rejected_kind={kind}",
+                    capture_error(
+                        "attempts",
+                        frames,
+                        attempts.len(),
+                        ignored_frames,
+                        &kind,
+                        format_args!(
+                            "capture attempt cap {MAX_CAPTURE_FRAMES} exceeded before retaining attempt {}",
+                            attempts.len().saturating_add(1)
+                        ),
+                    )
+                ));
+            }
+            attempts.push(line);
+            continue;
+        }
+        if line.starts_with("QVEND") {
+            let parts: Vec<&str> = line.split('\t').collect();
+            if parts.len() != 2 || parts[0] != "QVEND" {
+                return Err(capture_error(
+                    "end",
+                    frames,
+                    attempts.len(),
+                    ignored_frames,
+                    &kind,
+                    "malformed QVEND end frame",
+                ));
+            }
+            let declared = match parts[1].parse::<usize>() {
+                Ok(declared) => declared,
+                Err(_) => {
+                    return Err(capture_error(
+                        "end",
+                        frames,
+                        attempts.len(),
+                        ignored_frames,
+                        &kind,
+                        "malformed QVEND attempt count",
+                    ));
+                }
+            };
+            if declared != attempts.len() {
+                return Err(capture_error(
+                    "end",
+                    frames,
+                    attempts.len(),
+                    ignored_frames,
+                    &kind,
+                    format_args!(
+                        "QVEND declared={declared} received={} mismatch",
+                        attempts.len()
+                    ),
+                ));
+            }
+            let header = header.expect("capture header retained");
+            return super::test_support::HostCaptureSnapshot::parse_frames(&header, &attempts)
+                .ok_or_else(|| {
+                    capture_error(
+                        "parse",
+                        frames,
+                        attempts.len(),
+                        ignored_frames,
+                        &kind,
+                        "malformed bounded capture frames",
+                    )
+                });
+        }
+        ignored_frames = ignored_frames.saturating_add(1);
+    }
+}
+
+async fn receive_capture(
+    child: &mut SelfChild,
+    phase_deadline: tokio::time::Instant,
+) -> Result<super::test_support::HostCaptureSnapshot, String> {
+    let deadline = request_deadline(Some(phase_deadline), CHILD_REQUEST_TIMEOUT);
+    child
+        .send_line_at("SNAP", deadline)
+        .await
+        .map_err(|error| format!("capture SNAP send failed: {error}"))?;
+    receive_capture_from(child, deadline).await
 }
 
 fn loop_observed_failure_and_retry(
@@ -2902,10 +3582,15 @@ const R06_FULL_CASE: &str =
 async fn receive_trigger(
     child: &mut SelfChild,
 ) -> Option<super::test_support::R05TriggerObservation> {
-    child.send_line("TRIGGER").await;
+    let deadline = tokio::time::Instant::now() + CHILD_REQUEST_TIMEOUT;
+    child
+        .send_line_at("TRIGGER", deadline)
+        .await
+        .unwrap_or_else(|error| panic!("{error}"));
     let line = child
-        .next_prefixed_line("QVTRIG", Duration::from_secs(5))
-        .await;
+        .next_prefixed_line_result_at("QVTRIG", deadline)
+        .await
+        .unwrap_or_else(|error| panic!("{error}"));
     let parts: Vec<&str> = line.split('\t').collect();
     if parts.as_slice() == ["QVTRIG", "NONE"] {
         return None;
@@ -2959,23 +3644,25 @@ async fn run_r05_control_case(
     }
     let mut child = SelfChild::spawn(full_case, child_mode, &node_config, &[]);
     wait_node_live(&rig, Incarnation::new(1).unwrap()).await;
-    let baseline = loop {
-        let frame = child
-            .next_prefixed_line("QVCYCLE", Duration::from_secs(30))
-            .await;
-        let snapshot =
-            super::test_support::HostCycleSnapshot::parse_frame(&frame).expect("valid cycle frame");
-        if snapshot.cycles >= 2
-            && snapshot.membership_completions >= 1
-            && snapshot.control_view_completions >= 1
-            && snapshot.control_physical_dials >= 2
-            && snapshot.queued == 0
-            && snapshot.unsettled_tasks == 0
-            && snapshot.pins == 0
-        {
-            break snapshot;
-        }
-    };
+    let baseline_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let baseline = wait_for_cycle_snapshot(
+        &mut child,
+        &format!(
+            "{label}: baseline cycles>=2 membership_completions>=1 control_view_completions>=1 control_physical_dials>=2 queued=0 unsettled_tasks=0 pins=0"
+        ),
+        baseline_deadline,
+        |snapshot| {
+            Ok(snapshot.cycles >= 2
+                && snapshot.membership_completions >= 1
+                && snapshot.control_view_completions >= 1
+                && snapshot.control_physical_dials >= 2
+                && snapshot.queued == 0
+                && snapshot.unsettled_tasks == 0
+                && snapshot.pins == 0)
+        },
+    )
+    .await
+    .unwrap_or_else(|error| panic!("{label}: {error}"));
     let live_key = format!("/quervant/v1/control/nodes/{:016x}/live", node().get()).into_bytes();
     let epoch_key = format!("/quervant/v1/control/nodes/{:016x}/epoch", node().get()).into_bytes();
     let before = rig.raw(b"/quervant/v1/").await;
@@ -3033,8 +3720,14 @@ async fn run_r05_control_case(
     // before restore so no earlier MissingRetry oracle can mask the late
     // control-specific rejection.
     let retry_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let mut last_capture = "none".to_owned();
     loop {
-        let snapshot = receive_capture(&mut child).await;
+        let snapshot = match receive_capture(&mut child, retry_deadline).await {
+            Ok(snapshot) => snapshot,
+            Err(error) => panic!(
+                "{label}: both loops did not complete a failure and retry before restore: target=completed failure and retry in both loops last_capture={last_capture} error={error}"
+            ),
+        };
         let membership_ready =
             loop_observed_failure_and_retry(&snapshot, super::test_support::LoopKind::Membership);
         let view_ready =
@@ -3042,10 +3735,10 @@ async fn run_r05_control_case(
         if membership_ready && view_ready {
             break;
         }
+        last_capture = format!("{{{}}}", describe_capture_snapshot(&snapshot));
         assert!(
             tokio::time::Instant::now() < retry_deadline,
-            "{label}: both loops did not complete a failure and retry before restore: last_capture={{{}}}",
-            describe_capture_snapshot(&snapshot)
+            "{label}: both loops did not complete a failure and retry before restore: last_capture={last_capture}"
         );
         assert!(
             child.child.try_wait().unwrap().is_none(),
@@ -3054,17 +3747,23 @@ async fn run_r05_control_case(
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     assert_eq!(
-        send_child_command(&mut child, "MARK\tBEGIN").await,
+        send_child_command_at(&mut child, "MARK\tBEGIN", Some(retry_deadline)).await,
         "QVCMD\tMARK\tBEGIN\tOK"
     );
     etcd_proxy.restore().await.expect("restore node etcd path");
     assert_eq!(
-        send_child_command(&mut child, "MARK\tEND").await,
+        send_child_command_at(&mut child, "MARK\tEND", Some(retry_deadline)).await,
         "QVCMD\tMARK\tEND\tOK"
     );
     let recovery_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let mut last_capture = "none".to_owned();
     let final_capture = loop {
-        let snapshot = receive_capture(&mut child).await;
+        let snapshot = match receive_capture(&mut child, recovery_deadline).await {
+            Ok(snapshot) => snapshot,
+            Err(error) => panic!(
+                "{label}: membership and view did not succeed after restore: target=membership and view success after restore last_capture={last_capture} error={error}"
+            ),
+        };
         let restore_begin = snapshot.restore_begin_us.unwrap_or(u64::MAX);
         let membership_success = snapshot.membership.attempts.iter().any(|attempt| {
             attempt.class == super::test_support::LoopResultClass::Success
@@ -3079,10 +3778,10 @@ async fn run_r05_control_case(
         if membership_success && view_success {
             break snapshot;
         }
+        last_capture = format!("{{{}}}", describe_capture_snapshot(&snapshot));
         assert!(
             tokio::time::Instant::now() < recovery_deadline,
-            "{label}: membership and view did not succeed after restore: last_capture={{{}}}",
-            describe_capture_snapshot(&snapshot)
+            "{label}: membership and view did not succeed after restore: last_capture={last_capture}"
         );
         assert!(
             child.child.try_wait().unwrap().is_none(),
@@ -3177,16 +3876,15 @@ async fn run_r05_control_case(
             }
         }
     }
-    let after_cycle = loop {
-        let frame = child
-            .next_prefixed_line("QVCYCLE", Duration::from_secs(30))
-            .await;
-        let snapshot =
-            super::test_support::HostCycleSnapshot::parse_frame(&frame).expect("valid cycle frame");
-        if snapshot.cycles > baseline.cycles {
-            break snapshot;
-        }
-    };
+    let after_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let after_cycle = wait_for_cycle_snapshot(
+        &mut child,
+        &format!("{label}: after-cycle cycles>{}", baseline.cycles),
+        after_deadline,
+        |snapshot| Ok(snapshot.cycles > baseline.cycles),
+    )
+    .await
+    .unwrap_or_else(|error| panic!("{label}: {error}"));
     assert_eq!(after_cycle.records, baseline.records);
     assert_eq!(
         after_cycle.tasks_started, baseline.tasks_started,
@@ -3790,7 +4488,7 @@ async fn host_real_r05_stable_cycles_and_coordinator_disconnection() {
         "reader empty r05",
     )
     .await;
-    coord.resign().await.expect("resign parent");
+    resign_fixture_coordinator(&mut coord, "resign parent").await;
     let coord_child = HostChild::spawn(&coord_bin, &coord_config);
     wait_leader(&rig, CoordinatorId::new(1).unwrap()).await;
     wait_pointer_owner(&rig).await;
@@ -3815,23 +4513,23 @@ async fn host_real_r05_stable_cycles_and_coordinator_disconnection() {
 
     // Observe one exact baseline cycle snapshot after both installed roles are
     // reported before counting 100 completed host reconciliations.
-    let base_snapshot = loop {
-        let frame = node_host
-            .next_prefixed_line("QVCYCLE", Duration::from_secs(10))
-            .await;
-        let snapshot =
-            super::test_support::HostCycleSnapshot::parse_frame(&frame).expect("valid cycle frame");
-        if snapshot.records >= 2
-            && snapshot.queued == 0
-            && snapshot.unsettled_tasks == 0
-            && snapshot.pins == 0
-            && snapshot.membership_completions >= 1
-            && snapshot.control_view_completions >= 1
-            && snapshot.control_physical_dials >= 2
-        {
-            break snapshot;
-        }
-    };
+    let base_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let base_snapshot = wait_for_cycle_snapshot(
+        &mut node_host,
+        "R05 base snapshot records>=2 queued=0 unsettled_tasks=0 pins=0 membership_completions>=1 control_view_completions>=1 control_physical_dials>=2",
+        base_deadline,
+        |snapshot| {
+            Ok(snapshot.records >= 2
+                && snapshot.queued == 0
+                && snapshot.unsettled_tasks == 0
+                && snapshot.pins == 0
+                && snapshot.membership_completions >= 1
+                && snapshot.control_view_completions >= 1
+                && snapshot.control_physical_dials >= 2)
+        },
+    )
+    .await
+    .unwrap_or_else(|error| panic!("{error}"));
     let live_key = format!("/quervant/v1/control/nodes/{:016x}/live", node().get()).into_bytes();
     let epoch_key = format!("/quervant/v1/control/nodes/{:016x}/epoch", node().get()).into_bytes();
     let records = rig.raw(b"/quervant/v1/").await;
@@ -3849,23 +4547,56 @@ async fn host_real_r05_stable_cycles_and_coordinator_disconnection() {
 
     // Stable completed cycles: await 100 observed completed reconcile cycles,
     // checking actual counters rather than inferring from elapsed time.
-    let end_snapshot = loop {
-        let frame = node_host
-            .next_prefixed_line("QVCYCLE", Duration::from_secs(45))
-            .await;
-        let snapshot =
-            super::test_support::HostCycleSnapshot::parse_frame(&frame).expect("valid cycle frame");
-        assert_eq!(snapshot.records, base_snapshot.records);
-        assert_eq!(snapshot.tasks_started, base_snapshot.tasks_started);
-        assert_eq!(snapshot.queued, 0);
-        assert_eq!(snapshot.unsettled_tasks, 0);
-        assert_eq!(snapshot.pins, 0);
-        assert_eq!(snapshot.reader_core_opens, base_snapshot.reader_core_opens);
-        assert_eq!(snapshot.writer_core_opens, base_snapshot.writer_core_opens);
-        if snapshot.cycles >= base_snapshot.cycles + 100 {
-            break snapshot;
-        }
-    };
+    let end_deadline = tokio::time::Instant::now() + Duration::from_secs(45);
+    let end_snapshot = wait_for_cycle_snapshot(
+        &mut node_host,
+        &format!(
+            "R05 stable cycles target_cycles>={} unchanged resources",
+            base_snapshot.cycles + 100
+        ),
+        end_deadline,
+        |snapshot| {
+            if snapshot.records != base_snapshot.records {
+                return Err(format!(
+                    "stable cycle records changed: expected={} observed={}",
+                    base_snapshot.records, snapshot.records
+                ));
+            }
+            if snapshot.tasks_started != base_snapshot.tasks_started {
+                return Err(format!(
+                    "stable cycle tasks_started changed: expected={} observed={}",
+                    base_snapshot.tasks_started, snapshot.tasks_started
+                ));
+            }
+            if snapshot.queued != 0 {
+                return Err(format!("stable cycle queued={}", snapshot.queued));
+            }
+            if snapshot.unsettled_tasks != 0 {
+                return Err(format!(
+                    "stable cycle unsettled_tasks={}",
+                    snapshot.unsettled_tasks
+                ));
+            }
+            if snapshot.pins != 0 {
+                return Err(format!("stable cycle pins={}", snapshot.pins));
+            }
+            if snapshot.reader_core_opens != base_snapshot.reader_core_opens {
+                return Err(format!(
+                    "stable cycle reader_core_opens changed: expected={} observed={}",
+                    base_snapshot.reader_core_opens, snapshot.reader_core_opens
+                ));
+            }
+            if snapshot.writer_core_opens != base_snapshot.writer_core_opens {
+                return Err(format!(
+                    "stable cycle writer_core_opens changed: expected={} observed={}",
+                    base_snapshot.writer_core_opens, snapshot.writer_core_opens
+                ));
+            }
+            Ok(snapshot.cycles >= base_snapshot.cycles + 100)
+        },
+    )
+    .await
+    .unwrap_or_else(|error| panic!("{error}"));
     let cycles = end_snapshot.cycles - base_snapshot.cycles;
     assert!(
         cycles >= 100,
@@ -3996,8 +4727,14 @@ async fn host_real_r05_stable_cycles_and_coordinator_disconnection() {
         "QVCMD\tMARK\tBEGIN\tOK"
     );
     let renewal_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let mut last_capture = "none".to_owned();
     loop {
-        let snapshot = receive_capture(&mut node_host).await;
+        let snapshot = match receive_capture(&mut node_host, renewal_deadline).await {
+            Ok(snapshot) => snapshot,
+            Err(error) => panic!(
+                "membership did not complete a successful renewal after Coordinator shutdown: target=membership success after restore last_capture={last_capture} error={error}"
+            ),
+        };
         let begin = snapshot.restore_begin_us.unwrap_or(u64::MAX);
         let observed = snapshot.membership.attempts.iter().any(|attempt| {
             attempt.class == super::test_support::LoopResultClass::Success
@@ -4007,10 +4744,10 @@ async fn host_real_r05_stable_cycles_and_coordinator_disconnection() {
         if observed {
             break;
         }
+        last_capture = format!("{{{}}}", describe_capture_snapshot(&snapshot));
         assert!(
             tokio::time::Instant::now() < renewal_deadline,
-            "membership did not complete a successful renewal after Coordinator shutdown: last_capture={{{}}}",
-            describe_capture_snapshot(&snapshot)
+            "membership did not complete a successful renewal after Coordinator shutdown: last_capture={last_capture}"
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
@@ -4068,21 +4805,21 @@ async fn host_real_r05_stable_cycles_and_coordinator_disconnection() {
     }
     let mut outage_node = SelfChild::spawn(R05_FULL_CASE, "r05", &outage_config, &[]);
     wait_node_live(&rig, Incarnation::new(2).unwrap()).await;
-    let outage_base = loop {
-        let frame = outage_node
-            .next_prefixed_line("QVCYCLE", Duration::from_secs(30))
-            .await;
-        let snapshot =
-            super::test_support::HostCycleSnapshot::parse_frame(&frame).expect("valid cycle frame");
-        if snapshot.cycles >= 1
-            && snapshot.membership_attempts >= 1
-            && snapshot.membership_completions >= 1
-            && snapshot.control_view_completions >= 1
-            && snapshot.control_physical_dials >= 2
-        {
-            break snapshot;
-        }
-    };
+    let outage_base_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let outage_base = wait_for_cycle_snapshot(
+        &mut outage_node,
+        "R05 outage base cycles>=1 membership_attempts>=1 membership_completions>=1 control_view_completions>=1 control_physical_dials>=2",
+        outage_base_deadline,
+        |snapshot| {
+            Ok(snapshot.cycles >= 1
+                && snapshot.membership_attempts >= 1
+                && snapshot.membership_completions >= 1
+                && snapshot.control_view_completions >= 1
+                && snapshot.control_physical_dials >= 2)
+        },
+    )
+    .await
+    .unwrap_or_else(|error| panic!("{error}"));
     let outage_before = rig.raw(b"/quervant/v1/").await;
     let outage_live_before = outage_before
         .get(&live_key)
@@ -4117,8 +4854,14 @@ async fn host_real_r05_stable_cycles_and_coordinator_disconnection() {
         "parent fixture remains readable while only the child path is partitioned"
     );
     let failure_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let mut last_capture = "none".to_owned();
     loop {
-        let snapshot = receive_capture(&mut outage_node).await;
+        let snapshot = match receive_capture(&mut outage_node, failure_deadline).await {
+            Ok(snapshot) => snapshot,
+            Err(error) => panic!(
+                "expected completed membership and view failures plus a retry before restore: target=completed failure and retry in both loops last_capture={last_capture} error={error}"
+            ),
+        };
         let membership_ready =
             loop_observed_failure_and_retry(&snapshot, super::test_support::LoopKind::Membership);
         let view_ready =
@@ -4130,21 +4873,29 @@ async fn host_real_r05_stable_cycles_and_coordinator_disconnection() {
             );
             break;
         }
+        last_capture = format!("{{{}}}", describe_capture_snapshot(&snapshot));
         assert!(
             tokio::time::Instant::now() < failure_deadline,
-            "expected completed membership and view failures plus a retry before restore: last_capture={{{}}}",
-            describe_capture_snapshot(&snapshot)
+            "expected completed membership and view failures plus a retry before restore: last_capture={last_capture}"
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    let begin_ack = send_child_command(&mut outage_node, "MARK\tBEGIN").await;
+    let begin_ack =
+        send_child_command_at(&mut outage_node, "MARK\tBEGIN", Some(failure_deadline)).await;
     assert_eq!(begin_ack, "QVCMD\tMARK\tBEGIN\tOK");
     etcd_proxy.restore().await.expect("restore node etcd path");
-    let end_ack = send_child_command(&mut outage_node, "MARK\tEND").await;
+    let end_ack =
+        send_child_command_at(&mut outage_node, "MARK\tEND", Some(failure_deadline)).await;
     assert_eq!(end_ack, "QVCMD\tMARK\tEND\tOK");
     let recovery_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let mut last_capture = "none".to_owned();
     let final_capture = loop {
-        let snapshot = receive_capture(&mut outage_node).await;
+        let snapshot = match receive_capture(&mut outage_node, recovery_deadline).await {
+            Ok(snapshot) => snapshot,
+            Err(error) => panic!(
+                "membership and view did not succeed after relay restore: target=membership and view success after restore last_capture={last_capture} error={error}"
+            ),
+        };
         let restore_begin = snapshot.restore_begin_us.unwrap_or(u64::MAX);
         let membership_success = snapshot.membership.attempts.iter().any(|attempt| {
             attempt.class == super::test_support::LoopResultClass::Success
@@ -4159,10 +4910,10 @@ async fn host_real_r05_stable_cycles_and_coordinator_disconnection() {
         if membership_success && view_success {
             break snapshot;
         }
+        last_capture = format!("{{{}}}", describe_capture_snapshot(&snapshot));
         assert!(
             tokio::time::Instant::now() < recovery_deadline,
-            "membership and view did not succeed after relay restore: last_capture={{{}}}",
-            describe_capture_snapshot(&snapshot)
+            "membership and view did not succeed after relay restore: last_capture={last_capture}"
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     };
@@ -4190,27 +4941,24 @@ async fn host_real_r05_stable_cycles_and_coordinator_disconnection() {
             ),
         "a cached RPC failure is recorded logically without a fresh physical dial"
     );
-    let outage_recovered = loop {
-        let frame = outage_node
-            .next_prefixed_line("QVCYCLE", Duration::from_secs(30))
-            .await;
-        let snapshot =
-            super::test_support::HostCycleSnapshot::parse_frame(&frame).expect("valid cycle frame");
-        let cycles_delta = snapshot.cycles.saturating_sub(outage_base.cycles);
-        let views_delta = snapshot
-            .control_view_attempts
-            .saturating_sub(outage_base.control_view_attempts);
-        if snapshot.cycles >= outage_base.cycles + 2 && views_delta > cycles_delta {
-            break snapshot;
-        }
-        assert!(
-            tokio::time::Instant::now() < recovery_deadline,
-            "node did not recover stable cycles after transport restore: target_cycles={} target_view_attempts={} last_cycle={{{}}}",
+    let outage_recovered = wait_for_cycle_snapshot(
+        &mut outage_node,
+        &format!(
+            "node stable cycles after transport restore target_cycles>={} target_view_attempts>{}",
             outage_base.cycles + 2,
-            outage_base.control_view_attempts,
-            describe_cycle_snapshot(&snapshot)
-        );
-    };
+            outage_base.control_view_attempts
+        ),
+        recovery_deadline,
+        |snapshot| {
+            let cycles_delta = snapshot.cycles.saturating_sub(outage_base.cycles);
+            let views_delta = snapshot
+                .control_view_attempts
+                .saturating_sub(outage_base.control_view_attempts);
+            Ok(snapshot.cycles >= outage_base.cycles + 2 && views_delta > cycles_delta)
+        },
+    )
+    .await
+    .unwrap_or_else(|error| panic!("{error}"));
     let outage_cycles = outage_recovered.cycles - outage_base.cycles;
     let outage_views = outage_recovered.control_view_attempts - outage_base.control_view_attempts;
     let outage_view_completions =
@@ -4671,14 +5419,16 @@ async fn host_real_r06_slow_bootstrap_interrupted_residue_and_clean_quarantine()
 
     // Shutdown with dirty/unsettled owned workspace is non-success and does
     // not remove residue, fabricate release or mutate remote state.
-    let (status, stderr) = fresh.stop_graceful_with_stderr().await;
+    let (status, diagnostics) = fresh.stop_graceful_with_stderr().await;
     assert!(
         !status.success(),
         "dirty workspace shutdown must fail closed, never claim release"
     );
+    let stderr = diagnostics.require_complete("R06 dirty-workspace shutdown stderr");
     assert!(
         stderr.contains("HOST_TASK_FAILED") || stderr.contains("HOST_CONTROL_FATAL"),
-        "{stderr}"
+        "missing allowlisted shutdown marker: {}",
+        diagnostics.safe_summary()
     );
     assert_eq!(
         workspace_file_identities(&workspace.join("reader")),
@@ -5059,8 +5809,13 @@ async fn host_real_r08_shutdown_quarantine_retains_lock_until_task_settlement() 
         .await
         .expect("second OS Search Node exits at root lock");
     assert!(!status.success());
-    let stderr = contender.read_stderr().await;
-    assert!(stderr.contains("HOST_ROOT_LOCK_BUSY"), "{stderr}");
+    let diagnostics = contender.read_stderr().await;
+    let stderr = diagnostics.require_complete("R08 root-contention child stderr");
+    assert!(
+        stderr.contains("HOST_ROOT_LOCK_BUSY"),
+        "missing HOST_ROOT_LOCK_BUSY: {}",
+        diagnostics.safe_summary()
+    );
     let after_contender = rig.raw(b"/quervant/v1/").await;
     assert_eq!(
         after_contender, after_failure,
@@ -7238,10 +7993,7 @@ async fn setup_activation_single_node(label: &str, commit_second: bool) -> Activ
         drop(fresh.reader);
         fresh.workspace.close().unwrap();
     }
-    coord
-        .resign()
-        .await
-        .expect("resign parent before child coordinator");
+    resign_fixture_coordinator(&mut coord, "resign parent before child coordinator").await;
     let coord_child = HostChild::spawn(&coord_bin, &coord_config);
     wait_leader(&rig, CoordinatorId::new(1).unwrap()).await;
     let status = coord_child.stop_graceful().await;
@@ -7999,11 +8751,13 @@ async fn activation_real_r3_parked_probe_and_real_denial_refuses() {
         Some(1),
         "activation node child exit code after denial"
     );
-    let stderr = activation.node_child.read_stderr().await;
+    let diagnostics = activation.node_child.read_stderr().await;
+    let stderr = diagnostics.require_complete("activation denial child stderr");
     let exact_fatal_line = stderr.lines().eq(std::iter::once("HOST_CONTROL_FATAL"));
     assert!(
         exact_fatal_line,
-        "activation node child stderr must be exactly the allowlisted HOST_CONTROL_FATAL line"
+        "activation node child stderr must be exactly the allowlisted HOST_CONTROL_FATAL line: {}",
+        diagnostics.safe_summary()
     );
     let catalog_after = activation.rig.raw(b"/quervant/v1/catalog/").await;
     assert_catalog_unchanged(&catalog_before, &catalog_after, activation_operation());
@@ -8416,7 +9170,7 @@ async fn enrol_activation_node(
     id: NodeId,
     incarnation: Incarnation,
 ) {
-    coord.resign().await.expect("resign for enrollment");
+    resign_fixture_coordinator(coord, "resign for enrollment").await;
     let mut enrollment = Coordinator::with_enrollment(
         rig.cluster().endpoints(&rig.cluster().pki.coord_a),
         CoordinatorId::new(8).unwrap(),
@@ -8599,10 +9353,7 @@ async fn activation_real_r2_degraded_reader_and_missing_role_exact_work() {
     let status = node2.stop_graceful().await;
     assert!(status.success(), "R2 node2 graceful stop failed");
     wait_node_leave(&rig, node_id(2), Duration::from_secs(15)).await;
-    coord
-        .resign()
-        .await
-        .expect("resign parent before child coordinator");
+    resign_fixture_coordinator(&mut coord, "resign parent before child coordinator").await;
     let coord_child = HostChild::spawn(&coord_bin, &coord_config);
     wait_leader(&rig, CoordinatorId::new(1).unwrap()).await;
     let status = coord_child.stop_graceful().await;
@@ -9752,7 +10503,7 @@ async fn activation_transition_real_r2_host_instruction_degraded_reader() {
     let status = node2.stop_graceful().await;
     assert!(status.success(), "H3 R2 node2 graceful stop failed");
     wait_node_leave(&rig, node_id(2), Duration::from_secs(20)).await;
-    coord.resign().await.expect("resign parent coordinator");
+    resign_fixture_coordinator(&mut coord, "resign parent coordinator").await;
     let coord_config = write_r2_coordinator_config(
         &rig,
         &config_dir,
@@ -10056,4 +10807,693 @@ async fn activation_stage_gate_normal_loss_and_expiry_are_typed() {
         waiter.await.unwrap(),
         Err(crate::catalog::kv::KvFailure::Unavailable)
     );
+}
+
+struct TestFrameSource {
+    reader: BoundedFrameReader<BufReader<tokio::io::DuplexStream>>,
+}
+
+impl TestFrameSource {
+    fn new(stream: tokio::io::DuplexStream) -> Self {
+        Self {
+            reader: BoundedFrameReader::new(BufReader::new(stream), MAX_SELF_CHILD_FRAME_BYTES),
+        }
+    }
+}
+
+impl FrameSource for TestFrameSource {
+    async fn next_line_at(&mut self, deadline: tokio::time::Instant) -> Result<String, String> {
+        match self.reader.next_line_at(deadline).await {
+            Ok(Some(line)) => Ok(line),
+            Ok(None) => Err("child stdout closed".to_owned()),
+            Err(error) => Err(error.to_string()),
+        }
+    }
+
+    async fn next_prefixed_line_at(
+        &mut self,
+        prefix: &str,
+        deadline: tokio::time::Instant,
+    ) -> Result<String, String> {
+        read_prefixed_line(&mut self.reader, prefix, deadline)
+            .await
+            .map_err(|error| error.to_string())
+    }
+}
+
+fn test_cycle_frame(cycles: u64) -> String {
+    super::test_support::HostCycleSnapshot {
+        cycles,
+        records: 1,
+        ..Default::default()
+    }
+    .to_frame()
+}
+
+fn error_frames(error: &str) -> usize {
+    let marker = "frames=";
+    let start = error.find(marker).expect("frames field in error") + marker.len();
+    let digits: String = error[start..]
+        .chars()
+        .take_while(|character| character.is_ascii_digit())
+        .collect();
+    digits.parse().expect("numeric frames field")
+}
+
+fn synthetic_capture_snapshot(attempt_count: usize) -> super::test_support::HostCaptureSnapshot {
+    let mut membership = Vec::new();
+    let mut view = Vec::new();
+    for index in 0..attempt_count {
+        let attempt = super::test_support::LoopAttemptSnapshot {
+            id: (index + 1) as u64,
+            started_us: (index as u64) * 100,
+            completed_us: Some((index as u64) * 100 + 50),
+            class: super::test_support::LoopResultClass::Success,
+            connects: 1,
+            physical_dials: 1,
+            pre_armed: false,
+        };
+        if index < super::test_support::MAX_CAPTURE_ATTEMPTS {
+            membership.push(attempt);
+        } else {
+            view.push(attempt);
+        }
+    }
+    let membership_peak = u64::from(!membership.is_empty());
+    let view_peak = u64::from(!view.is_empty());
+    super::test_support::HostCaptureSnapshot {
+        armed: true,
+        overflow: false,
+        membership: super::test_support::LoopCaptureSnapshot {
+            attempts: membership,
+            in_flight: 0,
+            peak_in_flight: membership_peak,
+            overflow: false,
+        },
+        view: super::test_support::LoopCaptureSnapshot {
+            attempts: view,
+            in_flight: 0,
+            peak_in_flight: view_peak,
+            overflow: false,
+        },
+        other_connects: 0,
+        factory_connects: attempt_count as u64,
+        other_physical_dials: 0,
+        physical_dials: attempt_count as u64,
+        restore_begin_us: Some(1),
+        restore_end_us: Some(2),
+        authority_channels: 0,
+        control_view_attempts: 0,
+        control_view_completions: 0,
+        control_connect_attempts: 0,
+        membership_attempts: 0,
+        membership_completions: 0,
+        reconcile_attempts: 0,
+        reconcile_completions: 0,
+    }
+}
+
+fn capture_frames(
+    attempt_count: usize,
+) -> (
+    super::test_support::HostCaptureSnapshot,
+    String,
+    Vec<String>,
+) {
+    let snapshot = synthetic_capture_snapshot(attempt_count);
+    let frames = snapshot.to_frames();
+    (snapshot, frames[0].clone(), frames[1..].to_vec())
+}
+
+#[cfg(unix)]
+fn shell_self_child(script: &str) -> SelfChild {
+    let mut command = tokio::process::Command::new("/bin/sh");
+    command
+        .arg("-c")
+        .arg(script)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    SelfChild::from_child(command.spawn().expect("spawn disposable shell self child"))
+}
+
+#[tokio::test]
+async fn r05_cycle_wait_continuous_nonqualifying_frames_expire_at_one_deadline() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use tokio::io::AsyncWriteExt;
+
+    let (client, mut server) = tokio::io::duplex(16 * 1024);
+    let frame = test_cycle_frame(1);
+    let produced = Arc::new(AtomicUsize::new(0));
+    let stop = Arc::new(AtomicBool::new(false));
+    let produced_task = Arc::clone(&produced);
+    let stop_task = Arc::clone(&stop);
+    let producer = tokio::spawn(async move {
+        let mut bytes = frame.into_bytes();
+        bytes.push(b'\n');
+        while !stop_task.load(Ordering::SeqCst) {
+            if server.write_all(&bytes).await.is_err() {
+                break;
+            }
+            if server.flush().await.is_err() {
+                break;
+            }
+            produced_task.fetch_add(1, Ordering::SeqCst);
+            tokio::task::yield_now().await;
+        }
+    });
+    let mut source = TestFrameSource::new(client);
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(200);
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(4),
+        wait_for_cycle_snapshot(&mut source, "r05-cycle-continuous", deadline, |_| Ok(false)),
+    )
+    .await;
+    stop.store(true, Ordering::SeqCst);
+    drop(source);
+    let _ = producer.await;
+    let produced = produced.load(Ordering::SeqCst);
+    let error = match outcome {
+        Ok(Err(error)) => error,
+        Ok(Ok(snapshot)) => {
+            panic!("nonqualifying continuous cycle stream unexpectedly satisfied: {snapshot:?}")
+        }
+        Err(_) => panic!(
+            "outer safety guard expired after {produced} produced frames; cycle wait did not enforce one absolute deadline"
+        ),
+    };
+    assert!(
+        produced >= 2,
+        "continuous producer wrote only {produced} frames"
+    );
+    let consumed = error_frames(&error);
+    assert!(
+        consumed >= 2,
+        "fewer than two cycle frames consumed before deadline: {error}"
+    );
+    assert!(error.contains("target=r05-cycle-continuous"), "{error}");
+    assert!(
+        error.contains("last_snapshot={") && error.contains("cycles=1"),
+        "{error}"
+    );
+    assert!(error.contains("deadline"), "{error}");
+}
+
+#[tokio::test]
+async fn r05_cycle_wait_positive_frames_and_late_qualifying_rejected() {
+    use tokio::io::AsyncWriteExt;
+
+    let (client, mut server) = tokio::io::duplex(16 * 1024);
+    server.write_all(b"running 1 test\n").await.unwrap();
+    server
+        .write_all(test_cycle_frame(1).as_bytes())
+        .await
+        .unwrap();
+    server.write_all(b"\n").await.unwrap();
+    server
+        .write_all(test_cycle_frame(2).as_bytes())
+        .await
+        .unwrap();
+    server.write_all(b"\n").await.unwrap();
+    drop(server);
+    let mut source = TestFrameSource::new(client);
+    let snapshot = wait_for_cycle_snapshot(
+        &mut source,
+        "r05-cycle-positive",
+        tokio::time::Instant::now() + Duration::from_secs(2),
+        |snapshot| Ok(snapshot.cycles >= 2),
+    )
+    .await
+    .expect("normal cycle frames satisfy predicate");
+    assert_eq!(snapshot.cycles, 2);
+
+    let (client, mut server) = tokio::io::duplex(16 * 1024);
+    server
+        .write_all(test_cycle_frame(5).as_bytes())
+        .await
+        .unwrap();
+    server.write_all(b"\n").await.unwrap();
+    drop(server);
+    let mut source = TestFrameSource::new(client);
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(20);
+    tokio::time::sleep(Duration::from_millis(35)).await;
+    let error = wait_for_cycle_snapshot(&mut source, "r05-cycle-late", deadline, |_| Ok(true))
+        .await
+        .expect_err("qualifying frame after the deadline must not be accepted");
+    assert!(
+        error.contains("target=r05-cycle-late")
+            && error.contains("last_snapshot=none")
+            && error.contains("deadline"),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+async fn r05_cycle_wait_malformed_oversized_and_eof_are_bounded() {
+    use tokio::io::AsyncWriteExt;
+
+    let (client, mut server) = tokio::io::duplex(16 * 1024);
+    server.write_all(b"QVCYCLE\tbad\n").await.unwrap();
+    drop(server);
+    let mut source = TestFrameSource::new(client);
+    let error = wait_for_cycle_snapshot(
+        &mut source,
+        "r05-cycle-malformed",
+        tokio::time::Instant::now() + Duration::from_secs(2),
+        |_| Ok(true),
+    )
+    .await
+    .expect_err("malformed cycle frame must fail");
+    assert!(
+        error.contains("target=r05-cycle-malformed")
+            && error.contains("frames=1")
+            && error.contains("kind=QVCYCLE")
+            && error.contains("malformed cycle frame")
+            && error.contains("last_snapshot=none"),
+        "{error}"
+    );
+
+    let mut oversized = String::from("QVCYCLE\t");
+    oversized.push_str(&"9".repeat(MAX_SELF_CHILD_FRAME_BYTES + 32));
+    oversized.push('\n');
+    let (client, mut server) = tokio::io::duplex(16 * 1024);
+    server.write_all(oversized.as_bytes()).await.unwrap();
+    drop(server);
+    let mut source = TestFrameSource::new(client);
+    let error = wait_for_cycle_snapshot(
+        &mut source,
+        "r05-cycle-oversized",
+        tokio::time::Instant::now() + Duration::from_secs(2),
+        |_| Ok(true),
+    )
+    .await
+    .expect_err("oversized cycle frame must fail");
+    assert!(
+        error.contains("target=r05-cycle-oversized")
+            && error.contains("oversized child frame")
+            && error.contains("kind=QVCYCLE")
+            && error.contains("cap=4096")
+            && error.contains("frames=0"),
+        "{error}"
+    );
+
+    let (client, mut server) = tokio::io::duplex(16 * 1024);
+    server
+        .write_all(test_cycle_frame(7).as_bytes())
+        .await
+        .unwrap();
+    server.write_all(b"\n").await.unwrap();
+    drop(server);
+    let mut source = TestFrameSource::new(client);
+    let error = wait_for_cycle_snapshot(
+        &mut source,
+        "r05-cycle-eof",
+        tokio::time::Instant::now() + Duration::from_secs(2),
+        |_| Ok(false),
+    )
+    .await
+    .expect_err("EOF before predicate must fail");
+    assert!(
+        error.contains("target=r05-cycle-eof")
+            && error.contains("frames=1")
+            && error.contains("last_snapshot={")
+            && error.contains("cycles=7")
+            && error.contains("child stdout closed"),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+async fn r05_capture_wait_normal_end_count_and_interleaved_frames() {
+    use tokio::io::AsyncWriteExt;
+
+    let (expected, header, attempts) = capture_frames(3);
+    let mut bytes = String::new();
+    bytes.push_str("running 1 test\n");
+    bytes.push_str(&header);
+    bytes.push('\n');
+    bytes.push_str(&attempts[0]);
+    bytes.push('\n');
+    bytes.push_str(&test_cycle_frame(8));
+    bytes.push('\n');
+    bytes.push_str(&attempts[1]);
+    bytes.push('\n');
+    bytes.push_str(&attempts[2]);
+    bytes.push('\n');
+    bytes.push_str("QVEND\t3\n");
+    let (client, mut server) = tokio::io::duplex(64 * 1024);
+    server.write_all(bytes.as_bytes()).await.unwrap();
+    drop(server);
+    let mut source = TestFrameSource::new(client);
+    let snapshot = receive_capture_from(
+        &mut source,
+        tokio::time::Instant::now() + Duration::from_secs(2),
+    )
+    .await
+    .expect("normal capture frames parse");
+    assert_eq!(snapshot, expected);
+
+    let (expected, header, attempts) = capture_frames(MAX_CAPTURE_FRAMES);
+    let mut bytes = String::new();
+    bytes.push_str(&header);
+    bytes.push('\n');
+    for attempt in &attempts {
+        bytes.push_str(attempt);
+        bytes.push('\n');
+    }
+    bytes.push_str(&format!("QVEND\t{MAX_CAPTURE_FRAMES}\n"));
+    let (client, mut server) = tokio::io::duplex(1 << 20);
+    server.write_all(bytes.as_bytes()).await.unwrap();
+    drop(server);
+    let mut source = TestFrameSource::new(client);
+    let snapshot = receive_capture_from(
+        &mut source,
+        tokio::time::Instant::now() + Duration::from_secs(2),
+    )
+    .await
+    .expect("256 attempt boundary parses");
+    assert_eq!(snapshot, expected);
+    assert_eq!(snapshot.membership.attempts.len(), 128);
+    assert_eq!(snapshot.view.attempts.len(), 128);
+}
+
+#[tokio::test]
+async fn r05_capture_wait_missing_end_while_stream_open_fails_at_deadline() {
+    use tokio::io::AsyncWriteExt;
+
+    let (_expected, header, attempts) = capture_frames(1);
+    let (client, mut server) = tokio::io::duplex(16 * 1024);
+    server
+        .write_all(format!("{header}\n{}\n", attempts[0]).as_bytes())
+        .await
+        .unwrap();
+    server.flush().await.unwrap();
+    let mut source = TestFrameSource::new(client);
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(150);
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(3),
+        receive_capture_from(&mut source, deadline),
+    )
+    .await
+    .expect("missing QVEND exceeded outer safety guard");
+    let error = outcome.expect_err("missing QVEND must fail");
+    assert!(
+        error.contains("attempts=1")
+            && error.contains("last_kind=QVATT")
+            && error.contains("deadline"),
+        "{error}"
+    );
+    drop(server);
+}
+
+#[tokio::test]
+async fn r05_capture_wait_mismatched_and_malformed_end_rejected() {
+    use tokio::io::AsyncWriteExt;
+
+    let (_expected, header, attempts) = capture_frames(1);
+    let cases = [
+        format!("{header}\n{}\nQVEND\t2\n", attempts[0]),
+        format!("{header}\nQVEND\tnotanumber\n"),
+        format!("{header}\nQVEND\t0\textra\n"),
+    ];
+    for (index, bytes) in cases.into_iter().enumerate() {
+        let (client, mut server) = tokio::io::duplex(16 * 1024);
+        server.write_all(bytes.as_bytes()).await.unwrap();
+        drop(server);
+        let mut source = TestFrameSource::new(client);
+        let error = tokio::time::timeout(
+            Duration::from_secs(2),
+            receive_capture_from(
+                &mut source,
+                tokio::time::Instant::now() + Duration::from_secs(2),
+            ),
+        )
+        .await
+        .expect("capture end error exceeded outer guard")
+        .expect_err("invalid capture end must fail");
+        match index {
+            0 => assert!(
+                error.contains("attempts=1")
+                    && error.contains("declared=2")
+                    && error.contains("mismatch"),
+                "{error}"
+            ),
+            1 => assert!(
+                error.contains("malformed QVEND attempt count") && error.contains("attempts=0"),
+                "{error}"
+            ),
+            _ => assert!(
+                error.contains("malformed QVEND end frame") && error.contains("attempts=0"),
+                "{error}"
+            ),
+        }
+    }
+}
+
+#[tokio::test]
+async fn r05_capture_wait_rejects_257th_attempt_before_retaining() {
+    use tokio::io::AsyncWriteExt;
+
+    let (_expected, header, attempts) = capture_frames(MAX_CAPTURE_FRAMES + 1);
+    assert_eq!(attempts.len(), 257);
+    let mut bytes = String::new();
+    bytes.push_str(&header);
+    bytes.push('\n');
+    for attempt in &attempts {
+        bytes.push_str(attempt);
+        bytes.push('\n');
+    }
+    let (client, mut server) = tokio::io::duplex(1 << 20);
+    server.write_all(bytes.as_bytes()).await.unwrap();
+    drop(server);
+    let mut source = TestFrameSource::new(client);
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(2),
+        receive_capture_from(
+            &mut source,
+            tokio::time::Instant::now() + Duration::from_secs(5),
+        ),
+    )
+    .await
+    .expect("257th attempt did not fail immediately");
+    let error = outcome.expect_err("257th attempt must be rejected");
+    assert!(
+        error.contains("attempts=256")
+            && error.contains("rejected_kind=QVATT")
+            && error.contains("cap 256")
+            && error.contains("attempt 257"),
+        "{error}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn self_child_bounded_io_eof_diagnostic_timeout_and_reap() {
+    let mut child = shell_self_child("exec 1>&-; exec sleep 30");
+    let result = tokio::time::timeout(
+        Duration::from_secs(2),
+        child.next_prefixed_line_result("QVEOF", Duration::from_millis(150)),
+    )
+    .await
+    .expect("outer guard expired after stdout EOF: EOF diagnostics were not bounded");
+    let error = result.expect_err("closed stdout must return an EOF error");
+    assert!(
+        error.contains("child stdout closed before QVEOF"),
+        "{error}"
+    );
+    assert!(
+        error.contains("status=timed_out") && error.contains("bytes="),
+        "{error}"
+    );
+    let status = tokio::time::timeout(Duration::from_secs(2), child.kill_abrupt())
+        .await
+        .expect("kill/reap outer guard expired");
+    assert!(
+        !status.success(),
+        "killed live-stderr child must not be reported successful: {status:?}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn self_child_bounded_io_positive_and_oversized_frames() {
+    let mut child = shell_self_child("printf 'QVOK\\t1\\n'");
+    let frame = tokio::time::timeout(
+        Duration::from_secs(2),
+        child.next_prefixed_line_result("QVOK", Duration::from_secs(2)),
+    )
+    .await
+    .expect("positive frame outer guard")
+    .expect("positive frame");
+    assert_eq!(frame, "QVOK\t1");
+    let status = tokio::time::timeout(
+        Duration::from_secs(2),
+        child.wait_timeout(Duration::from_secs(2)),
+    )
+    .await
+    .expect("positive child wait outer guard")
+    .expect("positive child exit");
+    assert!(status.success());
+    let diagnostics = child.read_stderr().await;
+    assert!(diagnostics.complete());
+    assert_eq!(diagnostics.require_complete("positive child stderr"), "");
+
+    let mut child = shell_self_child(
+        r#"i=0; printf 'QVHUG'; while [ "$i" -lt 500 ]; do printf 'xxxxxxxxxx'; i=$((i+1)); done; printf '\n'"#,
+    );
+    let error = tokio::time::timeout(
+        Duration::from_secs(2),
+        child.next_prefixed_line_result("QVHUG", Duration::from_secs(2)),
+    )
+    .await
+    .expect("oversized frame outer guard")
+    .expect_err("oversized frame must fail");
+    assert!(
+        error.contains("oversized child frame")
+            && error.contains("kind=QVHUG")
+            && error.contains("cap=4096")
+            && error.contains("failed before QVHUG"),
+        "{error}"
+    );
+    let status = child.wait_timeout(Duration::from_secs(2)).await;
+    if status.is_none() {
+        let _ = tokio::time::timeout(Duration::from_secs(2), child.kill_abrupt())
+            .await
+            .expect("oversized frame child cleanup outer guard");
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn self_child_bounded_io_command_send_timeout_and_reap() {
+    let mut child = shell_self_child("exec 1>&-; exec sleep 30");
+    let payload = "X".repeat(256 * 1024);
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(100);
+    let error = tokio::time::timeout(
+        Duration::from_secs(2),
+        child.send_line_at(&payload, deadline),
+    )
+    .await
+    .expect("send timeout outer guard expired")
+    .expect_err("full child stdin pipe must hit the request deadline");
+    assert!(
+        error.contains("deadline expired sending child command kind="),
+        "{error}"
+    );
+    let status = tokio::time::timeout(Duration::from_secs(2), child.kill_abrupt())
+        .await
+        .expect("kill/reap outer guard expired");
+    assert!(
+        !status.success(),
+        "killed blocked-stdin child must not be successful: {status:?}"
+    );
+}
+
+#[tokio::test]
+async fn self_child_bounded_io_completed_marker_and_oversized_stderr() {
+    let dir = temp_dir("self-child-marker");
+    let marker_script = dir.path().join("marker.sh");
+    write_private(
+        &marker_script,
+        b"#!/bin/sh\nprintf 'HOST_CONTROL_FATAL\\n' >&2\nexit 1\n",
+    );
+    let mut child = HostChild::spawn(Path::new("/bin/sh"), &marker_script);
+    let status = tokio::time::timeout(
+        Duration::from_secs(2),
+        child.wait_timeout(Duration::from_secs(2)),
+    )
+    .await
+    .expect("marker child wait outer guard")
+    .expect("marker child exit");
+    assert!(!status.success());
+    let diagnostics = tokio::time::timeout(Duration::from_secs(2), child.read_stderr())
+        .await
+        .expect("marker diagnostics outer guard");
+    let stderr = diagnostics.require_complete("marker child stderr");
+    assert!(
+        stderr.lines().eq(std::iter::once("HOST_CONTROL_FATAL")),
+        "expected exact marker line: {}",
+        diagnostics.safe_summary()
+    );
+
+    let oversized_script = dir.path().join("oversized.sh");
+    write_private(
+        &oversized_script,
+        b"#!/bin/sh\ni=0\nwhile [ \"$i\" -lt 70 ]; do printf '%1024s' x >&2; i=$((i+1)); done\nexit 1\n",
+    );
+    let mut child = HostChild::spawn(Path::new("/bin/sh"), &oversized_script);
+    let diagnostics = tokio::time::timeout(Duration::from_secs(2), child.read_stderr())
+        .await
+        .expect("oversized stderr outer guard");
+    let status = tokio::time::timeout(
+        Duration::from_secs(2),
+        child.wait_timeout(Duration::from_secs(2)),
+    )
+    .await
+    .expect("oversized child wait outer guard")
+    .expect("oversized child exit");
+    assert!(!status.success());
+    assert_eq!(diagnostics.outcome, DiagnosticOutcome::ExceededCap);
+    assert_eq!(diagnostics.bytes, MAX_SELF_CHILD_STDERR_BYTES);
+    assert!(!diagnostics.complete());
+    assert!(diagnostics.text.len() <= MAX_SELF_CHILD_STDERR_BYTES);
+    let summary = diagnostics.safe_summary();
+    assert!(summary.contains("status=exceeded_cap"), "{summary}");
+    assert!(summary.contains("bytes=65536"), "{summary}");
+    assert!(summary.len() < 256, "{summary}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn self_child_bounded_io_post_exit_pipe_open_and_oversized_reader() {
+    use tokio::io::AsyncWriteExt;
+
+    let (reader, writer) = tokio::net::UnixStream::pair().expect("unix socket pair");
+    let writer_std = writer.into_std().expect("unix stream into std");
+    let child_stderr = writer_std.try_clone().expect("clone writer");
+    let child_stderr: std::os::fd::OwnedFd = child_stderr.into();
+    let mut command = tokio::process::Command::new("/bin/sh");
+    command
+        .arg("-c")
+        .arg("printf 'HOST_CONTROL_FATAL\\n' >&2; exit 1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(child_stderr))
+        .kill_on_drop(true);
+    let mut child = command.spawn().expect("spawn completed shell child");
+    let status = tokio::time::timeout(Duration::from_secs(2), child.wait())
+        .await
+        .expect("completed child wait outer guard")
+        .expect("completed child wait");
+    assert!(!status.success());
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(150);
+    let diagnostics = tokio::time::timeout(
+        Duration::from_secs(2),
+        collect_child_diagnostics(Some(reader), deadline),
+    )
+    .await
+    .expect("post-exit open diagnostic pipe exceeded outer guard");
+    assert_eq!(diagnostics.outcome, DiagnosticOutcome::TimedOut);
+    assert!(diagnostics.text.contains("HOST_CONTROL_FATAL"));
+    let summary = diagnostics.safe_summary();
+    assert!(
+        summary.contains("status=timed_out") && summary.contains("HOST_CONTROL_FATAL"),
+        "{summary}"
+    );
+    assert!(summary.len() < 256, "{summary}");
+    drop(writer_std);
+
+    let (reader, mut writer) = tokio::io::duplex(1024);
+    let writer_task = tokio::spawn(async move {
+        let payload = vec![b'x'; MAX_SELF_CHILD_STDERR_BYTES + 128];
+        let _ = writer.write_all(&payload).await;
+    });
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let diagnostics = collect_child_diagnostics(Some(reader), deadline).await;
+    writer_task.await.expect("oversized writer joins");
+    assert_eq!(diagnostics.outcome, DiagnosticOutcome::ExceededCap);
+    assert_eq!(diagnostics.bytes, MAX_SELF_CHILD_STDERR_BYTES);
+    assert!(diagnostics.text.len() <= MAX_SELF_CHILD_STDERR_BYTES);
+    assert!(diagnostics.safe_summary().contains("status=exceeded_cap"));
 }

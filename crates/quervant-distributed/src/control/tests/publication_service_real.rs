@@ -215,6 +215,25 @@ impl AuthorityRig {
             .expect("expire node lease");
     }
 
+    async fn renew_node_live_lease(&mut self) {
+        let key = crate::control::live_key(node(1));
+        let image = self
+            .rig
+            .cluster
+            .root()
+            .snapshot(b"/quervant/v1/")
+            .await
+            .records;
+        let live = image.get(&key).expect("live record");
+        assert!(live.lease > 0, "live record carries a real lease");
+        self.rig
+            .cluster
+            .root()
+            .try_renew_lease(live.lease)
+            .await
+            .expect("renew fixture node live lease");
+    }
+
     fn pointer_bytes(&self) -> Vec<u8> {
         self.rig.fixture.root_get(&self.rig.pointer_path()).body
     }
@@ -1242,6 +1261,326 @@ async fn publication_service_real_r4_exclusive_turn_and_due_renewal() {
     rig.rig.finish().await;
 }
 
+fn safe_etcd_key_class(key: &[u8]) -> String {
+    if key == b"/quervant/v1/control/term" {
+        return "control/term".to_owned();
+    }
+    if key == b"/quervant/v1/control/state" {
+        return "control/state".to_owned();
+    }
+    if key == b"/quervant/v1/control/leader" {
+        return "control/leader".to_owned();
+    }
+    if let Some(rest) = key.strip_prefix(b"/quervant/v1/control/nodes/") {
+        if rest.ends_with(b"/live") {
+            return "control/live".to_owned();
+        }
+        if rest.ends_with(b"/epoch") {
+            return "control/epoch".to_owned();
+        }
+    }
+    if key == b"/quervant/v1/catalog/meta" {
+        return "catalog/meta".to_owned();
+    }
+    for (prefix, class) in [
+        (b"/quervant/v1/catalog/indexes/".as_slice(), "catalog/index"),
+        (b"/quervant/v1/catalog/names/".as_slice(), "catalog/name"),
+        (
+            b"/quervant/v1/catalog/schemas/".as_slice(),
+            "catalog/schema",
+        ),
+        (b"/quervant/v1/catalog/ops/".as_slice(), "catalog/op"),
+        (
+            b"/quervant/v1/catalog/provisioning/".as_slice(),
+            "catalog/provisioning",
+        ),
+        (
+            b"/quervant/v1/publication/grants/".as_slice(),
+            "publication/grant",
+        ),
+        (
+            b"/quervant/v1/publication/recovery/".as_slice(),
+            "publication/recovery",
+        ),
+    ] {
+        if key.starts_with(prefix) {
+            return class.to_owned();
+        }
+    }
+    if let Some(rest) = key.strip_prefix(b"/quervant/v1/enrollment/") {
+        if rest.ends_with(b"/count") {
+            return "enrollment/count".to_owned();
+        }
+        if rest
+            .windows(b"/principal/".len())
+            .any(|w| w == b"/principal/")
+        {
+            return "enrollment/principal".to_owned();
+        }
+        if rest.windows(b"/leaf/".len()).any(|w| w == b"/leaf/") {
+            return "enrollment/leaf".to_owned();
+        }
+        if rest.windows(b"/node/".len()).any(|w| w == b"/node/") {
+            return "enrollment/node".to_owned();
+        }
+        if rest.windows(b"/revoked/".len()).any(|w| w == b"/revoked/") {
+            return "enrollment/denial".to_owned();
+        }
+        return "enrollment/other".to_owned();
+    }
+    if key.starts_with(b"/quervant/v1/control/") {
+        return "control/other".to_owned();
+    }
+    if key.starts_with(b"/quervant/v1/catalog/") {
+        return "catalog/other".to_owned();
+    }
+    if key.starts_with(b"/quervant/v1/publication/") {
+        return "publication/other".to_owned();
+    }
+    "other".to_owned()
+}
+
+fn raw_change_kind(before: Option<&RawRecord>, after: Option<&RawRecord>) -> String {
+    match (before, after) {
+        (Some(_), None) => "deleted".to_owned(),
+        (None, Some(_)) => "added".to_owned(),
+        (Some(before), Some(after)) => {
+            let mut fields = Vec::new();
+            if before.value != after.value {
+                fields.push("value");
+            }
+            if before.create_revision != after.create_revision {
+                fields.push("create_revision");
+            }
+            if before.mod_revision != after.mod_revision {
+                fields.push("mod_revision");
+            }
+            if before.version != after.version {
+                fields.push("version");
+            }
+            if before.lease != after.lease {
+                fields.push("lease");
+            }
+            if fields.is_empty() {
+                "modified".to_owned()
+            } else {
+                format!("modified[{}]", fields.join(","))
+            }
+        }
+        (None, None) => "none".to_owned(),
+    }
+}
+
+async fn safe_etcd_delta(
+    cluster: &mut ClusterFixture,
+    before: &BTreeMap<Vec<u8>, RawRecord>,
+    after: &BTreeMap<Vec<u8>, RawRecord>,
+) -> String {
+    let mut keys: Vec<&Vec<u8>> = Vec::new();
+    for key in before.keys().chain(after.keys()) {
+        if !keys.contains(&key) {
+            keys.push(key);
+        }
+    }
+    let mut lease_status: BTreeMap<i64, String> = BTreeMap::new();
+    let mut changes = Vec::new();
+    let mut omitted = 0usize;
+    for key in keys {
+        let before_record = before.get(key);
+        let after_record = after.get(key);
+        if before_record == after_record {
+            continue;
+        }
+        if changes.len() >= 32 {
+            omitted += 1;
+            continue;
+        }
+        let before_lease = before_record.map_or(0, |record| record.lease);
+        let after_lease = after_record.map_or(0, |record| record.lease);
+        for lease in [before_lease, after_lease] {
+            if lease <= 0 || lease_status.contains_key(&lease) {
+                continue;
+            }
+            let status = match cluster.root().lease_time_to_live(lease).await {
+                Ok(ttl) if ttl > 0 => format!("live(ttl={ttl})"),
+                Ok(ttl) => format!("expired_or_absent(ttl={ttl})"),
+                Err(code) => format!("query_error({})", code as i32),
+            };
+            lease_status.insert(lease, status);
+        }
+        let status = |lease: i64| {
+            if lease <= 0 {
+                "unleased".to_owned()
+            } else {
+                lease_status
+                    .get(&lease)
+                    .cloned()
+                    .unwrap_or_else(|| "unknown".to_owned())
+            }
+        };
+        changes.push(format!(
+            "class={} kind={} before_mod_rev={} after_mod_rev={} before_version={} after_version={} before_lease={} after_lease={} before_lease_status={} after_lease_status={}",
+            safe_etcd_key_class(key),
+            raw_change_kind(before_record, after_record),
+            before_record.map_or(0, |record| record.mod_revision),
+            after_record.map_or(0, |record| record.mod_revision),
+            before_record.map_or(0, |record| record.version),
+            after_record.map_or(0, |record| record.version),
+            before_lease,
+            after_lease,
+            status(before_lease),
+            status(after_lease),
+        ));
+    }
+    if omitted > 0 {
+        changes.push(format!("omitted={omitted}"));
+    }
+    if changes.is_empty() {
+        "none".to_owned()
+    } else {
+        changes.join("; ")
+    }
+}
+
+fn raw_mutation_summary(
+    before: &BTreeMap<Vec<u8>, RawRecord>,
+    after: &BTreeMap<Vec<u8>, RawRecord>,
+) -> String {
+    let mut keys: Vec<&Vec<u8>> = Vec::new();
+    for key in before.keys().chain(after.keys()) {
+        if !keys.contains(&key) {
+            keys.push(key);
+        }
+    }
+    let mut changes = Vec::new();
+    for key in keys {
+        let before_record = before.get(key);
+        let after_record = after.get(key);
+        if before_record == after_record {
+            continue;
+        }
+        if changes.len() >= 32 {
+            changes.push("omitted=additional_changes".to_owned());
+            break;
+        }
+        changes.push(format!(
+            "class={} kind={} before_mod_rev={} after_mod_rev={} before_lease={} after_lease={}",
+            safe_etcd_key_class(key),
+            raw_change_kind(before_record, after_record),
+            before_record.map_or(0, |record| record.mod_revision),
+            after_record.map_or(0, |record| record.mod_revision),
+            before_record.map_or(0, |record| record.lease),
+            after_record.map_or(0, |record| record.lease),
+        ));
+    }
+    changes.join("; ")
+}
+
+/// Compare two raw etcd record images for the refused-publication no-effect
+/// interval. The only permitted difference is disappearance of the exact
+/// observed lease-bound live record when its positive lease is independently
+/// confirmed expired or revoked. Every other key and every RawRecord field
+/// must remain byte-for-byte identical.
+fn compare_raw_snapshots_allowing_live_expiry(
+    before: &BTreeMap<Vec<u8>, RawRecord>,
+    after: &BTreeMap<Vec<u8>, RawRecord>,
+    target_key: &[u8],
+    lease_confirmed_expired: bool,
+) -> Result<(), String> {
+    let mut changed_keys: Vec<&Vec<u8>> = Vec::new();
+    for key in before.keys().chain(after.keys()) {
+        if !changed_keys.contains(&key) && before.get(key) != after.get(key) {
+            changed_keys.push(key);
+        }
+    }
+    if changed_keys.is_empty() {
+        return Ok(());
+    }
+    if changed_keys.len() == 1 && changed_keys[0].as_slice() == target_key {
+        let Some(before_record) = before.get(target_key) else {
+            return Err(format!(
+                "raw_live_expiry target_added summary={}",
+                raw_mutation_summary(before, after)
+            ));
+        };
+        if before_record.lease <= 0 {
+            return Err(format!(
+                "raw_live_expiry target_not_lease_bound summary={}",
+                raw_mutation_summary(before, after)
+            ));
+        }
+        if let Some(after_record) = after.get(target_key) {
+            return Err(format!(
+                "raw_live_expiry target_changed kind={} summary={}",
+                raw_change_kind(Some(before_record), Some(after_record)),
+                raw_mutation_summary(before, after)
+            ));
+        }
+        if !lease_confirmed_expired {
+            return Err(format!(
+                "raw_live_expiry target_deleted_without_confirmed_expiry lease={} summary={}",
+                before_record.lease,
+                raw_mutation_summary(before, after)
+            ));
+        }
+        return Ok(());
+    }
+    Err(format!(
+        "raw_live_expiry unexpected_raw_mutation summary={}",
+        raw_mutation_summary(before, after)
+    ))
+}
+
+async fn assert_refused_publication_etcd_unchanged(
+    cluster: &mut ClusterFixture,
+    before: &BTreeMap<Vec<u8>, RawRecord>,
+    after: &BTreeMap<Vec<u8>, RawRecord>,
+    target_key: &[u8],
+) -> Result<(), String> {
+    if before == after {
+        return Ok(());
+    }
+    let mut lease_confirmed_expired = false;
+    let mut lease_status = "unchecked".to_owned();
+    let only_target_deleted = before
+        .get(target_key)
+        .is_some_and(|record| record.lease > 0)
+        && !after.contains_key(target_key)
+        && before
+            .keys()
+            .chain(after.keys())
+            .all(|key| key.as_slice() == target_key || before.get(key) == after.get(key));
+    if only_target_deleted {
+        let lease = before.get(target_key).expect("checked target record").lease;
+        match cluster.root().lease_time_to_live(lease).await {
+            Ok(ttl) if ttl <= 0 => {
+                lease_confirmed_expired = true;
+                lease_status = format!("expired_or_absent(ttl={ttl})");
+            }
+            Ok(ttl) => {
+                lease_status = format!("live(ttl={ttl})");
+            }
+            Err(code) => {
+                lease_status = format!("query_error({})", code as i32);
+            }
+        }
+    }
+    match compare_raw_snapshots_allowing_live_expiry(
+        before,
+        after,
+        target_key,
+        lease_confirmed_expired,
+    ) {
+        Ok(()) => Ok(()),
+        Err(reason) => {
+            let delta = safe_etcd_delta(cluster, before, after).await;
+            Err(format!(
+                "{reason}; lease_status={lease_status}; delta={delta}"
+            ))
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires owned three-member etcd and pinned RustFS; run tests/distributed/run-publication.sh"]
 async fn publication_service_real_r5_failed_renewal_reconciles_historical_before_reacquisition() {
@@ -1381,6 +1720,11 @@ async fn publication_service_real_r5_failed_renewal_reconciles_historical_before
     };
     assert!(live, "fresh proof must be locally live");
 
+    // The fixture-owned node membership lease has its own 15-second lifetime.
+    // Keep it alive across the independent service wait and publication work so
+    // the later positive current-publication control still has live membership.
+    rig.renew_node_live_lease().await;
+
     // Revoke the owned leader lease, wait for the local validity bound to
     // expire, and require the exact completed typed LeaseLost failure.
     revoke_leader(&mut rig.rig.cluster).await;
@@ -1399,6 +1743,7 @@ async fn publication_service_real_r5_failed_renewal_reconciles_historical_before
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+    rig.renew_node_live_lease().await;
     let renewals_before_failure = rig.service.stats().renewals();
     let renewal = rig.service.renew().await;
     assert!(
@@ -1473,11 +1818,12 @@ async fn publication_service_real_r5_failed_renewal_reconciles_historical_before
         qhis_one_before,
         "generation-one QHIS bytes and ETag are unchanged"
     );
-    assert_eq!(
-        rig.rig.etcd_image().await,
-        etcd_before,
-        "historical reconciliation writes no etcd state"
-    );
+    let etcd_after_reconcile = rig.rig.etcd_image().await;
+    if etcd_after_reconcile != etcd_before {
+        let delta =
+            safe_etcd_delta(&mut rig.rig.cluster, &etcd_before, &etcd_after_reconcile).await;
+        panic!("historical reconciliation writes no etcd state: delta={delta}");
+    }
     assert_match_all(&rig.rig, &reader_one, &["a"]);
     assert_match_all(&rig.rig, &reader_two, &["a", "b"]);
 
@@ -1498,6 +1844,10 @@ async fn publication_service_real_r5_failed_renewal_reconciles_historical_before
         publication(0xc3),
     )
     .unwrap();
+    // The refused-publication interval is bracketed by a fresh, adjacent raw
+    // snapshot after candidate preparation. Only independently confirmed expiry
+    // of the already observed lease-bound live record may change this baseline.
+    let refused_etcd_before = rig.rig.etcd_image().await;
     rig.rig.store.reset();
     let refused = rig
         .publish(
@@ -1544,11 +1894,15 @@ async fn publication_service_real_r5_failed_renewal_reconciles_historical_before
         qhis_one_before,
         "refused publication leaves generation-one QHIS unchanged"
     );
-    assert_eq!(
-        rig.rig.etcd_image().await,
-        etcd_before,
-        "refused publication writes no etcd state"
-    );
+    let refused_etcd_after = rig.rig.etcd_image().await;
+    assert_refused_publication_etcd_unchanged(
+        &mut rig.rig.cluster,
+        &refused_etcd_before,
+        &refused_etcd_after,
+        &crate::control::live_key(node(1)),
+    )
+    .await
+    .unwrap_or_else(|error| panic!("refused publication writes no etcd state: {error}"));
 
     // Bounded owned-lease reacquisition is the positive control restoring
     // normal current publication admission exactly once.
@@ -1605,4 +1959,294 @@ async fn publication_service_real_r5_failed_renewal_reconciles_historical_before
     );
     assert_eq!(rig.service.active_work(), 0);
     rig.rig.finish().await;
+}
+
+#[cfg(test)]
+mod r5_raw_snapshot_tests {
+    use super::super::cluster_fixture::RawSnapshot;
+    use super::*;
+
+    type RecordMutation = fn(&mut BTreeMap<Vec<u8>, RawRecord>);
+
+    fn test_live_key() -> Vec<u8> {
+        crate::control::live_key(node(1))
+    }
+
+    fn record(
+        key: Vec<u8>,
+        value: &[u8],
+        create_revision: i64,
+        mod_revision: i64,
+        version: i64,
+        lease: i64,
+    ) -> RawRecord {
+        RawRecord {
+            key,
+            value: value.to_vec(),
+            create_revision,
+            mod_revision,
+            version,
+            lease,
+        }
+    }
+
+    fn base_records() -> BTreeMap<Vec<u8>, RawRecord> {
+        let mut records = BTreeMap::new();
+        for item in [
+            record(b"/quervant/v1/control/state".to_vec(), b"state", 1, 2, 1, 0),
+            record(
+                b"/quervant/v1/control/leader".to_vec(),
+                b"leader",
+                2,
+                3,
+                1,
+                7,
+            ),
+            record(test_live_key(), b"live-record", 10, 20, 1, 42),
+            record(
+                b"/quervant/v1/publication/grants/1/00000000".to_vec(),
+                b"allocation",
+                20,
+                21,
+                1,
+                0,
+            ),
+            record(
+                b"/quervant/v1/publication/recovery/1/00000000".to_vec(),
+                b"recovery",
+                21,
+                22,
+                1,
+                0,
+            ),
+            record(
+                b"/quervant/v1/enrollment/21212121212121212121212121212121/count".to_vec(),
+                b"enrollment",
+                22,
+                23,
+                1,
+                0,
+            ),
+        ] {
+            records.insert(item.key.clone(), item);
+        }
+        records
+    }
+
+    fn snapshot(records: BTreeMap<Vec<u8>, RawRecord>) -> RawSnapshot {
+        RawSnapshot {
+            revision: 100,
+            native_id: 9,
+            records,
+        }
+    }
+
+    fn old_full_image_accepts(before: &RawSnapshot, after: &RawSnapshot) -> bool {
+        before.records == after.records
+    }
+
+    #[test]
+    fn r5_raw_snapshot_allows_only_confirmed_leased_live_expiry() {
+        let original = snapshot(base_records());
+        let live_key = test_live_key();
+
+        // Positive control: identical images pass with or without expiry note.
+        assert!(
+            compare_raw_snapshots_allowing_live_expiry(
+                &original.records,
+                &original.records,
+                &live_key,
+                false
+            )
+            .is_ok()
+        );
+        assert!(
+            compare_raw_snapshots_allowing_live_expiry(
+                &original.records,
+                &original.records,
+                &live_key,
+                true
+            )
+            .is_ok()
+        );
+        assert!(old_full_image_accepts(&original, &original));
+
+        // Positive control: exact observed live-key deletion with confirmed expiry.
+        let mut expired = original.clone();
+        expired.records.remove(&live_key);
+        assert_eq!(
+            compare_raw_snapshots_allowing_live_expiry(
+                &original.records,
+                &expired.records,
+                &live_key,
+                true
+            ),
+            Ok(())
+        );
+        // Disposable old-oracle control: full-image equality rejects the exact
+        // lease deletion that the repaired comparator accepts.
+        assert!(!old_full_image_accepts(&original, &expired));
+
+        // Negative control: deletion without confirmed expiry is rejected.
+        let without_expiry = compare_raw_snapshots_allowing_live_expiry(
+            &original.records,
+            &expired.records,
+            &live_key,
+            false,
+        )
+        .expect_err("deletion without expiry must fail");
+        assert!(without_expiry.contains("target_deleted_without_confirmed_expiry"));
+
+        // Negative controls: exact live record value/mod revision/replacement changes.
+        let mutators: [RecordMutation; 3] = [
+            |records| {
+                records.get_mut(&test_live_key()).unwrap().value = b"changed".to_vec();
+            },
+            |records| {
+                records.get_mut(&test_live_key()).unwrap().mod_revision = 21;
+            },
+            |records| {
+                let live = records.get_mut(&test_live_key()).unwrap();
+                live.lease = 43;
+                live.version = 2;
+            },
+        ];
+        for mutate in mutators {
+            let mut changed = original.clone();
+            mutate(&mut changed.records);
+            let error = compare_raw_snapshots_allowing_live_expiry(
+                &original.records,
+                &changed.records,
+                &live_key,
+                true,
+            )
+            .expect_err("changed live record must fail");
+            assert!(error.contains("target_changed"), "{error}");
+            assert!(!old_full_image_accepts(&original, &changed));
+        }
+
+        // Negative control: additional key mutation alongside allowed deletion.
+        for extra_key in [
+            b"/quervant/v1/control/state".to_vec(),
+            b"/quervant/v1/publication/grants/1/00000000".to_vec(),
+            b"/quervant/v1/enrollment/21212121212121212121212121212121/count".to_vec(),
+        ] {
+            let mut changed = expired.clone();
+            changed.records.get_mut(&extra_key).unwrap().value = b"mutated".to_vec();
+            changed.records.get_mut(&extra_key).unwrap().mod_revision += 1;
+            let error = compare_raw_snapshots_allowing_live_expiry(
+                &original.records,
+                &changed.records,
+                &live_key,
+                true,
+            )
+            .expect_err("durable mutation alongside deletion must fail");
+            assert!(error.contains("unexpected_raw_mutation"), "{error}");
+            assert!(!old_full_image_accepts(&original, &changed));
+        }
+
+        // Negative control: an extra key alongside deletion must fail.
+        let mut extra = expired.clone();
+        extra.records.insert(
+            b"/quervant/v1/control/term".to_vec(),
+            record(b"/quervant/v1/control/term".to_vec(), b"term", 50, 51, 1, 0),
+        );
+        let error = compare_raw_snapshots_allowing_live_expiry(
+            &original.records,
+            &extra.records,
+            &live_key,
+            true,
+        )
+        .expect_err("extra key must fail");
+        assert!(error.contains("unexpected_raw_mutation"), "{error}");
+        assert!(!old_full_image_accepts(&original, &extra));
+
+        // Negative control: durable record mutation without live deletion.
+        let mut durable_only = original.clone();
+        durable_only
+            .records
+            .get_mut(b"/quervant/v1/control/state".as_slice())
+            .unwrap()
+            .value = b"other".to_vec();
+        let error = compare_raw_snapshots_allowing_live_expiry(
+            &original.records,
+            &durable_only.records,
+            &live_key,
+            true,
+        )
+        .expect_err("durable mutation must fail");
+        assert!(error.contains("unexpected_raw_mutation"), "{error}");
+        assert!(!old_full_image_accepts(&original, &durable_only));
+
+        // Negative control: deleting a non-target durable key must fail.
+        let mut other_deleted = original.clone();
+        other_deleted
+            .records
+            .remove(b"/quervant/v1/control/state".as_slice());
+        let error = compare_raw_snapshots_allowing_live_expiry(
+            &original.records,
+            &other_deleted.records,
+            &live_key,
+            true,
+        )
+        .expect_err("non-target deletion must fail");
+        assert!(error.contains("unexpected_raw_mutation"), "{error}");
+
+        // Negative control: unleased live key deletion is never permitted.
+        let mut unleased = original.clone();
+        unleased.records.get_mut(&live_key).unwrap().lease = 0;
+        let mut unleased_deleted = unleased.clone();
+        unleased_deleted.records.remove(&live_key);
+        let error = compare_raw_snapshots_allowing_live_expiry(
+            &unleased.records,
+            &unleased_deleted.records,
+            &live_key,
+            true,
+        )
+        .expect_err("unleased deletion must fail");
+        assert!(error.contains("target_not_lease_bound"), "{error}");
+
+        // Already absent at the adjacent baseline: only full equality passes.
+        let absent = snapshot({
+            let mut records = original.records.clone();
+            records.remove(&live_key);
+            records
+        });
+        assert!(
+            compare_raw_snapshots_allowing_live_expiry(
+                &absent.records,
+                &absent.records,
+                &live_key,
+                false
+            )
+            .is_ok()
+        );
+        let mut absent_changed = absent.clone();
+        absent_changed
+            .records
+            .get_mut(b"/quervant/v1/control/state".as_slice())
+            .unwrap()
+            .value = b"changed".to_vec();
+        let error = compare_raw_snapshots_allowing_live_expiry(
+            &absent.records,
+            &absent_changed.records,
+            &live_key,
+            true,
+        )
+        .expect_err("absent baseline mutation must fail");
+        assert!(error.contains("unexpected_raw_mutation"), "{error}");
+        let mut absent_readded = absent.clone();
+        absent_readded.records.insert(
+            live_key.clone(),
+            original.records.get(&live_key).unwrap().clone(),
+        );
+        let error = compare_raw_snapshots_allowing_live_expiry(
+            &absent.records,
+            &absent_readded.records,
+            &live_key,
+            true,
+        )
+        .expect_err("re-added target must fail");
+        assert!(error.contains("target_added"), "{error}");
+    }
 }
