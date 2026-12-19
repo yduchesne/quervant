@@ -8150,13 +8150,16 @@ async fn activation_harness_driver(
 }
 
 struct ActivationPause {
+    entered: tokio::sync::oneshot::Sender<()>,
     arrived: tokio::sync::oneshot::Sender<()>,
     release: tokio::sync::oneshot::Receiver<()>,
     expiry: Duration,
     expiry_trigger: Option<tokio::sync::oneshot::Receiver<()>>,
+    withhold_arrival: bool,
 }
 
 struct ActivationGateControl {
+    entered: tokio::sync::oneshot::Receiver<()>,
     arrived: tokio::sync::oneshot::Receiver<()>,
     release: tokio::sync::oneshot::Sender<()>,
     expiry_trigger: Option<tokio::sync::oneshot::Sender<()>>,
@@ -8242,8 +8245,29 @@ where
     F: std::future::Future,
     F::Output: std::fmt::Debug,
 {
-    crate::local::test_wait::try_stage_arrival(
+    live_activation_arrival_with_limit(
+        connector,
+        stage,
         ACTIVATION_STAGE_WAIT_BOUND,
+        arrived,
+        parked,
+    )
+    .await
+}
+
+async fn live_activation_arrival_with_limit<F>(
+    connector: &ActivationFaultConnector,
+    stage: &str,
+    limit: Duration,
+    arrived: tokio::sync::oneshot::Receiver<()>,
+    parked: &mut std::pin::Pin<Box<F>>,
+) -> Result<(), String>
+where
+    F: std::future::Future,
+    F::Output: std::fmt::Debug,
+{
+    crate::local::test_wait::try_stage_arrival(
+        limit,
         stage,
         || {
             format!(
@@ -8265,8 +8289,21 @@ async fn wait_live_activation_outcome<F>(
 where
     F: std::future::Future,
 {
+    wait_live_activation_outcome_with_limit(connector, stage, ACTIVATION_STAGE_WAIT_BOUND, parked)
+        .await
+}
+
+async fn wait_live_activation_outcome_with_limit<F>(
+    connector: &ActivationFaultConnector,
+    stage: &str,
+    limit: Duration,
+    parked: F,
+) -> Result<F::Output, String>
+where
+    F: std::future::Future,
+{
     crate::local::test_wait::try_bounded_stage_wait(
-        ACTIVATION_STAGE_WAIT_BOUND,
+        limit,
         stage,
         || {
             format!(
@@ -8303,8 +8340,14 @@ impl ActivationFaultConnector {
         tokio::sync::oneshot::Receiver<()>,
         tokio::sync::oneshot::Sender<()>,
     ) {
-        let control = self.arm_gate_control(Duration::from_secs(60), false);
-        (control.arrived, control.release)
+        let control = self.arm_gate_control_with(Duration::from_secs(60), false, false);
+        let ActivationGateControl {
+            entered: _,
+            arrived,
+            release,
+            expiry_trigger: _,
+        } = control;
+        (arrived, release)
     }
 
     fn arm_gate_control(
@@ -8312,6 +8355,16 @@ impl ActivationFaultConnector {
         expiry: Duration,
         with_expiry_trigger: bool,
     ) -> ActivationGateControl {
+        self.arm_gate_control_with(expiry, with_expiry_trigger, false)
+    }
+
+    fn arm_gate_control_with(
+        &self,
+        expiry: Duration,
+        with_expiry_trigger: bool,
+        withhold_arrival: bool,
+    ) -> ActivationGateControl {
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
         let (arrived_tx, arrived_rx) = tokio::sync::oneshot::channel();
         let (release_tx, release_rx) = tokio::sync::oneshot::channel();
         let (expiry_trigger, expiry_trigger_tx) = if with_expiry_trigger {
@@ -8323,12 +8376,15 @@ impl ActivationFaultConnector {
         let mut slot = self.pause.lock().unwrap();
         assert!(slot.is_none(), "only one activation pause may be armed");
         *slot = Some(ActivationPause {
+            entered: entered_tx,
             arrived: arrived_tx,
             release: release_rx,
             expiry,
             expiry_trigger,
+            withhold_arrival,
         });
         ActivationGateControl {
+            entered: entered_rx,
             arrived: arrived_rx,
             release: release_tx,
             expiry_trigger: expiry_trigger_tx,
@@ -8483,13 +8539,24 @@ impl crate::control::ControlBackend for ActivationFaultBackend {
         Box::pin(async move {
             observation.lock().unwrap().parked_spec = Some(spec.clone());
             if let Some(pause) = pause {
-                let gate = crate::host::test_support::await_stage_release_with_expiry_trigger(
-                    pause.arrived,
-                    pause.release,
-                    pause.expiry,
-                    pause.expiry_trigger,
-                )
-                .await;
+                let _ = pause.entered.send(());
+                let gate = if pause.withhold_arrival {
+                    crate::host::test_support::await_stage_release_withheld_arrival(
+                        pause.arrived,
+                        pause.release,
+                        pause.expiry,
+                        pause.expiry_trigger,
+                    )
+                    .await
+                } else {
+                    crate::host::test_support::await_stage_release_with_expiry_trigger(
+                        pause.arrived,
+                        pause.release,
+                        pause.expiry,
+                        pause.expiry_trigger,
+                    )
+                    .await
+                };
                 observation.lock().unwrap().gate_result = Some(gate);
                 if gate.is_err() {
                     observation.lock().unwrap().wrapper_result =
@@ -10279,6 +10346,8 @@ enum LiveActivationGateCase {
     Released,
     SenderLost,
     Expired,
+    WithheldArrival,
+    WithheldCompletion,
 }
 
 async fn run_activation_live_gate_case(label: &str, case: LiveActivationGateCase) {
@@ -10299,16 +10368,153 @@ async fn run_activation_live_gate_case(label: &str, case: LiveActivationGateCase
     let before_catalog = activation.rig.raw(b"/quervant/v1/catalog/").await;
     let qpub_before = capture_activation_qpub(&activation.rig);
     let objects_before = activation.rig.fixture.list_keys();
-    let control = connector.arm_gate_control(
-        Duration::from_secs(5),
+    let withhold_arrival = case == LiveActivationGateCase::WithheldArrival;
+    let expiry = if matches!(
+        case,
+        LiveActivationGateCase::WithheldArrival | LiveActivationGateCase::WithheldCompletion
+    ) {
+        Duration::from_secs(60)
+    } else {
+        Duration::from_secs(5)
+    };
+    let control = connector.arm_gate_control_with(
+        expiry,
         case == LiveActivationGateCase::Expired,
+        withhold_arrival,
     );
     let ActivationGateControl {
+        entered,
         arrived,
         release,
         expiry_trigger,
     } = control;
     let mut parked = Box::pin(driver.activate_index(request, &pointer, transport.as_ref()));
+
+    if case == LiveActivationGateCase::WithheldArrival {
+        let entry_stage = format!("{label} activation live gate entry");
+        let entry = tokio::time::timeout(
+            ACTIVATION_STAGE_WAIT_BOUND + Duration::from_secs(5),
+            crate::local::test_wait::try_stage_arrival(
+                ACTIVATION_STAGE_WAIT_BOUND,
+                &entry_stage,
+                || {
+                    format!(
+                        "observation={}",
+                        format_activation_observation(&connector.observation())
+                    )
+                },
+                entered,
+                parked.as_mut(),
+            ),
+        )
+        .await;
+        match entry {
+            Ok(Ok(())) => {}
+            other => {
+                drop(parked);
+                drop(release);
+                let _ = driver.resign().await;
+                stop_activation_node_and_finish(activation).await;
+                panic!("activation live gate withheld arrival entry failed: {other:?}");
+            }
+        }
+        let parked_observation = connector.observation();
+        assert_eq!(
+            parked_observation.gate_result, None,
+            "gate result exists only after the gate resolves: {parked_observation:?}"
+        );
+        assert_eq!(
+            parked_observation.wrapper_result, None,
+            "{parked_observation:?}"
+        );
+        assert_eq!(parked_observation.inner_calls, 0, "{parked_observation:?}");
+        assert_eq!(
+            parked_observation.inner_replies, 0,
+            "{parked_observation:?}"
+        );
+        assert_eq!(parked_observation.committed, 0, "{parked_observation:?}");
+        assert_eq!(
+            parked_observation.failed_compares, 0,
+            "{parked_observation:?}"
+        );
+        assert_eq!(parked_observation.inner_errors, 0, "{parked_observation:?}");
+        assert!(connector.parked_spec().is_some(), "gate observed exact txn");
+        assert_eq!(
+            activation.rig.raw(b"/quervant/v1/").await,
+            before_raw,
+            "parked activation performs no etcd write"
+        );
+        assert_catalog_unchanged(
+            &before_catalog,
+            &activation.rig.raw(b"/quervant/v1/catalog/").await,
+            activation_operation(),
+        );
+        assert_activation_qpub_unchanged(&activation.rig, &qpub_before);
+        assert_eq!(activation.rig.fixture.list_keys(), objects_before);
+
+        let stage = format!("{label} activation live gate withheld arrival");
+        let limit = Duration::from_millis(100);
+        let error = tokio::time::timeout(
+            Duration::from_secs(5),
+            live_activation_arrival_with_limit(&connector, &stage, limit, arrived, &mut parked),
+        )
+        .await
+        .expect("outer disposable safety watchdog must not fire before the inner stage bound")
+        .expect_err("retained arrival sender must not satisfy arrival");
+        assert!(
+            error.contains("timed out")
+                && error.contains(&format!("stage={stage}"))
+                && error.contains("observation=")
+                && error.contains("inner_calls=0")
+                && error.contains("inner_replies=0")
+                && error.contains("failed_compares=0")
+                && error.contains("committed=0")
+                && error.contains("inner_errors=0")
+                && error.contains("gate_result=None")
+                && error.contains("wrapper_result=None"),
+            "{error}"
+        );
+        let observation = connector.observation();
+        assert_eq!(observation.gate_result, None, "{observation:?}");
+        assert_eq!(observation.wrapper_result, None, "{observation:?}");
+        assert_eq!(observation.inner_calls, 0, "{observation:?}");
+        assert_eq!(observation.inner_replies, 0, "{observation:?}");
+        assert_eq!(observation.committed, 0, "{observation:?}");
+        assert_eq!(observation.failed_compares, 0, "{observation:?}");
+        assert_eq!(observation.inner_errors, 0, "{observation:?}");
+        assert!(connector.parked_spec().is_some());
+        assert_eq!(
+            activation.rig.raw(b"/quervant/v1/").await,
+            before_raw,
+            "withheld arrival performs no etcd write"
+        );
+        assert_catalog_unchanged(
+            &before_catalog,
+            &activation.rig.raw(b"/quervant/v1/catalog/").await,
+            activation_operation(),
+        );
+        assert!(
+            !before_raw.contains_key(&crate::catalog::store::op_key(activation_operation())),
+            "no receipt on withheld arrival"
+        );
+        assert_activation_qpub_unchanged(&activation.rig, &qpub_before);
+        assert_eq!(activation.rig.fixture.list_keys(), objects_before);
+
+        drop(parked);
+        drop(release);
+        let after_drop = connector.observation();
+        assert_eq!(
+            after_drop.gate_result, None,
+            "dropping the pinned operation must not fabricate a gate result: {after_drop:?}"
+        );
+        assert_eq!(after_drop.wrapper_result, None, "{after_drop:?}");
+        assert_eq!(after_drop.inner_calls, 0, "{after_drop:?}");
+        assert_eq!(after_drop.inner_replies, 0, "{after_drop:?}");
+        let _ = driver.resign().await;
+        stop_activation_node_and_finish(activation).await;
+        return;
+    }
+
     if let Err(error) = live_activation_arrival(
         &connector,
         &format!("{label} activation live gate arrival"),
@@ -10318,6 +10524,7 @@ async fn run_activation_live_gate_case(label: &str, case: LiveActivationGateCase
     .await
     {
         drop(parked);
+        drop(release);
         let _ = driver.resign().await;
         stop_activation_node_and_finish(activation).await;
         panic!("{error}");
@@ -10350,6 +10557,70 @@ async fn run_activation_live_gate_case(label: &str, case: LiveActivationGateCase
     );
     assert_activation_qpub_unchanged(&activation.rig, &qpub_before);
     assert_eq!(activation.rig.fixture.list_keys(), objects_before);
+
+    if case == LiveActivationGateCase::WithheldCompletion {
+        let stage = format!("{label} activation live gate withheld completion");
+        let limit = Duration::from_millis(100);
+        let error = tokio::time::timeout(
+            Duration::from_secs(5),
+            wait_live_activation_outcome_with_limit(&connector, &stage, limit, parked.as_mut()),
+        )
+        .await
+        .expect("outer disposable safety watchdog must not fire before the inner stage bound")
+        .expect_err("retained release sender must stall completion");
+        assert!(
+            error.contains("timed out")
+                && error.contains(&format!("stage={stage}"))
+                && error.contains("observation=")
+                && error.contains("inner_calls=0")
+                && error.contains("inner_replies=0")
+                && error.contains("failed_compares=0")
+                && error.contains("committed=0")
+                && error.contains("inner_errors=0")
+                && error.contains("gate_result=None")
+                && error.contains("wrapper_result=None"),
+            "{error}"
+        );
+        let observation = connector.observation();
+        assert_eq!(observation.gate_result, None, "{observation:?}");
+        assert_eq!(observation.wrapper_result, None, "{observation:?}");
+        assert_eq!(observation.inner_calls, 0, "{observation:?}");
+        assert_eq!(observation.inner_replies, 0, "{observation:?}");
+        assert_eq!(observation.committed, 0, "{observation:?}");
+        assert_eq!(observation.failed_compares, 0, "{observation:?}");
+        assert_eq!(observation.inner_errors, 0, "{observation:?}");
+        assert!(connector.parked_spec().is_some());
+        assert_eq!(
+            activation.rig.raw(b"/quervant/v1/").await,
+            before_raw,
+            "withheld completion performs no etcd write"
+        );
+        assert_catalog_unchanged(
+            &before_catalog,
+            &activation.rig.raw(b"/quervant/v1/catalog/").await,
+            activation_operation(),
+        );
+        assert!(
+            !before_raw.contains_key(&crate::catalog::store::op_key(activation_operation())),
+            "no receipt on withheld completion"
+        );
+        assert_activation_qpub_unchanged(&activation.rig, &qpub_before);
+        assert_eq!(activation.rig.fixture.list_keys(), objects_before);
+
+        drop(parked);
+        drop(release);
+        let after_drop = connector.observation();
+        assert_eq!(
+            after_drop.gate_result, None,
+            "dropping the pinned operation must not fabricate a gate result: {after_drop:?}"
+        );
+        assert_eq!(after_drop.wrapper_result, None, "{after_drop:?}");
+        assert_eq!(after_drop.inner_calls, 0, "{after_drop:?}");
+        assert_eq!(after_drop.inner_replies, 0, "{after_drop:?}");
+        let _ = driver.resign().await;
+        stop_activation_node_and_finish(activation).await;
+        return;
+    }
 
     match case {
         LiveActivationGateCase::Released => {
@@ -10487,6 +10758,9 @@ async fn run_activation_live_gate_case(label: &str, case: LiveActivationGateCase
             assert_eq!(activation.rig.fixture.list_keys(), objects_before);
             drop(release);
         }
+        LiveActivationGateCase::WithheldArrival | LiveActivationGateCase::WithheldCompletion => {
+            unreachable!("withheld activation controls return before the live match")
+        }
     }
     let _ = driver.resign().await;
     stop_activation_node_and_finish(activation).await;
@@ -10621,6 +10895,16 @@ async fn activation_transition_real_r7_race_lost_ack_replay_conflict_and_noop() 
     run_activation_live_gate_case("h3r7-live-release", LiveActivationGateCase::Released).await;
     run_activation_live_gate_case("h3r7-live-loss", LiveActivationGateCase::SenderLost).await;
     run_activation_live_gate_case("h3r7-live-expiry", LiveActivationGateCase::Expired).await;
+    run_activation_live_gate_case(
+        "h3r7-live-withheld-arrival",
+        LiveActivationGateCase::WithheldArrival,
+    )
+    .await;
+    run_activation_live_gate_case(
+        "h3r7-live-withheld-completion",
+        LiveActivationGateCase::WithheldCompletion,
+    )
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -11187,143 +11471,6 @@ async fn activation_stage_gate_withheld_arrival_and_completion_are_bounded() {
     .await;
     assert!(waiter.is_finished());
     drop(release_tx);
-}
-
-#[tokio::test]
-async fn activation_live_gate_withheld_arrival_and_completion_are_bounded() {
-    use crate::host::test_support::StageGateError;
-    use std::sync::atomic::{AtomicBool, Ordering};
-
-    struct PendingWithDrop {
-        dropped: Arc<AtomicBool>,
-    }
-
-    impl std::future::Future for PendingWithDrop {
-        type Output = Result<(), ()>;
-
-        fn poll(
-            self: std::pin::Pin<&mut Self>,
-            _context: &mut std::task::Context<'_>,
-        ) -> std::task::Poll<Self::Output> {
-            std::task::Poll::Pending
-        }
-    }
-
-    impl Drop for PendingWithDrop {
-        fn drop(&mut self) {
-            self.dropped.store(true, Ordering::SeqCst);
-        }
-    }
-
-    let limit = Duration::from_millis(100);
-    let snapshot = ActivationInnerObservationSnapshot {
-        inner_calls: 0,
-        inner_replies: 0,
-        failed_compares: 0,
-        committed: 0,
-        inner_errors: 0,
-        last_reply_succeeded: None,
-        gate_result: Some(Err(StageGateError::SenderLost)),
-        wrapper_result: Some(ActivationWrapperResult::ErrUnavailable),
-    };
-    let diagnostic = || format!("observation={}", format_activation_observation(&snapshot));
-
-    let dropped = Arc::new(AtomicBool::new(false));
-    let (arrived_tx, arrived_rx) = tokio::sync::oneshot::channel::<()>();
-    let mut parked = Box::pin(PendingWithDrop {
-        dropped: Arc::clone(&dropped),
-    });
-    let error = tokio::time::timeout(
-        Duration::from_secs(5),
-        crate::local::test_wait::try_stage_arrival(
-            limit,
-            "activation live gate withheld arrival",
-            diagnostic,
-            arrived_rx,
-            parked.as_mut(),
-        ),
-    )
-    .await
-    .expect("outer disposable safety watchdog must not fire before the inner stage bound")
-    .expect_err("retained arrival sender must not satisfy arrival");
-    assert!(
-        error.contains("timed out")
-            && error.contains("stage=activation live gate withheld arrival")
-            && error.contains("inner_calls=0")
-            && error.contains("gate_result=Some(Err(SenderLost))")
-            && error.contains("wrapper_result=Some(ErrUnavailable)"),
-        "{error}"
-    );
-    assert!(
-        !dropped.load(Ordering::SeqCst),
-        "pinned operation remains live until explicit drop"
-    );
-    drop(parked);
-    assert!(
-        dropped.load(Ordering::SeqCst),
-        "pinned operation dropped before fixture cleanup"
-    );
-    drop(arrived_tx);
-
-    let (arrived_tx, arrived_rx) = tokio::sync::oneshot::channel::<()>();
-    let mut ready = Box::pin(std::future::ready(()));
-    let error = crate::local::test_wait::try_stage_arrival(
-        limit,
-        "activation live gate premature completion",
-        diagnostic,
-        arrived_rx,
-        ready.as_mut(),
-    )
-    .await
-    .expect_err("premature completion must be reported at arrival");
-    assert!(
-        error.contains("stage completed before arrival")
-            && error.contains("stage=activation live gate premature completion")
-            && error.contains("completion=()")
-            && error.contains("gate_result=Some(Err(SenderLost))"),
-        "{error}"
-    );
-    drop(arrived_tx);
-
-    let dropped = Arc::new(AtomicBool::new(false));
-    let (arrived_tx, arrived_rx) = tokio::sync::oneshot::channel::<()>();
-    let mut parked = Box::pin(PendingWithDrop {
-        dropped: Arc::clone(&dropped),
-    });
-    arrived_tx.send(()).expect("stage arrival");
-    crate::local::test_wait::try_stage_arrival(
-        ACTIVATION_STAGE_WAIT_BOUND,
-        "activation live gate withheld completion arrival",
-        diagnostic,
-        arrived_rx,
-        parked.as_mut(),
-    )
-    .await
-    .expect("arrival precedes stalled completion");
-    let error = tokio::time::timeout(
-        Duration::from_secs(5),
-        crate::local::test_wait::try_bounded_stage_wait(
-            limit,
-            "activation live gate withheld completion",
-            diagnostic,
-            parked,
-        ),
-    )
-    .await
-    .expect("outer disposable safety watchdog must not fire before the inner stage bound")
-    .expect_err("stalled result must time out at its own stage");
-    assert!(
-        error.contains("timed out")
-            && error.contains("stage=activation live gate withheld completion")
-            && error.contains("inner_calls=0")
-            && error.contains("gate_result=Some(Err(SenderLost))")
-            && error.contains("wrapper_result=Some(ErrUnavailable)"),
-        "{error}"
-    );
-    assert!(
-        dropped.load(Ordering::SeqCst),
-        "stalled pinned operation dropped on timeout before fixture cleanup"
-    );
 }
 
 struct TestFrameSource {

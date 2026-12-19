@@ -2311,11 +2311,34 @@ pub(crate) async fn await_stage_release(
 /// enters the real timeout branch against the still-pending release receiver.
 pub(crate) async fn await_stage_release_with_expiry_trigger(
     arrived: tokio::sync::oneshot::Sender<()>,
-    mut release: tokio::sync::oneshot::Receiver<()>,
+    release: tokio::sync::oneshot::Receiver<()>,
     expiry: Duration,
     expiry_trigger: Option<tokio::sync::oneshot::Receiver<()>>,
 ) -> Result<(), StageGateError> {
     let _ = arrived.send(());
+    await_stage_release_after_signal(release, expiry, expiry_trigger).await
+}
+
+/// Wait on the same real release/expiry controls while retaining an unsent
+/// arrival sender, so an arrival consumer remains pending until the gate itself
+/// resolves or is dropped.
+pub(crate) async fn await_stage_release_withheld_arrival(
+    arrived: tokio::sync::oneshot::Sender<()>,
+    release: tokio::sync::oneshot::Receiver<()>,
+    expiry: Duration,
+    expiry_trigger: Option<tokio::sync::oneshot::Receiver<()>>,
+) -> Result<(), StageGateError> {
+    let retained_arrival_sender = arrived;
+    let result = await_stage_release_after_signal(release, expiry, expiry_trigger).await;
+    drop(retained_arrival_sender);
+    result
+}
+
+async fn await_stage_release_after_signal(
+    mut release: tokio::sync::oneshot::Receiver<()>,
+    expiry: Duration,
+    expiry_trigger: Option<tokio::sync::oneshot::Receiver<()>>,
+) -> Result<(), StageGateError> {
     let Some(mut trigger) = expiry_trigger else {
         return match tokio::time::timeout(expiry, &mut release).await {
             Ok(Ok(())) => Ok(()),

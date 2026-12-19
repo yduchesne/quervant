@@ -430,6 +430,25 @@ impl NativeRig {
             .map(|version| version.value.clone())
     }
 
+    /// Safe numeric leader-key observation for child-side proof diagnostics.
+    pub(super) fn leader_key_observation(&self) -> (u64, u64, u64, u64) {
+        let key = leader_key();
+        let model = self.model.lock().unwrap();
+        let Some(version) = model.current(&key) else {
+            return (0, 0, 0, 0);
+        };
+        let lease = u64::try_from(version.lease).unwrap_or(0);
+        match crate::control::decode_leader(&version.value, cid().as_bytes(), NATIVE) {
+            Ok(record) => (
+                1,
+                lease,
+                u64::try_from(record.lease_id).unwrap_or(0),
+                record.term.get(),
+            ),
+            Err(_) => (1, lease, 0, 0),
+        }
+    }
+
     pub(super) fn seed_model(&self, key: &[u8], bytes: &[u8]) {
         let at = self.model.lock().unwrap().revision + 1;
         self.model
@@ -2731,6 +2750,130 @@ async fn publication_service_n5_expired_proof_failed_renewal_keeps_admission_clo
     );
     assert_eq!(rig.service.stats().publish_dispatched(), 1);
     assert_eq!(rig.objects.swaps.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        rig.pointer()
+            .committed()
+            .expect("committed generation")
+            .publication_id(),
+        attempt.publication_id()
+    );
+    assert_eq!(rig.service.active_work(), 0);
+}
+
+#[tokio::test]
+async fn publication_service_t6_local_proof_validity_boundary_refuses_then_fresh_proof_renews() {
+    let mut rig = NativeRig::ready("t6-proof-boundary").await;
+    let live_before = {
+        let coordinator = rig.service.coordinator_for_test().lock().await;
+        coordinator.has_live_session()
+    };
+    assert!(live_before, "service must start with a live local proof");
+    let leader_key = leader_key();
+    let leader_before_bytes = rig.model_value(&leader_key).expect("leader key exists");
+    let leader_before =
+        crate::control::decode_leader(&leader_before_bytes, cid().as_bytes(), NATIVE)
+            .expect("valid leader record");
+    let prepared = rig.prepare(RemoteBaseGeneration::Empty, "a", 1).await;
+    let attempt = rig.attempt(
+        rig.pointer().revision().get(),
+        RemoteBaseGeneration::Empty,
+        &prepared,
+        0xa1,
+    );
+    let pointer_before = rig.pointer_bytes();
+    let etcd_before = rig.etcd_image();
+    rig.objects.reset();
+
+    // Cross the exact local proof validity bound (15s lease minus 3s margin).
+    tokio::time::pause();
+    tokio::time::advance(std::time::Duration::from_secs(12) + std::time::Duration::from_nanos(1))
+        .await;
+    let live_after_advance = {
+        let coordinator = rig.service.coordinator_for_test().lock().await;
+        coordinator.has_live_session()
+    };
+    assert!(
+        !live_after_advance,
+        "the 12-second local validity bound must have expired"
+    );
+    assert_eq!(
+        rig.model_value(&leader_key).as_deref(),
+        Some(leader_before_bytes.as_slice()),
+        "aged local proof leaves the authoritative leader key identity unchanged"
+    );
+    let refused = rig.service.renew().await;
+    assert!(
+        matches!(&refused, RenewalOutcome::Failed(ControlError::LeaseLost)),
+        "aged local proof must refuse renewal with exact LeaseLost, got {refused:?}"
+    );
+    assert_eq!(
+        rig.service.stats().renewals(),
+        0,
+        "aged refusal is not counted as an established proof"
+    );
+    let publish_before = rig.service.stats().publish_dispatched();
+    let publish_error = rig
+        .publish(
+            &rig.leaves[0].clone(),
+            &header(CAP_PUBLISH_GENERATION_V1, 0x57),
+            attempt.clone(),
+        )
+        .await
+        .expect_err("aged proof keeps publication fenced before dispatch");
+    assert_eq!(publish_error.code(), crate::service::ErrorCode::Unavailable);
+    assert_eq!(
+        rig.service.stats().publish_dispatched(),
+        publish_before,
+        "aged proof refusal reaches no D04 dispatch"
+    );
+    assert_eq!(rig.objects.counts(), (0, 0, 0));
+    assert_eq!(rig.pointer_bytes(), pointer_before);
+    assert_eq!(rig.etcd_image(), etcd_before);
+
+    // Fresh-proof positive pair: expire only the remote leader lease, acquire
+    // a new distinct live proof, then publish the original candidate once.
+    rig.expire_leader_lease();
+    let fresh = rig.service.renew().await;
+    assert!(
+        matches!(
+            &fresh,
+            RenewalOutcome::Renewed(CoordinatorTick::Acquired { .. })
+        ),
+        "fresh leader lease must acquire a new proof, got {fresh:?}"
+    );
+    assert_eq!(rig.service.stats().renewals(), 1);
+    let live_after_fresh = {
+        let coordinator = rig.service.coordinator_for_test().lock().await;
+        coordinator.has_live_session()
+    };
+    assert!(
+        live_after_fresh,
+        "fresh renewal must leave a live local proof"
+    );
+    let leader_after_bytes = rig
+        .model_value(&leader_key)
+        .expect("fresh leader key exists");
+    let leader_after = crate::control::decode_leader(&leader_after_bytes, cid().as_bytes(), NATIVE)
+        .expect("fresh leader record");
+    assert_ne!(
+        leader_after.lease_id, leader_before.lease_id,
+        "fresh proof carries a distinct newly granted leader lease identity"
+    );
+    tokio::time::resume();
+    let outcome = rig
+        .publish(
+            &rig.leaves[0].clone(),
+            &header(CAP_PUBLISH_GENERATION_V1, 0x58),
+            attempt.clone(),
+        )
+        .await
+        .expect("fresh proof admits publication");
+    assert!(matches!(
+        completed(&outcome),
+        PublicationCallResult::Completed(ReconcileOutcome::CommittedCurrent)
+    ));
+    assert_eq!(rig.service.stats().publish_dispatched(), 1);
+    assert_eq!(rig.objects.counts().1, 1);
     assert_eq!(
         rig.pointer()
             .committed()
