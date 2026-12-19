@@ -138,6 +138,136 @@ pub(crate) mod test_wait {
         }
     }
 
+    /// Abort-on-drop ownership for one spawned test task. Ordinary failure
+    /// paths explicitly abort and reap before panicking; unexpected unwinding
+    /// still requests cancellation during Drop.
+    pub(crate) struct OwnedTask<T> {
+        handle: Option<tokio::task::JoinHandle<T>>,
+    }
+
+    impl<T> OwnedTask<T> {
+        pub(crate) fn new(handle: tokio::task::JoinHandle<T>) -> Self {
+            Self {
+                handle: Some(handle),
+            }
+        }
+
+        pub(crate) fn handle_mut(&mut self) -> &mut tokio::task::JoinHandle<T> {
+            self.handle
+                .as_mut()
+                .expect("owned task handle remains available until completion")
+        }
+
+        pub(crate) fn is_finished(&self) -> bool {
+            self.handle
+                .as_ref()
+                .is_some_and(tokio::task::JoinHandle::is_finished)
+        }
+    }
+
+    impl<T> Drop for OwnedTask<T> {
+        fn drop(&mut self) {
+            if let Some(handle) = self.handle.take() {
+                handle.abort();
+            }
+        }
+    }
+
+    /// Bound one exact test stage with a real-clock deadline that still wakes
+    /// under paused Tokio time. The deadline starts once and is not reset by
+    /// intermediate notifications.
+    pub(crate) async fn try_bounded_stage_wait<F: std::future::Future>(
+        limit: Duration,
+        stage: &str,
+        diagnostic: impl FnOnce() -> String,
+        future: F,
+    ) -> Result<F::Output, String> {
+        let mut deadline = Deadline::new(limit);
+        let future = future;
+        tokio::pin!(future);
+        tokio::select! {
+            output = &mut future => Ok(output),
+            () = deadline.expired() => Err(format!(
+                "stage wait timed out after {limit:?}: stage={stage} last_state={}",
+                diagnostic()
+            )),
+        }
+    }
+
+    pub(crate) async fn bounded_stage_wait<F: std::future::Future>(
+        limit: Duration,
+        stage: &str,
+        diagnostic: impl FnOnce() -> String,
+        future: F,
+    ) -> F::Output {
+        try_bounded_stage_wait(limit, stage, diagnostic, future)
+            .await
+            .unwrap_or_else(|error| panic!("{error}"))
+    }
+
+    /// Wait for one exact stage arrival while selecting against premature
+    /// completion of the same owned future and one real-clock deadline.
+    pub(crate) async fn try_stage_arrival<F>(
+        limit: Duration,
+        stage: &str,
+        diagnostic: impl FnOnce() -> String,
+        mut arrived: tokio::sync::oneshot::Receiver<()>,
+        future: F,
+    ) -> Result<(), String>
+    where
+        F: std::future::Future,
+        F::Output: std::fmt::Debug,
+    {
+        let mut deadline = Deadline::new(limit);
+        let future = future;
+        tokio::pin!(future);
+        tokio::select! {
+            biased;
+            completion = &mut future => Err(format!(
+                "stage completed before arrival: stage={stage} completion={completion:?} last_state={}",
+                diagnostic()
+            )),
+            arrived = &mut arrived => match arrived {
+                Ok(()) => Ok(()),
+                Err(_) => Err(format!(
+                    "stage arrival sender lost: stage={stage} last_state={}",
+                    diagnostic()
+                )),
+            },
+            () = deadline.expired() => Err(format!(
+                "stage wait timed out after {limit:?}: stage={stage} last_state={}",
+                diagnostic()
+            )),
+        }
+    }
+
+    pub(crate) async fn abort_and_reap_stage_task<T: Send + 'static>(
+        handle: &mut tokio::task::JoinHandle<T>,
+        limit: Duration,
+        stage: &str,
+        diagnostic: impl FnOnce() -> String,
+    ) {
+        handle.abort();
+        let mut deadline = Deadline::new(limit);
+        tokio::select! {
+            outcome = &mut *handle => match outcome {
+                Err(error) if error.is_cancelled() => {}
+                Err(error) => panic!(
+                    "{stage}: checked abort join failed: {error:?} last_state={}",
+                    diagnostic()
+                ),
+                Ok(_) => panic!(
+                    "{stage}: expected an aborted stage task but it completed last_state={}",
+                    diagnostic()
+                ),
+            },
+            () = deadline.expired() => panic!(
+                "{stage}: aborted stage task did not terminate within {limit:?} last_state={}",
+                diagnostic()
+            ),
+        }
+    }
+
     pub(crate) async fn wait_settled(
         owner: &LocalOwner,
         id: LocalOperationId,

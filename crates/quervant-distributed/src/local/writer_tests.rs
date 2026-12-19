@@ -557,6 +557,8 @@ enum FakeReconcileMode {
 struct FakePublishPause {
     arrived: oneshot::Sender<()>,
     release: oneshot::Receiver<()>,
+    withhold_arrival: bool,
+    entered: Option<oneshot::Sender<()>>,
 }
 
 struct FakeAuthority {
@@ -610,8 +612,30 @@ impl FakeAuthority {
         *self.publish_pause.lock().unwrap() = Some(FakePublishPause {
             arrived,
             release: release_rx,
+            withhold_arrival: false,
+            entered: None,
         });
         (arrived_rx, release)
+    }
+
+    #[cfg(test)]
+    fn arm_publish_pause_withheld_arrival(
+        &self,
+    ) -> (
+        oneshot::Receiver<()>,
+        oneshot::Sender<()>,
+        oneshot::Receiver<()>,
+    ) {
+        let (arrived, arrived_rx) = oneshot::channel();
+        let (entered, entered_rx) = oneshot::channel();
+        let (release, release_rx) = oneshot::channel();
+        *self.publish_pause.lock().unwrap() = Some(FakePublishPause {
+            arrived,
+            release: release_rx,
+            withhold_arrival: true,
+            entered: Some(entered),
+        });
+        (arrived_rx, release, entered_rx)
     }
 
     fn publish_calls(&self) -> u64 {
@@ -768,7 +792,12 @@ impl WriterPublicationTransport for FakeAuthority {
             if mode == FakePublishMode::HoldUntilCancel {
                 let pause = self.publish_pause.lock().unwrap().take();
                 if let Some(pause) = pause {
-                    let _ = pause.arrived.send(());
+                    if let Some(entered) = pause.entered {
+                        let _ = entered.send(());
+                    }
+                    if !pause.withhold_arrival {
+                        let _ = pause.arrived.send(());
+                    }
                     tokio::select! {
                         biased;
                         () = cancel.cancelled() => {
@@ -793,7 +822,12 @@ impl WriterPublicationTransport for FakeAuthority {
             } else {
                 let pause = self.publish_pause.lock().unwrap().take();
                 if let Some(pause) = pause {
-                    let _ = pause.arrived.send(());
+                    if let Some(entered) = pause.entered {
+                        let _ = entered.send(());
+                    }
+                    if !pause.withhold_arrival {
+                        let _ = pause.arrived.send(());
+                    }
                     let _ = pause.release.await;
                 }
             }
@@ -1527,6 +1561,39 @@ async fn owner_wait_released(world: &World, operation: super::LocalOperationId) 
     )
     .await
     .unwrap_or_else(|error| panic!("{error}"));
+}
+
+const WRITER_PUB_T3_STAGE_WAIT_BOUND: Duration = super::test_wait::LOCAL_WAIT_BOUND;
+
+fn writer_pub_t3_stage_state(world: &World, target: Assignment, stage: &str) -> String {
+    let owner = world.lifecycle.owner().snapshot();
+    format!(
+        "stage={stage} shard={:?} assignment={target:?} last_owner_snapshot={owner:?} core_opens={} uploads={} publish_calls={} reconcile_calls={} cas_applied={}",
+        target.shard(),
+        world.lifecycle.core_opens(),
+        world.store.puts(),
+        world.authority.publish_calls(),
+        world.authority.reconcile_calls(),
+        world.authority.cas_applied(),
+    )
+}
+
+async fn writer_pub_t3_await_arrival(
+    world: &World,
+    target: Assignment,
+    first: &mut super::test_wait::OwnedTask<Result<WriterOperationOutcome, WriterOperationError>>,
+    arrived: oneshot::Receiver<()>,
+    stage: &str,
+    limit: Duration,
+) -> Result<(), String> {
+    super::test_wait::try_stage_arrival(
+        limit,
+        stage,
+        || writer_pub_t3_stage_state(world, target, stage),
+        arrived,
+        first.handle_mut(),
+    )
+    .await
 }
 
 async fn wait_assignment_released(world: &World, assignment: Assignment) {
@@ -6007,14 +6074,32 @@ async fn writer_pub_t3_materialization_limit_pending_serialization_and_competing
 
     let (arrived, release) = world.authority.arm_publish_pause();
     let first_lifecycle = Arc::clone(&world.lifecycle);
-    let first = tokio::spawn(async move {
+    let mut first = super::test_wait::OwnedTask::new(tokio::spawn(async move {
         first_lifecycle
             .operate_write(target_a, Some(insert_batch("a1", "alpha")))
             .await
-    });
-    arrived
-        .await
-        .expect("first publish parked after preparation");
+    }));
+    if let Err(error) = writer_pub_t3_await_arrival(
+        &world,
+        target_a,
+        &mut first,
+        arrived,
+        "writer_pub_t3 first publication arrival",
+        WRITER_PUB_T3_STAGE_WAIT_BOUND,
+    )
+    .await
+    {
+        if !first.is_finished() {
+            super::test_wait::abort_and_reap_stage_task(
+                first.handle_mut(),
+                WRITER_PUB_T3_STAGE_WAIT_BOUND,
+                "writer_pub_t3 first publication arrival cleanup",
+                || writer_pub_t3_stage_state(&world, target_a, "first publication arrival cleanup"),
+            )
+            .await;
+        }
+        panic!("{error}");
+    }
     assert_eq!(world.authority.publish_calls(), 1);
     assert_eq!(world.authority.cas_applied(), 0);
     assert_eq!(
@@ -6094,15 +6179,54 @@ async fn writer_pub_t3_materialization_limit_pending_serialization_and_competing
     );
 
     release.send(()).expect("release first publish");
-    let first_outcome = first.await.expect("first join").expect("first result");
+    let first_join = match super::test_wait::try_bounded_stage_wait(
+        WRITER_PUB_T3_STAGE_WAIT_BOUND,
+        "writer_pub_t3 first publication completion",
+        || writer_pub_t3_stage_state(&world, target_a, "first publication completion"),
+        first.handle_mut(),
+    )
+    .await
+    {
+        Ok(joined) => joined,
+        Err(error) => {
+            drop(second);
+            if !first.is_finished() {
+                super::test_wait::abort_and_reap_stage_task(
+                    first.handle_mut(),
+                    WRITER_PUB_T3_STAGE_WAIT_BOUND,
+                    "writer_pub_t3 first publication completion cleanup",
+                    || {
+                        writer_pub_t3_stage_state(
+                            &world,
+                            target_a,
+                            "first publication completion cleanup",
+                        )
+                    },
+                )
+                .await;
+            }
+            panic!("{error}");
+        }
+    };
+    let first_outcome = first_join.expect("first join").expect("first result");
     assert!(matches!(
         first_outcome,
         WriterOperationOutcome::Confirmed { generation: 1, .. }
     ));
-    let second_outcome = second.await.expect("second result");
+    let second_outcome = match super::test_wait::try_bounded_stage_wait(
+        WRITER_PUB_T3_STAGE_WAIT_BOUND,
+        "writer_pub_t3 second publication completion",
+        || writer_pub_t3_stage_state(&world, target_a, "second publication completion"),
+        second,
+    )
+    .await
+    {
+        Ok(result) => result,
+        Err(error) => panic!("{error}"),
+    };
     assert!(matches!(
         second_outcome,
-        WriterOperationOutcome::Confirmed { generation: 2, .. }
+        Ok(WriterOperationOutcome::Confirmed { generation: 2, .. })
     ));
     assert_eq!(world.authority.cas_applied(), 2);
     assert_eq!(world.lifecycle.core_opens(), opens + 1, "one rollover open");
@@ -6149,24 +6273,104 @@ async fn writer_pub_t3_materialization_limit_pending_serialization_and_competing
     );
     let (arrived, release) = first_world.authority.arm_publish_pause();
     let old_lifecycle = Arc::clone(&first_world.lifecycle);
-    let old_call = tokio::spawn(async move {
+    let mut old_call = super::test_wait::OwnedTask::new(tokio::spawn(async move {
         old_lifecycle
             .operate_write(target_a, Some(insert_batch("old", "epsilon")))
             .await
-    });
-    arrived.await.expect("old attempt parked before CAS");
-    let winner = second_world
-        .lifecycle
-        .operate_write(target_a, Some(insert_batch("winner", "omega")))
-        .await
-        .expect("winner publication");
+    }));
+    if let Err(error) = writer_pub_t3_await_arrival(
+        &first_world,
+        target_a,
+        &mut old_call,
+        arrived,
+        "writer_pub_t3 competing old-attempt arrival",
+        WRITER_PUB_T3_STAGE_WAIT_BOUND,
+    )
+    .await
+    {
+        if !old_call.is_finished() {
+            super::test_wait::abort_and_reap_stage_task(
+                old_call.handle_mut(),
+                WRITER_PUB_T3_STAGE_WAIT_BOUND,
+                "writer_pub_t3 competing old-attempt arrival cleanup",
+                || {
+                    writer_pub_t3_stage_state(
+                        &first_world,
+                        target_a,
+                        "competing old-attempt arrival cleanup",
+                    )
+                },
+            )
+            .await;
+        }
+        panic!("{error}");
+    }
+    let winner = match super::test_wait::try_bounded_stage_wait(
+        WRITER_PUB_T3_STAGE_WAIT_BOUND,
+        "writer_pub_t3 competing winner completion",
+        || writer_pub_t3_stage_state(&second_world, target_a, "competing winner completion"),
+        second_world
+            .lifecycle
+            .operate_write(target_a, Some(insert_batch("winner", "omega"))),
+    )
+    .await
+    {
+        Ok(result) => result,
+        Err(error) => {
+            drop(release);
+            if !old_call.is_finished() {
+                super::test_wait::abort_and_reap_stage_task(
+                    old_call.handle_mut(),
+                    WRITER_PUB_T3_STAGE_WAIT_BOUND,
+                    "writer_pub_t3 competing winner completion cleanup",
+                    || {
+                        writer_pub_t3_stage_state(
+                            &first_world,
+                            target_a,
+                            "competing winner completion cleanup",
+                        )
+                    },
+                )
+                .await;
+            }
+            panic!("{error}");
+        }
+    }
+    .expect("winner publication");
     assert!(matches!(
         winner,
         WriterOperationOutcome::Confirmed { generation: 1, .. }
     ));
     release.send(()).expect("release losing old attempt");
-    let loser = old_call
-        .await
+    let loser_join = match super::test_wait::try_bounded_stage_wait(
+        WRITER_PUB_T3_STAGE_WAIT_BOUND,
+        "writer_pub_t3 competing loser completion",
+        || writer_pub_t3_stage_state(&first_world, target_a, "competing loser completion"),
+        old_call.handle_mut(),
+    )
+    .await
+    {
+        Ok(joined) => joined,
+        Err(error) => {
+            if !old_call.is_finished() {
+                super::test_wait::abort_and_reap_stage_task(
+                    old_call.handle_mut(),
+                    WRITER_PUB_T3_STAGE_WAIT_BOUND,
+                    "writer_pub_t3 competing loser completion cleanup",
+                    || {
+                        writer_pub_t3_stage_state(
+                            &first_world,
+                            target_a,
+                            "competing loser completion cleanup",
+                        )
+                    },
+                )
+                .await;
+            }
+            panic!("{error}");
+        }
+    };
+    let loser = loser_join
         .expect("loser join")
         .expect("loser typed outcome");
     assert_eq!(loser, WriterOperationOutcome::Rejected);
@@ -6198,6 +6402,249 @@ async fn writer_pub_t3_materialization_limit_pending_serialization_and_competing
         losing_attempt.candidate().manifest().digest.to_hex()
     );
     assert!(fake.contains(&ObjectKey::parse(losing_manifest_key).unwrap()));
+}
+
+#[tokio::test]
+async fn writer_pub_t3_withheld_arrival_and_completion_are_bounded_and_cleaned() {
+    let limit = Duration::from_millis(100);
+    let target = assignment(0);
+
+    // Withheld arrival: the publish handler reaches the paused stage and
+    // retains the arrival sender without sending its event. The stage wait
+    // times out with exact work counters and no forbidden extra work.
+    let arrival_world = World::new("pub-t3-withheld-arrival", false, 2, 1).await;
+    assert_eq!(
+        arrival_world.lifecycle.reconcile(target).await.unwrap(),
+        WriterObservation::Empty
+    );
+    let opens_before = arrival_world.lifecycle.core_opens();
+    let (arrived, release, entered) = arrival_world.authority.arm_publish_pause_withheld_arrival();
+    let first_lifecycle = Arc::clone(&arrival_world.lifecycle);
+    let mut first = super::test_wait::OwnedTask::new(tokio::spawn(async move {
+        first_lifecycle
+            .operate_write(target, Some(insert_batch("a1", "alpha")))
+            .await
+    }));
+    super::test_wait::try_bounded_stage_wait(
+        super::test_wait::LOCAL_WAIT_BOUND,
+        "writer_pub_t3 withheld arrival stage entry",
+        || writer_pub_t3_stage_state(&arrival_world, target, "withheld arrival stage entry"),
+        entered,
+    )
+    .await
+    .expect("withheld arrival stage entry bound")
+    .expect("publish handler reached paused stage");
+    let entered_state = writer_pub_t3_stage_state(&arrival_world, target, "withheld arrival stage");
+    assert_eq!(arrival_world.authority.publish_calls(), 1);
+    assert_eq!(arrival_world.authority.cas_applied(), 0);
+    assert_eq!(arrival_world.lifecycle.core_opens(), opens_before);
+    let puts_at_stage = arrival_world.store.puts();
+    assert!(
+        puts_at_stage > 0,
+        "prepared candidate uploads reached publish: {puts_at_stage}"
+    );
+    assert_eq!(
+        arrival_world
+            .lifecycle
+            .owner()
+            .snapshot()
+            .held
+            .materialization_slots(),
+        1
+    );
+    let error = tokio::time::timeout(
+        Duration::from_secs(5),
+        writer_pub_t3_await_arrival(
+            &arrival_world,
+            target,
+            &mut first,
+            arrived,
+            "writer_pub_t3 withheld arrival",
+            limit,
+        ),
+    )
+    .await
+    .expect("outer disposable safety watchdog must not fire before the inner stage bound")
+    .expect_err("retained arrival sender must not satisfy arrival");
+    assert!(
+        error.contains("timed out")
+            && error.contains("stage=writer_pub_t3 withheld arrival")
+            && error.contains("publish_calls=1")
+            && error.contains("cas_applied=0")
+            && error.contains(&format!("uploads={puts_at_stage}"))
+            && error.contains(&format!("core_opens={opens_before}"))
+            && error.contains("last_owner_snapshot="),
+        "{error}"
+    );
+    let after_timeout_state =
+        writer_pub_t3_stage_state(&arrival_world, target, "withheld arrival after timeout");
+    assert!(
+        after_timeout_state
+            .contains(&entered_state[entered_state.find("last_owner_snapshot=").unwrap()..]),
+        "no work changed during withheld arrival wait: before={entered_state} after={after_timeout_state}"
+    );
+    assert_eq!(arrival_world.authority.publish_calls(), 1);
+    assert_eq!(arrival_world.authority.cas_applied(), 0);
+    assert_eq!(arrival_world.store.puts(), puts_at_stage);
+    assert_eq!(arrival_world.lifecycle.core_opens(), opens_before);
+    assert!(!first.is_finished(), "withheld arrival owner still parked");
+    super::test_wait::abort_and_reap_stage_task(
+        first.handle_mut(),
+        super::test_wait::LOCAL_WAIT_BOUND,
+        "writer_pub_t3 withheld arrival cleanup",
+        || writer_pub_t3_stage_state(&arrival_world, target, "withheld arrival cleanup"),
+    )
+    .await;
+    assert!(first.is_finished(), "aborted arrival owner reaped");
+    drop(release);
+
+    // Post-arrival stalled completion: arrival succeeds, the release sender is
+    // retained, and the first spawned join times out with last owner and work
+    // counters. No extra publication or CAS occurs before cleanup.
+    let completion_world = World::new("pub-t3-stalled-completion", false, 2, 1).await;
+    assert_eq!(
+        completion_world.lifecycle.reconcile(target).await.unwrap(),
+        WriterObservation::Empty
+    );
+    let (arrived, release) = completion_world.authority.arm_publish_pause();
+    let first_lifecycle = Arc::clone(&completion_world.lifecycle);
+    let mut first = super::test_wait::OwnedTask::new(tokio::spawn(async move {
+        first_lifecycle
+            .operate_write(target, Some(insert_batch("a1", "alpha")))
+            .await
+    }));
+    writer_pub_t3_await_arrival(
+        &completion_world,
+        target,
+        &mut first,
+        arrived,
+        "writer_pub_t3 stalled completion arrival",
+        super::test_wait::LOCAL_WAIT_BOUND,
+    )
+    .await
+    .expect("arrival precedes stalled completion");
+    let completion_puts = completion_world.store.puts();
+    let completion_opens = completion_world.lifecycle.core_opens();
+    let error = tokio::time::timeout(
+        Duration::from_secs(5),
+        super::test_wait::try_bounded_stage_wait(
+            limit,
+            "writer_pub_t3 stalled first completion",
+            || writer_pub_t3_stage_state(&completion_world, target, "stalled first completion"),
+            first.handle_mut(),
+        ),
+    )
+    .await
+    .expect("outer disposable safety watchdog must not fire before the inner stage bound")
+    .expect_err("retained release must stall first completion");
+    assert!(
+        error.contains("timed out")
+            && error.contains("stage=writer_pub_t3 stalled first completion")
+            && error.contains("publish_calls=1")
+            && error.contains("cas_applied=0")
+            && error.contains(&format!("uploads={completion_puts}"))
+            && error.contains(&format!("core_opens={completion_opens}"))
+            && error.contains("last_owner_snapshot="),
+        "{error}"
+    );
+    assert_eq!(completion_world.authority.publish_calls(), 1);
+    assert_eq!(completion_world.authority.cas_applied(), 0);
+    assert_eq!(completion_world.store.puts(), completion_puts);
+    assert_eq!(completion_world.lifecycle.core_opens(), completion_opens);
+    assert_eq!(
+        completion_world
+            .lifecycle
+            .owner()
+            .snapshot()
+            .held
+            .materialization_slots(),
+        1
+    );
+    super::test_wait::abort_and_reap_stage_task(
+        first.handle_mut(),
+        super::test_wait::LOCAL_WAIT_BOUND,
+        "writer_pub_t3 stalled first completion cleanup",
+        || writer_pub_t3_stage_state(&completion_world, target, "stalled first cleanup"),
+    )
+    .await;
+    assert!(first.is_finished(), "aborted completion owner reaped");
+    drop(release);
+
+    // Post-arrival stalled inline second completion: the second same-shard
+    // operation remains directly Pending behind the held first lane and its
+    // completion wait times out without preparing or submitting extra work.
+    let second_world = World::new("pub-t3-stalled-second", false, 2, 1).await;
+    assert_eq!(
+        second_world.lifecycle.reconcile(target).await.unwrap(),
+        WriterObservation::Empty
+    );
+    let (arrived, release) = second_world.authority.arm_publish_pause();
+    let first_lifecycle = Arc::clone(&second_world.lifecycle);
+    let mut first = super::test_wait::OwnedTask::new(tokio::spawn(async move {
+        first_lifecycle
+            .operate_write(target, Some(insert_batch("a1", "alpha")))
+            .await
+    }));
+    writer_pub_t3_await_arrival(
+        &second_world,
+        target,
+        &mut first,
+        arrived,
+        "writer_pub_t3 stalled second arrival",
+        super::test_wait::LOCAL_WAIT_BOUND,
+    )
+    .await
+    .expect("first arrival precedes second pending");
+    use std::future::Future;
+    use std::task::{Context, Poll};
+    let waker = std::task::Waker::noop();
+    let mut context = Context::from_waker(waker);
+    let mut second = Box::pin(
+        second_world
+            .lifecycle
+            .operate_write(target, Some(insert_batch("a2", "alpha2"))),
+    );
+    assert!(
+        matches!(second.as_mut().poll(&mut context), Poll::Pending),
+        "second same-shard operation blocks at the lane lock"
+    );
+    let second_puts = second_world.store.puts();
+    let second_opens = second_world.lifecycle.core_opens();
+    let error = tokio::time::timeout(
+        Duration::from_secs(5),
+        super::test_wait::try_bounded_stage_wait(
+            limit,
+            "writer_pub_t3 stalled second completion",
+            || writer_pub_t3_stage_state(&second_world, target, "stalled second completion"),
+            second,
+        ),
+    )
+    .await
+    .expect("outer disposable safety watchdog must not fire before the inner stage bound")
+    .expect_err("held first lane must stall second completion");
+    assert!(
+        error.contains("timed out")
+            && error.contains("stage=writer_pub_t3 stalled second completion")
+            && error.contains("publish_calls=1")
+            && error.contains("cas_applied=0")
+            && error.contains(&format!("uploads={second_puts}"))
+            && error.contains(&format!("core_opens={second_opens}"))
+            && error.contains("last_owner_snapshot="),
+        "{error}"
+    );
+    assert_eq!(second_world.authority.publish_calls(), 1);
+    assert_eq!(second_world.authority.cas_applied(), 0);
+    assert_eq!(second_world.store.puts(), second_puts);
+    assert_eq!(second_world.lifecycle.core_opens(), second_opens);
+    super::test_wait::abort_and_reap_stage_task(
+        first.handle_mut(),
+        super::test_wait::LOCAL_WAIT_BOUND,
+        "writer_pub_t3 stalled second cleanup",
+        || writer_pub_t3_stage_state(&second_world, target, "stalled second cleanup"),
+    )
+    .await;
+    assert!(first.is_finished(), "aborted second-lane owner reaped");
+    drop(release);
 }
 
 #[tokio::test]

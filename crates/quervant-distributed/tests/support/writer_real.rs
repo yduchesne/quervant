@@ -3572,6 +3572,163 @@ async fn writer_real_f2_r15_recovery_barrier_invalidates_grant_and_preserves_sta
     rig.finish().await;
 }
 
+const F2_R13_STAGE_WAIT_BOUND: Duration = Duration::from_secs(30);
+
+fn f2_r13_stage_state(rig: &F2RealRig, assignment: Assignment, stage: &str) -> String {
+    let owner = rig.writer.lifecycle.owner().snapshot();
+    let counts = rig.authority_store.counts();
+    let stats = rig.service.stats();
+    format!(
+        "stage={stage} shard={:?} assignment={assignment:?} last_owner_snapshot={owner:?} core_opens={} uploads={} creates={} cas_swaps={} authority_puts={} authority_deletes={} publish_dispatched={} reconcile_dispatched={}",
+        rig.shard(),
+        rig.writer.lifecycle.core_opens(),
+        rig.writer.store.puts(),
+        counts.0,
+        counts.1,
+        counts.2,
+        counts.3,
+        stats.publish_dispatched(),
+        stats.reconcile_dispatched(),
+    )
+}
+
+async fn await_f2_r13_arrival<T: std::fmt::Debug + Send + 'static>(
+    owner: &mut super::test_wait::OwnedTask<T>,
+    arrived: tokio::sync::oneshot::Receiver<()>,
+    stage: &str,
+    limit: Duration,
+    diagnostic: impl FnOnce() -> String,
+) -> Result<(), String> {
+    super::test_wait::try_stage_arrival(limit, stage, diagnostic, arrived, owner.handle_mut()).await
+}
+
+async fn wait_f2_r13_stage<F: std::future::Future>(
+    limit: Duration,
+    stage: &str,
+    diagnostic: impl FnOnce() -> String,
+    future: F,
+) -> Result<F::Output, String> {
+    super::test_wait::try_bounded_stage_wait(limit, stage, diagnostic, future).await
+}
+
+#[tokio::test]
+async fn writer_real_f2_r13_withheld_arrival_and_completion_are_bounded_and_cleaned() {
+    let limit = Duration::from_millis(100);
+    let state = |stage: &str| {
+        format!(
+            "stage={stage} shard=logical-shard assignment=test-assignment last_owner_snapshot=records:1 pubs:1 opens:1 uploads:1 cas:0"
+        )
+    };
+    let (arrived_tx, arrived_rx) = tokio::sync::oneshot::channel::<()>();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+    let mut owner = super::test_wait::OwnedTask::new(tokio::spawn(async move {
+        let _ = release_rx.await;
+        Ok::<u8, ()>(7)
+    }));
+    let error = tokio::time::timeout(
+        Duration::from_secs(5),
+        await_f2_r13_arrival(
+            &mut owner,
+            arrived_rx,
+            "r13 withheld arrival",
+            limit,
+            || state("withheld arrival"),
+        ),
+    )
+    .await
+    .expect("outer disposable safety watchdog must not fire before the inner stage bound")
+    .expect_err("retained arrival sender must not satisfy arrival");
+    assert!(
+        error.contains("timed out")
+            && error.contains("stage=r13 withheld arrival")
+            && error.contains("last_owner_snapshot=records:1 pubs:1 opens:1 uploads:1 cas:0"),
+        "{error}"
+    );
+    assert!(!owner.is_finished());
+    super::test_wait::abort_and_reap_stage_task(
+        owner.handle_mut(),
+        super::test_wait::LOCAL_WAIT_BOUND,
+        "r13 withheld arrival cleanup",
+        || state("withheld arrival cleanup"),
+    )
+    .await;
+    assert!(owner.is_finished());
+    drop(arrived_tx);
+    drop(release_tx);
+
+    let (arrived_tx, arrived_rx) = tokio::sync::oneshot::channel::<()>();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+    let mut owner = super::test_wait::OwnedTask::new(tokio::spawn(async move {
+        let _ = arrived_tx.send(());
+        let _ = release_rx.await;
+        Ok::<u8, ()>(9)
+    }));
+    await_f2_r13_arrival(
+        &mut owner,
+        arrived_rx,
+        "r13 stalled completion arrival",
+        F2_R13_STAGE_WAIT_BOUND,
+        || state("stalled completion arrival"),
+    )
+    .await
+    .expect("arrival precedes stalled completion");
+    let error = tokio::time::timeout(
+        Duration::from_secs(5),
+        wait_f2_r13_stage(
+            limit,
+            "r13 stalled completion",
+            || state("stalled completion"),
+            owner.handle_mut(),
+        ),
+    )
+    .await
+    .expect("outer disposable safety watchdog must not fire before the inner stage bound")
+    .expect_err("retained release must stall completion");
+    assert!(
+        error.contains("timed out")
+            && error.contains("stage=r13 stalled completion")
+            && error.contains("last_owner_snapshot=records:1 pubs:1 opens:1 uploads:1 cas:0"),
+        "{error}"
+    );
+    assert!(!owner.is_finished());
+    super::test_wait::abort_and_reap_stage_task(
+        owner.handle_mut(),
+        super::test_wait::LOCAL_WAIT_BOUND,
+        "r13 stalled completion cleanup",
+        || state("stalled completion cleanup"),
+    )
+    .await;
+    assert!(owner.is_finished());
+    drop(release_tx);
+
+    let (arrived_tx, arrived_rx) = tokio::sync::oneshot::channel::<()>();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+    let mut owner = super::test_wait::OwnedTask::new(tokio::spawn(async move {
+        let _ = arrived_tx.send(());
+        let _ = release_rx.await;
+        Ok::<u8, ()>(11)
+    }));
+    await_f2_r13_arrival(
+        &mut owner,
+        arrived_rx,
+        "r13 release arrival",
+        F2_R13_STAGE_WAIT_BOUND,
+        || state("release arrival"),
+    )
+    .await
+    .expect("arrival precedes release");
+    release_tx.send(()).expect("release stalled completion");
+    let joined = wait_f2_r13_stage(
+        F2_R13_STAGE_WAIT_BOUND,
+        "r13 release completion",
+        || state("release completion"),
+        owner.handle_mut(),
+    )
+    .await
+    .expect("released completion succeeds");
+    assert_eq!(joined.expect("owner join"), Ok(11));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires owned three-member etcd and pinned RustFS; run tests/distributed/run-publication.sh"]
 async fn writer_real_f2_r13_materialization_limit_and_same_shard_serialization() {
@@ -3587,12 +3744,31 @@ async fn writer_real_f2_r13_materialization_limit_and_same_shard_serialization()
     let (arrived, release) = rig.fault.arm_before_publish();
     let first_lifecycle = Arc::clone(&rig.writer.lifecycle);
     let target = assignment;
-    let first = tokio::spawn(async move {
+    let mut first = super::test_wait::OwnedTask::new(tokio::spawn(async move {
         first_lifecycle
             .operate_write(target, Some(real_insert_batch("a", "alpha")))
             .await
-    });
-    arrived.await.expect("first publish parked");
+    }));
+    if let Err(error) = await_f2_r13_arrival(
+        &mut first,
+        arrived,
+        "r13 first publication arrival",
+        F2_R13_STAGE_WAIT_BOUND,
+        || f2_r13_stage_state(&rig, target, "first publication arrival"),
+    )
+    .await
+    {
+        if !first.is_finished() {
+            super::test_wait::abort_and_reap_stage_task(
+                first.handle_mut(),
+                F2_R13_STAGE_WAIT_BOUND,
+                "r13 first publication arrival cleanup",
+                || f2_r13_stage_state(&rig, target, "first publication arrival cleanup"),
+            )
+            .await;
+        }
+        panic!("{error}");
+    }
     rig.renew_authority().await;
     assert_eq!(
         rig.writer
@@ -3644,15 +3820,48 @@ async fn writer_real_f2_r13_materialization_limit_and_same_shard_serialization()
     );
     let authority_bytes_before = rig.writer.fixture.root_get(&pointer_path).body;
     release.send(()).expect("release first publish");
-    let first_result = first.await.expect("first join").unwrap();
+    let first_join = match wait_f2_r13_stage(
+        F2_R13_STAGE_WAIT_BOUND,
+        "r13 first publication completion",
+        || f2_r13_stage_state(&rig, target, "first publication completion"),
+        first.handle_mut(),
+    )
+    .await
+    {
+        Ok(joined) => joined,
+        Err(error) => {
+            drop(second);
+            if !first.is_finished() {
+                super::test_wait::abort_and_reap_stage_task(
+                    first.handle_mut(),
+                    F2_R13_STAGE_WAIT_BOUND,
+                    "r13 first publication completion cleanup",
+                    || f2_r13_stage_state(&rig, target, "first publication completion cleanup"),
+                )
+                .await;
+            }
+            panic!("{error}");
+        }
+    };
+    let first_result = first_join.expect("first join").unwrap();
     assert!(matches!(
         first_result,
         WriterOperationOutcome::Confirmed { generation: 1, .. }
     ));
-    let second_result = second.await.expect("second result");
+    let second_result = match wait_f2_r13_stage(
+        F2_R13_STAGE_WAIT_BOUND,
+        "r13 second publication completion",
+        || f2_r13_stage_state(&rig, target, "second publication completion"),
+        second,
+    )
+    .await
+    {
+        Ok(result) => result,
+        Err(error) => panic!("{error}"),
+    };
     assert!(matches!(
         second_result,
-        WriterOperationOutcome::Confirmed { generation: 2, .. }
+        Ok(WriterOperationOutcome::Confirmed { generation: 2, .. })
     ));
     assert_eq!(rig.authority_store.counts().1, 2);
     assert_eq!(

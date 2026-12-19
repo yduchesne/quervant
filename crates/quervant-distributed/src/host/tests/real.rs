@@ -8204,6 +8204,81 @@ struct ActivationInnerObservationSnapshot {
     wrapper_result: Option<ActivationWrapperResult>,
 }
 
+const ACTIVATION_STAGE_WAIT_BOUND: Duration = Duration::from_secs(10);
+
+fn format_activation_observation(observation: &ActivationInnerObservationSnapshot) -> String {
+    format!(
+        "inner_calls={} inner_replies={} failed_compares={} committed={} inner_errors={} last_reply_succeeded={:?} gate_result={:?} wrapper_result={:?}",
+        observation.inner_calls,
+        observation.inner_replies,
+        observation.failed_compares,
+        observation.committed,
+        observation.inner_errors,
+        observation.last_reply_succeeded,
+        observation.gate_result,
+        observation.wrapper_result,
+    )
+}
+
+fn activation_stage_gate_state(
+    case: &str,
+    stage: &str,
+    arrival_received: bool,
+    release_channel: &str,
+    last_gate_result: &str,
+) -> String {
+    format!(
+        "case={case} stage={stage} arrival_received={arrival_received} release_channel={release_channel} last_gate_result={last_gate_result}"
+    )
+}
+
+async fn live_activation_arrival<F>(
+    connector: &ActivationFaultConnector,
+    stage: &str,
+    arrived: tokio::sync::oneshot::Receiver<()>,
+    parked: &mut std::pin::Pin<Box<F>>,
+) -> Result<(), String>
+where
+    F: std::future::Future,
+    F::Output: std::fmt::Debug,
+{
+    crate::local::test_wait::try_stage_arrival(
+        ACTIVATION_STAGE_WAIT_BOUND,
+        stage,
+        || {
+            format!(
+                "observation={}",
+                format_activation_observation(&connector.observation())
+            )
+        },
+        arrived,
+        parked.as_mut(),
+    )
+    .await
+}
+
+async fn wait_live_activation_outcome<F>(
+    connector: &ActivationFaultConnector,
+    stage: &str,
+    parked: F,
+) -> Result<F::Output, String>
+where
+    F: std::future::Future,
+{
+    crate::local::test_wait::try_bounded_stage_wait(
+        ACTIVATION_STAGE_WAIT_BOUND,
+        stage,
+        || {
+            format!(
+                "observation={}",
+                format_activation_observation(&connector.observation())
+            )
+        },
+        parked,
+    )
+    .await
+}
+
 #[derive(Clone)]
 struct ActivationFaultConnector {
     inner: std::sync::Arc<crate::control::EtcdFactory>,
@@ -9800,14 +9875,33 @@ async fn activation_transition_real_r4_first_last_domain_mutations_and_positive_
             let (pointer, transport) = activation_inputs(&activation).await;
             let (arrived, release) = connector.arm_pause();
             let mut future = Box::pin(driver.activate_index(request, &pointer, transport.as_ref()));
-            tokio::select! {
-                biased;
-                arrived = arrived => { arrived.expect("arrival"); }
-                result = &mut future => panic!("completed before boundary: {result:?}"),
+            if let Err(error) = live_activation_arrival(
+                &connector,
+                &format!("{label} activation gate arrival"),
+                arrived,
+                &mut future,
+            )
+            .await
+            {
+                drop(future);
+                stop_activation_node_and_finish(activation).await;
+                panic!("{error}");
             }
             raw_rewrite_key(&mut activation.rig, &key).await;
             release.send(()).expect("release gated stage");
-            let result = future.await;
+            let result = match wait_live_activation_outcome(
+                &connector,
+                &format!("{label} activation gate completion"),
+                future,
+            )
+            .await
+            {
+                Ok(result) => result,
+                Err(error) => {
+                    stop_activation_node_and_finish(activation).await;
+                    panic!("{error}");
+                }
+            };
             let final_raw = activation.rig.raw(b"/quervant/v1/").await;
             let before_catalog = before;
             assert_eq!(
@@ -9848,10 +9942,17 @@ async fn activation_transition_real_r4_first_last_domain_mutations_and_positive_
     let (pointer, transport) = activation_inputs(&activation).await;
     let (arrived, release) = connector.arm_pause();
     let mut future = Box::pin(driver.activate_index(request, &pointer, transport.as_ref()));
-    tokio::select! {
-        biased;
-        arrived = arrived => { arrived.expect("arrival"); }
-        result = &mut future => panic!("completed before boundary: {result:?}"),
+    if let Err(error) = live_activation_arrival(
+        &connector,
+        "h3r4pos activation gate arrival",
+        arrived,
+        &mut future,
+    )
+    .await
+    {
+        drop(future);
+        stop_activation_node_and_finish(activation).await;
+        panic!("{error}");
     }
     activation
         .rig
@@ -9864,8 +9965,21 @@ async fn activation_transition_real_r4_first_last_domain_mutations_and_positive_
         .await
         .expect("unrelated prefix write");
     release.send(()).expect("release gated stage");
+    let outcome = match wait_live_activation_outcome(
+        &connector,
+        "h3r4pos activation gate completion",
+        future,
+    )
+    .await
+    {
+        Ok(result) => result,
+        Err(error) => {
+            stop_activation_node_and_finish(activation).await;
+            panic!("{error}");
+        }
+    };
     assert_eq!(
-        future.await.unwrap(),
+        outcome.unwrap(),
         crate::control::activation::ActivationOutcome::Activated
     );
     let after = activation.rig.raw(b"/quervant/v1/").await;
@@ -9902,10 +10016,17 @@ async fn activation_transition_real_r5_revocation_blocks_activation() {
     let (pointer, transport) = activation_inputs(&activation).await;
     let (arrived, release) = connector.arm_pause();
     let mut future = Box::pin(driver.activate_index(request, &pointer, transport.as_ref()));
-    tokio::select! {
-        biased;
-        arrived = arrived => { arrived.expect("arrival"); }
-        result = &mut future => panic!("completed before boundary: {result:?}"),
+    if let Err(error) = live_activation_arrival(
+        &connector,
+        "h3r5rev activation gate arrival",
+        arrived,
+        &mut future,
+    )
+    .await
+    {
+        drop(future);
+        stop_activation_node_and_finish(activation).await;
+        panic!("{error}");
     }
     let cluster_bytes = *cid().as_bytes();
     let native = activation.rig.cluster().native();
@@ -9990,7 +10111,19 @@ async fn activation_transition_real_r5_revocation_blocks_activation() {
     );
     assert_eq!(present.lease, 0);
     release.send(()).expect("release gated stage");
-    let result = future.await;
+    let result = match wait_live_activation_outcome(
+        &connector,
+        "h3r5rev activation gate completion",
+        future,
+    )
+    .await
+    {
+        Ok(result) => result,
+        Err(error) => {
+            stop_activation_node_and_finish(activation).await;
+            panic!("{error}");
+        }
+    };
     assert_eq!(
         result.unwrap_err(),
         ControlError::Conflict,
@@ -10020,10 +10153,17 @@ async fn activation_transition_real_r6_leader_lease_loss_blocks_activation() {
     let (pointer, transport) = activation_inputs(&activation).await;
     let (arrived, release) = connector.arm_pause();
     let mut future = Box::pin(driver.activate_index(request, &pointer, transport.as_ref()));
-    tokio::select! {
-        biased;
-        arrived = arrived => { arrived.expect("arrival"); }
-        result = &mut future => panic!("completed before boundary: {result:?}"),
+    if let Err(error) = live_activation_arrival(
+        &connector,
+        "h3r6lease activation gate arrival",
+        arrived,
+        &mut future,
+    )
+    .await
+    {
+        drop(future);
+        stop_activation_node_and_finish(activation).await;
+        panic!("{error}");
     }
     let leader_key = b"/quervant/v1/control/leader";
     let leader = activation
@@ -10109,7 +10249,19 @@ async fn activation_transition_real_r6_leader_lease_loss_blocks_activation() {
     let after_revoke_raw = activation.rig.raw(b"/quervant/v1/").await;
     assert_catalog_unchanged(&before, &after_revoke_raw, activation_operation());
     release.send(()).expect("release gated stage");
-    let result = future.await;
+    let result = match wait_live_activation_outcome(
+        &connector,
+        "h3r6lease activation gate completion",
+        future,
+    )
+    .await
+    {
+        Ok(result) => result,
+        Err(error) => {
+            stop_activation_node_and_finish(activation).await;
+            panic!("{error}");
+        }
+    };
     assert_eq!(
         result.unwrap_err(),
         ControlError::Conflict,
@@ -10157,10 +10309,18 @@ async fn run_activation_live_gate_case(label: &str, case: LiveActivationGateCase
         expiry_trigger,
     } = control;
     let mut parked = Box::pin(driver.activate_index(request, &pointer, transport.as_ref()));
-    tokio::select! {
-        biased;
-        arrived = arrived => arrived.expect("activation gate arrival"),
-        result = &mut parked => panic!("activation completed before gate: {result:?}"),
+    if let Err(error) = live_activation_arrival(
+        &connector,
+        &format!("{label} activation live gate arrival"),
+        arrived,
+        &mut parked,
+    )
+    .await
+    {
+        drop(parked);
+        let _ = driver.resign().await;
+        stop_activation_node_and_finish(activation).await;
+        panic!("{error}");
     }
     let parked_observation = connector.observation();
     assert_eq!(
@@ -10194,10 +10354,21 @@ async fn run_activation_live_gate_case(label: &str, case: LiveActivationGateCase
     match case {
         LiveActivationGateCase::Released => {
             release.send(()).expect("release activation gate");
-            assert_eq!(
-                parked.await.expect("activation result"),
-                ActivationOutcome::Activated
-            );
+            let outcome = match wait_live_activation_outcome(
+                &connector,
+                &format!("{label} activation live gate released result"),
+                parked,
+            )
+            .await
+            {
+                Ok(outcome) => outcome,
+                Err(error) => {
+                    let _ = driver.resign().await;
+                    stop_activation_node_and_finish(activation).await;
+                    panic!("{error}");
+                }
+            };
+            assert_eq!(outcome.unwrap(), ActivationOutcome::Activated);
             let observation = connector.observation();
             assert_eq!(observation.gate_result, Some(Ok(())), "{observation:?}");
             assert_eq!(
@@ -10222,8 +10393,22 @@ async fn run_activation_live_gate_case(label: &str, case: LiveActivationGateCase
         }
         LiveActivationGateCase::SenderLost => {
             drop(release);
+            let outcome = match wait_live_activation_outcome(
+                &connector,
+                &format!("{label} activation live gate sender-lost result"),
+                parked,
+            )
+            .await
+            {
+                Ok(outcome) => outcome,
+                Err(error) => {
+                    let _ = driver.resign().await;
+                    stop_activation_node_and_finish(activation).await;
+                    panic!("{error}");
+                }
+            };
             assert_eq!(
-                parked.await.unwrap_err(),
+                outcome.unwrap_err(),
                 ControlError::AmbiguousWrite,
                 "pre-submit sender loss cannot become a successful acknowledgment"
             );
@@ -10257,8 +10442,22 @@ async fn run_activation_live_gate_case(label: &str, case: LiveActivationGateCase
                 .expect("expiry trigger channel")
                 .send(())
                 .expect("trigger activation gate expiry");
+            let outcome = match wait_live_activation_outcome(
+                &connector,
+                &format!("{label} activation live gate expired result"),
+                parked,
+            )
+            .await
+            {
+                Ok(outcome) => outcome,
+                Err(error) => {
+                    let _ = driver.resign().await;
+                    stop_activation_node_and_finish(activation).await;
+                    panic!("{error}");
+                }
+            };
             assert_eq!(
-                parked.await.unwrap_err(),
+                outcome.unwrap_err(),
                 ControlError::AmbiguousWrite,
                 "pre-submit expiry cannot become a successful acknowledgment"
             );
@@ -10309,10 +10508,17 @@ async fn activation_transition_real_r7_race_lost_ack_replay_conflict_and_noop() 
     let (pointer, transport) = activation_inputs(&activation).await;
     let (arrived, release) = connector_a.arm_pause();
     let mut parked = Box::pin(driver_a.activate_index(request, &pointer, transport.as_ref()));
-    tokio::select! {
-        biased;
-        arrived = arrived => { arrived.expect("arrival"); }
-        result = &mut parked => panic!("completed before boundary: {result:?}"),
+    if let Err(error) = live_activation_arrival(
+        &connector_a,
+        "h3r7 activation gate arrival",
+        arrived,
+        &mut parked,
+    )
+    .await
+    {
+        drop(parked);
+        stop_activation_node_and_finish(activation).await;
+        panic!("{error}");
     }
     let leader = activation
         .rig
@@ -10347,7 +10553,16 @@ async fn activation_transition_real_r7_race_lost_ack_replay_conflict_and_noop() 
         crate::control::activation::ActivationOutcome::Replay
     );
     release.send(()).expect("release gated stage");
-    let _outcome_a = parked.await;
+    let _outcome_a =
+        match wait_live_activation_outcome(&connector_a, "h3r7 activation gate completion", parked)
+            .await
+        {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                stop_activation_node_and_finish(activation).await;
+                panic!("{error}");
+            }
+        };
 
     let active_raw = activation.rig.raw(b"/quervant/v1/").await;
     assert_catalog_transition(&before, &active_raw, activation_operation());
@@ -10767,45 +10982,347 @@ async fn activation_transition_real_r8_d04_publication_history_transfer_and_reco
     stop_activation_node_and_finish(activation).await;
 }
 
+#[derive(Clone, Copy, Debug)]
+enum ActivationStageGateCase {
+    Released,
+    SenderLost,
+    Expired,
+}
+
+async fn run_activation_stage_gate_case(label: &str, case: ActivationStageGateCase) {
+    let (arrived_tx, arrived_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    let mut waiter = tokio::spawn(await_activation_gate(
+        arrived_tx,
+        release_rx,
+        Duration::from_secs(60),
+    ));
+    let arrival_stage = format!("activation stage gate {label} arrival");
+    if let Err(error) = crate::local::test_wait::try_stage_arrival(
+        ACTIVATION_STAGE_WAIT_BOUND,
+        &arrival_stage,
+        || activation_stage_gate_state(label, "arrival", false, "open", "pending"),
+        arrived_rx,
+        &mut waiter,
+    )
+    .await
+    {
+        if !waiter.is_finished() {
+            crate::local::test_wait::abort_and_reap_stage_task(
+                &mut waiter,
+                ACTIVATION_STAGE_WAIT_BOUND,
+                &format!("activation stage gate {label} arrival cleanup"),
+                || activation_stage_gate_state(label, "arrival", false, "open", "pending"),
+            )
+            .await;
+        }
+        panic!("{error}");
+    }
+    let release_channel = match case {
+        ActivationStageGateCase::Released => {
+            release_tx.send(()).expect("release gate");
+            "open"
+        }
+        ActivationStageGateCase::SenderLost => {
+            drop(release_tx);
+            "dropped"
+        }
+        ActivationStageGateCase::Expired => {
+            tokio::time::advance(Duration::from_secs(60)).await;
+            "open"
+        }
+    };
+    let completion_stage = format!("activation stage gate {label} completion");
+    let joined = match crate::local::test_wait::try_bounded_stage_wait(
+        ACTIVATION_STAGE_WAIT_BOUND,
+        &completion_stage,
+        || activation_stage_gate_state(label, "completion", true, release_channel, "pending"),
+        &mut waiter,
+    )
+    .await
+    {
+        Ok(joined) => joined,
+        Err(error) => {
+            if !waiter.is_finished() {
+                crate::local::test_wait::abort_and_reap_stage_task(
+                    &mut waiter,
+                    ACTIVATION_STAGE_WAIT_BOUND,
+                    &format!("activation stage gate {label} completion cleanup"),
+                    || {
+                        activation_stage_gate_state(
+                            label,
+                            "completion",
+                            true,
+                            release_channel,
+                            "pending",
+                        )
+                    },
+                )
+                .await;
+            }
+            panic!("{error}");
+        }
+    };
+    let outcome = joined.unwrap_or_else(|error| {
+        panic!(
+            "activation stage gate {label} join failed: {error:?} last_state={}",
+            activation_stage_gate_state(label, "completion", true, release_channel, "join-error")
+        )
+    });
+    let expected = match case {
+        ActivationStageGateCase::Released => Ok(()),
+        ActivationStageGateCase::SenderLost | ActivationStageGateCase::Expired => {
+            Err(crate::catalog::kv::KvFailure::Unavailable)
+        }
+    };
+    assert_eq!(
+        outcome, expected,
+        "activation stage gate {label} typed result"
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn activation_stage_gate_normal_loss_and_expiry_are_typed() {
-    let (arrived_tx, arrived_rx) = tokio::sync::oneshot::channel();
-    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
-    let waiter = tokio::spawn(await_activation_gate(
-        arrived_tx,
-        release_rx,
-        Duration::from_secs(60),
-    ));
-    arrived_rx.await.expect("arrival");
-    release_tx.send(()).expect("release");
-    assert_eq!(waiter.await.unwrap(), Ok(()));
+    run_activation_stage_gate_case("normal", ActivationStageGateCase::Released).await;
+    run_activation_stage_gate_case("sender-loss", ActivationStageGateCase::SenderLost).await;
+    run_activation_stage_gate_case("expiry", ActivationStageGateCase::Expired).await;
+}
 
-    let (arrived_tx, arrived_rx) = tokio::sync::oneshot::channel();
-    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
-    let waiter = tokio::spawn(await_activation_gate(
-        arrived_tx,
-        release_rx,
-        Duration::from_secs(60),
-    ));
-    arrived_rx.await.expect("arrival");
-    drop(release_tx);
-    assert_eq!(
-        waiter.await.unwrap(),
-        Err(crate::catalog::kv::KvFailure::Unavailable)
+#[tokio::test]
+async fn activation_stage_gate_withheld_arrival_and_completion_are_bounded() {
+    let limit = Duration::from_millis(100);
+    let (arrived_tx, arrived_rx) = tokio::sync::oneshot::channel::<()>();
+    let mut owner = tokio::spawn(std::future::pending::<()>());
+    let error = tokio::time::timeout(
+        Duration::from_secs(5),
+        crate::local::test_wait::try_stage_arrival(
+            limit,
+            "activation stage gate withheld arrival",
+            || activation_stage_gate_state("withheld-arrival", "arrival", false, "open", "pending"),
+            arrived_rx,
+            &mut owner,
+        ),
+    )
+    .await
+    .expect("outer disposable safety watchdog must not fire before the inner stage bound")
+    .expect_err("retained arrival sender must not satisfy arrival");
+    assert!(
+        error.contains("timed out")
+            && error.contains("stage=activation stage gate withheld arrival")
+            && error.contains("case=withheld-arrival")
+            && error.contains("arrival_received=false")
+            && error.contains("release_channel=open")
+            && error.contains("last_gate_result=pending"),
+        "{error}"
     );
+    crate::local::test_wait::abort_and_reap_stage_task(
+        &mut owner,
+        ACTIVATION_STAGE_WAIT_BOUND,
+        "activation stage gate withheld arrival cleanup",
+        || activation_stage_gate_state("withheld-arrival", "arrival", false, "open", "pending"),
+    )
+    .await;
+    assert!(owner.is_finished());
+    drop(arrived_tx);
 
     let (arrived_tx, arrived_rx) = tokio::sync::oneshot::channel();
-    let (_release_tx, release_rx) = tokio::sync::oneshot::channel();
-    let waiter = tokio::spawn(await_activation_gate(
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    let mut waiter = tokio::spawn(await_activation_gate(
         arrived_tx,
         release_rx,
         Duration::from_secs(60),
     ));
-    arrived_rx.await.expect("arrival");
-    tokio::time::advance(Duration::from_secs(60)).await;
-    assert_eq!(
-        waiter.await.unwrap(),
-        Err(crate::catalog::kv::KvFailure::Unavailable)
+    crate::local::test_wait::try_stage_arrival(
+        ACTIVATION_STAGE_WAIT_BOUND,
+        "activation stage gate withheld completion arrival",
+        || activation_stage_gate_state("withheld-completion", "arrival", false, "open", "pending"),
+        arrived_rx,
+        &mut waiter,
+    )
+    .await
+    .expect("gate arrival precedes withheld completion");
+    let error = tokio::time::timeout(
+        Duration::from_secs(5),
+        crate::local::test_wait::try_bounded_stage_wait(
+            limit,
+            "activation stage gate withheld completion",
+            || {
+                activation_stage_gate_state(
+                    "withheld-completion",
+                    "completion",
+                    true,
+                    "open",
+                    "pending",
+                )
+            },
+            &mut waiter,
+        ),
+    )
+    .await
+    .expect("outer disposable safety watchdog must not fire before the inner stage bound")
+    .expect_err("retained release sender must stall completion");
+    assert!(
+        error.contains("timed out")
+            && error.contains("stage=activation stage gate withheld completion")
+            && error.contains("case=withheld-completion")
+            && error.contains("arrival_received=true")
+            && error.contains("release_channel=open")
+            && error.contains("last_gate_result=pending"),
+        "{error}"
+    );
+    crate::local::test_wait::abort_and_reap_stage_task(
+        &mut waiter,
+        ACTIVATION_STAGE_WAIT_BOUND,
+        "activation stage gate withheld completion cleanup",
+        || {
+            activation_stage_gate_state(
+                "withheld-completion",
+                "completion",
+                true,
+                "open",
+                "pending",
+            )
+        },
+    )
+    .await;
+    assert!(waiter.is_finished());
+    drop(release_tx);
+}
+
+#[tokio::test]
+async fn activation_live_gate_withheld_arrival_and_completion_are_bounded() {
+    use crate::host::test_support::StageGateError;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct PendingWithDrop {
+        dropped: Arc<AtomicBool>,
+    }
+
+    impl std::future::Future for PendingWithDrop {
+        type Output = Result<(), ()>;
+
+        fn poll(
+            self: std::pin::Pin<&mut Self>,
+            _context: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Self::Output> {
+            std::task::Poll::Pending
+        }
+    }
+
+    impl Drop for PendingWithDrop {
+        fn drop(&mut self) {
+            self.dropped.store(true, Ordering::SeqCst);
+        }
+    }
+
+    let limit = Duration::from_millis(100);
+    let snapshot = ActivationInnerObservationSnapshot {
+        inner_calls: 0,
+        inner_replies: 0,
+        failed_compares: 0,
+        committed: 0,
+        inner_errors: 0,
+        last_reply_succeeded: None,
+        gate_result: Some(Err(StageGateError::SenderLost)),
+        wrapper_result: Some(ActivationWrapperResult::ErrUnavailable),
+    };
+    let diagnostic = || format!("observation={}", format_activation_observation(&snapshot));
+
+    let dropped = Arc::new(AtomicBool::new(false));
+    let (arrived_tx, arrived_rx) = tokio::sync::oneshot::channel::<()>();
+    let mut parked = Box::pin(PendingWithDrop {
+        dropped: Arc::clone(&dropped),
+    });
+    let error = tokio::time::timeout(
+        Duration::from_secs(5),
+        crate::local::test_wait::try_stage_arrival(
+            limit,
+            "activation live gate withheld arrival",
+            diagnostic,
+            arrived_rx,
+            parked.as_mut(),
+        ),
+    )
+    .await
+    .expect("outer disposable safety watchdog must not fire before the inner stage bound")
+    .expect_err("retained arrival sender must not satisfy arrival");
+    assert!(
+        error.contains("timed out")
+            && error.contains("stage=activation live gate withheld arrival")
+            && error.contains("inner_calls=0")
+            && error.contains("gate_result=Some(Err(SenderLost))")
+            && error.contains("wrapper_result=Some(ErrUnavailable)"),
+        "{error}"
+    );
+    assert!(
+        !dropped.load(Ordering::SeqCst),
+        "pinned operation remains live until explicit drop"
+    );
+    drop(parked);
+    assert!(
+        dropped.load(Ordering::SeqCst),
+        "pinned operation dropped before fixture cleanup"
+    );
+    drop(arrived_tx);
+
+    let (arrived_tx, arrived_rx) = tokio::sync::oneshot::channel::<()>();
+    let mut ready = Box::pin(std::future::ready(()));
+    let error = crate::local::test_wait::try_stage_arrival(
+        limit,
+        "activation live gate premature completion",
+        diagnostic,
+        arrived_rx,
+        ready.as_mut(),
+    )
+    .await
+    .expect_err("premature completion must be reported at arrival");
+    assert!(
+        error.contains("stage completed before arrival")
+            && error.contains("stage=activation live gate premature completion")
+            && error.contains("completion=()")
+            && error.contains("gate_result=Some(Err(SenderLost))"),
+        "{error}"
+    );
+    drop(arrived_tx);
+
+    let dropped = Arc::new(AtomicBool::new(false));
+    let (arrived_tx, arrived_rx) = tokio::sync::oneshot::channel::<()>();
+    let mut parked = Box::pin(PendingWithDrop {
+        dropped: Arc::clone(&dropped),
+    });
+    arrived_tx.send(()).expect("stage arrival");
+    crate::local::test_wait::try_stage_arrival(
+        ACTIVATION_STAGE_WAIT_BOUND,
+        "activation live gate withheld completion arrival",
+        diagnostic,
+        arrived_rx,
+        parked.as_mut(),
+    )
+    .await
+    .expect("arrival precedes stalled completion");
+    let error = tokio::time::timeout(
+        Duration::from_secs(5),
+        crate::local::test_wait::try_bounded_stage_wait(
+            limit,
+            "activation live gate withheld completion",
+            diagnostic,
+            parked,
+        ),
+    )
+    .await
+    .expect("outer disposable safety watchdog must not fire before the inner stage bound")
+    .expect_err("stalled result must time out at its own stage");
+    assert!(
+        error.contains("timed out")
+            && error.contains("stage=activation live gate withheld completion")
+            && error.contains("inner_calls=0")
+            && error.contains("gate_result=Some(Err(SenderLost))")
+            && error.contains("wrapper_result=Some(ErrUnavailable)"),
+        "{error}"
+    );
+    assert!(
+        dropped.load(Ordering::SeqCst),
+        "stalled pinned operation dropped on timeout before fixture cleanup"
     );
 }
 
