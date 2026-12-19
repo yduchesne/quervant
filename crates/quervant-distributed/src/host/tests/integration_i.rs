@@ -1578,6 +1578,37 @@ fn integration_raw_forbidden_reply(status: &tonic::Status, expected_request_id: 
         && detail.request_id == expected_request_id
 }
 
+const FIXTURE_REAP_BOUND: Duration = Duration::from_secs(5);
+
+fn bind_reusable_local_listener(port: u16) -> std::io::Result<tokio::net::TcpListener> {
+    let socket = tokio::net::TcpSocket::new_v4()?;
+    socket.set_reuseaddr(true)?;
+    socket.bind(std::net::SocketAddr::from(([127, 0, 0, 1], port)))?;
+    socket.listen(1024)
+}
+
+async fn assert_fixture_port_in_use(port: u16) {
+    match bind_reusable_local_listener(port) {
+        Ok(listener) => {
+            let addr = listener.local_addr();
+            drop(listener);
+            panic!(
+                "expected fixture port {port} to be in use while its listener is live, but reusable bind succeeded on {addr:?}"
+            );
+        }
+        Err(error) => assert_eq!(
+            error.kind(),
+            std::io::ErrorKind::AddrInUse,
+            "expected AddrInUse for live fixture port {port}: {error}"
+        ),
+    }
+}
+
+fn bind_reusable_rebound(port: u16, label: &str) -> tokio::net::TcpListener {
+    bind_reusable_local_listener(port)
+        .unwrap_or_else(|error| panic!("{label} port {port} released for reuse: {error}"))
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 struct RelayOptions {
     panic_child: bool,
@@ -1600,9 +1631,7 @@ impl CountingForwardRelay {
     }
 
     async fn start_with_options(upstream_port: u16, options: RelayOptions) -> Self {
-        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
-            .await
-            .expect("bind counting relay");
+        let listener = bind_reusable_local_listener(0).expect("bind counting relay");
         let port = listener.local_addr().expect("relay addr").port();
         let accepted = Arc::new(AtomicU64::new(0));
         let forwarded = Arc::new(AtomicU64::new(0));
@@ -1756,8 +1785,16 @@ impl CountingForwardRelay {
             Ok(Err(error)) => Err(format!("relay task join failed: {error}")),
             Err(_) => {
                 self.task.abort();
-                let _ = (&mut self.task).await;
-                Err("relay stop timed out and the retained task was aborted and reaped".to_owned())
+                match tokio::time::timeout(FIXTURE_REAP_BOUND, &mut self.task).await {
+                    Ok(Ok(Ok(()))) | Ok(Err(_)) => {
+                        Err("relay stop timed out and the retained task was aborted and reaped"
+                            .to_owned())
+                    }
+                    Ok(Ok(Err(error))) => Err(format!(
+                        "relay stop timed out; aborted task failed during reap: {error}"
+                    )),
+                    Err(_) => Err("relay stop timed out and the retained task did not finish reaping after abort".to_owned()),
+                }
             }
         }
     }
@@ -1782,9 +1819,12 @@ impl RefusingTcpListener {
     }
 
     async fn start_with_options(port: u16, options: ListenerOptions) -> Self {
-        let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
-            .await
-            .expect("bind refusing lifecycle listener");
+        let listener =
+            bind_reusable_local_listener(port).expect("bind refusing lifecycle listener");
+        let port = listener
+            .local_addr()
+            .expect("refusing listener addr")
+            .port();
         let accepted = Arc::new(AtomicU64::new(0));
         let stop = CancellationToken::new();
         let task_accepted = Arc::clone(&accepted);
@@ -1823,6 +1863,10 @@ impl RefusingTcpListener {
         }
     }
 
+    fn port(&self) -> u16 {
+        self.port
+    }
+
     fn accepted(&self) -> u64 {
         self.accepted.load(Ordering::SeqCst)
     }
@@ -1839,11 +1883,16 @@ impl RefusingTcpListener {
             Ok(Err(error)) => Err(format!("listener task join failed: {error}")),
             Err(_) => {
                 self.task.abort();
-                let _ = (&mut self.task).await;
-                Err(
-                    "listener stop timed out and the retained task was aborted and reaped"
-                        .to_owned(),
-                )
+                match tokio::time::timeout(FIXTURE_REAP_BOUND, &mut self.task).await {
+                    Ok(Ok(Ok(()))) | Ok(Err(_)) => Err(
+                        "listener stop timed out and the retained task was aborted and reaped"
+                            .to_owned(),
+                    ),
+                    Ok(Ok(Err(error))) => Err(format!(
+                        "listener stop timed out; aborted task failed during reap: {error}"
+                    )),
+                    Err(_) => Err("listener stop timed out and the retained task did not finish reaping after abort".to_owned()),
+                }
             }
         }
     }
@@ -6957,10 +7006,15 @@ async fn listener_support_stop_propagates_panics_and_reaps_delayed_tasks() {
     })
     .await
     .expect("normal relay child settled");
+    assert_fixture_port_in_use(relay_port).await;
+    let relay_children = Arc::clone(&relay.active_children);
     relay.stop().await.expect("normal relay stop");
-    let rebound = tokio::net::TcpListener::bind(("127.0.0.1", relay_port))
-        .await
-        .expect("relay port released for reuse");
+    assert_eq!(
+        relay_children.load(Ordering::SeqCst),
+        0,
+        "normal relay settled every owned child before stop returned"
+    );
+    let rebound = bind_reusable_rebound(relay_port, "normal relay");
     drop(rebound);
 
     // Injected child panic is propagated after bounded child cleanup.
@@ -6974,6 +7028,8 @@ async fn listener_support_stop_propagates_panics_and_reaps_delayed_tasks() {
     )
     .await;
     let panic_port = panicking.port();
+    assert_fixture_port_in_use(panic_port).await;
+    let panic_children = Arc::clone(&panicking.active_children);
     let _ = tokio::net::TcpStream::connect(("127.0.0.1", panic_port)).await;
     tokio::time::timeout(Duration::from_secs(2), async {
         while !panicking.task.is_finished() {
@@ -6987,9 +7043,12 @@ async fn listener_support_stop_propagates_panics_and_reaps_delayed_tasks() {
         .await
         .expect_err("child panic must propagate");
     assert!(error.contains("panic"), "{error}");
-    let rebound = tokio::net::TcpListener::bind(("127.0.0.1", panic_port))
-        .await
-        .expect("panicking relay port released");
+    assert_eq!(
+        panic_children.load(Ordering::SeqCst),
+        0,
+        "panicking relay settled its owned child"
+    );
+    let rebound = bind_reusable_rebound(panic_port, "panicking relay");
     drop(rebound);
 
     // Injected relay child error is likewise propagated after child cleanup.
@@ -7003,6 +7062,8 @@ async fn listener_support_stop_propagates_panics_and_reaps_delayed_tasks() {
     )
     .await;
     let failing_port = failing.port();
+    assert_fixture_port_in_use(failing_port).await;
+    let failing_children = Arc::clone(&failing.active_children);
     let _ = tokio::net::TcpStream::connect(("127.0.0.1", failing_port)).await;
     tokio::time::timeout(Duration::from_secs(2), async {
         while !failing.task.is_finished() {
@@ -7016,9 +7077,12 @@ async fn listener_support_stop_propagates_panics_and_reaps_delayed_tasks() {
         .await
         .expect_err("child failure must propagate");
     assert!(error.contains("scripted relay child failure"), "{error}");
-    let rebound = tokio::net::TcpListener::bind(("127.0.0.1", failing_port))
-        .await
-        .expect("failing relay port released");
+    assert_eq!(
+        failing_children.load(Ordering::SeqCst),
+        0,
+        "failing relay settled its owned child"
+    );
+    let rebound = bind_reusable_rebound(failing_port, "failing relay");
     drop(rebound);
 
     // Delayed cancellation exceeds the stop timeout; the retained task is
@@ -7033,6 +7097,7 @@ async fn listener_support_stop_propagates_panics_and_reaps_delayed_tasks() {
     )
     .await;
     let delayed_port = delayed.port();
+    assert_fixture_port_in_use(delayed_port).await;
     let delayed_children = Arc::clone(&delayed.active_children);
     let mut delayed_stream = tokio::net::TcpStream::connect(("127.0.0.1", delayed_port))
         .await
@@ -7048,11 +7113,16 @@ async fn listener_support_stop_propagates_panics_and_reaps_delayed_tasks() {
     })
     .await
     .expect("delayed relay own child active");
+    assert_fixture_port_in_use(delayed_port).await;
     let error = delayed
         .stop_with_timeout(Duration::from_millis(50))
         .await
         .expect_err("delayed cancellation must time out");
-    assert!(error.contains("timed out"), "{error}");
+    assert!(
+        error.contains("timed out") && error.contains("reaped"),
+        "{error}"
+    );
+    drop(delayed_stream);
     tokio::time::timeout(Duration::from_secs(2), async {
         while delayed_children.load(Ordering::SeqCst) != 0 {
             tokio::task::yield_now().await;
@@ -7060,14 +7130,13 @@ async fn listener_support_stop_propagates_panics_and_reaps_delayed_tasks() {
     })
     .await
     .expect("aborted relay owned child settled");
-    let rebound = tokio::net::TcpListener::bind(("127.0.0.1", delayed_port))
-        .await
-        .expect("aborted relay port released");
+    let rebound = bind_reusable_rebound(delayed_port, "aborted relay");
     drop(rebound);
 
     // Refusing listener normal, panic and delayed cancellation controls.
-    let free = free_port();
-    let listener = RefusingTcpListener::start(free).await;
+    let listener = RefusingTcpListener::start(0).await;
+    let free = listener.port();
+    assert_fixture_port_in_use(free).await;
     let stream = tokio::net::TcpStream::connect(("127.0.0.1", free))
         .await
         .expect("connect refusing listener");
@@ -7079,21 +7148,21 @@ async fn listener_support_stop_propagates_panics_and_reaps_delayed_tasks() {
     })
     .await
     .expect("refusing listener accepted");
+    assert_fixture_port_in_use(free).await;
     listener.stop().await.expect("normal listener stop");
-    let rebound = tokio::net::TcpListener::bind(("127.0.0.1", free))
-        .await
-        .expect("listener port released");
+    let rebound = bind_reusable_rebound(free, "normal refusing listener");
     drop(rebound);
 
-    let panic_port = free_port();
     let panicking = RefusingTcpListener::start_with_options(
-        panic_port,
+        0,
         ListenerOptions {
             panic_on_accept: true,
             cancel_delay: None,
         },
     )
     .await;
+    let panic_port = panicking.port();
+    assert_fixture_port_in_use(panic_port).await;
     let _ = tokio::net::TcpStream::connect(("127.0.0.1", panic_port)).await;
     tokio::time::timeout(Duration::from_secs(2), async {
         while !panicking.task.is_finished() {
@@ -7107,28 +7176,28 @@ async fn listener_support_stop_propagates_panics_and_reaps_delayed_tasks() {
         .await
         .expect_err("listener panic must propagate");
     assert!(error.contains("panic"), "{error}");
-    let rebound = tokio::net::TcpListener::bind(("127.0.0.1", panic_port))
-        .await
-        .expect("panicking listener port released");
+    let rebound = bind_reusable_rebound(panic_port, "panicking refusing listener");
     drop(rebound);
 
-    let delayed_port = free_port();
     let delayed = RefusingTcpListener::start_with_options(
-        delayed_port,
+        0,
         ListenerOptions {
             panic_on_accept: false,
             cancel_delay: Some(Duration::from_secs(10)),
         },
     )
     .await;
+    let delayed_port = delayed.port();
+    assert_fixture_port_in_use(delayed_port).await;
     let error = delayed
         .stop_with_timeout(Duration::from_millis(50))
         .await
         .expect_err("delayed listener cancellation must time out");
-    assert!(error.contains("timed out"), "{error}");
-    let rebound = tokio::net::TcpListener::bind(("127.0.0.1", delayed_port))
-        .await
-        .expect("aborted listener port released");
+    assert!(
+        error.contains("timed out") && error.contains("reaped"),
+        "{error}"
+    );
+    let rebound = bind_reusable_rebound(delayed_port, "aborted refusing listener");
     drop(rebound);
 
     upstream.abort();

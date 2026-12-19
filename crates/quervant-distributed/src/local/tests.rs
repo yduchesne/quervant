@@ -1860,13 +1860,17 @@ impl RecordingStore {
                 return Ok(());
             }
             tokio::select! {
-                () = changed => {}
+                biased;
                 () = deadline.expired() => {
+                    if predicate(self) {
+                        return Ok(());
+                    }
                     return Err(format!(
                         "RecordingStore::wait_until timed out after {limit:?}: operation=store_condition last_state={}",
                         self.diagnostic_state(),
                     ));
                 }
+                () = changed => {}
             }
         }
     }
@@ -2013,13 +2017,17 @@ async fn try_poll_until(
             return Ok(());
         }
         tokio::select! {
-            () = tokio::task::yield_now() => {}
+            biased;
             () = deadline.expired() => {
+                if condition() {
+                    return Ok(());
+                }
                 return Err(format!(
                     "poll_until timed out after {limit:?}: operation={operation:?} stage={stage} expected=predicate final_state={}",
                     snapshot()
                 ));
             }
+            () = tokio::task::yield_now() => {}
         }
     }
 }
@@ -8320,6 +8328,36 @@ async fn n04_lifecycle_watch_rejects_absent_transitioned_and_preserves_first_tim
         Err(error) => panic!("registration for released target must fail: {error:?}"),
         Ok(_) => panic!("absent target must not arm a witness"),
     }
+}
+
+#[tokio::test]
+async fn n07_wait_records_deadline_race_observes_released_target() {
+    let world = world();
+    let owner = world.owner();
+    admitted(&owner, world.reader);
+    let log = Arc::new(TaskLog::default());
+    let parked = parked_work(&log, OpenOutcome::Opened);
+    let (id, release, log) = parked.start(&owner).await;
+    assert_eq!(owner.snapshot().records, 1);
+    let mut wait = Box::pin(super::test_wait::wait_records(
+        &owner,
+        0,
+        Duration::from_millis(20),
+    ));
+    poll_pending(
+        wait.as_mut(),
+        "wait_records starts pending on retained record",
+    );
+    std::thread::sleep(Duration::from_millis(50));
+    owner.settle_for_test(id, OpenOutcome::Failed);
+    assert_eq!(owner.snapshot().records, 0);
+    assert_eq!(log.cleanups.load(Ordering::SeqCst), 1);
+    let result = poll_ready(wait.as_mut(), "wait_records resamples at deadline");
+    assert!(
+        result.is_ok(),
+        "the deadline branch must observe the target reached before it: {result:?}"
+    );
+    release.send(()).expect("release settled parked body");
 }
 
 #[tokio::test]

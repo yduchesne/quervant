@@ -1142,16 +1142,32 @@ impl RealWriterRig {
         raw.try_put(key, value).await.expect("root put");
     }
 
+    async fn wait_records_gone_for(&self, limit: Duration) -> Result<(), String> {
+        let owner = self.lifecycle.owner();
+        super::test_wait::wait_records(owner, 0, limit)
+            .await
+            .map_err(|error| {
+                let snapshot = owner.snapshot();
+                let retained_operations: Vec<_> = owner
+                    .assignment_operations(self.assignment)
+                    .into_iter()
+                    .map(|id| (id, owner.operation(id)))
+                    .collect();
+                format!(
+                    "{error} target_assignment={:?} shard={:?} retained_operations={retained_operations:?} resampled_owner_snapshot={snapshot:?}",
+                    self.assignment, self.shard
+                )
+            })
+    }
+
+    async fn wait_records_gone_result(&self) -> Result<(), String> {
+        self.wait_records_gone_for(Duration::from_secs(30)).await
+    }
+
     async fn wait_records_gone(&self) {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-        while tokio::time::Instant::now() < deadline {
-            let snapshot = self.lifecycle.owner().snapshot();
-            if snapshot.records == 0 {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        panic!("writer resources did not actually release");
+        self.wait_records_gone_result()
+            .await
+            .unwrap_or_else(|error| panic!("{error}"));
     }
 
     async fn finish(self) {
@@ -1524,14 +1540,48 @@ impl F2RealRig {
         .expect("independent fresh reader")
     }
 
+    async fn shutdown_authority_server(&mut self) -> Result<(), String> {
+        self.server_shutdown.cancel();
+        let Some(mut task) = self.server_task.take() else {
+            return Ok(());
+        };
+        match tokio::time::timeout(Duration::from_secs(10), &mut task).await {
+            Ok(Ok(Ok(()))) => Ok(()),
+            Ok(Ok(Err(error))) => Err(format!("F2 authority server shutdown failed: {error:?}")),
+            Ok(Err(error)) => Err(format!("F2 authority server task join failed: {error:?}")),
+            Err(_) => {
+                task.abort();
+                match tokio::time::timeout(Duration::from_secs(10), task).await {
+                    Ok(Err(error)) if error.is_cancelled() => Ok(()),
+                    Ok(other) => Err(format!("F2 authority server abort/reap failed: {other:?}")),
+                    Err(_) => Err("F2 authority server did not terminate after abort".to_owned()),
+                }
+            }
+        }
+    }
+
     async fn finish(mut self) {
         let assignment = self.assignment();
         let _ = self.writer.lifecycle.cancel(assignment);
         if self.writer.lifecycle.owner().snapshot().records != 0 {
             let _ = self.writer.lifecycle.retry_cleanup(assignment);
         }
-        self.writer.wait_records_gone().await;
+        let wait_result = self.writer.wait_records_gone_result().await;
         let owner = self.writer.lifecycle.owner().snapshot();
+        if let Err(error) = &wait_result {
+            // Preserve the first owner-wait diagnostic before any fixture
+            // teardown that could itself fail or mask it.
+            eprintln!("F2 fixture owner-wait failure before teardown: {error}");
+        }
+        let server_result = self.shutdown_authority_server().await;
+        if let Err(error) = &server_result {
+            eprintln!("F2 fixture authority teardown failure: {error}");
+        }
+        let _ = std::fs::remove_dir_all(&self.authority_workspace);
+        self.writer.finish().await;
+        if let Err(error) = wait_result {
+            panic!("{error}");
+        }
         assert_eq!(
             owner.records, 0,
             "F2 fixture writer records must be released: {owner:?}"
@@ -1541,32 +1591,13 @@ impl F2RealRig {
             0,
             "F2 fixture materialization charge must be released: {owner:?}"
         );
-        self.server_shutdown.cancel();
-        if let Some(mut task) = self.server_task.take() {
-            match tokio::time::timeout(Duration::from_secs(10), &mut task).await {
-                Ok(Ok(Ok(()))) => {}
-                Ok(Ok(Err(error))) => {
-                    panic!("F2 authority server shutdown failed: {error:?}");
-                }
-                Ok(Err(error)) => {
-                    panic!("F2 authority server task join failed: {error:?}");
-                }
-                Err(_) => {
-                    task.abort();
-                    match tokio::time::timeout(Duration::from_secs(10), task).await {
-                        Ok(Err(error)) if error.is_cancelled() => {}
-                        Ok(other) => {
-                            panic!("F2 authority server abort/reap failed: {other:?}");
-                        }
-                        Err(_) => {
-                            panic!("F2 authority server did not terminate after abort");
-                        }
-                    }
-                }
-            }
+        assert!(
+            !owner.cleanup_pending,
+            "F2 fixture pending cleanup must be clear: {owner:?}"
+        );
+        if let Err(error) = server_result {
+            panic!("{error}");
         }
-        let _ = std::fs::remove_dir_all(&self.authority_workspace);
-        self.writer.finish().await;
     }
 }
 
@@ -3686,20 +3717,26 @@ async fn wait_f2_r13_stage<F: std::future::Future>(
 async fn settle_f2_r13_negative(
     rig: &F2RealRig,
     assignment: Assignment,
-    operation: Option<super::LocalOperationId>,
+    operation: super::LocalOperationId,
 ) {
     let _ = rig.writer.lifecycle.cancel(assignment);
     if rig.writer.lifecycle.owner().snapshot().records != 0 {
         let _ = rig.writer.lifecycle.retry_cleanup(assignment);
     }
-    if let Some(id) = operation {
-        super::test_wait::wait_settled(rig.writer.lifecycle.owner(), id, F2_R13_STAGE_WAIT_BOUND)
-            .await
-            .unwrap_or_else(|error| panic!("{error}"));
-        super::test_wait::wait_released(rig.writer.lifecycle.owner(), id, F2_R13_STAGE_WAIT_BOUND)
-            .await
-            .unwrap_or_else(|error| panic!("{error}"));
-    }
+    super::test_wait::wait_settled(
+        rig.writer.lifecycle.owner(),
+        operation,
+        F2_R13_STAGE_WAIT_BOUND,
+    )
+    .await
+    .unwrap_or_else(|error| panic!("{error}"));
+    super::test_wait::wait_released(
+        rig.writer.lifecycle.owner(),
+        operation,
+        F2_R13_STAGE_WAIT_BOUND,
+    )
+    .await
+    .unwrap_or_else(|error| panic!("{error}"));
     let deadline = tokio::time::Instant::now() + F2_R13_STAGE_WAIT_BOUND;
     loop {
         let snapshot = rig.writer.lifecycle.owner().snapshot();
@@ -3770,10 +3807,11 @@ async fn run_r13_withheld_arrival_negative_control() {
         .owner()
         .assignment_operations(target)
         .into_iter()
-        .next();
+        .next()
+        .expect("live withheld-arrival operation identity must be available");
     assert!(
-        operation.is_some(),
-        "live withheld-arrival operation identity must be available"
+        rig.writer.lifecycle.owner().operation(operation).is_some(),
+        "the live owner record must exist before the short inner timeout"
     );
     let puts_at_stage = rig.writer.store.puts();
     let authority_at_stage = rig.authority_store.counts();
@@ -3857,6 +3895,35 @@ async fn run_r13_withheld_arrival_negative_control() {
         rig.writer.fixture.root_get(&pointer_path).body,
         pointer_before,
         "held publication leaves the authoritative pointer unchanged"
+    );
+
+    // The shared owner-record wait must time out on the retained live record
+    // and name the exact target assignment, operation and nonzero owner state.
+    // This invokes the inner wait directly; no outer watchdog supplies it.
+    let retained_error = rig
+        .writer
+        .wait_records_gone_for(Duration::from_millis(100))
+        .await
+        .expect_err("retained withheld-arrival record must time out the owner-record wait");
+    assert!(
+        retained_error.contains("wait_records timed out")
+            && retained_error.contains("operation=records expected=0")
+            && retained_error.contains(&format!("target_assignment={target:?}"))
+            && retained_error.contains(&format!("{operation:?}"))
+            && retained_error.contains("target: Some(OperationTarget(")
+            && retained_error.contains("last_owner_snapshot=")
+            && retained_error.contains("records: 1"),
+        "{retained_error}"
+    );
+    let retained_owner = rig.writer.lifecycle.owner();
+    assert!(
+        retained_owner.operation(operation).is_some(),
+        "the negative control observes the exact retained record"
+    );
+    assert_eq!(retained_owner.snapshot().records, 1);
+    assert!(
+        !first.is_finished(),
+        "the retained operation remains live after the bounded wait"
     );
 
     super::test_wait::abort_and_reap_stage_task(
@@ -3949,11 +4016,8 @@ async fn run_r13_withheld_completion_negative_control() {
         .owner()
         .assignment_operations(target)
         .into_iter()
-        .next();
-    assert!(
-        operation.is_some(),
-        "live stalled-completion operation identity must be available"
-    );
+        .next()
+        .expect("live stalled-completion operation identity must be available");
     let puts_at_stage = rig.writer.store.puts();
     let authority_at_stage = rig.authority_store.counts();
     let stats_at_stage = rig.service.stats();

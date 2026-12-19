@@ -63,12 +63,16 @@ fn fingerprint_of(leaf: &[u8]) -> [u8; 32] {
 }
 
 fn header(capability: u32, id: u8) -> HeaderInput {
+    header_with_timeout(capability, id, 5_000)
+}
+
+fn header_with_timeout(capability: u32, id: u8, timeout_ms: u32) -> HeaderInput {
     HeaderInput {
         request_id: vec![id; 16],
         supported_versions: vec![1],
         required_capabilities: vec![capability],
         optional_capabilities: Vec::new(),
-        timeout_ms: 5_000,
+        timeout_ms,
     }
 }
 
@@ -2882,6 +2886,484 @@ async fn publication_service_t6_local_proof_validity_boundary_refuses_then_fresh
         attempt.publication_id()
     );
     assert_eq!(rig.service.active_work(), 0);
+
+    // Stage-matched negative control: hold a real admitted publish at the
+    // pre-dispatch barrier across its eight-second deadline and the remaining
+    // cleanup interval. A two-second pre-age makes that observed interval cross
+    // the twelve-second local validity bound without an in-phase renewal.
+    let mut negative = NativeRig::ready("t6-held-negative").await;
+    let negative_prepared = negative.prepare(RemoteBaseGeneration::Empty, "a", 1).await;
+    let negative_attempt = negative.attempt(
+        negative.pointer().revision().get(),
+        RemoteBaseGeneration::Empty,
+        &negative_prepared,
+        0xa1,
+    );
+    let negative_leader_before = negative
+        .model_value(&leader_key)
+        .expect("negative leader key exists");
+    let negative_pointer_before = negative.pointer_bytes();
+    let negative_etcd_before = negative.etcd_image();
+    negative.objects.reset();
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(2)).await;
+    let negative_live_after_pre_age = {
+        let coordinator = negative.service.coordinator_for_test().lock().await;
+        coordinator.has_live_session()
+    };
+    assert!(
+        negative_live_after_pre_age,
+        "two-second pre-age must leave the local proof live"
+    );
+    let (negative_arrived, negative_release) = negative.service.arm_pre_dispatch_releasing_turn();
+    let negative_service = Arc::clone(&negative.service);
+    let negative_leaf = negative.leaves[0].clone();
+    let negative_header = header_with_timeout(CAP_PUBLISH_GENERATION_V1, 0x59, 8_000);
+    let mut negative_task = tokio::spawn(async move {
+        negative_service
+            .publish_generation(
+                Some(&negative_leaf),
+                &negative_header,
+                None,
+                negative_attempt,
+            )
+            .await
+    });
+    tokio::select! {
+        biased;
+        arrived = negative_arrived => arrived.expect("negative pre-dispatch arrival"),
+        outcome = &mut negative_task => {
+            panic!("negative held publish completed before pre-dispatch arrival: {outcome:?}");
+        }
+    }
+    assert_eq!(
+        negative.service.active_work(),
+        1,
+        "negative held publish is admitted at pre-dispatch arrival"
+    );
+    assert_eq!(negative.stats().publish_dispatched(), 0);
+    assert_eq!(negative.objects.counts(), (0, 0, 0));
+    assert_eq!(negative.objects.mutations(), (0, 0, 0));
+    assert_eq!(negative.pointer_bytes(), negative_pointer_before);
+    assert_eq!(negative.etcd_image(), negative_etcd_before);
+    assert_eq!(
+        negative.model_value(&leader_key).as_deref(),
+        Some(negative_leader_before.as_slice())
+    );
+    tokio::time::advance(Duration::from_secs(8) + Duration::from_millis(1)).await;
+    let negative_error = negative_task
+        .await
+        .expect("negative held publish task join")
+        .expect_err("held publish deadline must refuse before D04 dispatch");
+    assert_eq!(
+        negative_error.code(),
+        crate::service::ErrorCode::DeadlineExceeded,
+        "held pre-dispatch deadline must be typed DeadlineExceeded"
+    );
+    assert_eq!(negative.service.active_work(), 0);
+    assert_eq!(negative.stats().publish_dispatched(), 0);
+    assert_eq!(negative.stats().reconcile_dispatched(), 0);
+    assert_eq!(negative.objects.counts(), (0, 0, 0));
+    assert_eq!(negative.objects.mutations(), (0, 0, 0));
+    assert_eq!(negative.pointer_bytes(), negative_pointer_before);
+    assert_eq!(negative.etcd_image(), negative_etcd_before);
+    // Model the remaining cleanup interval up to the observed eleven-second
+    // cutoff. Together with the two-second pre-age the local proof is now
+    // beyond its twelve-second validity boundary.
+    tokio::time::advance(Duration::from_secs(3)).await;
+    let negative_live_after_interval = {
+        let coordinator = negative.service.coordinator_for_test().lock().await;
+        coordinator.has_live_session()
+    };
+    assert!(
+        !negative_live_after_interval,
+        "pre-aged local proof must expire across the observed held plus cleanup interval"
+    );
+    let negative_renewal = negative.service.renew().await;
+    assert!(
+        matches!(
+            &negative_renewal,
+            RenewalOutcome::Failed(ControlError::LeaseLost)
+        ),
+        "post-phase renewal without an in-phase renewal must fail with exact LeaseLost, got {negative_renewal:?}"
+    );
+    assert_eq!(
+        negative.stats().renewals(),
+        0,
+        "failed post-phase renewal is not an established proof"
+    );
+    assert_eq!(negative.objects.counts(), (0, 0, 0));
+    assert_eq!(negative.objects.mutations(), (0, 0, 0));
+    assert_eq!(negative.pointer_bytes(), negative_pointer_before);
+    assert_eq!(negative.etcd_image(), negative_etcd_before);
+    assert_eq!(
+        negative.model_value(&leader_key).as_deref(),
+        Some(negative_leader_before.as_slice()),
+        "aged local proof leaves the authoritative leader key identity unchanged"
+    );
+    assert_eq!(negative.service.active_work(), 0);
+    drop(negative_release);
+    tokio::time::resume();
+
+    // Stage-matched positive control: the same held pre-dispatch stage and
+    // interval, but one typed in-phase renewal preserves a live proof through
+    // the deadline and cleanup interval and permits one subsequent publication.
+    let mut positive = NativeRig::ready("t6-held-positive").await;
+    let positive_prepared = positive.prepare(RemoteBaseGeneration::Empty, "a", 1).await;
+    let positive_attempt = positive.attempt(
+        positive.pointer().revision().get(),
+        RemoteBaseGeneration::Empty,
+        &positive_prepared,
+        0xa1,
+    );
+    let positive_leader_before = positive
+        .model_value(&leader_key)
+        .expect("positive leader key exists");
+    let positive_pointer_before = positive.pointer_bytes();
+    positive.objects.reset();
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(2)).await;
+    let positive_live_after_pre_age = {
+        let coordinator = positive.service.coordinator_for_test().lock().await;
+        coordinator.has_live_session()
+    };
+    assert!(
+        positive_live_after_pre_age,
+        "positive pre-age leaves the local proof live"
+    );
+    let (positive_arrived, positive_release) = positive.service.arm_pre_dispatch_releasing_turn();
+    let positive_service = Arc::clone(&positive.service);
+    let positive_leaf = positive.leaves[0].clone();
+    let positive_header = header_with_timeout(CAP_PUBLISH_GENERATION_V1, 0x5a, 8_000);
+    let positive_task_attempt = positive_attempt.clone();
+    let mut positive_task = tokio::spawn(async move {
+        positive_service
+            .publish_generation(
+                Some(&positive_leaf),
+                &positive_header,
+                None,
+                positive_task_attempt,
+            )
+            .await
+    });
+    tokio::select! {
+        biased;
+        arrived = positive_arrived => arrived.expect("positive pre-dispatch arrival"),
+        outcome = &mut positive_task => {
+            panic!("positive held publish completed before pre-dispatch arrival: {outcome:?}");
+        }
+    }
+    tokio::time::advance(Duration::from_secs(4)).await;
+    assert_eq!(
+        positive.service.active_work(),
+        1,
+        "positive held publish remains admitted at the in-phase renewal point"
+    );
+    let positive_live_before_renewal = {
+        let coordinator = positive.service.coordinator_for_test().lock().await;
+        coordinator.has_live_session()
+    };
+    assert!(
+        positive_live_before_renewal,
+        "local proof is still live before the in-phase renewal"
+    );
+    let positive_stats_before_renewal = positive.stats();
+    let positive_in_phase = positive.service.renew().await;
+    assert!(
+        matches!(&positive_in_phase, RenewalOutcome::Renewed(_)),
+        "in-phase renewal while the same request is held must succeed, got {positive_in_phase:?}"
+    );
+    assert_eq!(
+        positive.service.active_work(),
+        1,
+        "in-phase renewal leaves the held publish admitted"
+    );
+    assert_eq!(
+        positive.stats().renewals(),
+        positive_stats_before_renewal.renewals() + 1
+    );
+    assert_eq!(
+        positive.stats().renewal_refusals(),
+        positive_stats_before_renewal.renewal_refusals()
+    );
+    assert_eq!(positive.stats().publish_dispatched(), 0);
+    assert_eq!(positive.stats().reconcile_dispatched(), 0);
+    assert_eq!(
+        positive.objects.counts(),
+        (0, 0, 0),
+        "in-phase renewal causes no publication or pointer side effect"
+    );
+    assert_eq!(positive.objects.mutations(), (0, 0, 0));
+    assert_eq!(positive.pointer_bytes(), positive_pointer_before);
+    assert_eq!(
+        positive.model_value(&leader_key).as_deref(),
+        Some(positive_leader_before.as_slice()),
+        "in-phase renewal preserves the authoritative leader key identity"
+    );
+    tokio::time::advance(Duration::from_secs(4) + Duration::from_millis(1)).await;
+    let positive_error = positive_task
+        .await
+        .expect("positive held publish task join")
+        .expect_err("held publish deadline must refuse before D04 dispatch");
+    assert_eq!(
+        positive_error.code(),
+        crate::service::ErrorCode::DeadlineExceeded
+    );
+    assert_eq!(positive.service.active_work(), 0);
+    assert_eq!(positive.stats().publish_dispatched(), 0);
+    assert_eq!(positive.objects.counts(), (0, 0, 0));
+    assert_eq!(positive.objects.mutations(), (0, 0, 0));
+    assert_eq!(positive.pointer_bytes(), positive_pointer_before);
+    tokio::time::advance(Duration::from_secs(3)).await;
+    let positive_live_after_interval = {
+        let coordinator = positive.service.coordinator_for_test().lock().await;
+        coordinator.has_live_session()
+    };
+    assert!(
+        positive_live_after_interval,
+        "in-phase renewal must keep the proof live across the held plus cleanup interval"
+    );
+    let positive_post_phase = positive.service.renew().await;
+    assert!(
+        matches!(&positive_post_phase, RenewalOutcome::Renewed(_)),
+        "post-phase renewal after an in-phase renewal must establish fresh proof, got {positive_post_phase:?}"
+    );
+    assert_eq!(positive.stats().renewals(), 2);
+    assert_eq!(positive.objects.counts(), (0, 0, 0));
+    assert_eq!(positive.objects.mutations(), (0, 0, 0));
+    assert_eq!(positive.pointer_bytes(), positive_pointer_before);
+    assert_eq!(
+        positive.model_value(&leader_key).as_deref(),
+        Some(positive_leader_before.as_slice())
+    );
+    drop(positive_release);
+    tokio::time::resume();
+    let subsequent = positive
+        .publish(
+            &positive.leaves[0].clone(),
+            &header(CAP_PUBLISH_GENERATION_V1, 0x5b),
+            positive_attempt.clone(),
+        )
+        .await
+        .expect("post-phase renewed proof admits one legitimate publication");
+    assert!(matches!(
+        completed(&subsequent),
+        PublicationCallResult::Completed(ReconcileOutcome::CommittedCurrent)
+    ));
+    assert_eq!(positive.stats().publish_dispatched(), 1);
+    assert_eq!(positive.objects.counts().1, 1);
+    assert_eq!(
+        positive
+            .pointer()
+            .committed()
+            .expect("committed generation")
+            .publication_id(),
+        positive_attempt.publication_id()
+    );
+    assert_eq!(positive.service.active_work(), 0);
+}
+
+#[tokio::test]
+async fn publication_service_t6_ordinary_publish_guard_defers_renewal() {
+    let mut rig = NativeRig::ready("t6-ordinary-paused").await;
+    let prepared = rig.prepare(RemoteBaseGeneration::Empty, "a", 1).await;
+    let attempt = rig.attempt(
+        rig.pointer().revision().get(),
+        RemoteBaseGeneration::Empty,
+        &prepared,
+        0xa1,
+    );
+    let leader_key = leader_key();
+    let leader_before = rig.model_value(&leader_key).expect("leader key exists");
+    let pointer_before = rig.pointer_bytes();
+    let etcd_before = rig.etcd_image();
+    rig.objects.reset();
+    let (arrived, release) = rig.service.arm_pre_dispatch();
+    let service = Arc::clone(&rig.service);
+    let leaf = rig.leaves[0].clone();
+    let request = header_with_timeout(CAP_PUBLISH_GENERATION_V1, 0x5c, 5_000);
+    let mut task = tokio::spawn(async move {
+        service
+            .publish_generation(Some(&leaf), &request, None, attempt)
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::select! {
+            biased;
+            arrived = arrived => arrived.expect("ordinary pre-dispatch arrival"),
+            outcome = &mut task => {
+                panic!("ordinary paused publish completed before arrival: {outcome:?}");
+            }
+        }
+    })
+    .await
+    .expect("ordinary pre-dispatch arrival bounded");
+    assert_eq!(
+        rig.service.active_work(),
+        1,
+        "one real admitted publish is held at the ordinary pre-dispatch gate"
+    );
+    assert_eq!(rig.stats().publish_dispatched(), 0);
+    assert_eq!(rig.stats().reconcile_dispatched(), 0);
+    assert_eq!(rig.objects.counts(), (0, 0, 0));
+    assert_eq!(rig.objects.mutations(), (0, 0, 0));
+    assert_eq!(rig.pointer_bytes(), pointer_before);
+    assert_eq!(rig.etcd_image(), etcd_before);
+    assert_eq!(
+        rig.model_value(&leader_key).as_deref(),
+        Some(leader_before.as_slice())
+    );
+    let renewals_before = rig.stats().renewals();
+    let refusals_before = rig.stats().renewal_refusals();
+    let renewal = rig.service.renew().await;
+    assert!(
+        matches!(renewal, RenewalOutcome::Deferred),
+        "renewal must defer while the ordinary publish holds the Coordinator turn, got {renewal:?}"
+    );
+    assert_eq!(
+        rig.stats().renewals(),
+        renewals_before,
+        "a deferred renewal establishes no proof"
+    );
+    assert_eq!(
+        rig.stats().renewal_refusals(),
+        refusals_before,
+        "a deferred renewal is not counted as an admission refusal"
+    );
+    assert_eq!(
+        rig.service.active_work(),
+        1,
+        "deferred renewal leaves the same admitted publish held"
+    );
+    assert_eq!(
+        rig.stats().publish_dispatched(),
+        0,
+        "deferred renewal never lets the held publish dispatch"
+    );
+    assert_eq!(rig.stats().reconcile_dispatched(), 0);
+    assert_eq!(rig.objects.counts(), (0, 0, 0));
+    assert_eq!(rig.objects.mutations(), (0, 0, 0));
+    assert_eq!(rig.pointer_bytes(), pointer_before);
+    assert_eq!(rig.etcd_image(), etcd_before);
+    assert_eq!(
+        rig.model_value(&leader_key).as_deref(),
+        Some(leader_before.as_slice())
+    );
+    rig.service.close();
+    let outcome = tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("cancelled ordinary publish joined")
+        .expect("ordinary publish task");
+    let error = outcome.expect_err("cancellation refuses the held publish before D04");
+    assert_eq!(error.code(), crate::service::ErrorCode::Cancelled);
+    drop(release);
+    assert_eq!(rig.service.active_work(), 0);
+    assert_eq!(rig.stats().publish_dispatched(), 0);
+    assert_eq!(rig.stats().reconcile_dispatched(), 0);
+    assert_eq!(rig.objects.counts(), (0, 0, 0));
+    assert_eq!(rig.objects.mutations(), (0, 0, 0));
+    assert_eq!(rig.pointer_bytes(), pointer_before);
+    assert_eq!(rig.etcd_image(), etcd_before);
+}
+
+#[tokio::test]
+async fn publication_service_t6_release_turn_hook_fails_closed_on_early_release() {
+    // Explicit release already waiting before the request reaches the pause.
+    let mut pre_sent = NativeRig::ready("t6-release-turn-pre-sent").await;
+    let prepared = pre_sent.prepare(RemoteBaseGeneration::Empty, "a", 1).await;
+    let attempt = pre_sent.attempt(
+        pre_sent.pointer().revision().get(),
+        RemoteBaseGeneration::Empty,
+        &prepared,
+        0xa1,
+    );
+    let leader_key = leader_key();
+    let leader_before = pre_sent
+        .model_value(&leader_key)
+        .expect("pre-sent leader key exists");
+    let pointer_before = pre_sent.pointer_bytes();
+    let etcd_before = pre_sent.etcd_image();
+    pre_sent.objects.reset();
+    let (arrived, release) = pre_sent.service.arm_pre_dispatch_releasing_turn();
+    release.send(()).expect("send explicit early release");
+    let request = header_with_timeout(CAP_PUBLISH_GENERATION_V1, 0x5d, 5_000);
+    let error = pre_sent
+        .publish(&pre_sent.leaves[0].clone(), &request, attempt)
+        .await
+        .expect_err("pre-sent explicit release must fail closed before D04 dispatch");
+    arrived.await.expect("pre-dispatch arrival observed");
+    assert_eq!(error.code(), crate::service::ErrorCode::Cancelled);
+    assert_eq!(pre_sent.service.active_work(), 0);
+    assert_eq!(pre_sent.stats().publish_dispatched(), 0);
+    assert_eq!(pre_sent.stats().reconcile_dispatched(), 0);
+    assert_eq!(pre_sent.objects.counts(), (0, 0, 0));
+    assert_eq!(pre_sent.objects.mutations(), (0, 0, 0));
+    assert_eq!(pre_sent.pointer_bytes(), pointer_before);
+    assert_eq!(pre_sent.etcd_image(), etcd_before);
+    assert_eq!(
+        pre_sent.model_value(&leader_key).as_deref(),
+        Some(leader_before.as_slice())
+    );
+
+    // Explicit release after the observed pre-dispatch arrival but while the
+    // request is still live and before its deadline.
+    let mut held = NativeRig::ready("t6-release-turn-held").await;
+    let prepared = held.prepare(RemoteBaseGeneration::Empty, "a", 1).await;
+    let attempt = held.attempt(
+        held.pointer().revision().get(),
+        RemoteBaseGeneration::Empty,
+        &prepared,
+        0xa1,
+    );
+    let leader_before = held
+        .model_value(&leader_key)
+        .expect("held leader key exists");
+    let pointer_before = held.pointer_bytes();
+    let etcd_before = held.etcd_image();
+    held.objects.reset();
+    let (arrived, release) = held.service.arm_pre_dispatch_releasing_turn();
+    let service = Arc::clone(&held.service);
+    let leaf = held.leaves[0].clone();
+    let request = header_with_timeout(CAP_PUBLISH_GENERATION_V1, 0x5e, 5_000);
+    let mut task = tokio::spawn(async move {
+        service
+            .publish_generation(Some(&leaf), &request, None, attempt)
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::select! {
+            biased;
+            arrived = arrived => arrived.expect("release-turn pre-dispatch arrival"),
+            outcome = &mut task => {
+                panic!("release-turn publish completed before arrival: {outcome:?}");
+            }
+        }
+    })
+    .await
+    .expect("release-turn pre-dispatch arrival bounded");
+    assert_eq!(held.service.active_work(), 1);
+    assert_eq!(held.stats().publish_dispatched(), 0);
+    assert_eq!(held.objects.counts(), (0, 0, 0));
+    release
+        .send(())
+        .expect("send explicit early release after arrival");
+    let outcome = tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("early-released request joined")
+        .expect("release-turn publish task");
+    let error = outcome.expect_err("early release must fail closed before D04 dispatch");
+    assert_eq!(error.code(), crate::service::ErrorCode::Cancelled);
+    assert_eq!(held.service.active_work(), 0);
+    assert_eq!(held.stats().publish_dispatched(), 0);
+    assert_eq!(held.stats().reconcile_dispatched(), 0);
+    assert_eq!(held.objects.counts(), (0, 0, 0));
+    assert_eq!(held.objects.mutations(), (0, 0, 0));
+    assert_eq!(held.pointer_bytes(), pointer_before);
+    assert_eq!(held.etcd_image(), etcd_before);
+    assert_eq!(
+        held.model_value(&leader_key).as_deref(),
+        Some(leader_before.as_slice())
+    );
 }
 
 // ---------------------------------------------------------------------------

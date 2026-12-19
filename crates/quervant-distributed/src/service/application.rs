@@ -413,6 +413,7 @@ pub(crate) struct PublicationService<C: Connector, S: ConditionalObjectStore + '
 struct PreDispatchPause {
     arrived: tokio::sync::oneshot::Sender<()>,
     release: tokio::sync::oneshot::Receiver<()>,
+    release_turn: bool,
 }
 
 #[cfg(test)]
@@ -987,10 +988,13 @@ impl<C: Connector, S: ConditionalObjectStore + 'static> PublicationService<C, S>
             }
         };
         #[cfg(test)]
-        if let Err(error) = self.pause_before_dispatch(&context).await {
-            self.stats.reject();
-            return Err(error);
-        }
+        let mut coordinator = match self.pause_before_dispatch(&context, coordinator).await {
+            Ok(coordinator) => coordinator,
+            Err(error) => {
+                self.stats.reject();
+                return Err(error);
+            }
+        };
         self.refuse_unless_publish_ready(&context)?;
         self.refuse_if_proof_uncertain(&context)?;
         context.check_live()?;
@@ -1425,7 +1429,30 @@ impl<C: Connector, S: ConditionalObjectStore + 'static> PublicationService<C, S>
     ) {
         let (arrived, arrived_rx) = tokio::sync::oneshot::channel();
         let (release_tx, release) = tokio::sync::oneshot::channel();
-        *self.pre_dispatch_pause.lock().unwrap() = Some(PreDispatchPause { arrived, release });
+        *self.pre_dispatch_pause.lock().unwrap() = Some(PreDispatchPause {
+            arrived,
+            release,
+            release_turn: false,
+        });
+        (arrived_rx, release_tx)
+    }
+
+    /// Arms one deterministic post-issuance/pre-dispatch barrier that releases
+    /// the exclusive Coordinator turn while the request is held, so a test can
+    /// exercise the production host-renewal path at that exact stage.
+    pub(crate) fn arm_pre_dispatch_releasing_turn(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (arrived, arrived_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release) = tokio::sync::oneshot::channel();
+        *self.pre_dispatch_pause.lock().unwrap() = Some(PreDispatchPause {
+            arrived,
+            release,
+            release_turn: true,
+        });
         (arrived_rx, release_tx)
     }
 
@@ -1528,13 +1555,25 @@ impl<C: Connector, S: ConditionalObjectStore + 'static> PublicationService<C, S>
         }
     }
 
-    async fn pause_before_dispatch(
-        &self,
+    async fn pause_before_dispatch<'a>(
+        &'a self,
         context: &ApplicationContext,
-    ) -> Result<(), ServiceError> {
+        coordinator: MutexGuard<'a, CoordinatorDriver<C>>,
+    ) -> Result<MutexGuard<'a, CoordinatorDriver<C>>, ServiceError> {
         let pause = self.pre_dispatch_pause.lock().unwrap().take();
         let Some(pause) = pause else {
-            return context.check_live();
+            context.check_live()?;
+            return Ok(coordinator);
+        };
+        let coordinator = if pause.release_turn {
+            // The release-turn test mode relinquishes the guard at the
+            // observed pre-dispatch arrival so a test renewal can acquire the
+            // real turn. It never re-acquires or dispatches from an explicit
+            // release: any early release fails closed before D04.
+            drop(coordinator);
+            None
+        } else {
+            Some(coordinator)
         };
         let _ = pause.arrived.send(());
         let cancel = context.cancellation_token();
@@ -1547,10 +1586,13 @@ impl<C: Connector, S: ConditionalObjectStore + 'static> PublicationService<C, S>
             _ = cancel.cancelled() => false,
             result = &mut release => result.is_ok(),
         };
-        if released {
-            context.check_live()
-        } else {
-            Err(pre_dispatch_stop(context))
+        if !released || pause.release_turn {
+            return Err(pre_dispatch_stop(context));
         }
+        let Some(coordinator) = coordinator else {
+            return Err(pre_dispatch_stop(context));
+        };
+        context.check_live()?;
+        Ok(coordinator)
     }
 }

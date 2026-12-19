@@ -9587,6 +9587,7 @@ async fn writer_two_phase_fence_closes_admission_before_exact_retire() {
         WriterObservation::Empty
     );
     let pin = world.lifecycle.begin_new_work(target).await.unwrap();
+    let operation = pin.operation();
     let before = world.lifecycle.owner().snapshot();
     assert_eq!(before.records, 1);
     assert_eq!(before.pins, 1);
@@ -9621,15 +9622,42 @@ async fn writer_two_phase_fence_closes_admission_before_exact_retire() {
         WriterObservation::Released
     );
 
+    // The held pin retains the exact operation: the shared bounded wait must
+    // name that record and its owner state rather than releasing prematurely.
+    let retained = world
+        .lifecycle
+        .owner()
+        .operation(operation)
+        .expect("held pin retains the exact operation");
+    assert_eq!(retained.pins, 1);
+    assert!(retained.phase != super::Phase::Queued);
+    let error = super::test_wait::wait_released(
+        world.lifecycle.owner(),
+        operation,
+        Duration::from_millis(50),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        error.contains("wait_released timed out")
+            && error.contains(&format!("operation={operation:?}"))
+            && error.contains("expected=released")
+            && error.contains("last_record=Some")
+            && error.contains("pins: 1")
+            && error.contains("last_owner_snapshot=")
+            && error.contains("records: 1"),
+        "{error}"
+    );
+    assert!(world.lifecycle.owner().operation(operation).is_some());
+    assert_eq!(world.lifecycle.owner().snapshot().records, 1);
+
     drop(pin);
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while world.lifecycle.status(target).observation != WriterObservation::Released {
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "pinned writer operation did not release after pin drop"
-        );
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    owner_wait_released(&world, operation).await;
+    assert_eq!(
+        world.lifecycle.status(target).observation,
+        WriterObservation::Released,
+        "pinned writer operation releases only after pin drop"
+    );
     assert_eq!(world.lifecycle.owner().snapshot().records, 0);
     assert_eq!(
         world.lifecycle.probe_slot(&request),

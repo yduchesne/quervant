@@ -1998,26 +1998,77 @@ fn workspace_entries(root: &std::path::Path) -> usize {
         .unwrap_or(0)
 }
 
-async fn wait_held_readers(rig: &RealReaderRig, expected: u64) {
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
-    while tokio::time::Instant::now() < deadline {
-        if rig.lifecycle.owner().snapshot().held.reader_slots() == expected {
-            return;
+fn real_reader_wait_detail(rig: &RealReaderRig, operation: &str, expected: String) -> String {
+    let owner = rig.lifecycle.owner();
+    let snapshot = owner.snapshot();
+    let retained_operations: Vec<_> = owner
+        .assignment_operations(rig.reader_assignment)
+        .into_iter()
+        .map(|id| (id, owner.operation(id)))
+        .collect();
+    format!(
+        "operation={operation} expected={expected} target_assignment={:?} shard={:?} retained_operations={retained_operations:?} resampled_owner_snapshot={snapshot:?}",
+        rig.reader_assignment,
+        rig.shard(),
+    )
+}
+
+async fn wait_held_readers_result(
+    rig: &RealReaderRig,
+    expected: u64,
+    limit: std::time::Duration,
+) -> Result<(), String> {
+    let mut deadline = super::test_wait::Deadline::new(limit);
+    loop {
+        let snapshot = rig.lifecycle.owner().snapshot();
+        if snapshot.held.reader_slots() == expected {
+            return Ok(());
         }
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        tokio::select! {
+            () = deadline.expired() => {
+                let owner = rig.lifecycle.owner();
+                let snapshot = owner.snapshot();
+                if snapshot.held.reader_slots() == expected {
+                    return Ok(());
+                }
+                let retained_operations: Vec<_> = owner
+                    .assignment_operations(rig.reader_assignment)
+                    .into_iter()
+                    .map(|id| (id, owner.operation(id)))
+                    .collect();
+                return Err(format!(
+                    "wait_held_readers timed out after {limit:?}: operation=held_readers expected={expected} target_assignment={:?} shard={:?} retained_operations={retained_operations:?} last_owner_snapshot={snapshot:?}",
+                    rig.reader_assignment,
+                    rig.shard(),
+                ));
+            }
+            () = tokio::time::sleep(std::time::Duration::from_millis(20)) => {}
+        }
     }
-    panic!("reader charges did not reach the expected count");
+}
+
+async fn wait_held_readers(rig: &RealReaderRig, expected: u64) {
+    wait_held_readers_result(rig, expected, std::time::Duration::from_secs(30))
+        .await
+        .unwrap_or_else(|error| panic!("{error}"));
+}
+
+async fn wait_records_gone_result(rig: &RealReaderRig) -> Result<(), String> {
+    let owner = rig.lifecycle.owner();
+    super::test_wait::wait_records(owner, 0, std::time::Duration::from_secs(30))
+        .await
+        .map_err(|error| {
+            format!(
+                "{error} {}",
+                real_reader_wait_detail(rig, "records", "0".to_owned())
+            )
+        })
 }
 
 async fn wait_records_gone(rig: &RealReaderRig) {
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
-    while tokio::time::Instant::now() < deadline {
-        if rig.lifecycle.owner().snapshot().records == 0 {
-            return;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
-    panic!("reader resources did not actually release");
+    wait_records_gone_result(rig)
+        .await
+        .unwrap_or_else(|error| panic!("{error}"));
 }
 
 async fn assert_reader_cannot_write(rig: &RealReaderRig) {
@@ -3820,6 +3871,28 @@ async fn reader_real_r05b_two_slot_overlap_and_private_parents() {
         vec!["a".to_owned()]
     );
 
+    // While both physical readers are held, a bounded wait for the successor
+    // count must observe the live negative control and name the retained
+    // assignment, records and snapshot before the predecessor is dropped.
+    let held_error = wait_held_readers_result(&rig, 1, std::time::Duration::from_millis(100))
+        .await
+        .expect_err("both held readers must reject the one-slot expectation");
+    assert!(
+        held_error.contains("wait_held_readers timed out")
+            && held_error.contains("operation=held_readers expected=1")
+            && held_error.contains(&format!("target_assignment={assignment:?}"))
+            && held_error.contains("retained_operations=")
+            && held_error.contains("last_owner_snapshot=")
+            && held_error.contains("reader_slots: 2")
+            && held_error.contains("records: 2"),
+        "{held_error}"
+    );
+    let still_held = rig.lifecycle.owner().snapshot();
+    assert_eq!(still_held.held.reader_slots(), 2);
+    assert_eq!(still_held.records, 2);
+    assert_eq!(still_held.pins, 1);
+    assert_eq!(workspace_entries(&rig.workspace), 2);
+
     // Releasing the predecessor returns exactly its own charge and parent.
     drop(old_pin);
     wait_held_readers(&rig, 1).await;
@@ -4250,12 +4323,26 @@ async fn active_real_reader_writer_observation() {
     ));
 
     let _ = writer_lifecycle.cancel(writer_assignment);
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
-    while tokio::time::Instant::now() < deadline && writer_lifecycle.owner().snapshot().records != 0
-    {
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
-    assert_eq!(writer_lifecycle.owner().snapshot().records, 0);
+    let writer_owner = writer_lifecycle.owner();
+    super::test_wait::wait_records(
+        writer_owner,
+        0,
+        std::time::Duration::from_secs(30),
+    )
+    .await
+    .unwrap_or_else(|error| {
+        let snapshot = writer_owner.snapshot();
+        let retained_operations: Vec<_> = writer_owner
+            .assignment_operations(writer_assignment)
+            .into_iter()
+            .map(|id| (id, writer_owner.operation(id)))
+            .collect();
+        panic!(
+            "{error} target_assignment={writer_assignment:?} shard={:?} retained_operations={retained_operations:?} resampled_owner_snapshot={snapshot:?}",
+            rig.shard()
+        );
+    });
+    assert_eq!(writer_owner.snapshot().records, 0);
     let _ = std::fs::remove_dir_all(&writer_workspace);
     rig.finish().await;
 }

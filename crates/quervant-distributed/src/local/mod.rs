@@ -306,14 +306,18 @@ pub(crate) mod test_wait {
                 hook();
             }
             tokio::select! {
-                () = notified => {}
+                biased;
                 () = deadline.expired() => {
                     let record = owner.operation(id);
+                    if record.is_none() || record.is_some_and(|record| record.settled) {
+                        return Ok(());
+                    }
                     let snapshot = owner.snapshot();
                     return Err(format!(
                         "wait_settled timed out after {limit:?}: operation={id:?} expected=settled last_record={record:?} last_owner_snapshot={snapshot:?}"
                     ));
                 }
+                () = notified => {}
             }
         }
     }
@@ -332,14 +336,18 @@ pub(crate) mod test_wait {
                 return Ok(());
             }
             tokio::select! {
-                () = notified => {}
+                biased;
                 () = deadline.expired() => {
                     let record = owner.operation(id);
+                    if record.is_none() {
+                        return Ok(());
+                    }
                     let snapshot = owner.snapshot();
                     return Err(format!(
                         "wait_released timed out after {limit:?}: operation={id:?} expected=released last_record={record:?} last_owner_snapshot={snapshot:?}"
                     ));
                 }
+                () = notified => {}
             }
         }
     }
@@ -362,13 +370,18 @@ pub(crate) mod test_wait {
                 return Ok(());
             }
             tokio::select! {
-                () = settled => {}
-                () = released => {}
+                biased;
                 () = deadline.expired() => {
+                    let snapshot = owner.snapshot();
+                    if snapshot.records == expected {
+                        return Ok(());
+                    }
                     return Err(format!(
                         "wait_records timed out after {limit:?}: operation=records expected={expected} last_owner_snapshot={snapshot:?}"
                     ));
                 }
+                () = settled => {}
+                () = released => {}
             }
         }
     }
@@ -388,13 +401,18 @@ pub(crate) mod test_wait {
                 return Ok(());
             }
             tokio::select! {
-                () = settled => {}
+                biased;
                 () = deadline.expired() => {
+                    let record = owner.operation(id);
+                    if record.is_some_and(|record| record.uncertain) {
+                        return Ok(());
+                    }
                     let snapshot = owner.snapshot();
                     return Err(format!(
                         "wait_operation_uncertain timed out after {limit:?}: operation={id:?} expected=uncertain last_record={record:?} last_owner_snapshot={snapshot:?}"
                     ));
                 }
+                () = settled => {}
             }
         }
     }
