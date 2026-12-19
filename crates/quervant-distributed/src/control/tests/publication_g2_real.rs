@@ -6455,6 +6455,18 @@ async fn recovery_stage_gate_withheld_arrival_and_completion_fail_bounded() {
     );
 }
 
+fn poll_pending<F: std::future::Future>(mut future: std::pin::Pin<&mut F>, label: &str) {
+    let waker = std::task::Waker::noop();
+    let mut context = std::task::Context::from_waker(waker);
+    assert!(
+        matches!(
+            std::future::Future::poll(future.as_mut(), &mut context),
+            std::task::Poll::Pending
+        ),
+        "{label}: expected Pending while parked at its stage gate"
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn g2_real_guarded_store_stage_gates_never_fall_through() {
     use quervant_objectstore::FakeObjectStore;
@@ -6474,20 +6486,27 @@ async fn g2_real_guarded_store_stage_gates_never_fall_through() {
     let proposed = ContentDescriptor::of(b"proposed");
 
     // Pre-CAS sender loss and expiry: zero forwarded calls, unchanged raw state.
-    for sender_loss in [true, false] {
+    for (case, sender_loss) in [("sender-loss", true), ("expiry", false)] {
         let (arrived, release) = store.arm_pre_cas();
         let mut future =
             Box::pin(store.compare_and_swap(&key, &version, &proposed, b"proposed", &limits));
         {
-            let arrival_stage = format!("g2-store pre-CAS arrival sender_loss={sender_loss}");
+            let arrival_stage = format!("stage=g2-store pre-cas case={case} arrival");
             let arrival = bounded_gate_wait(
                 RECOVERY_GATE_WAIT_BOUND,
                 &arrival_stage,
-                || format!("counts={:?}", store.counts()),
+                || {
+                    format!(
+                        "counts={:?} puts={} get_keys={}",
+                        store.counts(),
+                        store.puts(),
+                        store.get_keys().len()
+                    )
+                },
                 async {
                     tokio::select! {
                         result = &mut future => Err(format!(
-                            "pre-CAS gate fell through: {result:?}"
+                            "stage=g2-store pre-cas case={case} fell through before arrival: {result:?}"
                         )),
                         arrived = arrived => arrived
                             .map_err(|_| "pre-CAS arrival sender lost".to_owned()),
@@ -6497,43 +6516,117 @@ async fn g2_real_guarded_store_stage_gates_never_fall_through() {
             .await;
             if let Err(message) = arrival {
                 panic!(
-                    "{message}: stage={arrival_stage} counts={:?}",
-                    store.counts()
+                    "{message}: stage=g2-store pre-cas case={case} counts={:?} puts={}",
+                    store.counts(),
+                    store.puts()
                 );
             }
         }
-        assert_eq!(store.counts(), (0, 0, 0));
-        assert!(store.get_keys().is_empty());
+        assert_eq!(
+            store.counts(),
+            (0, 0, 0),
+            "stage=g2-store pre-cas case={case} parked counts"
+        );
+        assert_eq!(
+            store.puts(),
+            0,
+            "stage=g2-store pre-cas case={case} parked puts"
+        );
+        assert!(
+            store.get_keys().is_empty(),
+            "stage=g2-store pre-cas case={case} parked get_keys"
+        );
+        let parked_bytes = store
+            .read_versioned(&key, &limits)
+            .await
+            .expect("parked base bytes")
+            .bytes;
+        let parked_unchanged = parked_bytes == b"base";
+        assert!(
+            parked_unchanged,
+            "stage=g2-store pre-cas case={case} parked raw bytes changed"
+        );
+        assert_eq!(
+            store.counts(),
+            (0, 0, 0),
+            "stage=g2-store pre-cas case={case} read does not forward a CAS"
+        );
+        poll_pending(
+            future.as_mut(),
+            &format!(
+                "stage=g2-store pre-cas case={case} counts={:?} puts={} bytes_unchanged={parked_unchanged}",
+                store.counts(),
+                store.puts()
+            ),
+        );
+        let expected_outcome = if sender_loss { "Cancelled" } else { "Timeout" };
         if sender_loss {
             drop(release);
         } else {
+            assert!(
+                !release.is_closed(),
+                "stage=g2-store pre-cas case={case} sender must remain live until completion"
+            );
             tokio::time::advance(Duration::from_secs(10)).await;
         }
         let result = bounded_gate_wait(
             RECOVERY_GATE_WAIT_BOUND,
-            &format!("g2-store pre-CAS completion sender_loss={sender_loss}"),
-            || format!("counts={:?}", store.counts()),
+            &format!("stage=g2-store pre-cas case={case} completion"),
+            || {
+                format!(
+                    "counts={:?} puts={} get_keys={}",
+                    store.counts(),
+                    store.puts(),
+                    store.get_keys().len()
+                )
+            },
             future,
         )
         .await;
-        assert!(matches!(
-            result,
-            Err(ConditionalWriteError::OutcomeUnknown(_))
-        ));
-        assert_eq!(store.counts(), (0, 0, 0));
+        let exact = matches!(
+            (&result, sender_loss),
+            (
+                Err(ConditionalWriteError::OutcomeUnknown(
+                    ObjectStoreError::Cancelled
+                )),
+                true
+            ) | (
+                Err(ConditionalWriteError::OutcomeUnknown(
+                    ObjectStoreError::Timeout
+                )),
+                false
+            )
+        );
+        assert!(
+            exact,
+            "stage=g2-store pre-cas case={case} expected OutcomeUnknown({expected_outcome}), got {result:?}; counts={:?}; puts={}",
+            store.counts(),
+            store.puts()
+        );
         assert_eq!(
-            store
-                .read_versioned(&key, &limits)
-                .await
-                .expect("unchanged base")
-                .bytes,
-            b"base"
+            store.counts(),
+            (0, 0, 0),
+            "stage=g2-store pre-cas case={case} final counts"
+        );
+        assert_eq!(
+            store.puts(),
+            0,
+            "stage=g2-store pre-cas case={case} final puts"
+        );
+        let final_bytes = store
+            .read_versioned(&key, &limits)
+            .await
+            .expect("unchanged base")
+            .bytes;
+        assert_eq!(
+            final_bytes, b"base",
+            "stage=g2-store pre-cas case={case} final raw bytes"
         );
     }
 
     // Post-CAS sender loss and expiry after application: one effect only and
     // a typed uncertain failure, never ordinary success.
-    for (sender_loss, label) in [(true, "loss"), (false, "expiry")] {
+    for (sender_loss, label) in [(true, "sender-loss"), (false, "expiry")] {
         let body = format!("applied-{label}");
         let descriptor = ContentDescriptor::of(body.as_bytes());
         store.reset();
@@ -6546,15 +6639,22 @@ async fn g2_real_guarded_store_stage_gates_never_fall_through() {
         let mut future =
             Box::pin(store.compare_and_swap(&key, &version, &descriptor, body.as_bytes(), &limits));
         {
-            let arrival_stage = format!("g2-store post-CAS arrival label={label}");
+            let arrival_stage = format!("stage=g2-store post-cas case={label} arrival");
             let arrival = bounded_gate_wait(
                 RECOVERY_GATE_WAIT_BOUND,
                 &arrival_stage,
-                || format!("counts={:?}", store.counts()),
+                || {
+                    format!(
+                        "counts={:?} puts={} get_keys={}",
+                        store.counts(),
+                        store.puts(),
+                        store.get_keys().len()
+                    )
+                },
                 async {
                     tokio::select! {
                         result = &mut future => Err(format!(
-                            "post-CAS gate fell through: {result:?}"
+                            "stage=g2-store post-cas case={label} fell through before arrival: {result:?}"
                         )),
                         arrived = arrived => arrived
                             .map_err(|_| "post-CAS arrival sender lost".to_owned()),
@@ -6564,28 +6664,340 @@ async fn g2_real_guarded_store_stage_gates_never_fall_through() {
             .await;
             if let Err(message) = arrival {
                 panic!(
-                    "{message}: stage={arrival_stage} counts={:?}",
-                    store.counts()
+                    "{message}: stage=g2-store post-cas case={label} counts={:?} puts={}",
+                    store.counts(),
+                    store.puts()
                 );
             }
         }
-        assert_eq!(store.counts().1, 1);
+        assert_eq!(
+            store.counts(),
+            (0, 1, 0),
+            "stage=g2-store post-cas case={label} parked counts"
+        );
+        assert_eq!(
+            store.puts(),
+            0,
+            "stage=g2-store post-cas case={label} parked puts"
+        );
+        let parked_bytes = store
+            .read_versioned(&key, &limits)
+            .await
+            .expect("post-CAS applied bytes")
+            .bytes;
+        let parked_applied = parked_bytes == body.as_bytes();
+        assert!(
+            parked_applied,
+            "stage=g2-store post-cas case={label} parked raw bytes not applied"
+        );
+        assert_eq!(
+            store.counts(),
+            (0, 1, 0),
+            "stage=g2-store post-cas case={label} read does not forward another CAS"
+        );
+        poll_pending(
+            future.as_mut(),
+            &format!(
+                "stage=g2-store post-cas case={label} counts={:?} puts={} bytes_applied={parked_applied}",
+                store.counts(),
+                store.puts()
+            ),
+        );
+        let expected_outcome = if sender_loss { "Cancelled" } else { "Timeout" };
         if sender_loss {
             drop(release);
         } else {
+            assert!(
+                !release.is_closed(),
+                "stage=g2-store post-cas case={label} sender must remain live until completion"
+            );
             tokio::time::advance(Duration::from_secs(10)).await;
         }
         let result = bounded_gate_wait(
             RECOVERY_GATE_WAIT_BOUND,
-            &format!("g2-store post-CAS completion label={label}"),
-            || format!("counts={:?}", store.counts()),
+            &format!("stage=g2-store post-cas case={label} completion"),
+            || {
+                format!(
+                    "counts={:?} puts={} get_keys={}",
+                    store.counts(),
+                    store.puts(),
+                    store.get_keys().len()
+                )
+            },
             future,
         )
         .await;
-        assert!(matches!(
-            result,
-            Err(ConditionalWriteError::OutcomeUnknown(_))
-        ));
-        assert_eq!(store.counts().1, 1);
+        let exact = matches!(
+            (&result, sender_loss),
+            (
+                Err(ConditionalWriteError::OutcomeUnknown(
+                    ObjectStoreError::Cancelled
+                )),
+                true
+            ) | (
+                Err(ConditionalWriteError::OutcomeUnknown(
+                    ObjectStoreError::Timeout
+                )),
+                false
+            )
+        );
+        assert!(
+            exact,
+            "stage=g2-store post-cas case={label} expected OutcomeUnknown({expected_outcome}), got {result:?}; counts={:?}; puts={}",
+            store.counts(),
+            store.puts()
+        );
+        assert_eq!(
+            store.counts(),
+            (0, 1, 0),
+            "stage=g2-store post-cas case={label} no duplicate post-gate CAS"
+        );
+        assert_eq!(
+            store.puts(),
+            0,
+            "stage=g2-store post-cas case={label} final puts"
+        );
+        let final_bytes = store
+            .read_versioned(&key, &limits)
+            .await
+            .expect("final applied bytes")
+            .bytes;
+        assert_eq!(
+            final_bytes,
+            body.as_bytes(),
+            "stage=g2-store post-cas case={label} final raw bytes"
+        );
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn g2_real_guarded_store_pre_cas_release_completes_single_cas() {
+    use quervant_objectstore::FakeObjectStore;
+
+    let inner = FakeObjectStore::new(
+        ObjectStoreCapabilities::IMMUTABLE_BASELINE.with_conditional_versioned_update(true),
+    );
+    let key = quervant_distributed::publication::pointer_key(logical_shard(index_id(), 0)).unwrap();
+    inner.insert_raw(&key, b"base");
+    let store = GuardedStore::new(inner);
+    let limits = TransferLimits::new(512);
+    let version = store
+        .read_versioned(&key, &limits)
+        .await
+        .expect("base version")
+        .version;
+    let proposed: &[u8] = b"pre-cas-release";
+    let descriptor = ContentDescriptor::of(proposed);
+    let (arrived, release) = store.arm_pre_cas();
+    let mut future =
+        Box::pin(store.compare_and_swap(&key, &version, &descriptor, proposed, &limits));
+    let arrival_stage = "stage=g2-store pre-cas-release case=normal arrival";
+    let arrival = bounded_gate_wait(
+        RECOVERY_GATE_WAIT_BOUND,
+        arrival_stage,
+        || format!("counts={:?} puts={}", store.counts(), store.puts()),
+        async {
+            tokio::select! {
+                result = &mut future => Err(format!(
+                    "stage=g2-store pre-cas-release case=normal fell through before arrival: {result:?}"
+                )),
+                arrived = arrived => arrived
+                    .map_err(|_| "pre-CAS release arrival sender lost".to_owned()),
+            }
+        },
+    )
+    .await;
+    if let Err(message) = arrival {
+        panic!(
+            "{message}: stage={arrival_stage} counts={:?} puts={}",
+            store.counts(),
+            store.puts()
+        );
+    }
+    assert_eq!(
+        store.counts(),
+        (0, 0, 0),
+        "stage=g2-store pre-cas-release case=normal parked counts"
+    );
+    assert_eq!(
+        store.puts(),
+        0,
+        "stage=g2-store pre-cas-release case=normal parked puts"
+    );
+    let parked_bytes = store
+        .read_versioned(&key, &limits)
+        .await
+        .expect("parked base bytes")
+        .bytes;
+    let parked_unchanged = parked_bytes == b"base";
+    assert!(
+        parked_unchanged,
+        "stage=g2-store pre-cas-release case=normal parked raw bytes changed"
+    );
+    assert_eq!(
+        store.counts(),
+        (0, 0, 0),
+        "stage=g2-store pre-cas-release case=normal parked read forwards no CAS"
+    );
+    poll_pending(
+        future.as_mut(),
+        &format!(
+            "stage=g2-store pre-cas-release case=normal counts={:?} puts={} bytes_unchanged={parked_unchanged}",
+            store.counts(),
+            store.puts()
+        ),
+    );
+    release
+        .send(())
+        .expect("stage=g2-store pre-cas-release case=normal release send");
+    let result = bounded_gate_wait(
+        RECOVERY_GATE_WAIT_BOUND,
+        "stage=g2-store pre-cas-release case=normal completion",
+        || format!("counts={:?} puts={}", store.counts(), store.puts()),
+        future,
+    )
+    .await;
+    match result {
+        Ok(()) => {}
+        Err(error) => panic!(
+            "stage=g2-store pre-cas-release case=normal expected Ok(()), got {error:?}; counts={:?}; puts={}",
+            store.counts(),
+            store.puts()
+        ),
+    }
+    assert_eq!(
+        store.counts(),
+        (0, 1, 0),
+        "stage=g2-store pre-cas-release case=normal exactly one forwarded CAS"
+    );
+    assert_eq!(
+        store.puts(),
+        0,
+        "stage=g2-store pre-cas-release case=normal final puts"
+    );
+    let final_bytes = store
+        .read_versioned(&key, &limits)
+        .await
+        .expect("final bytes")
+        .bytes;
+    assert_eq!(
+        final_bytes, proposed,
+        "stage=g2-store pre-cas-release case=normal exact resulting bytes"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn g2_real_guarded_store_post_cas_release_completes_single_cas() {
+    use quervant_objectstore::FakeObjectStore;
+
+    let inner = FakeObjectStore::new(
+        ObjectStoreCapabilities::IMMUTABLE_BASELINE.with_conditional_versioned_update(true),
+    );
+    let key = quervant_distributed::publication::pointer_key(logical_shard(index_id(), 0)).unwrap();
+    inner.insert_raw(&key, b"base");
+    let store = GuardedStore::new(inner);
+    let limits = TransferLimits::new(512);
+    let version = store
+        .read_versioned(&key, &limits)
+        .await
+        .expect("base version")
+        .version;
+    let applied: &[u8] = b"post-cas-release";
+    let descriptor = ContentDescriptor::of(applied);
+    let (arrived, release) = store.arm_post_cas();
+    let mut future =
+        Box::pin(store.compare_and_swap(&key, &version, &descriptor, applied, &limits));
+    let arrival_stage = "stage=g2-store post-cas-release case=normal arrival";
+    let arrival = bounded_gate_wait(
+        RECOVERY_GATE_WAIT_BOUND,
+        arrival_stage,
+        || format!("counts={:?} puts={}", store.counts(), store.puts()),
+        async {
+            tokio::select! {
+                result = &mut future => Err(format!(
+                    "stage=g2-store post-cas-release case=normal fell through before arrival: {result:?}"
+                )),
+                arrived = arrived => arrived
+                    .map_err(|_| "post-CAS release arrival sender lost".to_owned()),
+            }
+        },
+    )
+    .await;
+    if let Err(message) = arrival {
+        panic!(
+            "{message}: stage={arrival_stage} counts={:?} puts={}",
+            store.counts(),
+            store.puts()
+        );
+    }
+    assert_eq!(
+        store.counts(),
+        (0, 1, 0),
+        "stage=g2-store post-cas-release case=normal parked counts show one forwarded CAS"
+    );
+    assert_eq!(
+        store.puts(),
+        0,
+        "stage=g2-store post-cas-release case=normal parked puts"
+    );
+    let parked_bytes = store
+        .read_versioned(&key, &limits)
+        .await
+        .expect("parked applied bytes")
+        .bytes;
+    let parked_applied = parked_bytes == applied;
+    assert!(
+        parked_applied,
+        "stage=g2-store post-cas-release case=normal parked raw bytes not applied"
+    );
+    assert_eq!(
+        store.counts(),
+        (0, 1, 0),
+        "stage=g2-store post-cas-release case=normal parked read forwards no CAS"
+    );
+    poll_pending(
+        future.as_mut(),
+        &format!(
+            "stage=g2-store post-cas-release case=normal counts={:?} puts={} bytes_applied={parked_applied}",
+            store.counts(),
+            store.puts()
+        ),
+    );
+    release
+        .send(())
+        .expect("stage=g2-store post-cas-release case=normal release send");
+    let result = bounded_gate_wait(
+        RECOVERY_GATE_WAIT_BOUND,
+        "stage=g2-store post-cas-release case=normal completion",
+        || format!("counts={:?} puts={}", store.counts(), store.puts()),
+        future,
+    )
+    .await;
+    match result {
+        Ok(()) => {}
+        Err(error) => panic!(
+            "stage=g2-store post-cas-release case=normal expected Ok(()), got {error:?}; counts={:?}; puts={}",
+            store.counts(),
+            store.puts()
+        ),
+    }
+    assert_eq!(
+        store.counts(),
+        (0, 1, 0),
+        "stage=g2-store post-cas-release case=normal no duplicate post-gate CAS"
+    );
+    assert_eq!(
+        store.puts(),
+        0,
+        "stage=g2-store post-cas-release case=normal final puts"
+    );
+    let final_bytes = store
+        .read_versioned(&key, &limits)
+        .await
+        .expect("final applied bytes")
+        .bytes;
+    assert_eq!(
+        final_bytes, applied,
+        "stage=g2-store post-cas-release case=normal exact resulting bytes"
+    );
 }
