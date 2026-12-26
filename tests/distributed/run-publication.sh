@@ -205,11 +205,19 @@ finish_exit() {
 }
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$repo_root"
+fixture_guarded_command() {
+  if [[ "${fixture_supervised:-0}" == "1" ]]; then
+    python3 "${repo_root}/tests/fixture/supervisor.py" guarded \
+      --capability "${QUERVANT_FIXTURE_CAPABILITY}" -- "$@"
+  else
+    "$@"
+  fi
+}
 run_sanitized() {
   local -a pipeline_status
   local child_status filter_status
   set +e
-  "$@" 2>&1 | python3 tests/qa/run_artifact.py filter-output
+  fixture_guarded_command "$@" 2>&1 | python3 tests/qa/run_artifact.py filter-output
   pipeline_status=("${PIPESTATUS[@]}")
   set -e
   child_status="${pipeline_status[0]:-1}"
@@ -220,6 +228,9 @@ run_sanitized() {
     result_reason="OUTPUT_FILTER_FAILED"
     result_exit=3
     exit 3
+  fi
+  if [[ "$child_status" -eq 122 ]]; then
+    RESULT_REASON=ADMISSION_CLOSED env_fail "fixture admission closed before command launch"
   fi
   return "$child_status"
 }
@@ -343,7 +354,12 @@ else
   mkdir "$etcd_fixture_dir"
 fi
 echo "== install pinned etcd fixture =="
-if ! install_out="$(bash tests/etcd/install-fixture.sh "$etcd_fixture_dir" 2>&1)"; then
+install_status=0
+install_out="$(fixture_guarded_command bash tests/etcd/install-fixture.sh "$etcd_fixture_dir" 2>&1)" || install_status=$?
+if [[ "$install_status" -eq 122 ]]; then
+  RESULT_REASON=ADMISSION_CLOSED env_fail "fixture admission closed before etcd installation"
+fi
+if [[ "$install_status" -ne 0 ]]; then
   RESULT_REASON=ETCD_INSTALL_FAILED env_fail "pinned etcd fixture installation failed"
 fi
 printf 'pinned etcd fixture installed\n'
@@ -376,7 +392,12 @@ if [ -n "${PROTOC:-}" ] && [ "$(realpath "$PROTOC")" != "$(realpath "$expected_p
   RESULT_REASON=PROTOC_MISMATCH env_fail "ambient PROTOC is not the pinned vendored binary"
 fi
 export PROTOC="$expected_protoc"
-[ "$("$PROTOC" --version)" = "libprotoc 31.1" ] || {
+protoc_version_status=0
+protoc_version="$(fixture_guarded_command "$PROTOC" --version)" || protoc_version_status=$?
+if [[ "$protoc_version_status" -eq 122 ]]; then
+  RESULT_REASON=ADMISSION_CLOSED env_fail "fixture admission closed before protoc version"
+fi
+[ "$protoc_version" = "libprotoc 31.1" ] || {
   RESULT_REASON=PROTOC_VERSION env_fail "unexpected protoc version"
 }
 

@@ -120,17 +120,29 @@ fixture_phase() {
   python3 "${SUPERVISOR}" phase --capability "${QUERVANT_FIXTURE_CAPABILITY}" --label "$label"
 }
 
+fixture_guarded_command() {
+  if [[ "${fixture_supervised:-0}" == "1" ]]; then
+    python3 "${SUPERVISOR}" guarded \
+      --capability "${QUERVANT_FIXTURE_CAPABILITY}" -- "$@"
+  else
+    "$@"
+  fi
+}
+
 run_sanitized() {
   local -a pipeline_status
   local child_status filter_status
   set +e
-  "$@" 2>&1 | python3 "${REPO_ROOT}/tests/qa/run_artifact.py" filter-output
+  fixture_guarded_command "$@" 2>&1 | python3 "${REPO_ROOT}/tests/qa/run_artifact.py" filter-output
   pipeline_status=("${PIPESTATUS[@]}")
   set -e
   child_status="${pipeline_status[0]:-1}"
   filter_status="${pipeline_status[1]:-1}"
   if [[ "$filter_status" -ne 0 ]]; then
     unknown_fail OUTPUT_FILTER_FAILED 3 "sanitized output filter failed"
+  fi
+  if [[ "$child_status" -eq 122 ]]; then
+    env_fail ADMISSION_CLOSED "fixture admission closed before command launch"
   fi
   return "$child_status"
 }
@@ -139,7 +151,7 @@ run_sanitized_capture() {
   local -a pipeline_status
   local filter_status
   set +e
-  "$@" 2>&1 | python3 "${REPO_ROOT}/tests/qa/run_artifact.py" filter-output \
+  fixture_guarded_command "$@" 2>&1 | python3 "${REPO_ROOT}/tests/qa/run_artifact.py" filter-output \
     --capture "$capture_file" --max-bytes "$CAPTURE_MAX_BYTES"
   pipeline_status=("${PIPESTATUS[@]}")
   set -e
@@ -156,6 +168,9 @@ run_sanitized_capture() {
     return 1
   fi
   capture_filter_failed=0
+  if [[ "$capture_child_status" -eq 122 ]]; then
+    env_fail ADMISSION_CLOSED "fixture admission closed before command launch"
+  fi
   return "$capture_child_status"
 }
 
@@ -721,7 +736,12 @@ if ! run_sanitized cargo fetch --locked >/dev/null; then
 fi
 PROTOC="$(python3 tests/etcd/protoc-path.py)"
 export PROTOC
-[ "$("$PROTOC" --version 2>/dev/null)" = "libprotoc 31.1" ] || {
+protoc_version_status=0
+protoc_version="$(fixture_guarded_command "$PROTOC" --version 2>/dev/null)" || protoc_version_status=$?
+if [[ "$protoc_version_status" -eq 122 ]]; then
+  env_fail ADMISSION_CLOSED "fixture admission closed before protoc version"
+fi
+[ "$protoc_version" = "libprotoc 31.1" ] || {
   env_fail PROTOC_VERSION "unexpected protoc version"
 }
 for prebuild in \

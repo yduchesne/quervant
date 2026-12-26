@@ -159,16 +159,36 @@ class MountSpec:
 
 
 @dataclass(frozen=True)
+class UsageSnapshot:
+    """A role-separated usage observation.
+
+    ``measured`` contains only verified mount measurements.  ``reserved``
+    contains full conservative role reservations for starting or cleaning
+    roles.  ``complete`` is true only when every owned role was measured.
+    """
+
+    measured: Mapping[str, int]
+    reserved: Mapping[str, int] = None  # type: ignore[assignment]
+    complete: bool = True
+    cause: str = "sampled"
+
+    def __post_init__(self) -> None:
+        if self.reserved is None:
+            object.__setattr__(self, "reserved", {})
+
+
+@dataclass(frozen=True)
 class UsageReading:
     store: str
-    current_bytes: int
-    sampled_peak_bytes: int
+    current_bytes: int | None
+    sampled_peak_bytes: int | None
     conservative_peak_bytes: int
     ceiling_bytes: int
-    residual_bytes: int
+    residual_bytes: int | None
     affected_store: str
     cause: str
-
+    measured_partial_bytes: int | None = None
+    reserved_bound_bytes: int | None = None
 
 class Budget:
     """Pure checked-byte budget over a declared mount inventory."""
@@ -262,18 +282,42 @@ class Budget:
 
     def report(
         self,
-        current_by_mount: Mapping[str, int],
+        snapshot: UsageSnapshot | Mapping[str, int],
         *,
         sampled_peak_bytes: int | None = None,
         residual_by_mount: Mapping[str, int] | None = None,
-        cause: str = "ok",
+        cause: str | None = None,
         affected_store: str = "all",
     ) -> UsageReading:
-        current = checked_add(current_by_mount.values())
+        if isinstance(snapshot, UsageSnapshot):
+            measured = snapshot.measured
+            reserved = snapshot.reserved
+            complete = bool(snapshot.complete)
+            effective_cause = snapshot.cause if cause is None else cause
+        else:
+            measured = snapshot
+            reserved = {}
+            complete = True
+            effective_cause = "ok" if cause is None else cause
+        measured_total = checked_add(measured.values())
+        reserved_total = checked_add(reserved.values())
+        # Safety accounting charges verified measurements and full conservative
+        # reservations once each, using checked arithmetic.
+        accounted = checked_add([measured_total, reserved_total])
+        if accounted > self.bound:
+            raise BudgetError("accounted fixture usage exceeds declared fixture bound")
         residual = checked_add((residual_by_mount or {}).values())
-        peak = max(current, sampled_peak_bytes or 0)
         if residual > self.bound:
             raise BudgetError("residual usage exceeds declared fixture bound")
+        if complete:
+            current: int | None = measured_total
+            if sampled_peak_bytes is None:
+                peak: int | None = measured_total
+            else:
+                peak = max(measured_total, sampled_peak_bytes)
+        else:
+            current = None
+            peak = sampled_peak_bytes
         return UsageReading(
             store="combined",
             current_bytes=current,
@@ -282,7 +326,9 @@ class Budget:
             ceiling_bytes=self.ceiling,
             residual_bytes=residual,
             affected_store=affected_store,
-            cause=cause,
+            cause=effective_cause,
+            measured_partial_bytes=measured_total,
+            reserved_bound_bytes=reserved_total,
         )
 
 
@@ -1428,6 +1474,7 @@ def _run_runtime(
     deadline: float | None = None,
     discard_output: bool = False,
     cancel_event: threading.Event | None = None,
+    admission_capability: str | Path | None = None,
 ) -> subprocess.CompletedProcess[str]:
     runtime_path = _runtime_path()
     command = [runtime_path, *args]
@@ -1446,31 +1493,62 @@ def _run_runtime(
     if cancel is not None and cancel.is_set():
         raise FixtureError("RUNTIME_CANCELLED", "container runtime command was cancelled")
     discard = discard_output or (bool(args) and args[0] == "pull")
-    try:
-        if discard:
-            proc = subprocess.Popen(
+    admission = (
+        admission_capability
+        if admission_capability is not None
+        else getattr(_runtime_thread_local, "admission_capability", None)
+    )
+
+    def spawn() -> subprocess.Popen[bytes]:
+        try:
+            if admission is not None:
+                with producer_admission_guard(admission):
+                    if discard:
+                        return subprocess.Popen(
+                            command,
+                            stdin=subprocess.DEVNULL,
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                            start_new_session=True,
+                        )
+                    if capture:
+                        return subprocess.Popen(
+                            command,
+                            stdin=subprocess.DEVNULL,
+                            stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE,
+                            start_new_session=True,
+                        )
+                    return subprocess.Popen(
+                        command,
+                        stdin=subprocess.DEVNULL,
+                        start_new_session=True,
+                    )
+            if discard:
+                return subprocess.Popen(
+                    command,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+            if capture:
+                return subprocess.Popen(
+                    command,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    start_new_session=True,
+                )
+            return subprocess.Popen(
                 command,
                 stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
                 start_new_session=True,
             )
-        elif capture:
-            proc = subprocess.Popen(
-                command,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                start_new_session=True,
-            )
-        else:
-            proc = subprocess.Popen(
-                command,
-                stdin=subprocess.DEVNULL,
-                start_new_session=True,
-            )
-    except OSError as exc:
-        raise FixtureError("RUNTIME_UNAVAILABLE", "container runtime command failed") from exc
+        except OSError as exc:
+            raise FixtureError("RUNTIME_UNAVAILABLE", "container runtime command failed") from exc
+
+    proc = spawn()
     if tracker is not None:
         tracker._register_runtime_process(proc)
     selector: selectors.BaseSelector | None = None
@@ -1600,6 +1678,7 @@ def _run_runtime_batch(
     timeout: float = 10.0,
     deadline: float | None = None,
     cancel_event: threading.Event | None = None,
+    admission_capability: str | Path | None = None,
 ) -> list[subprocess.CompletedProcess[str]]:
     """Run a bounded fixed set of runtime clients concurrently in one thread."""
     if not args_list:
@@ -1622,16 +1701,31 @@ def _run_runtime_batch(
         raise FixtureError("RUNTIME_CANCELLED", "container runtime command was cancelled")
     procs: list[subprocess.Popen[bytes]] = []
     selector: selectors.BaseSelector | None = None
+    admission = (
+        admission_capability
+        if admission_capability is not None
+        else getattr(_runtime_thread_local, "admission_capability", None)
+    )
     try:
         for command in commands:
             try:
-                proc = subprocess.Popen(
-                    command,
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    start_new_session=True,
-                )
+                if admission is not None:
+                    with producer_admission_guard(admission):
+                        proc = subprocess.Popen(
+                            command,
+                            stdin=subprocess.DEVNULL,
+                            stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE,
+                            start_new_session=True,
+                        )
+                else:
+                    proc = subprocess.Popen(
+                        command,
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        start_new_session=True,
+                    )
             except OSError as exc:
                 raise FixtureError("RUNTIME_UNAVAILABLE", "container runtime command failed") from exc
             procs.append(proc)
@@ -2048,6 +2142,61 @@ def validate_capability(path: str | Path) -> tuple[dict[str, Any], dict[str, Any
     return cap, state, session_dir
 
 
+def _safe_failure_reason(exc: BaseException, default: str = "MONITOR_FAILED") -> str:
+    reason = getattr(exc, "reason", "")
+    if isinstance(reason, str) and re.fullmatch(r"[A-Z][A-Z0-9_]{0,79}", reason):
+        return reason
+    return default
+
+
+def _check_producer_admission_state(state: Mapping[str, Any]) -> None:
+    if state.get("status") != "active":
+        raise FixtureError(
+            "ADMISSION_CLOSED", "fixture admission is closed for producer dispatch"
+        )
+    if state.get("admission_closed") is True:
+        raise FixtureError(
+            "ADMISSION_CLOSED", "fixture admission is closed for producer dispatch"
+        )
+    if state.get("monitor_failed") is True or state.get("accounting_lost") is True:
+        raise FixtureError(
+            "ADMISSION_CLOSED", "fixture owner accounting is no longer healthy"
+        )
+
+
+def require_producer_admission(
+    path: str | Path,
+) -> tuple[dict[str, Any], dict[str, Any], Path]:
+    cap, state, session_dir = validate_capability(path)
+    _check_producer_admission_state(state)
+    return cap, state, session_dir
+
+
+@contextlib.contextmanager
+def producer_admission_guard(path: str | Path):
+    """Serialize short admission validation and process creation.
+
+    The session lock is held only for the check and process spawn; callers
+    release it while the created child runs.  A process spawned before closure
+    is in flight and is canceled and reaped by the owner monitor.
+    """
+    _cap, _state, session_dir = validate_capability(path)
+    with session_state_lock(session_dir):
+        cap, state, session_dir = validate_capability(path)
+        _check_producer_admission_state(state)
+        yield cap, state, session_dir
+
+
+@contextlib.contextmanager
+def _without_producer_admission():
+    previous = getattr(_runtime_thread_local, "admission_capability", None)
+    _runtime_thread_local.admission_capability = None
+    try:
+        yield
+    finally:
+        _runtime_thread_local.admission_capability = previous
+
+
 def _label_filter(session_id: str) -> list[str]:
     return ["--filter", f"label=quervant.fixture.session={session_id}"]
 
@@ -2320,12 +2469,12 @@ def reject_stale_owned_resources(session_id: str) -> None:
 
 
 class StateMonitor:
-    """Bounded periodic sampler with fixed absolute deadlines."""
+    """Bounded single-thread sampler with anchor-derived fixed deadlines."""
 
     def __init__(
         self,
         budget: Budget,
-        read_usage: Callable[..., tuple[dict[str, int], str]],
+        read_usage: Callable[..., Any],
         *,
         interval: float = 1.0,
         on_failure: Callable[[Exception], None] | None = None,
@@ -2354,17 +2503,49 @@ class StateMonitor:
         self._state_lock = threading.Lock()
         self._failure_lock = threading.Lock()
         self._active_processes: set[subprocess.Popen[bytes]] = set()
-        self.current = 0
-        self.sampled_peak = 0
+        self.current: int | None = None
+        self.sampled_peak: int | None = None
+        self.last_measured_partial: int | None = None
+        self.last_reserved_bound: int | None = None
         self.last_report: UsageReading | None = None
         self.failure: Exception | None = None
         self.samples = 0
         self.startup_sampled = False
+        self._schedule_anchor: float | None = None
         self._next_deadline: float | None = None
+        self._last_valid_completion: float | None = None
         self._sample_in_flight = False
         self._sample_started_at: float | None = None
         self._sample_deadline: float | None = None
         self._sample_label: str | None = None
+        self._sample_waiting = False
+        self._waiting_deadline: float | None = None
+        self._waiting_label: str | None = None
+
+    def _effective_deadline_locked(self) -> float | None:
+        if self._next_deadline is None:
+            return None
+        effective = self._next_deadline
+        if self._last_valid_completion is not None:
+            effective = min(effective, self._last_valid_completion + self.interval)
+        return effective
+
+    def schedule_snapshot(self) -> dict[str, Any]:
+        """Expose the fixed schedule state under the monitor state lock."""
+        with self._lock:
+            return {
+                "anchor": self._schedule_anchor,
+                "next_due": self._next_deadline,
+                "effective_due": self._effective_deadline_locked(),
+                "in_flight": self._sample_in_flight,
+                "in_flight_deadline": self._sample_deadline,
+                "waiting": self._sample_waiting,
+                "waiting_deadline": self._waiting_deadline,
+                "last_valid_completion": self._last_valid_completion,
+                "sampler_alive": (
+                    self._thread.is_alive() if self._thread is not None else False
+                ),
+            }
 
     def _record_failure(self, exc: Exception) -> None:
         notify = False
@@ -2396,75 +2577,219 @@ class StateMonitor:
                     os.killpg(proc.pid, signal.SIGTERM)
 
     def check_deadline(self) -> None:
+        failure: Exception | None = None
         with self._lock:
-            if not self._sample_in_flight or self._sample_deadline is None:
-                return
             if self.failure is not None:
                 return
-            if self._clock() > self._sample_deadline:
-                self._record_failure(
-                    FixtureError(
+            now = self._clock()
+            if self._sample_in_flight:
+                if self._sample_deadline is not None and now > self._sample_deadline:
+                    failure = FixtureError(
                         "MONITOR_DEADLINE_MISSED",
                         "fixture monitor missed its sampling deadline",
                     )
-                )
+            if failure is None and self._sample_waiting:
+                if self._waiting_deadline is not None and now > self._waiting_deadline:
+                    failure = FixtureError(
+                        "MONITOR_DEADLINE_MISSED",
+                        "fixture monitor missed its sampling deadline",
+                    )
+            if failure is None and not self._stop.is_set():
+                thread = self._thread
+                if thread is not None and not thread.is_alive():
+                    failure = FixtureError(
+                        "MONITOR_THREAD_DEAD",
+                        "fixture monitor ended unexpectedly",
+                    )
+                elif self._next_deadline is not None:
+                    effective = self._effective_deadline_locked()
+                    if now > self._next_deadline or (
+                        effective is not None and now > effective
+                    ):
+                        failure = FixtureError(
+                            "MONITOR_DEADLINE_MISSED",
+                            "fixture monitor missed its sampling deadline",
+                        )
+        if failure is not None:
+            self._record_failure(failure)
 
-    def sample(self, label: str, *, deadline: float | None = None) -> UsageReading:
-        with self._sample_lock:
-            started = self._clock()
-            with self._lock:
-                self._sample_in_flight = True
-                self._sample_started_at = started
-                self._sample_deadline = deadline
-                self._sample_label = label
-            _runtime_thread_local.cancel_event = self._cancel
-            _runtime_thread_local.monitor = self
-            try:
-                if self._reader_deadline:
-                    usage, cause = self.read_usage(deadline=deadline)
-                else:
-                    usage, cause = self.read_usage()
-                completed = self._clock()
-                if deadline is not None and completed > deadline:
-                    raise FixtureError(
-                        "MONITOR_DEADLINE_MISSED",
-                        "fixture monitor missed its sampling deadline",
-                    )
-                reading = self.budget.report(
-                    usage,
-                    sampled_peak_bytes=max(usage.values(), default=0),
-                    cause=cause,
+    @staticmethod
+    def _normalize_usage(raw: Any) -> UsageSnapshot:
+        if isinstance(raw, UsageSnapshot):
+            return raw
+        if isinstance(raw, tuple) and len(raw) == 2:
+            usage, cause = raw
+            if not isinstance(usage, Mapping):
+                raise FixtureError(
+                    "MONITOR_LOST_ACCOUNTING", "fixture usage observation is malformed"
                 )
-                with self._lock:
-                    self.current = reading.current_bytes
-                    self.sampled_peak = max(self.sampled_peak, reading.current_bytes)
-                    self.last_report = UsageReading(
-                        store=reading.store,
-                        current_bytes=reading.current_bytes,
-                        sampled_peak_bytes=self.sampled_peak,
-                        conservative_peak_bytes=self.budget.bound,
-                        ceiling_bytes=self.budget.ceiling,
-                        residual_bytes=reading.residual_bytes,
-                        affected_store=reading.affected_store,
-                        cause=f"{cause} label={label}",
-                    )
-                    self.samples += 1
+            return UsageSnapshot(
+                measured=dict(usage), reserved={}, complete=True, cause=str(cause)
+            )
+        raise FixtureError(
+            "MONITOR_LOST_ACCOUNTING", "fixture usage observation is malformed"
+        )
+
+    def sample(
+        self,
+        label: str,
+        *,
+        deadline: float | None = None,
+        scheduled_deadline: float | None = None,
+    ) -> UsageReading:
+        now = self._clock()
+        with self._lock:
+            if (
+                label == "periodic"
+                and scheduled_deadline is not None
+                and self._next_deadline is not None
+                and self._next_deadline > scheduled_deadline
+                and self.last_report is not None
+            ):
+                return self.last_report
+            effective = deadline
+            if label == "startup":
+                effective = deadline
+            elif self._next_deadline is not None:
+                effective = self._effective_deadline_locked()
+                if label == "periodic" and scheduled_deadline is not None:
+                    effective = min(effective, scheduled_deadline)
+                if deadline is not None:
+                    effective = min(effective, deadline)
+            elif deadline is not None:
+                effective = deadline
+            self._sample_waiting = True
+            self._waiting_deadline = effective
+            self._waiting_label = label
+
+        self._sample_lock.acquire()
+        sample_lock_held = True
+        pending_failure: Exception | None = None
+        try:
+            started = self._clock()
+            result_reading: UsageReading | None = None
+            skip_reading = False
+            with self._lock:
+                self._sample_waiting = False
+                self._waiting_deadline = None
+                self._waiting_label = None
+                if (
+                    label == "periodic"
+                    and scheduled_deadline is not None
+                    and self._next_deadline is not None
+                    and self._next_deadline > scheduled_deadline
+                    and self.last_report is not None
+                ):
+                    skip_reading = True
+                    result_reading = self.last_report
+                else:
+                    recomputed = effective
                     if label == "startup":
-                        self.startup_sampled = True
-                        self._next_deadline = self._clock() + self.interval
-                    result = self.last_report
-                return result
-            except Exception as exc:  # noqa: BLE001 - fail closed on any read failure
-                self._record_failure(exc)
-                raise
-            finally:
-                with self._lock:
+                        recomputed = deadline
+                    elif self._next_deadline is not None:
+                        recomputed = self._effective_deadline_locked()
+                        if label == "periodic" and scheduled_deadline is not None:
+                            recomputed = min(recomputed, scheduled_deadline)
+                        if deadline is not None:
+                            recomputed = min(recomputed, deadline)
+                    elif deadline is not None:
+                        recomputed = deadline
+                    effective = recomputed
+                    if effective is not None and started > effective:
+                        pending_failure = FixtureError(
+                            "MONITOR_DEADLINE_MISSED",
+                            "fixture monitor missed its sampling deadline",
+                        )
+                    else:
+                        self._sample_in_flight = True
+                        self._sample_started_at = started
+                        self._sample_deadline = effective
+                        self._sample_label = label
+            if skip_reading:
+                assert result_reading is not None
+                return result_reading
+            if pending_failure is None:
+                _runtime_thread_local.cancel_event = self._cancel
+                _runtime_thread_local.monitor = self
+                try:
+                    if self._reader_deadline:
+                        raw = self.read_usage(deadline=effective)
+                    else:
+                        raw = self.read_usage()
+                    completed = self._clock()
+                    if effective is not None and completed > effective:
+                        raise FixtureError(
+                            "MONITOR_DEADLINE_MISSED",
+                            "fixture monitor missed its sampling deadline",
+                        )
+                    snapshot = self._normalize_usage(raw)
+                    with self._lock:
+                        previous_peak = self.sampled_peak
+                        reading = self.budget.report(
+                            snapshot,
+                            sampled_peak_bytes=previous_peak,
+                        )
+                        if snapshot.complete:
+                            self.current = reading.current_bytes
+                            self.sampled_peak = reading.sampled_peak_bytes
+                        else:
+                            self.current = None
+                        self.last_measured_partial = reading.measured_partial_bytes
+                        self.last_reserved_bound = reading.reserved_bound_bytes
+                        if label == "startup":
+                            self.startup_sampled = True
+                            self._schedule_anchor = completed
+                            self._last_valid_completion = completed
+                            self._next_deadline = completed + self.interval
+                        else:
+                            if self._next_deadline is not None and completed <= self._next_deadline:
+                                window_start = self._next_deadline - self.interval
+                                if completed >= window_start:
+                                    self._next_deadline = self._next_deadline + self.interval
+                            self._last_valid_completion = completed
+                        self.last_report = UsageReading(
+                            store=reading.store,
+                            current_bytes=reading.current_bytes,
+                            sampled_peak_bytes=self.sampled_peak,
+                            conservative_peak_bytes=self.budget.bound,
+                            ceiling_bytes=self.budget.ceiling,
+                            residual_bytes=reading.residual_bytes,
+                            affected_store=reading.affected_store,
+                            cause=f"{reading.cause} label={label}",
+                            measured_partial_bytes=reading.measured_partial_bytes,
+                            reserved_bound_bytes=reading.reserved_bound_bytes,
+                        )
+                        self.samples += 1
+                        result_reading = self.last_report
+                except Exception as exc:  # noqa: BLE001 - fail closed on any read failure
+                    pending_failure = exc
+                finally:
+                    with self._lock:
+                        self._sample_in_flight = False
+                        self._sample_started_at = None
+                        self._sample_deadline = None
+                        self._sample_label = None
+                    _runtime_thread_local.cancel_event = None
+                    _runtime_thread_local.monitor = None
+            if pending_failure is None:
+                assert result_reading is not None
+                return result_reading
+        finally:
+            with self._lock:
+                self._sample_waiting = False
+                self._waiting_deadline = None
+                self._waiting_label = None
+                if self._sample_in_flight and pending_failure is not None:
                     self._sample_in_flight = False
                     self._sample_started_at = None
                     self._sample_deadline = None
                     self._sample_label = None
-                _runtime_thread_local.cancel_event = None
-                _runtime_thread_local.monitor = None
+            if sample_lock_held:
+                self._sample_lock.release()
+        if pending_failure is not None:
+            self._record_failure(pending_failure)
+            raise pending_failure
+        raise FixtureError("MONITOR_LOST_ACCOUNTING", "fixture monitor failed")
 
     def start(self) -> None:
         if self._thread is not None:
@@ -2478,11 +2803,16 @@ class StateMonitor:
             _runtime_thread_local.monitor = self
             try:
                 while not self._stop.is_set():
+                    failure: Exception | None = None
                     with self._lock:
                         next_deadline = self._next_deadline
+                        effective = self._effective_deadline_locked()
                     if next_deadline is None:
                         next_deadline = self._clock() + self.interval
-                    delay = next_deadline - self._clock()
+                    if effective is None:
+                        effective = next_deadline
+                    wake_target = effective - (self.interval / 2.0)
+                    delay = wake_target - self._clock()
                     if delay > 0:
                         if self._waiter is not None:
                             if self._waiter(delay):
@@ -2492,16 +2822,30 @@ class StateMonitor:
                     if self._stop.is_set():
                         return
                     with self._lock:
-                        self._next_deadline = next_deadline + self.interval
-                    started = self._clock()
-                    sample_deadline = started + self.interval
-                    if self._clock() > sample_deadline:
-                        raise FixtureError(
-                            "MONITOR_DEADLINE_MISSED",
-                            "fixture monitor missed its sampling deadline",
-                        )
+                        if self.failure is not None:
+                            return
+                        scheduled = self._next_deadline
+                        effective_now = self._effective_deadline_locked()
+                        now = self._clock()
+                        if scheduled is None or effective_now is None:
+                            failure = FixtureError(
+                                "MONITOR_DEADLINE_MISSED",
+                                "fixture monitor missed its sampling deadline",
+                            )
+                        elif now > scheduled or now > effective_now:
+                            failure = FixtureError(
+                                "MONITOR_DEADLINE_MISSED",
+                                "fixture monitor missed its sampling deadline",
+                            )
+                    if failure is not None:
+                        self._record_failure(failure)
+                        return
                     try:
-                        self.sample("periodic", deadline=sample_deadline)
+                        self.sample(
+                            "periodic",
+                            deadline=effective_now,
+                            scheduled_deadline=scheduled,
+                        )
                     except Exception:  # noqa: BLE001
                         return
             except Exception as exc:  # noqa: BLE001
@@ -2545,8 +2889,9 @@ class StateMonitor:
             residual_bytes=0,
             affected_store="all",
             cause="no samples collected",
+            measured_partial_bytes=self.last_measured_partial,
+            reserved_bound_bytes=self.last_reserved_bound,
         )
-
 
 def _parse_df_kib(text: str) -> dict[str, int]:
     result: dict[str, int] = {}
@@ -2731,20 +3076,24 @@ def _make_usage_reader(
     budget: Budget,
     session_dir: Path,
     work_root: Path,
-) -> Callable[..., tuple[dict[str, int], str]]:
-    def read_usage(*, deadline: float | None = None) -> tuple[dict[str, int], str]:
+    *,
+    capability: str | Path | None = None,
+) -> Callable[..., UsageSnapshot]:
+    def read_usage(*, deadline: float | None = None) -> UsageSnapshot:
         state = state_reader()
         if state.get("final_proof") is True:
-            return {}, "sampled"
+            return UsageSnapshot({}, {}, True, "sampled")
         runtime = state.get("runtime") or _runtime_name()
-        usage: dict[str, int] = {}
+        measured: dict[str, int] = {}
+        reserved: dict[str, int] = {}
+        complete = True
         _ = work_root
         if deadline is not None and time.monotonic() > deadline:
             raise FixtureError(
                 "MONITOR_DEADLINE_MISSED",
                 "host workspace accounting exceeded its deadline",
             )
-        usage["host_bootstrap"] = _host_tree_usage(session_dir, deadline=deadline)
+        measured["host_bootstrap"] = _host_tree_usage(session_dir, deadline=deadline)
         containers = state.get("containers", {})
         if not isinstance(containers, dict):
             raise FixtureError("MONITOR_LOST_ACCOUNTING", "fixture container state is malformed")
@@ -2766,17 +3115,18 @@ def _make_usage_reader(
                         "MONITOR_LOST_ACCOUNTING",
                         "container filesystem accounting is invalid",
                     )
-                usage[f"{role}:{path}"] = used
+                measured[f"{role}:{path}"] = used
             dev = next((m for m in mounts if m.path == "/dev"), None)
             if dev is not None and dev.cap_bytes is not None:
-                usage[f"{role}:/dev"] = min(dev.cap_bytes, 67_108_864)
+                measured[f"{role}:/dev"] = min(dev.cap_bytes, 67_108_864)
 
         probes: list[tuple[str, str, list[str], list[Any]]] = []
         for role, record in containers.items():
             if not isinstance(record, dict):
                 raise FixtureError("MONITOR_LOST_ACCOUNTING", "fixture container record is malformed")
             if record.get("starting") or record.get("cleaning"):
-                usage[f"{role}:reserved"] = _role_conservative_reservation(budget, role)
+                reserved[f"{role}:reserved"] = _role_conservative_reservation(budget, role)
+                complete = False
                 continue
             cid = record.get("id")
             if not isinstance(cid, str) or not cid:
@@ -2796,6 +3146,7 @@ def _make_usage_reader(
                     [["exec", cid, "df", "-k", *paths] for _role, cid, paths, _mounts in probes],
                     timeout=10.0,
                     deadline=deadline,
+                    admission_capability=capability,
                 )
             except FixtureError as exc:
                 if exc.reason in ("RUNTIME_TIMEOUT", "RUNTIME_CANCELLED"):
@@ -2822,7 +3173,7 @@ def _make_usage_reader(
                 "MONITOR_DEADLINE_MISSED",
                 "fixture monitor missed its sampling deadline",
             )
-        return usage, "sampled"
+        return UsageSnapshot(measured, reserved, complete, "sampled")
 
     return read_usage
 
@@ -3761,6 +4112,15 @@ def _stop_owned_containers(
     *,
     owner_token: str | None = None,
 ) -> dict[str, Any]:
+    with _without_producer_admission():
+        return _stop_owned_containers_inner(capability, owner_token=owner_token)
+
+
+def _stop_owned_containers_inner(
+    capability: str | Path,
+    *,
+    owner_token: str | None = None,
+) -> dict[str, Any]:
     cap, state, session_dir = validate_capability(capability)
     runtime = state.get("runtime") or _runtime_name()
 
@@ -3798,6 +4158,11 @@ def _stop_owned_containers(
 
 
 def verify_cleanup(capability: str | Path) -> dict[str, Any]:
+    with _without_producer_admission():
+        return verify_cleanup_inner(capability)
+
+
+def verify_cleanup_inner(capability: str | Path) -> dict[str, Any]:
     cap, state, session_dir = validate_capability(capability)
     found = list_labeled_resources(cap["session_id"])
     all_containers = _list_all_containers()
@@ -3868,7 +4233,24 @@ def _start_provider_and_worker(
     env_out: Path,
     start_provider: bool,
 ) -> dict[str, str]:
-    cap, state, session_dir = validate_capability(capability)
+    require_producer_admission(capability)
+    previous = getattr(_runtime_thread_local, "admission_capability", None)
+    _runtime_thread_local.admission_capability = capability
+    try:
+        return _start_provider_and_worker_body(
+            capability, env_out=env_out, start_provider=start_provider
+        )
+    finally:
+        _runtime_thread_local.admission_capability = previous
+
+
+def _start_provider_and_worker_body(
+    capability: str | Path,
+    *,
+    env_out: Path,
+    start_provider: bool,
+) -> dict[str, str]:
+    cap, state, session_dir = require_producer_admission(capability)
     runtime = _runtime_name()
     if state.get("runtime") and state["runtime"] != runtime:
         raise FixtureError("RUNTIME_MISMATCH", "nested fixture runtime does not match supervisor")
@@ -4193,6 +4575,9 @@ def _print_budget(
     residual_bound: int | None = None,
     cause: str | None = None,
 ) -> None:
+    def render(value: int | str | None) -> str:
+        return "unknown" if value is None else str(value)
+
     current_value = reading.current_bytes if current is None else current
     residual_value = reading.residual_bytes if residual is None else residual
     cause_value = reading.cause if cause is None else cause
@@ -4201,11 +4586,13 @@ def _print_budget(
     )
     print(
         "FIXTURE_BUDGET "
-        f"current={current_value} "
-        f"sampled_peak={reading.sampled_peak_bytes} "
+        f"current={render(current_value)} "
+        f"sampled_peak={render(reading.sampled_peak_bytes)} "
         f"conservative_peak={reading.conservative_peak_bytes} "
+        f"measured_partial_current={render(reading.measured_partial_bytes)} "
+        f"reserved_bound={render(reading.reserved_bound_bytes)} "
         f"ceiling={reading.ceiling_bytes} "
-        f"residual={residual_value} "
+        f"residual={render(residual_value)} "
         f"store={reading.affected_store} "
         f"cause={cause_value}{suffix}",
         file=sys.stderr,
@@ -4214,6 +4601,13 @@ def _print_budget(
 
 
 def _cleanup_session_containers(
+    session_dir: Path, session_id: str
+) -> tuple[list[str], bool]:
+    with _without_producer_admission():
+        return _cleanup_session_containers_inner(session_dir, session_id)
+
+
+def _cleanup_session_containers_inner(
     session_dir: Path, session_id: str
 ) -> tuple[list[str], bool]:
     try:
@@ -4432,6 +4826,8 @@ def _exec_supervisor(profile: str, command: Sequence[str]) -> int:
     child: subprocess.Popen[bytes] | None = None
     child_pgid: int | None = None
     stop_admission = threading.Event()
+    admission_closure_lock = threading.Lock()
+    admission_closure = {"closed": False, "failed": False}
     monitor_failure: list[Exception] = []
     child_status: int | None = None
     state_written = False
@@ -4500,6 +4896,10 @@ def _exec_supervisor(profile: str, command: Sequence[str]) -> int:
             "budget_digest": budget_digest(mounts, RESERVES),
             "mount_inventory": [asdict(m) for m in mounts],
             "status": "active",
+            "admission_closed": False,
+            "admission_reason": "",
+            "monitor_failed": False,
+            "accounting_lost": False,
             "runtime": _runtime_name(),
             "checkout": str(repo_root),
             "work_root": str(work_root),
@@ -4537,14 +4937,56 @@ def _exec_supervisor(profile: str, command: Sequence[str]) -> int:
                 }
             return load_state(session_dir)
 
+        def close_admission(reason: str, *, accounting_lost: bool) -> bool:
+            with admission_closure_lock:
+                if admission_closure["closed"]:
+                    return True
+                if admission_closure["failed"]:
+                    return False
+                try:
+                    def mark_closed(payload: dict[str, Any]) -> None:
+                        payload["admission_closed"] = True
+                        payload["admission_reason"] = reason
+                        if accounting_lost:
+                            payload["monitor_failed"] = True
+                            payload["accounting_lost"] = True
+
+                    update_state(session_dir, mark_closed)
+                except Exception:
+                    admission_closure["failed"] = True
+                    return False
+                admission_closure["closed"] = True
+                return True
+
         def handle_monitor_failure(exc: Exception) -> None:
             monitor_failure.append(exc)
             stop_admission.set()
+            reason = _safe_failure_reason(exc)
+            closed = close_admission(reason, accounting_lost=True)
+            if not closed:
+                monitor_failure.append(
+                    FixtureError(
+                        "ADMISSION_CLOSURE_FAILED",
+                        "admission closure could not be persisted",
+                    )
+                )
             if child is not None and child.poll() is None:
                 with contextlib.suppress(OSError):
-                    os.killpg(child.pid, signal.SIGTERM)
+                    os.killpg(
+                        child.pid,
+                        signal.SIGTERM if closed else signal.SIGKILL,
+                    )
+                if not closed:
+                    with contextlib.suppress(OSError):
+                        child.kill()
 
-        reader = _make_usage_reader(read_state, budget, session_dir, work_root)
+        reader = _make_usage_reader(
+            read_state,
+            budget,
+            session_dir,
+            work_root,
+            capability=capability_path,
+        )
         monitor = StateMonitor(
             budget, reader, interval=1.0, on_failure=handle_monitor_failure
         )
@@ -4603,13 +5045,36 @@ def _exec_supervisor(profile: str, command: Sequence[str]) -> int:
             signal.signal(signum, forward_signal)
         try:
             while True:
-                status = child.poll()
-                if status is not None:
-                    child_status = status if status >= 0 else 128 + (-status)
-                    break
                 if monitor is not None:
                     monitor.check_deadline()
-                if monitor_failure:
+                    if monitor.failure is not None and not monitor_failure:
+                        monitor_failure.append(monitor.failure)
+                if stop_admission.is_set() and not admission_closure["closed"]:
+                    first_failure = monitor_failure[0] if monitor_failure else None
+                    reason = (
+                        _safe_failure_reason(first_failure)
+                        if first_failure is not None
+                        else "SUPERVISOR_STOPPED"
+                    )
+                    closed = close_admission(
+                        reason,
+                        accounting_lost=first_failure is not None,
+                    )
+                    if not closed:
+                        if not any(
+                            getattr(item, "reason", "") == "ADMISSION_CLOSURE_FAILED"
+                            for item in monitor_failure
+                        ):
+                            monitor_failure.append(
+                                FixtureError(
+                                    "ADMISSION_CLOSURE_FAILED",
+                                    "admission closure could not be persisted",
+                                )
+                            )
+                        if child.poll() is None:
+                            with contextlib.suppress(OSError):
+                                os.killpg(child.pid, signal.SIGKILL)
+                if monitor_failure or admission_closure["failed"]:
                     if child.poll() is None:
                         with contextlib.suppress(OSError):
                             os.killpg(child.pid, signal.SIGTERM)
@@ -4626,6 +5091,10 @@ def _exec_supervisor(profile: str, command: Sequence[str]) -> int:
                         status if status is not None and status >= 0
                         else (128 + (-status) if status is not None else 3)
                     )
+                    break
+                status = child.poll()
+                if status is not None:
+                    child_status = status if status >= 0 else 128 + (-status)
                     break
                 time.sleep(0.2)
         finally:
@@ -4651,18 +5120,19 @@ def _exec_supervisor(profile: str, command: Sequence[str]) -> int:
         teardown_sample_ok = True
         if monitor is not None and state_written and not monitor_failure:
             try:
-                monitor.sample(
-                    "teardown",
-                    deadline=time.monotonic() + max(monitor.interval, 2.0),
-                )
+                monitor.check_deadline()
+                if monitor.failure is not None:
+                    raise monitor.failure
+                monitor.sample("teardown")
             except Exception as exc:  # noqa: BLE001
                 teardown_sample_ok = False
                 if not monitor_failure:
                     monitor_failure.append(exc)
         cleanup_proof_ok = False
         host_removed_ok = False
-        peak_snapshot = 0
-        last_current_snapshot = 0
+        peak_snapshot: int | None = None
+        last_current_snapshot: int | None = None
+        last_partial_snapshot: int | None = None
         if session_dir is not None:
             if not state_written:
                 cleanup_proof_ok = True
@@ -4701,9 +5171,11 @@ def _exec_supervisor(profile: str, command: Sequence[str]) -> int:
             if monitor is not None:
                 peak_snapshot = monitor.sampled_peak
                 last_current_snapshot = monitor.current
+                last_partial_snapshot = monitor.last_measured_partial
             else:
-                peak_snapshot = 0
-                last_current_snapshot = 0
+                peak_snapshot = None
+                last_current_snapshot = None
+                last_partial_snapshot = None
             host_error = _host_directory_error(session_dir, "session")
             if host_error is not None:
                 session_failure = host_error
@@ -4743,10 +5215,10 @@ def _exec_supervisor(profile: str, command: Sequence[str]) -> int:
                 )
         if monitor is not None and not monitor_failure:
             try:
-                monitor.sample(
-                    "final-teardown",
-                    deadline=time.monotonic() + max(monitor.interval, 2.0),
-                )
+                monitor.check_deadline()
+                if monitor.failure is not None:
+                    raise monitor.failure
+                monitor.sample("final-teardown")
             except Exception as exc:  # noqa: BLE001
                 if not monitor_failure:
                     monitor_failure.append(exc)
@@ -4786,6 +5258,24 @@ def _exec_supervisor(profile: str, command: Sequence[str]) -> int:
                         "context": "fixture monitor lost accounting",
                     }
                 )
+        if admission_closure["failed"]:
+            print(
+                "fixture-supervisor: ADMISSION_CLOSURE_FAILED: "
+                "admission closure could not be persisted",
+                file=sys.stderr,
+            )
+            if not any(
+                case["id"] == "fixture_admission" for case in infrastructure_cases
+            ):
+                infrastructure_cases.append(
+                    {
+                        "id": "fixture_admission",
+                        "status": "FAIL",
+                        "error_code": "ADMISSION_CLOSURE_FAILED",
+                        "source": "tests/fixture/supervisor.py",
+                        "context": "admission closure could not be persisted",
+                    }
+                )
         if cleanup_failures:
             for failure in cleanup_failures[:8]:
                 print(f"fixture-supervisor: cleanup: {failure}", file=sys.stderr)
@@ -4822,6 +5312,7 @@ def _exec_supervisor(profile: str, command: Sequence[str]) -> int:
             and monitor.startup_sampled
             and teardown_sample_ok
             and monitor.failure is None
+            and monitor.sampled_peak is not None
         )
         final_budget_proof = bool(
             valid_final_sample
@@ -4844,6 +5335,8 @@ def _exec_supervisor(profile: str, command: Sequence[str]) -> int:
                     residual_bytes=0,
                     affected_store="all",
                     cause="cleanup verified",
+                    measured_partial_bytes=0,
+                    reserved_bound_bytes=0,
                 )
                 _print_budget(
                     final_reading,
@@ -4868,20 +5361,22 @@ def _exec_supervisor(profile: str, command: Sequence[str]) -> int:
                 )
                 final_reading = UsageReading(
                     store="combined",
-                    current_bytes=last_current_snapshot if valid_final_sample else 0,
+                    current_bytes=None,
                     sampled_peak_bytes=peak_snapshot,
                     conservative_peak_bytes=budget.bound,
                     ceiling_bytes=budget.ceiling,
-                    residual_bytes=budget.bound,
+                    residual_bytes=None,
                     affected_store="owned",
-                    cause=final_cause,
+                    cause=f"{final_cause} historical_measured_partial",
+                    measured_partial_bytes=last_partial_snapshot,
+                    reserved_bound_bytes=budget.bound,
                 )
                 _print_budget(
                     final_reading,
-                    current=last_current_snapshot if valid_final_sample else "unknown",
+                    current="unknown",
                     residual="unknown",
                     residual_bound=budget.bound,
-                    cause=final_cause,
+                    cause=f"{final_cause} historical_measured_partial",
                 )
         merged_cases: list[dict[str, str]] = list(staged_cases or [])
         for extra_case in infrastructure_cases:
@@ -4952,6 +5447,7 @@ def _exec_supervisor(profile: str, command: Sequence[str]) -> int:
                     final_exit = 2
                     priority = [
                         "MONITOR_FAILED",
+                        "ADMISSION_CLOSURE_FAILED",
                         "CLEANUP_FAILED",
                         "CREDENTIAL_SCRUB_FAILED",
                         "SESSION_CLEANUP_FAILED",
@@ -5042,9 +5538,68 @@ def _exec_supervisor(profile: str, command: Sequence[str]) -> int:
     return final_exit
 
 
+GUARD_DENIED_EXIT = 122
+
+
+def _run_guarded_process(
+    capability: str | Path,
+    command: Sequence[str],
+    *,
+    unavailable_reason: str = "PROCESS_UNAVAILABLE",
+    unavailable_message: str = "guarded process could not be launched",
+) -> int:
+    """Launch one supervised process under the short admission lock.
+
+    The session lock is held across validation and process creation, then
+    released before the child runs.  Signals are forwarded and an abnormal
+    signal death is reproduced by the wrapper so callers observe exact status.
+    """
+    if not command:
+        raise FixtureError("INVALID_USAGE", "guarded command is empty")
+    child: subprocess.Popen[bytes] | None = None
+    with producer_admission_guard(capability):
+        try:
+            child = subprocess.Popen(list(command))
+        except OSError as exc:
+            raise FixtureError(unavailable_reason, unavailable_message) from exc
+    assert child is not None
+    old_handlers: dict[int, Any] = {}
+    install_handlers = threading.current_thread() is threading.main_thread()
+    if install_handlers:
+        old_handlers = {
+            signum: signal.getsignal(signum) for signum in (signal.SIGTERM, signal.SIGINT)
+        }
+
+        def forward(signum: int, _frame: Any) -> None:
+            if child is not None and child.poll() is None:
+                with contextlib.suppress(OSError):
+                    os.kill(child.pid, signum)
+
+        for signum in old_handlers:
+            signal.signal(signum, forward)
+    try:
+        returncode = child.wait()
+    finally:
+        for signum, handler in old_handlers.items():
+            signal.signal(signum, handler)
+    if returncode < 0:
+        signum = -returncode
+        with contextlib.suppress(OSError, ValueError):
+            signal.signal(signum, signal.SIG_DFL)
+        with contextlib.suppress(OSError):
+            os.kill(os.getpid(), signum)
+        return 128 + signum
+    return returncode
+
+
+def _guarded_exec(capability: str | Path, command: Sequence[str]) -> int:
+    return _run_guarded_process(capability, command)
+
+
 def _run_in_worker(capability: str | Path, binary: str, args: Sequence[str]) -> int:
-    cap, state, session_dir = validate_capability(capability)
+    cap, state, session_dir = require_producer_admission(capability)
     _ = cap
+    _ = session_dir
     worker = state.get("containers", {}).get("worker")
     if not isinstance(worker, dict) or not isinstance(worker.get("id"), str):
         raise FixtureError("WORKER_UNAVAILABLE", "fixture worker container is not running")
@@ -5076,8 +5631,8 @@ def _run_in_worker(capability: str | Path, binary: str, args: Sequence[str]) -> 
         value = os.environ.get(key)
         if value:
             exec_env.extend(["-e", f"{key}={value}"])
-    os.execvp(
-        _runtime_path(),
+    return _run_guarded_process(
+        capability,
         [
             _runtime_path(),
             "exec",
@@ -5088,9 +5643,9 @@ def _run_in_worker(capability: str | Path, binary: str, args: Sequence[str]) -> 
             str(resolved),
             *args,
         ],
+        unavailable_reason="RUNTIME_UNAVAILABLE",
+        unavailable_message="container runtime command failed",
     )
-    return 0  # unreachable
-
 
 
 def _has_provider(capability: str | Path) -> int:
@@ -5130,53 +5685,51 @@ def _load_provider_credentials(session_dir: Path, cap: Mapping[str, Any]) -> dic
 
 
 def _attach_provider(capability: str | Path, env_out: Path) -> int:
-    cap, state, session_dir = validate_capability(capability)
-    provider_record = state.get("containers", {}).get("provider")
-    worker_record = state.get("containers", {}).get("worker")
-    provider = state.get("provider")
-    if (
-        not isinstance(provider_record, dict)
-        or not isinstance(worker_record, dict)
-        or not isinstance(provider, dict)
-    ):
-        raise FixtureError("PROVIDER_BOUNDARY_UNVERIFIED", "no verified parent provider is reserved")
-    credentials = _load_provider_credentials(session_dir, cap)
-    expected = {
-        "QUERVANT_RUSTFS_ENDPOINT": provider.get("endpoint_host"),
-        "QUERVANT_RUSTFS_REGION": provider.get("region"),
-        "QUERVANT_RUSTFS_BUCKET": provider.get("bucket"),
-        "QUERVANT_RUSTFS_ACCESS_KEY": credentials["access"],
-        "QUERVANT_RUSTFS_SECRET_KEY": credentials["secret"],
-    }
-    supplied_present = any(
-        os.environ.get(key) not in (None, "") for key in expected
-    )
-    if supplied_present:
-        for key, value in expected.items():
-            if os.environ.get(key) != value:
-                raise FixtureError(
-                    "PROVIDER_BOUNDARY_UNVERIFIED",
-                    "supplied provider does not match the verified parent reservation",
-                )
-    values = {
-        "RUSTFS_ACCESS_KEY": credentials["access"],
-        "RUSTFS_SECRET_KEY": credentials["secret"],
-        "RUSTFS_PORT": str(provider.get("port", "")),
-        "QUERVANT_RUSTFS_ENDPOINT": str(provider.get("endpoint_host", "")),
-        "QUERVANT_RUSTFS_REGION": str(provider.get("region", "")),
-        "QUERVANT_RUSTFS_BUCKET": str(provider.get("bucket", "")),
-        "QUERVANT_RUSTFS_ACCESS_KEY": credentials["access"],
-        "QUERVANT_RUSTFS_SECRET_KEY": credentials["secret"],
-        "QUERVANT_FIXTURE_WORKER_ENDPOINT": str(provider.get("endpoint_worker", "")),
-    }
-    _write_env_file(env_out, values)
-    _ = cap
-    _ = session_dir
+    with producer_admission_guard(capability) as (cap, state, session_dir):
+        provider_record = state.get("containers", {}).get("provider")
+        worker_record = state.get("containers", {}).get("worker")
+        provider = state.get("provider")
+        if (
+            not isinstance(provider_record, dict)
+            or not isinstance(worker_record, dict)
+            or not isinstance(provider, dict)
+        ):
+            raise FixtureError("PROVIDER_BOUNDARY_UNVERIFIED", "no verified parent provider is reserved")
+        credentials = _load_provider_credentials(session_dir, cap)
+        expected = {
+            "QUERVANT_RUSTFS_ENDPOINT": provider.get("endpoint_host"),
+            "QUERVANT_RUSTFS_REGION": provider.get("region"),
+            "QUERVANT_RUSTFS_BUCKET": provider.get("bucket"),
+            "QUERVANT_RUSTFS_ACCESS_KEY": credentials["access"],
+            "QUERVANT_RUSTFS_SECRET_KEY": credentials["secret"],
+        }
+        supplied_present = any(
+            os.environ.get(key) not in (None, "") for key in expected
+        )
+        if supplied_present:
+            for key, value in expected.items():
+                if os.environ.get(key) != value:
+                    raise FixtureError(
+                        "PROVIDER_BOUNDARY_UNVERIFIED",
+                        "supplied provider does not match the verified parent reservation",
+                    )
+        values = {
+            "RUSTFS_ACCESS_KEY": credentials["access"],
+            "RUSTFS_SECRET_KEY": credentials["secret"],
+            "RUSTFS_PORT": str(provider.get("port", "")),
+            "QUERVANT_RUSTFS_ENDPOINT": str(provider.get("endpoint_host", "")),
+            "QUERVANT_RUSTFS_REGION": str(provider.get("region", "")),
+            "QUERVANT_RUSTFS_BUCKET": str(provider.get("bucket", "")),
+            "QUERVANT_RUSTFS_ACCESS_KEY": credentials["access"],
+            "QUERVANT_RUSTFS_SECRET_KEY": credentials["secret"],
+            "QUERVANT_FIXTURE_WORKER_ENDPOINT": str(provider.get("endpoint_worker", "")),
+        }
+        _write_env_file(env_out, values)
     return 0
 
 
 def _phase_check(capability: str | Path, label: str) -> int:
-    cap, state, session_dir = validate_capability(capability)
+    cap, state, session_dir = require_producer_admission(capability)
     mounts = mount_inventory(cap["profile"])
     budget = Budget(mounts, RESERVES)
     work_root = Path(state["work_root"])
@@ -5187,36 +5740,71 @@ def _phase_check(capability: str | Path, label: str) -> int:
     except CapacityError as exc:
         print(f"fixture-phase: {exc.reason}: {exc.message}", file=sys.stderr)
         return 2
-    reader = _make_usage_reader(lambda: load_state(session_dir), budget, session_dir, work_root)
+    reader = _make_usage_reader(
+        lambda: load_state(session_dir),
+        budget,
+        session_dir,
+        work_root,
+        capability=capability,
+    )
     try:
-        usage, cause = reader()
-    except FixtureError as exc:
-        print(f"fixture-phase: {exc.reason}: {exc.message}", file=sys.stderr)
-        return 2
-    try:
-        reading = budget.report(usage, cause=cause)
+        raw = reader()
+        snapshot = StateMonitor._normalize_usage(raw)
     except FixtureError as exc:
         print(f"fixture-phase: {exc.reason}: {exc.message}", file=sys.stderr)
         return 2
     with session_state_lock(session_dir):
         state = load_state(session_dir)
-        prior_peak = int(state.get("sampled_peak", 0))
-        state["sampled_peak"] = max(prior_peak, reading.current_bytes)
+        try:
+            _check_producer_admission_state(state)
+        except FixtureError as exc:
+            print(f"fixture-phase: {exc.reason}: {exc.message}", file=sys.stderr)
+            return 2
+        raw_prior = state.get("sampled_peak")
+        prior_peak = (
+            raw_prior
+            if isinstance(raw_prior, int) and not isinstance(raw_prior, bool)
+            else None
+        )
+        try:
+            reading = budget.report(
+                snapshot,
+                sampled_peak_bytes=prior_peak,
+                cause=snapshot.cause,
+            )
+        except FixtureError as exc:
+            print(f"fixture-phase: {exc.reason}: {exc.message}", file=sys.stderr)
+            return 2
+        if snapshot.complete and reading.sampled_peak_bytes is not None:
+            state["sampled_peak"] = reading.sampled_peak_bytes
+        if snapshot.complete:
+            state["last_current"] = reading.current_bytes
+        else:
+            state["last_current"] = None
+        state["last_measured_partial"] = reading.measured_partial_bytes
+        state["last_reserved_bound"] = reading.reserved_bound_bytes
         state["last_phase"] = label
-        state["last_current"] = reading.current_bytes
         state["revision"] = int(state.get("revision", 0)) + 1
         write_private_json(session_dir / "session.json", state)
         reading = UsageReading(
             store=reading.store,
             current_bytes=reading.current_bytes,
-            sampled_peak_bytes=state["sampled_peak"],
+            sampled_peak_bytes=reading.sampled_peak_bytes,
             conservative_peak_bytes=reading.conservative_peak_bytes,
             ceiling_bytes=reading.ceiling_bytes,
             residual_bytes=reading.residual_bytes,
             affected_store=reading.affected_store,
-            cause=f"{cause} label={label}",
+            cause=f"{snapshot.cause} label={label}",
+            measured_partial_bytes=reading.measured_partial_bytes,
+            reserved_bound_bytes=reading.reserved_bound_bytes,
         )
     _print_budget(reading)
+    if reading.sampled_peak_bytes is None:
+        print(
+            "fixture-phase: MONITOR_LOST_ACCOUNTING: no complete measured peak exists",
+            file=sys.stderr,
+        )
+        return 2
     return 0
 
 
@@ -5247,6 +5835,9 @@ def _cli(argv: Sequence[str]) -> int:
     attach_parser = sub.add_parser("attach-provider")
     attach_parser.add_argument("--capability", required=True)
     attach_parser.add_argument("--env-out", required=True)
+    guarded_parser = sub.add_parser("guarded")
+    guarded_parser.add_argument("--capability", required=True)
+    guarded_parser.add_argument("cmd", nargs=argparse.REMAINDER)
     args = parser.parse_args(argv)
     try:
         if args.command == "exec":
@@ -5302,6 +5893,11 @@ def _cli(argv: Sequence[str]) -> int:
             return _has_provider(args.capability)
         if args.command == "attach-provider":
             return _attach_provider(args.capability, Path(args.env_out))
+        if args.command == "guarded":
+            command = list(args.cmd)
+            if command and command[0] == "--":
+                command = command[1:]
+            return _guarded_exec(args.capability, command)
     except FixtureError as exc:
         print(f"fixture-supervisor: {exc.reason}: {exc.message}", file=sys.stderr)
         return exc.exit_code

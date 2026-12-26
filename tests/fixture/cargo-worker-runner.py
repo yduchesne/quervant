@@ -22,11 +22,13 @@ def main() -> int:
         print("cargo-worker-runner: fixture capability is unavailable", file=sys.stderr)
         return 125
     try:
-        supervisor.validate_capability(capability)
+        supervisor.require_producer_admission(capability)
+        return supervisor._run_in_worker(capability, sys.argv[1], sys.argv[2:])
     except supervisor.FixtureError as exc:
         print(f"cargo-worker-runner: {exc.reason}: {exc.message}", file=sys.stderr)
+        if exc.reason == "ADMISSION_CLOSED":
+            return supervisor.GUARD_DENIED_EXIT
         return 125
-    return supervisor._run_in_worker(capability, sys.argv[1], sys.argv[2:])
 
 
 if __name__ == "__main__":

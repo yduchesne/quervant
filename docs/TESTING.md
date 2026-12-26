@@ -1764,13 +1764,28 @@ external activation RPC, arbitrary S3 provider or timing claim is included.
 owned real fixtures.  One outer supervisor admits a checked mount inventory,
 holds a process-safe host lock keyed by the relevant filesystem identities,
 creates a private capability for nested runners, samples owned usage at phase
-boundaries and on absolute one-second monotonic deadlines from the completed
-startup sample, and verifies exact owned removal before release.  Read duration
-consumes its interval: a missed deadline cancels admission, stops and reaps the
-owned child, cancels and reaps any in-flight runtime client, and prevents the
-next case.  The owner joins the sampler and its subprocess proof before final
-classification and publication rather than relying on a timed join; teardown
-samples remain bounded by their remaining deadline.  The declared hard caps are
+boundaries and on fixed one-second monotonic windows anchored at the completed
+startup sample, and verifies exact owned removal before release.  The single
+sampler arms half an interval before the effective deadline, where the read
+deadline is the earlier of the next anchor-derived scheduled completion and the
+previous valid completion plus one second; it advances the scheduled grid only
+after a completed valid sample.  A phase sample completed before the existing
+deadline may satisfy one window without shifting the anchor or excusing a
+blocked periodic read.  The owner checks overdue idle, waiting, in-flight and
+unexpectedly-dead sampler states while the child runs and during teardown; a
+late wake or missed completion records `MONITOR_DEADLINE_MISSED` once, persists
+closed admission and accounting loss in the private session state before
+signaling the child, cancels and reaps the owned child and in-flight runtime
+clients, and prevents the next case.  Every producer boundary (`phase`, `start`,
+`attach-provider`, worker execution, Cargo worker dispatch and supervised shell
+commands) validates the same admission state under the short session lock and
+creates its process before releasing the lock; a process created before closure
+is in flight and is canceled and reaped, while no process may be created after
+closure.  Exact cleanup remains available through the identity-only capability
+reader after admission closes.  The owner joins the sampler and its subprocess
+proof before final classification and publication rather than relying on a
+timed join; teardown samples remain bounded by the remaining schedule deadline.
+The declared hard caps are
 provider `/data` 805,306,368 bytes, `/tmp` 33,554,432, `/logs` 16,777,216,
 `/run` 16,777,216, `/dev/shm` 16,777,216 and `/dev` at most 67,108,864 bytes;
 worker `/tmp` 2,147,483,648, `/run` 33,554,432, `/dev/shm` 67,108,864 and `/dev`
@@ -1807,12 +1822,23 @@ fixed safe diagnostics.  Container mounts are measured each sample through the
 PID and process starttime verified at the lifecycle boundary and the process
 mount root when accessible, falling back to bounded concurrent `df` probes
 under the same remaining deadline; an identity mismatch, missing mount root or
-unreadable accounting fails closed.  Deliberate container removal transfers an
+unreadable accounting fails closed.  The usage reader returns distinct measured
+and starting/cleaning role-reservation maps with completeness recorded, so a
+role contributes either its verified measurements or its full conservative
+reservation once, never both.  Deliberate container removal transfers an
 in-flight role to its conservative reservation; cleaning roles and omitted `df`
-paths are never treated as zero.  The final `FIXTURE_BUDGET` is printed exactly once after
-teardown and exact inventory/host proof: `current=0 residual=0` is reported only
-when absence is proven; otherwise the result fails closed with `unknown` and a
-separately labeled conservative residual bound.  Host/build/image capacity and
+paths are never treated as zero.  Safety accounting charges measured bytes plus
+full reservations with checked arithmetic and retains the complete declared
+conservative peak bound, while `current` and `sampled_peak` are updated only
+from complete measured snapshots.  An incomplete snapshot reports
+`current=unknown`, `measured_partial_current=<bytes>`,
+`reserved_bound=<bytes>` and the conservative bound; with no complete peak it
+reports `sampled_peak=unknown` and fails closed.  The final `FIXTURE_BUDGET` is
+printed exactly once after teardown and exact inventory/host proof:
+`current=0 residual=0` is reported only when absence is proven; otherwise the
+result fails closed with `current=unknown` and `residual=unknown`, keeps the
+last measured partial value labeled as historical, and prints a separately
+labeled conservative residual bound.  Host/build/image capacity and
 host/cgroup memory headroom are checked before expensive phases and before each
 case; an unavailable or insufficient observation fails closed.
 

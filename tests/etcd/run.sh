@@ -207,11 +207,19 @@ finish_exit() {
   cleanup_artifact_temp
   exit "$exit_code"
 }
+fixture_guarded_command() {
+  if [[ "${fixture_supervised:-0}" == "1" ]]; then
+    python3 "${repo_root}/tests/fixture/supervisor.py" guarded \
+      --capability "${QUERVANT_FIXTURE_CAPABILITY}" -- "$@"
+  else
+    "$@"
+  fi
+}
 run_sanitized() {
   local -a pipeline_status
   local child_status filter_status
   set +e
-  "$@" 2>&1 | python3 "${repo_root}/tests/qa/run_artifact.py" filter-output
+  fixture_guarded_command "$@" 2>&1 | python3 "${repo_root}/tests/qa/run_artifact.py" filter-output
   pipeline_status=("${PIPESTATUS[@]}")
   set -e
   child_status="${pipeline_status[0]:-1}"
@@ -220,13 +228,16 @@ run_sanitized() {
     unknown_fail OUTPUT_FILTER_FAILED 3 \
       "sanitized output filter failed (status ${filter_status})"
   fi
+  if [[ "$child_status" -eq 122 ]]; then
+    RESULT_REASON=ADMISSION_CLOSED env_fail "fixture admission closed before command launch"
+  fi
   return "$child_status"
 }
 run_sanitized_capture() {
   local -a pipeline_status
   local filter_status
   set +e
-  "$@" 2>&1 | python3 "${repo_root}/tests/qa/run_artifact.py" filter-output \
+  fixture_guarded_command "$@" 2>&1 | python3 "${repo_root}/tests/qa/run_artifact.py" filter-output \
     --capture "$capture_file" --max-bytes "$CAPTURE_MAX_BYTES"
   pipeline_status=("${PIPESTATUS[@]}")
   set -e
@@ -243,6 +254,9 @@ run_sanitized_capture() {
     return 1
   fi
   capture_filter_failed=0
+  if [[ "$capture_child_status" -eq 122 ]]; then
+    RESULT_REASON=ADMISSION_CLOSED env_fail "fixture admission closed before command launch"
+  fi
   return "$capture_child_status"
 }
 
@@ -589,7 +603,12 @@ trap 'result_outcome="UNKNOWN"; result_reason="INTERRUPTED"; result_exit=3; exit
   fi
   echo "== install pinned etcd fixture =="
   local install_out etcd_bin etcdctl_bin
-  if ! install_out="$(bash tests/etcd/install-fixture.sh "$etcd_fixture_dir" 2>&1)"; then
+  install_status=0
+  install_out="$(fixture_guarded_command bash tests/etcd/install-fixture.sh "$etcd_fixture_dir" 2>&1)" || install_status=$?
+  if [[ "$install_status" -eq 122 ]]; then
+    env_fail ADMISSION_CLOSED "fixture admission closed before etcd installation"
+  fi
+  if [[ "$install_status" -ne 0 ]]; then
     env_fail ETCD_INSTALL_FAILED "pinned etcd fixture installation failed"
   fi
   printf '%s\n' "$install_out"
@@ -617,7 +636,12 @@ trap 'result_outcome="UNKNOWN"; result_reason="INTERRUPTED"; result_exit=3; exit
     fi
   fi
   export PROTOC="$expected_protoc"
-  [ "$("$PROTOC" --version)" = "libprotoc 31.1" ] \
+  protoc_version_status=0
+  protoc_version="$(fixture_guarded_command "$PROTOC" --version)" || protoc_version_status=$?
+  if [[ "$protoc_version_status" -eq 122 ]]; then
+    env_fail ADMISSION_CLOSED "fixture admission closed before protoc version"
+  fi
+  [ "$protoc_version" = "libprotoc 31.1" ] \
     || env_fail PROTOC_VERSION "unexpected protoc version"
 
   export QUERVANT_D02_REAL_ETCD=1
@@ -625,7 +649,13 @@ trap 'result_outcome="UNKNOWN"; result_reason="INTERRUPTED"; result_exit=3; exit
   export CARGO_TERM_COLOR=never
 
   echo "== etcd version =="
-  "$etcd_bin" --version
+  version_status=0
+  fixture_guarded_command "$etcd_bin" --version || version_status=$?
+  if [[ "$version_status" -eq 122 ]]; then
+    env_fail ADMISSION_CLOSED "fixture admission closed before etcd version"
+  elif [[ "$version_status" -ne 0 ]]; then
+    env_fail ETCD_VERSION_FAILED "etcd version command failed"
+  fi
 
   if [[ "$fixture_supervised" == "1" ]]; then
     prebuild_status=0

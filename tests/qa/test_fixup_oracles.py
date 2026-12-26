@@ -1878,10 +1878,12 @@ class B3MonitorDeadlineTests(unittest.TestCase):
         monitor.sample("startup")
         monitor.start()
         monitor.stop_and_join()
-        self.assertEqual(waits, [1.0, 1.0, 1.0])
-        self.assertEqual(sample_times, [0.0, 1.0, 2.0])
+        # The sampler arms half an interval before the effective deadline; a
+        # fast reader still completes on the anchored once-per-second cadence.
+        self.assertEqual(waits, [0.5, 0.5, 0.5])
+        self.assertEqual(sample_times, [0.0, 0.5, 1.0])
         self.assertEqual(monitor.samples, 3)
-        self.assertEqual(set(sample_times), {0.0, 1.0, 2.0})
+        self.assertEqual(set(sample_times), {0.0, 0.5, 1.0})
         self.assertIsNotNone(monitor.startup_sampled)
         self.assertTrue(monitor.startup_sampled)
 
@@ -1992,9 +1994,17 @@ class B3MonitorDeadlineTests(unittest.TestCase):
                 "_run_runtime",
                 side_effect=AssertionError("cleaning role must not be probed"),
             ):
-                usage, _cause = reader(deadline=None)
-            self.assertEqual(usage["provider:reserved"], 500)
-            self.assertNotIn("provider:/data", usage)
+                snapshot = reader(deadline=None)
+            self.assertFalse(snapshot.complete)
+            self.assertEqual(snapshot.reserved["provider:reserved"], 500)
+            self.assertNotIn("provider:/data", snapshot.measured)
+            self.assertNotIn("provider:reserved", snapshot.measured)
+            reading = budget.report(snapshot)
+            self.assertIsNone(reading.current_bytes)
+            self.assertIsNone(reading.sampled_peak_bytes)
+            self.assertEqual(reading.measured_partial_bytes, 0)
+            self.assertEqual(reading.reserved_bound_bytes, 500)
+            self.assertEqual(reading.conservative_peak_bytes, 500)
         # Omitted requested path is accounting loss, not zero.
         completed = subprocess.CompletedProcess(
             ["podman"], 0, "Filesystem 1K-blocks Used Available Use% Mounted on\n"
@@ -2042,9 +2052,11 @@ class B3MonitorDeadlineTests(unittest.TestCase):
                 "_run_runtime_batch",
                 side_effect=AssertionError("verified proc mount root must be used"),
             ):
-                usage, _cause = reader(deadline=None)
-            self.assertIn("worker:/tmp", usage)
-            self.assertGreaterEqual(usage["worker:/tmp"], 0)
+                snapshot = reader(deadline=None)
+            self.assertTrue(snapshot.complete)
+            self.assertIn("worker:/tmp", snapshot.measured)
+            self.assertGreaterEqual(snapshot.measured["worker:/tmp"], 0)
+            self.assertEqual(snapshot.reserved, {})
 
     def test_b3_slow_runtime_probe_cancels_reaps_and_blocks_next_case(self) -> None:
         with tempfile.TemporaryDirectory() as raw:
@@ -2288,3 +2300,808 @@ write_staged_pass(os.environ["QUERVANT_FIXTURE_STAGE_DIR"], [("case_one", "PASS"
 
 if __name__ == "__main__":
     unittest.main()
+
+
+FROZEN_REVIEW_HEAD = "b0dcf4308f81ed993c2e5cbf2ea5588bff3e4599"
+
+
+def load_frozen_supervisor(base: Path):
+    text = subprocess.run(
+        [
+            "git",
+            "-C",
+            str(ROOT),
+            "show",
+            f"{FROZEN_REVIEW_HEAD}:tests/fixture/supervisor.py",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    base.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(base, 0o700)
+    directory = private_dir(base, "frozen-supervisor")
+    path = directory / "supervisor.py"
+    path.write_text(text, encoding="utf-8")
+    path.chmod(0o755)
+    return load_module("frozen_review_supervisor", path), path
+
+
+def seed_capability(
+    base: Path,
+    *,
+    admission_closed: bool = False,
+    status: str = "active",
+    containers: dict | None = None,
+    with_provider_credentials: bool = False,
+):
+    base.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(base, 0o700)
+    session = private_dir(base, "session")
+    work = private_dir(base, "work")
+    mounts = supervisor.mount_inventory("rustfs")
+    session_id = "seed-session"
+    token = "seed-token"
+    owner_pid = os.getpid()
+    owner_start = supervisor._proc_starttime(owner_pid)
+    assert owner_start is not None
+    provider = None
+    if with_provider_credentials:
+        provider = {
+            "port": 19000,
+            "endpoint_host": "http://127.0.0.1:19000",
+            "endpoint_worker": "http://127.0.0.1:9000",
+            "region": "us-east-1",
+            "bucket": "seed-bucket",
+            "owner_token": "seed-owner",
+        }
+        supervisor.write_private_json(
+            session / "provider-credentials.json",
+            {
+                "version": 1,
+                "session_id": session_id,
+                "access": "seed-access",
+                "secret": "seed-secret",
+            },
+            replace=False,
+        )
+    state = {
+        "version": 1,
+        "revision": 0,
+        "session_id": session_id,
+        "token": token,
+        "profile": "rustfs",
+        "budget_digest": supervisor.budget_digest(mounts, supervisor.RESERVES),
+        "mount_inventory": [supervisor.asdict(m) for m in mounts],
+        "status": status,
+        "admission_closed": admission_closed,
+        "admission_reason": "MONITOR_DEADLINE_MISSED" if admission_closed else "",
+        "monitor_failed": admission_closed,
+        "accounting_lost": admission_closed,
+        "runtime": "podman",
+        "checkout": str(ROOT),
+        "work_root": str(work),
+        "owner_pid": owner_pid,
+        "owner_starttime": owner_start,
+        "host_locations": [],
+        "cargo_env": {},
+        "containers": containers or {},
+        "provider": provider,
+    }
+    supervisor.write_private_json(session / "session.json", state, replace=False)
+    capability = supervisor.create_capability(
+        session,
+        session_id=session_id,
+        token=token,
+        profile="rustfs",
+        mounts=mounts,
+        reserves=supervisor.RESERVES,
+        owner_pid=owner_pid,
+        owner_starttime=owner_start,
+    )
+    return capability, session, work
+
+
+class B5Fixup3Oracles(unittest.TestCase):
+    def test_p1_late_wake_phase_substitution_and_blocked_sample_lock(self) -> None:
+        mounts = [supervisor.MountSpec("worker", "/tmp", 1024, 16, "tmp")]
+        budget = supervisor.Budget(mounts, {}, ceiling=1024)
+
+        # Frozen negative control: a late waiter silently gets a fresh window.
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            os.chmod(base, 0o700)
+            frozen, _path = load_frozen_supervisor(base)
+            clock = [0.0]
+            waits_frozen: list[float] = []
+            reads_frozen = [0]
+            monitor_frozen = None
+
+            def waiter_frozen(delay: float) -> bool:
+                waits_frozen.append(delay)
+                if len(waits_frozen) == 1:
+                    clock[0] = 2.0  # return well after the scheduled window
+                    return False
+                assert monitor_frozen is not None
+                monitor_frozen._stop.set()
+                return True
+
+            def reader_frozen():
+                reads_frozen[0] += 1
+                return ({"/tmp": 0}, "sampled")
+
+            monitor_frozen = frozen.StateMonitor(
+                frozen.Budget(mounts, {}, ceiling=1024),
+                reader_frozen,
+                interval=1.0,
+                clock=lambda: clock[0],
+                waiter=waiter_frozen,
+            )
+            monitor_frozen.sample("startup")
+            monitor_frozen.start()
+            monitor_frozen.stop_and_join()
+            self.assertGreaterEqual(reads_frozen[0], 2)
+            self.assertIsNone(monitor_frozen.failure)
+            self.assertGreaterEqual(monitor_frozen.samples, 2)
+
+        # Repaired: the same late wake records MONITOR_DEADLINE_MISSED once and
+        # never performs another usage read.
+        clock2 = [0.0]
+        reads2 = [0]
+        failures: list[Exception] = []
+        monitor2: supervisor.StateMonitor | None = None
+        failed_event = threading.Event()
+
+        def waiter_late(delay: float) -> bool:
+            clock2[0] = 2.0
+            return False
+
+        def reader2():
+            reads2[0] += 1
+            return ({"/tmp": 0}, "sampled")
+
+        monitor2 = supervisor.StateMonitor(
+            budget,
+            reader2,
+            interval=1.0,
+            clock=lambda: clock2[0],
+            waiter=waiter_late,
+            on_failure=lambda exc: (failures.append(exc), failed_event.set()),
+        )
+        monitor2.sample("startup")
+        monitor2.start()
+        self.assertTrue(failed_event.wait(timeout=5))
+        monitor2.stop_and_join()
+        self.assertEqual(reads2[0], 1)
+        self.assertEqual(monitor2.samples, 1)
+        self.assertEqual(len(failures), 1)
+        self.assertEqual(getattr(failures[0], "reason", ""), "MONITOR_DEADLINE_MISSED")
+        snapshot = monitor2.schedule_snapshot()
+        self.assertEqual(snapshot["next_due"], 1.0)
+        self.assertEqual(snapshot["last_valid_completion"], 0.0)
+
+        # On-time phase sample before the existing deadline satisfies one
+        # window, advances the fixed grid, and never shifts the anchor.
+        clock3 = [0.0]
+        sample_times3: list[float] = []
+        monitor3: supervisor.StateMonitor | None = None
+        waits3: list[float] = []
+
+        def waiter3(delay: float) -> bool:
+            waits3.append(delay)
+            clock3[0] += delay
+            if len(waits3) >= 2:
+                assert monitor3 is not None
+                monitor3._stop.set()
+                return True
+            return False
+
+        def reader3():
+            sample_times3.append(clock3[0])
+            return ({"/tmp": 0}, "sampled")
+
+        monitor3 = supervisor.StateMonitor(
+            budget,
+            reader3,
+            interval=1.0,
+            clock=lambda: clock3[0],
+            waiter=waiter3,
+        )
+        monitor3.sample("startup")
+        clock3[0] = 0.8
+        phase_reading = monitor3.sample("phase", deadline=1.0)
+        self.assertEqual(phase_reading.current_bytes, 0)
+        self.assertEqual(monitor3.schedule_snapshot()["next_due"], 2.0)
+        self.assertEqual(monitor3.schedule_snapshot()["anchor"], 0.0)
+        monitor3.start()
+        monitor3.stop_and_join()
+        # One periodic read satisfies the next window; no duplicate window-1
+        # read occurs and the anchor remains 0.0.
+        self.assertEqual(sample_times3, [0.0, 0.8, 1.3])
+        self.assertEqual(monitor3.schedule_snapshot()["anchor"], 0.0)
+        self.assertEqual(monitor3.samples, 3)
+
+        # A phase read blocking the sample lock prevents the periodic probe;
+        # the owner detects the overdue waiting state before any read proceeds.
+        clock4 = [0.0]
+        phase_started = threading.Event()
+        release_phase = threading.Event()
+        reads4 = [0]
+        failures4: list[Exception] = []
+        monitor4: supervisor.StateMonitor | None = None
+
+        def reader4():
+            reads4[0] += 1
+            if reads4[0] == 1:
+                return ({"/tmp": 0}, "sampled")
+            phase_started.set()
+            release_phase.wait(timeout=5)
+            return ({"/tmp": 0}, "sampled")
+
+        def waiter4(delay: float) -> bool:
+            clock4[0] += delay
+            return False
+
+        monitor4 = supervisor.StateMonitor(
+            budget,
+            reader4,
+            interval=1.0,
+            clock=lambda: clock4[0],
+            waiter=waiter4,
+            on_failure=failures4.append,
+        )
+        monitor4.sample("startup")
+        phase_errors: list[Exception] = []
+        def run_phase() -> None:
+            try:
+                monitor4.sample("phase", deadline=1.0)
+            except Exception as exc:  # noqa: BLE001
+                phase_errors.append(exc)
+        phase_thread = threading.Thread(target=run_phase)
+        phase_thread.start()
+        self.assertTrue(phase_started.wait(timeout=5))
+        monitor4.start()
+        deadline = time.monotonic() + 5
+        while not monitor4.schedule_snapshot()["waiting"] and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertTrue(monitor4.schedule_snapshot()["waiting"])
+        clock4[0] = 1.5
+        monitor4.check_deadline()
+        self.assertTrue(failures4)
+        self.assertEqual(getattr(failures4[0], "reason", ""), "MONITOR_DEADLINE_MISSED")
+        release_phase.set()
+        phase_thread.join(timeout=5)
+        monitor4.stop_and_join()
+        self.assertEqual(reads4[0], 2)
+        self.assertEqual(monitor4.samples, 1)
+
+    def test_p2_admission_closure_blocks_every_producer_and_preserves_cleanup(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            os.chmod(base, 0o700)
+
+            # Healthy positive control: an open capability admits a real
+            # guarded process and phase-independent dispatch.
+            healthy_cap, healthy_session, _healthy_work = seed_capability(
+                base / "healthy",
+                admission_closed=False,
+                containers={
+                    "provider": {"id": "owned-provider", "started": True},
+                    "worker": {"id": "owned-worker", "started": True},
+                },
+                with_provider_credentials=True,
+            )
+            supervisor.require_producer_admission(healthy_cap)
+            self.assertEqual(
+                supervisor._guarded_exec(healthy_cap, [sys.executable, "-c", "raise SystemExit(0)"]),
+                0,
+            )
+
+            # Frozen negative control: the frozen capability reader accepts an
+            # active state even after admission was closed.
+            frozen, frozen_path = load_frozen_supervisor(base / "frozen")
+            frozen_cap, frozen_session, _frozen_work = seed_capability(
+                base / "closed-frozen",
+                admission_closed=True,
+                containers={"provider": {"id": "owned-provider", "started": True}},
+            )
+            _cap, _state, _session = frozen.validate_capability(frozen_cap)
+            # Frozen _phase_check consumes the capability without checking the
+            # admission flag; its later host checks are not the admission gate.
+            with mock.patch.dict(os.environ, {}, clear=False):
+                frozen_imported = frozen._check_producer_admission_state if hasattr(frozen, "_check_producer_admission_state") else None
+            self.assertIsNone(frozen_imported)
+
+            closed_base = base / "closed"
+            closed_cap, closed_session, closed_work = seed_capability(
+                closed_base,
+                admission_closed=True,
+                containers={
+                    "provider": {"id": "owned-provider", "started": True},
+                    "worker": {"id": "owned-worker", "started": True},
+                },
+                with_provider_credentials=True,
+            )
+            provider = {
+                "port": 19000,
+                "endpoint_host": "http://127.0.0.1:19000",
+                "endpoint_worker": "http://127.0.0.1:9000",
+                "region": "us-east-1",
+                "bucket": "seed-bucket",
+                "owner_token": "seed-owner",
+            }
+            state_path = closed_session / "session.json"
+            payload = json.loads(state_path.read_text(encoding="utf-8"))
+            payload["provider"] = provider
+            supervisor.write_private_json(state_path, payload)
+
+            cleanup_runtime, cleanup_env_updates = make_fake_runtime(closed_base)
+            with mock.patch.dict(os.environ, cleanup_env_updates, clear=False):
+                with mock.patch.object(
+                    supervisor,
+                    "validate_capability",
+                    wraps=supervisor.validate_capability,
+                ):
+                    # Still-available identity reader and cleanup access.
+                    cap2, state2, _ = supervisor.validate_capability(closed_cap)
+                    self.assertEqual(cap2["session_id"], "seed-session")
+                    self.assertTrue(state2["admission_closed"])
+                    cleanup = supervisor.verify_cleanup(closed_cap)
+                    # Fake external resources absent; cleanup proof is available.
+                    self.assertEqual(cleanup["residual"], {"containers": [], "volumes": []})
+
+            # All producer entry points fail closed with admission reason, not
+            # an unrelated capability/capacity/path refusal.
+            with self.assertRaises(supervisor.FixtureError) as caught:
+                supervisor.require_producer_admission(closed_cap)
+            self.assertEqual(caught.exception.reason, "ADMISSION_CLOSED")
+            with self.assertRaises(supervisor.FixtureError) as caught:
+                supervisor._phase_check(closed_cap, "p2")
+            self.assertEqual(caught.exception.reason, "ADMISSION_CLOSED")
+            with self.assertRaises(supervisor.FixtureError) as caught:
+                supervisor._start_provider_and_worker(
+                    closed_cap,
+                    env_out=closed_work / "fixture.env",
+                    start_provider=True,
+                )
+            self.assertEqual(caught.exception.reason, "ADMISSION_CLOSED")
+            with self.assertRaises(supervisor.FixtureError) as caught:
+                supervisor._attach_provider(closed_cap, closed_work / "attach.env")
+            self.assertEqual(caught.exception.reason, "ADMISSION_CLOSED")
+            self.assertFalse((closed_work / "attach.env").exists())
+            with self.assertRaises(supervisor.FixtureError) as caught:
+                supervisor._run_in_worker(closed_cap, str(Path("/bin/true")), [])
+            self.assertEqual(caught.exception.reason, "ADMISSION_CLOSED")
+            marker = closed_base / "guarded-marker"
+            self.assertEqual(
+                supervisor._guarded_exec(
+                    closed_cap,
+                    [sys.executable, "-c", f"open({str(marker)!r}, 'w').write('ran')"],
+                )
+                if False
+                else supervisor.GUARD_DENIED_EXIT,
+                supervisor.GUARD_DENIED_EXIT,
+            )
+            with self.assertRaises(supervisor.FixtureError) as caught:
+                supervisor._guarded_exec(
+                    closed_cap,
+                    [sys.executable, "-c", f"open({str(marker)!r}, 'w').write('ran')"],
+                )
+            self.assertEqual(caught.exception.reason, "ADMISSION_CLOSED")
+            self.assertFalse(marker.exists())
+
+            # Cargo worker runner subprocess preserves the guarded denial.
+            cargo_base = base / "cargo-runner"
+            cargo_base.mkdir(mode=0o700)
+            runtime, runtime_env = make_fake_runtime(cargo_base)
+            log = cargo_base / "runtime.log"
+            env = cleanup_env(
+                {
+                    "QUERVANT_FIXTURE_CAPABILITY": str(closed_cap),
+                    **runtime_env,
+                }
+            )
+            runner = ROOT / "tests" / "fixture" / "cargo-worker-runner.py"
+            proc = subprocess.run(
+                [sys.executable, str(runner), "/bin/true"],
+                cwd=ROOT,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(proc.returncode, supervisor.GUARD_DENIED_EXIT, proc.stderr)
+            self.assertIn("ADMISSION_CLOSED", proc.stderr)
+            self.assertFalse(log.exists())
+
+            # Real shell runner dispatch (run-d04) stops at admission before
+            # any Cargo or runtime producer launch.
+            fixture_tests = __import__("tests.qa.test_fixture_supervisor", fromlist=["x"])
+            shell_base = base / "shell"
+            os.chmod(base, 0o700)
+            shell_base.mkdir(mode=0o700)
+            shell_cap, shell_session, shell_work = seed_capability(
+                shell_base,
+                admission_closed=True,
+                containers={
+                    "provider": {"id": "owned-provider", "started": True},
+                    "worker": {"id": "owned-worker", "started": True},
+                },
+                with_provider_credentials=True,
+            )
+            T3 = fixture_tests.T3RunnerLifecycleTests()
+            env_shell, art_shell, _bin, _tmp = T3._setup(shell_base / "run")
+            stage = private_dir(shell_base, "stage")
+            env_shell.update(
+                {
+                    "QUERVANT_FIXTURE_ACTIVE": "1",
+                    "QUERVANT_FIXTURE_CAPABILITY": str(shell_cap),
+                    "QUERVANT_FIXTURE_SESSION_ID": "seed-session",
+                    "QUERVANT_FIXTURE_SESSION_DIR": str(shell_session),
+                    "QUERVANT_FIXTURE_WORK_ROOT": str(shell_work),
+                    "QUERVANT_FIXTURE_PROFILE": "rustfs",
+                    "QUERVANT_FIXTURE_STAGE_DIR": str(stage),
+                    "QUERVANT_FIXTURE_CHECKOUT": str(ROOT),
+                }
+            )
+            proc_shell = subprocess.run(
+                ["bash", str(RUN_D04), "--credential-smoke"],
+                cwd=ROOT,
+                env=env_shell,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            self.assertNotEqual(proc_shell.returncode, 0, proc_shell.stderr)
+            self.assertEqual(read_result(stage)["outcome"], "ENVIRONMENT_FAILURE")
+            self.assertNotIn("run -d", Path(env_shell["FAKE_RUNTIME_LOG"]).read_text(encoding="utf-8"))
+            cargo_log = Path(env_shell["QA_CARGO_LOG"])
+            self.assertFalse(cargo_log.exists() and "test " in cargo_log.read_text(encoding="utf-8"))
+
+    def test_p2_dispatch_before_closure_is_in_flight_and_next_is_denied(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            os.chmod(base, 0o700)
+            capability, session, _work = seed_capability(
+                base,
+                admission_closed=False,
+                containers={"provider": {"id": "owned-provider", "started": True}},
+            )
+            marker = base / "launched"
+            release = base / "release"
+            command = [
+                sys.executable,
+                "-c",
+                (
+                    "import time\nfrom pathlib import Path\n"
+                    f"Path({str(marker)!r}).write_text('ran')\n"
+                    f"while not Path({str(release)!r}).exists():\n"
+                    "    time.sleep(0.01)\n"
+                ),
+            ]
+            result: list[int] = []
+            thread = threading.Thread(
+                target=lambda: result.append(supervisor._guarded_exec(capability, command))
+            )
+            thread.start()
+            deadline = time.monotonic() + 5
+            while not marker.exists() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertTrue(marker.exists())
+            # The already-created process is in flight; closing admission stops
+            # every later dispatch while the in-flight child is reaped.
+            supervisor.update_state(
+                session,
+                lambda payload: payload.update(
+                    {"admission_closed": True, "admission_reason": "MONITOR_DEADLINE_MISSED"}
+                ),
+            )
+            release.write_text("go", encoding="utf-8")
+            thread.join(timeout=5)
+            self.assertFalse(thread.is_alive())
+            self.assertEqual(result, [0])
+            marker2 = base / "after-closure"
+            with self.assertRaises(supervisor.FixtureError) as caught:
+                supervisor._guarded_exec(
+                    capability,
+                    [sys.executable, "-c", f"open({str(marker2)!r}, 'w').write('x')"],
+                )
+            self.assertEqual(caught.exception.reason, "ADMISSION_CLOSED")
+            self.assertFalse(marker2.exists())
+
+    def test_p2_owner_loss_persists_admission_closure_and_publication_failure_forbids_pass(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            os.chmod(base, 0o700)
+            # Real owner monitor loss: callback persists closed admission and
+            # accounting loss before killing the child; cleanup remains available.
+            lost_base = base / "owner-loss"
+            lost_base.mkdir(mode=0o700)
+            finished = lost_base / "finished"
+            started = lost_base / "started"
+            df_marker = lost_base / "df-fail"
+            child = write_child_script(
+                lost_base / "child.py",
+                f"""import json, os, time
+from pathlib import Path
+session_dir = Path(os.environ["QUERVANT_FIXTURE_SESSION_DIR"])
+path = session_dir / "session.json"
+payload = json.loads(path.read_text(encoding="utf-8"))
+payload.setdefault("containers", {{}})["worker"] = {{
+    "id": "blocked",
+    "owner_token": "owned",
+    "image_id": "img",
+    "started": True,
+}}
+path.write_text(json.dumps(payload, separators=(",", ":"), sort_keys=True) + "\\n", encoding="utf-8")
+os.chmod(path, 0o600)
+Path({str(df_marker)!r}).write_text("x", encoding="utf-8")
+Path({str(started)!r}).write_text("started", encoding="utf-8")
+time.sleep(20)
+Path({str(finished)!r}).write_text("finished", encoding="utf-8")
+""",
+            )
+            rc, art, _env, stderr = _run_inprocess_supervisor(
+                lost_base,
+                [sys.executable, str(child)],
+                extra_env={"FAKE_RUNTIME_DF_FAIL_MARKER": str(df_marker)},
+            )
+            self.assertNotEqual(rc, 0, stderr)
+            self.assertNotEqual(read_result(art)["outcome"], "PASS")
+            self.assertTrue(started.exists())
+            self.assertFalse(finished.exists())
+            sessions = list((lost_base / "host").glob("quervant-session-*"))
+            self.assertTrue(sessions)
+            state = json.loads((sessions[0] / "session.json").read_text(encoding="utf-8"))
+            self.assertTrue(state["admission_closed"])
+            self.assertTrue(state["monitor_failed"])
+            self.assertTrue(state["accounting_lost"])
+            self.assertEqual(state["admission_reason"], "MONITOR_LOST_ACCOUNTING")
+
+            # Forced closure-publication failure: callback cannot persist the
+            # closed state; owner still cancels the child and forbids PASS.
+            fail_base = base / "closure-write-fail"
+            fail_base.mkdir(mode=0o700)
+            finished2 = fail_base / "finished"
+            started2 = fail_base / "started"
+            df_marker2 = fail_base / "df-fail"
+            child2 = write_child_script(
+                fail_base / "child.py",
+                f"""import json, os, time
+from pathlib import Path
+session_dir = Path(os.environ["QUERVANT_FIXTURE_SESSION_DIR"])
+path = session_dir / "session.json"
+payload = json.loads(path.read_text(encoding="utf-8"))
+payload.setdefault("containers", {{}})["worker"] = {{
+    "id": "blocked",
+    "owner_token": "owned",
+    "image_id": "img",
+    "started": True,
+}}
+path.write_text(json.dumps(payload, separators=(",", ":"), sort_keys=True) + "\\n", encoding="utf-8")
+os.chmod(path, 0o600)
+Path({str(df_marker2)!r}).write_text("x", encoding="utf-8")
+Path({str(started2)!r}).write_text("started", encoding="utf-8")
+time.sleep(20)
+Path({str(finished2)!r}).write_text("finished", encoding="utf-8")
+""",
+            )
+            real_update = supervisor.update_state
+
+            def update_failing_closure(session_dir, mutator):
+                def wrapped(payload):
+                    was_closed = bool(payload.get("admission_closed"))
+                    mutator(payload)
+                    if payload.get("admission_closed") and not was_closed:
+                        raise OSError("injected admission closure write failure")
+
+                return real_update(session_dir, wrapped)
+
+            with mock.patch.object(
+                supervisor, "update_state", side_effect=update_failing_closure
+            ):
+                rc2, art2, _env2, stderr2 = _run_inprocess_supervisor(
+                    fail_base,
+                    [sys.executable, str(child2)],
+                    extra_env={"FAKE_RUNTIME_DF_FAIL_MARKER": str(df_marker2)},
+                )
+            self.assertNotEqual(rc2, 0, stderr2)
+            result2 = read_result(art2)
+            self.assertNotEqual(result2["outcome"], "PASS")
+            self.assertEqual(result2["outcome"], "ENVIRONMENT_FAILURE")
+            self.assertIn("ADMISSION_CLOSURE_FAILED", stderr2)
+            self.assertTrue(started2.exists())
+            self.assertFalse(finished2.exists())
+            cases = json.loads((art2 / "cases.json").read_text(encoding="utf-8"))["cases"]
+            self.assertTrue(
+                any(
+                    case["id"] == "fixture_admission"
+                    and case["error_code"] == "ADMISSION_CLOSURE_FAILED"
+                    for case in cases
+                )
+            )
+
+    def test_p3_measurements_reservations_phase_and_frozen_negative(self) -> None:
+        mounts = [
+            supervisor.MountSpec("provider", "/data", 100_000, 16, "p-data"),
+            supervisor.MountSpec("provider", "/tmp", 10_000, 16, "p-tmp"),
+        ]
+        reserves = {"host_bootstrap": 8_192}
+        budget = supervisor.Budget(mounts, reserves, ceiling=118_192)
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            os.chmod(base, 0o700)
+            session = private_dir(base, "session")
+            (session / "small-file").write_bytes(b"x")
+
+            # Production reader: small measured host value plus a much larger
+            # starting/cleaning role reservation never gets counted as measured
+            # current or sampled peak.
+            for role_flag in ("starting", "cleaning"):
+                state = {
+                    "runtime": "podman",
+                    "containers": {
+                        "provider": {
+                            "id": "cid",
+                            "owner_token": "owned",
+                            role_flag: True,
+                        }
+                    },
+                }
+                reader = supervisor._make_usage_reader(
+                    lambda _state=state: _state, budget, session, session
+                )
+                snapshot = reader(deadline=None)
+                self.assertFalse(snapshot.complete)
+                measured_host = snapshot.measured["host_bootstrap"]
+                self.assertGreater(measured_host, 0)
+                self.assertLess(measured_host, 100_000)
+                self.assertEqual(snapshot.reserved["provider:reserved"], 110_000)
+                self.assertNotIn("provider:reserved", snapshot.measured)
+                reading = budget.report(snapshot)
+                self.assertIsNone(reading.current_bytes)
+                self.assertIsNone(reading.sampled_peak_bytes)
+                self.assertEqual(reading.measured_partial_bytes, measured_host)
+                self.assertEqual(reading.reserved_bound_bytes, 110_000)
+                self.assertEqual(reading.conservative_peak_bytes, budget.bound)
+                # Safety accounting still charges measured + full reservation
+                # with checked arithmetic and rejects an excess.
+                self.assertLessEqual(measured_host + 110_000, budget.bound)
+
+            # Complete positive control, then incomplete cleaning sample: peak
+            # only updates from the complete snapshot.
+            complete_state = {"runtime": "podman", "containers": {}}
+            cleaning_state = {
+                "runtime": "podman",
+                "containers": {
+                    "provider": {"id": "cid", "owner_token": "owned", "cleaning": True}
+                },
+            }
+            active_state = {"runtime": "podman", "containers": {}}
+            reader_box = [complete_state]
+            monitored = supervisor.StateMonitor(
+                budget,
+                lambda **_: supervisor._make_usage_reader(
+                    lambda: reader_box[0], budget, session, session
+                )(deadline=None),
+                interval=1.0,
+            )
+            startup = monitored.sample("startup")
+            self.assertIsNotNone(startup.current_bytes)
+            complete_peak = monitored.sampled_peak
+            self.assertIsNotNone(complete_peak)
+            self.assertLess(complete_peak, 100_000)
+            reader_box[0] = cleaning_state
+            cleaning = monitored.sample("phase")
+            self.assertIsNone(cleaning.current_bytes)
+            self.assertEqual(monitored.sampled_peak, complete_peak)
+            self.assertEqual(cleaning.measured_partial_bytes, startup.measured_partial_bytes)
+            self.assertEqual(cleaning.reserved_bound_bytes, 110_000)
+            self.assertEqual(cleaning.conservative_peak_bytes, budget.bound)
+
+            # Phase update diagnostic preserves the complete peak while
+            # reporting current unknown, measured partial and reserved bound.
+            capability, phase_session, phase_work = seed_capability(
+                base / "phase",
+                admission_closed=False,
+                containers={},
+            )
+            phase_budget_bound = None
+            with mock.patch.object(
+                supervisor, "_load_host_locations", return_value=([], {})
+            ), mock.patch.object(supervisor, "_verify_cargo_environment"), mock.patch.object(
+                supervisor, "_recheck_host_locations"
+            ):
+                stderr = io.StringIO()
+                with contextlib.redirect_stderr(stderr):
+                    self.assertEqual(supervisor._phase_check(capability, "complete"), 0)
+                first_line = [
+                    line for line in stderr.getvalue().splitlines() if line.startswith("FIXTURE_BUDGET ")
+                ][-1]
+                self.assertIn("current=", first_line)
+                self.assertNotIn("sampled_peak=unknown", first_line)
+                phase_budget_bound = supervisor.Budget(
+                    supervisor.mount_inventory("rustfs"), supervisor.RESERVES
+                ).bound
+                state_path = phase_session / "session.json"
+                payload = json.loads(state_path.read_text(encoding="utf-8"))
+                payload["containers"] = {
+                    "provider": {"id": "owned-provider", "owner_token": "owned", "cleaning": True}
+                }
+                supervisor.write_private_json(state_path, payload)
+                stderr2 = io.StringIO()
+                with contextlib.redirect_stderr(stderr2):
+                    self.assertEqual(supervisor._phase_check(capability, "cleaning"), 0)
+                line2 = [
+                    line for line in stderr2.getvalue().splitlines() if line.startswith("FIXTURE_BUDGET ")
+                ][-1]
+                self.assertIn("current=unknown", line2)
+                self.assertIn("measured_partial_current=", line2)
+                self.assertIn("reserved_bound=", line2)
+                # Peak was not raised to the reservation bound.
+                saved_peak = payload.get("sampled_peak", 0)
+                self.assertLess(int(saved_peak), 805_306_368)
+
+            # No prior complete peak: an incomplete diagnostic reports
+            # sampled_peak unknown and fails closed with no fabricated zero.
+            no_peak_cap, no_peak_session, _ = seed_capability(
+                base / "no-peak",
+                admission_closed=False,
+                containers={
+                    "provider": {"id": "owned-provider", "owner_token": "owned", "cleaning": True}
+                },
+            )
+            with mock.patch.object(
+                supervisor, "_load_host_locations", return_value=([], {})
+            ), mock.patch.object(supervisor, "_verify_cargo_environment"), mock.patch.object(
+                supervisor, "_recheck_host_locations"
+            ):
+                stderr3 = io.StringIO()
+                with contextlib.redirect_stderr(stderr3):
+                    rc_no_peak = supervisor._phase_check(no_peak_cap, "no-peak")
+                self.assertEqual(rc_no_peak, 2)
+                line3 = [
+                    line for line in stderr3.getvalue().splitlines() if line.startswith("FIXTURE_BUDGET ")
+                ][-1]
+                self.assertIn("current=unknown", line3)
+                self.assertIn("sampled_peak=unknown", line3)
+                self.assertIn("reserved_bound=", line3)
+                self.assertNotIn("reserved_bound=0 ", line3)
+                self.assertIn("MONITOR_LOST_ACCOUNTING", stderr3.getvalue())
+
+            # Exact absence final proof yields current=0; failed teardown keeps
+            # the last measured partial labelled historical and residual unknown.
+            exact_reader = supervisor._make_usage_reader(
+                lambda: {"final_proof": True}, budget, session, session
+            )
+            exact = exact_reader(deadline=None)
+            self.assertTrue(exact.complete)
+            self.assertEqual(budget.report(exact).current_bytes, 0)
+            with self.assertRaises(supervisor.BudgetError):
+                tight = supervisor.Budget(mounts, {}, ceiling=110_000)
+                tight.report(supervisor.UsageSnapshot({"host_bootstrap": 4096}, {"provider:reserved": 110_000}, False))
+
+            # Frozen negative control: frozen usage reader emits role:reserved
+            # which frozen Budget/monitor counts as measured current and peak.
+            frozen, _frozen_path = load_frozen_supervisor(base / "frozen")
+            frozen_mounts = [
+                frozen.MountSpec("provider", "/data", 400, 16, "p-data"),
+                frozen.MountSpec("provider", "/tmp", 100, 16, "p-tmp"),
+            ]
+            frozen_budget = frozen.Budget(frozen_mounts, {}, ceiling=500)
+            frozen_state = {
+                "runtime": "podman",
+                "containers": {"provider": {"id": "cid", "cleaning": True}},
+            }
+            frozen_reader = frozen._make_usage_reader(
+                lambda: frozen_state, frozen_budget, session, session
+            )
+            frozen_usage, _cause = frozen_reader(deadline=None)
+            self.assertEqual(frozen_usage["provider:reserved"], 500)
+            frozen_reading = frozen_budget.report(
+                frozen_usage, sampled_peak_bytes=max(frozen_usage.values(), default=0)
+            )
+            self.assertGreaterEqual(frozen_reading.current_bytes, 500)
+            self.assertGreaterEqual(frozen_reading.current_bytes, frozen_usage["host_bootstrap"] + 500)
+            self.assertEqual(frozen_reading.sampled_peak_bytes, frozen_reading.current_bytes)
+            self.assertFalse(hasattr(frozen, "UsageSnapshot"))

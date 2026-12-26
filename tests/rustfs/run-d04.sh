@@ -321,6 +321,14 @@ fixture_phase() {
   python3 "${REPO_ROOT}/tests/fixture/supervisor.py" phase \
     --capability "${QUERVANT_FIXTURE_CAPABILITY}" --label "$label"
 }
+fixture_guarded_command() {
+  if [[ "${fixture_supervised:-0}" == "1" ]]; then
+    python3 "${REPO_ROOT}/tests/fixture/supervisor.py" guarded \
+      --capability "${QUERVANT_FIXTURE_CAPABILITY}" -- "$@"
+  else
+    "$@"
+  fi
+}
 result_outcome="UNSET"
 result_reason="UNSET"
 result_exit=0
@@ -505,7 +513,7 @@ run_sanitized() {
   local -a pipeline_status
   local child_status filter_status
   set +e
-  "$@" 2>&1 | python3 "${REPO_ROOT}/tests/qa/run_artifact.py" filter-output
+  fixture_guarded_command "$@" 2>&1 | python3 "${REPO_ROOT}/tests/qa/run_artifact.py" filter-output
   pipeline_status=("${PIPESTATUS[@]}")
   set -e
   child_status="${pipeline_status[0]:-1}"
@@ -514,13 +522,16 @@ run_sanitized() {
     unknown_fail OUTPUT_FILTER_FAILED 3 \
       "sanitized output filter failed (status ${filter_status})"
   fi
+  if [[ "$child_status" -eq 122 ]]; then
+    RESULT_REASON=ADMISSION_CLOSED env_fail "fixture admission closed before command launch"
+  fi
   return "$child_status"
 }
 run_sanitized_capture() {
   local -a pipeline_status
   local filter_status
   set +e
-  "$@" 2>&1 | python3 "${REPO_ROOT}/tests/qa/run_artifact.py" filter-output \
+  fixture_guarded_command "$@" 2>&1 | python3 "${REPO_ROOT}/tests/qa/run_artifact.py" filter-output \
     --capture "$capture_file" --max-bytes "$CAPTURE_MAX_BYTES"
   pipeline_status=("${PIPESTATUS[@]}")
   set -e
@@ -537,6 +548,9 @@ run_sanitized_capture() {
     return 1
   fi
   capture_filter_failed=0
+  if [[ "$capture_child_status" -eq 122 ]]; then
+    RESULT_REASON=ADMISSION_CLOSED env_fail "fixture admission closed before command launch"
+  fi
   return "$capture_child_status"
 }
 # Validate a successful sanitized Cargo test capture against the exact selected
@@ -1053,10 +1067,21 @@ ready=0
 for _ in $(seq 1 90); do
   # `/health` can report liveness before storage/IAM quorum is available, so an
   # authenticated request must also succeed before tests may interpret denials.
-  if curl -fsS "${QUERVANT_RUSTFS_ENDPOINT}/health" >/dev/null 2>&1 \
-    && curl --config "$readiness_config" >/dev/null 2>&1; then
-    ready=1
-    break
+  health_status=0
+  fixture_guarded_command curl -fsS "${QUERVANT_RUSTFS_ENDPOINT}/health" >/dev/null 2>&1 || health_status=$?
+  if [[ "$health_status" -eq 122 ]]; then
+    RESULT_REASON=ADMISSION_CLOSED env_fail "fixture admission closed before readiness probe"
+  fi
+  if [[ "$health_status" -eq 0 ]]; then
+    auth_status=0
+    fixture_guarded_command curl --config "$readiness_config" >/dev/null 2>&1 || auth_status=$?
+    if [[ "$auth_status" -eq 122 ]]; then
+      RESULT_REASON=ADMISSION_CLOSED env_fail "fixture admission closed before readiness probe"
+    fi
+    if [[ "$auth_status" -eq 0 ]]; then
+      ready=1
+      break
+    fi
   fi
   sleep 1
 done
@@ -1266,7 +1291,12 @@ require_pinned_protoc() {
     fi
     export PROTOC="$resolved"
   fi
-  if [[ "$("$PROTOC" --version 2>/dev/null)" != "libprotoc 31.1" ]]; then
+  protoc_version_status=0
+  protoc_version="$(fixture_guarded_command "$PROTOC" --version 2>/dev/null)" || protoc_version_status=$?
+  if [[ "$protoc_version_status" -eq 122 ]]; then
+    RESULT_REASON=ADMISSION_CLOSED env_fail "fixture admission closed before protoc version"
+  fi
+  if [[ "$protoc_version" != "libprotoc 31.1" ]]; then
     RESULT_REASON=PROTOC_VERSION env_fail "unexpected pinned protoc version"
   fi
 }
@@ -1985,4 +2015,5 @@ else
   unknown_fail TARGET_COMMAND_UNKNOWN "$status" "${STANDALONE_REMOTE_TARGET} failed with status ${status}"
 fi
 log "D04 conditional-update, credential-isolation, core external-preparation, publication-metadata and standalone remote real-RustFS acceptance passed"
+log "D04_ACCEPTANCE_PASSED"
 pass_exit "D04_ACCEPTANCE_PASSED"
