@@ -80,6 +80,17 @@ HOST_BOOTSTRAP_FILE_LIMIT = 64 * 1024 * 1024
 HOST_BOOTSTRAP_AGGREGATE_LIMIT = RESERVES["host_bootstrap"]
 RESULT_MAX_BYTES = 16_384
 CASE_FILE_MAX_BYTES = 65_536
+MAX_ENV_FILE_BYTES = 65_536
+CGROUP_MOUNTINFO_PATH = Path("/proc/self/mountinfo")
+CGROUP_MEMBERSHIP_PATH = Path("/proc/self/cgroup")
+CREDENTIAL_FILE_NAMES = (
+    "provider-start.env",
+    "worker-start.env",
+    "fixture.env",
+    "attach.env",
+    "provider-credentials.json",
+    "provider.env",
+)
 
 PROFILES = ("etcd", "rustfs", "publication")
 
@@ -325,6 +336,83 @@ def capacity_requirements(profile: str) -> dict[str, int]:
     }
 
 
+def _existing_probe_path(path: Path) -> Path:
+    """Return the path or its nearest existing ancestor without following a
+    final symlink for the identity probe itself."""
+    current = path
+    while True:
+        try:
+            st = os.lstat(current)
+            if stat.S_ISLNK(st.st_mode):
+                # A symlink target is observed through its resolved location;
+                # the owner is responsible for controlling fixture roots.
+                resolved = current.resolve(strict=True)
+                return _existing_probe_path(resolved)
+            return current
+        except OSError:
+            parent = current.parent
+            if parent == current:
+                raise CapacityError("host filesystem observation is unavailable")
+            current = parent
+
+
+def _device_of_path(path: Path) -> int:
+    probe = _existing_probe_path(path)
+    try:
+        st = os.stat(probe)
+    except OSError as exc:
+        raise CapacityError("host filesystem observation is unavailable") from exc
+    return st.st_dev
+
+
+def _default_image_path() -> Path:
+    override = os.environ.get("QUERVANT_FIXTURE_IMAGE_ROOT")
+    if override:
+        return Path(override)
+    candidates = (
+        Path("/var/lib/containers/storage"),
+        Path("/var/lib/docker"),
+        Path.home() / ".local/share/containers/storage",
+        Path.home() / ".local/share/docker",
+    )
+    for candidate in candidates:
+        try:
+            if candidate.exists():
+                return candidate
+        except OSError:
+            continue
+    return Path("/tmp")
+
+
+def _device_disk_demands(
+    profile: str,
+    paths: Sequence[Path],
+    *,
+    image_path: Path | None = None,
+) -> dict[int, dict[str, int]]:
+    if not paths:
+        raise CapacityError("no host filesystem paths to observe")
+    build_dev = _device_of_path(paths[0])
+    output_devs = {_device_of_path(path) for path in paths[1:]} or {build_dev}
+    image_dev = _device_of_path(image_path if image_path is not None else _default_image_path())
+    devices = set(output_devs)
+    devices.update({build_dev, image_dev})
+    demands: dict[int, dict[str, int]] = {}
+    for dev in sorted(devices):
+        demand_bytes = 0
+        if dev == build_dev:
+            demand_bytes = checked_add([demand_bytes, BUILD_SPACE_ALLOWANCE])
+        if dev == image_dev:
+            demand_bytes = checked_add([demand_bytes, IMAGE_SPACE_ALLOWANCE])
+        if dev in output_devs:
+            demand_bytes = checked_add([demand_bytes, RESERVES["host_bootstrap"]])
+        demands[dev] = {
+            "bytes": demand_bytes,
+            "inodes": 65_536,
+        }
+    return demands
+
+
 def evaluate_capacity(
     observations: Mapping[str, Any], requirements: Mapping[str, int]
 ) -> dict[str, int]:
@@ -347,15 +435,61 @@ def evaluate_capacity(
     if observations.get("swap_usable"):
         # Swap is not relied upon; ignore it conservatively.
         pass
-    if probe["disk_available_bytes"] < required_disk:
-        raise CapacityError(
-            f"insufficient disk: available={probe['disk_available_bytes']} required={required_disk}"
-        )
-    if probe["disk_available_inodes"] < required_inodes:
-        raise CapacityError(
-            "insufficient inodes: "
-            f"available={probe['disk_available_inodes']} required={required_inodes}"
-        )
+    device_available = observations.get("device_available_bytes")
+    device_inodes = observations.get("device_available_inodes")
+    device_demands = requirements.get("device_demands")
+    if device_available is not None or device_inodes is not None or device_demands is not None:
+        if (
+            not isinstance(device_available, Mapping)
+            or not isinstance(device_inodes, Mapping)
+            or not isinstance(device_demands, Mapping)
+        ):
+            raise CapacityError("per-device capacity observations are incomplete")
+        if set(device_available) != set(device_inodes) or set(device_available) != set(device_demands):
+            raise CapacityError("per-device capacity observations do not cover the same devices")
+        margins: dict[str, int] = {}
+        for device_key, demand in device_demands.items():
+            if not isinstance(demand, Mapping):
+                raise CapacityError("per-device capacity demand is invalid")
+            demand_bytes = demand.get("bytes")
+            demand_inodes = demand.get("inodes")
+            if not all(
+                isinstance(value, int) and not isinstance(value, bool) and value >= 0
+                for value in (demand_bytes, demand_inodes)
+            ):
+                raise CapacityError("per-device capacity demand is invalid")
+            available_bytes = device_available[device_key]
+            available_inodes = device_inodes[device_key]
+            if not all(
+                isinstance(value, int) and not isinstance(value, bool) and value >= 0
+                for value in (available_bytes, available_inodes)
+            ):
+                raise CapacityError("per-device capacity observation is invalid")
+            if available_bytes < demand_bytes:
+                raise CapacityError(
+                    "insufficient disk on filesystem "
+                    f"device={device_key}: available={available_bytes} required={demand_bytes}"
+                )
+            if available_inodes < demand_inodes:
+                raise CapacityError(
+                    "insufficient inodes on filesystem "
+                    f"device={device_key}: available={available_inodes} required={demand_inodes}"
+                )
+            margins[f"device_{device_key}_disk_margin_bytes"] = available_bytes - demand_bytes
+        if not margins:
+            raise CapacityError("per-device capacity demand is empty")
+        disk_margin = min(margins.values())
+    else:
+        if probe["disk_available_bytes"] < required_disk:
+            raise CapacityError(
+                f"insufficient disk: available={probe['disk_available_bytes']} required={required_disk}"
+            )
+        if probe["disk_available_inodes"] < required_inodes:
+            raise CapacityError(
+                "insufficient inodes: "
+                f"available={probe['disk_available_inodes']} required={required_inodes}"
+            )
+        disk_margin = probe["disk_available_bytes"] - required_disk
     if probe["host_memory_available_bytes"] < required_memory:
         raise CapacityError(
             "insufficient host memory: "
@@ -366,24 +500,170 @@ def evaluate_capacity(
             "insufficient cgroup memory: "
             f"available={probe['cgroup_memory_available_bytes']} required={required_memory}"
         )
-    return {
-        "disk_margin_bytes": probe["disk_available_bytes"] - required_disk,
+    result = {
+        "disk_margin_bytes": disk_margin,
         "memory_margin_bytes": probe["host_memory_available_bytes"] - required_memory,
     }
+    if device_available is not None:
+        result.update(
+            {key: value for key, value in margins.items()}
+        )
+    return result
 
 
-def _read_int_file(path: str) -> int | None:
+def _read_cgroup_int(path: Path, label: str) -> int:
     try:
-        raw = Path(path).read_text(encoding="ascii").strip()
-    except OSError:
-        return None
-    if raw == "max":
-        return None
+        info = os.lstat(path)
+    except OSError as exc:
+        raise CapacityError(f"cgroup {label} is unavailable") from exc
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+        raise CapacityError(f"cgroup {label} is not a regular control file")
     try:
-        value = int(raw)
-    except ValueError:
-        return None
-    return value if value >= 0 else None
+        raw = path.read_text(encoding="ascii").strip()
+    except OSError as exc:
+        raise CapacityError(f"cgroup {label} is unreadable") from exc
+    if not re.fullmatch(r"[0-9]+", raw):
+        raise CapacityError(f"cgroup {label} is malformed")
+    value = int(raw)
+    if value < 0 or value > MAX_CHECKED_BYTES:
+        raise CapacityError(f"cgroup {label} overflows checked byte arithmetic")
+    return value
+
+
+def _resolve_cgroup_v2_mount(mountinfo_text: str | None = None) -> Path:
+    if mountinfo_text is None:
+        try:
+            mountinfo_text = CGROUP_MOUNTINFO_PATH.read_text(encoding="ascii")
+        except OSError as exc:
+            raise CapacityError("cgroup v2 mount table is unavailable") from exc
+    for line in mountinfo_text.splitlines():
+        if " - " not in line:
+            continue
+        left, right = line.split(" - ", 1)
+        left_fields = left.split()
+        right_fields = right.split()
+        if len(left_fields) < 6 or len(right_fields) < 2:
+            continue
+        if right_fields[0] != "cgroup2":
+            continue
+        mount_point = left_fields[4]
+        if not mount_point.startswith("/"):
+            raise CapacityError("cgroup v2 mount point is invalid")
+        return Path(mount_point)
+    raise CapacityError("cgroup v2 mount is unavailable")
+
+
+def _cgroup_membership_relative(membership_text: str | None = None) -> str:
+    if membership_text is None:
+        try:
+            membership_text = CGROUP_MEMBERSHIP_PATH.read_text(encoding="ascii")
+        except OSError as exc:
+            raise CapacityError("cgroup membership is unavailable") from exc
+    relative: str | None = None
+    for line in membership_text.splitlines():
+        parts = line.split(":", 2)
+        if len(parts) != 3:
+            raise CapacityError("cgroup membership is malformed")
+        hierarchy, controllers, path = parts
+        if hierarchy == "0" and controllers == "":
+            if relative is not None:
+                raise CapacityError("cgroup membership is ambiguous")
+            relative = path.strip()
+        elif hierarchy == "0":
+            raise CapacityError("cgroup membership is malformed")
+    if relative is None or not relative.startswith("/"):
+        raise CapacityError("cgroup v2 membership is unavailable")
+    parts = [part for part in relative.split("/") if part]
+    if any(part in (".", "..") for part in parts):
+        raise CapacityError("cgroup membership path is invalid")
+    return "/" + "/".join(parts)
+
+
+def _cgroup_available_bytes(
+    *,
+    mount_root: Path | None = None,
+    membership: str | None = None,
+    mountinfo: str | None = None,
+    meminfo_available: int | None = None,
+) -> int:
+    if mount_root is None:
+        mount_root = _resolve_cgroup_v2_mount(mountinfo)
+    try:
+        root_stat = os.lstat(mount_root)
+    except OSError as exc:
+        raise CapacityError("cgroup v2 mount is unavailable") from exc
+    if stat.S_ISLNK(root_stat.st_mode) or not stat.S_ISDIR(root_stat.st_mode):
+        raise CapacityError("cgroup v2 mount is not a directory")
+    relative = _cgroup_membership_relative(membership)
+    parts = [part for part in relative.split("/") if part]
+    current = mount_root
+    for part in parts:
+        current = current / part
+    try:
+        leaf_stat = os.lstat(current)
+    except OSError as exc:
+        raise CapacityError("cgroup membership path is unmapped") from exc
+    if stat.S_ISLNK(leaf_stat.st_mode) or not stat.S_ISDIR(leaf_stat.st_mode):
+        raise CapacityError("cgroup membership path is not a directory")
+    levels: list[Path] = []
+    node = current
+    while True:
+        levels.append(node)
+        if node == mount_root:
+            break
+        parent = node.parent
+        if parent == node:
+            raise CapacityError("cgroup membership escapes the v2 mount")
+        try:
+            parent.relative_to(mount_root)
+        except ValueError as exc:
+            raise CapacityError("cgroup membership escapes the v2 mount") from exc
+        node = parent
+    minimum: int | None = None
+    for level in levels:
+        max_path = level / "memory.max"
+        current_path = level / "memory.current"
+        if level == mount_root:
+            try:
+                os.lstat(max_path)
+                os.lstat(current_path)
+            except FileNotFoundError:
+                # A namespace cgroup v2 root may expose only aggregate stats
+                # when the controller is not delegated at the root; it is not
+                # an applicable bounded ancestor.  Host MemAvailable remains
+                # checked independently.
+                missing_max = not max_path.exists()
+                missing_current = not current_path.exists()
+                if missing_max and missing_current:
+                    continue
+                raise CapacityError("cgroup memory control file is unavailable")
+            except OSError as exc:
+                raise CapacityError("cgroup memory control file is unavailable") from exc
+        try:
+            max_info = os.lstat(max_path)
+        except OSError as exc:
+            raise CapacityError("cgroup memory limit is unavailable") from exc
+        if stat.S_ISLNK(max_info.st_mode) or not stat.S_ISREG(max_info.st_mode):
+            raise CapacityError("cgroup memory limit is not a regular control file")
+        try:
+            max_raw = max_path.read_text(encoding="ascii").strip()
+        except OSError as exc:
+            raise CapacityError("cgroup memory limit is unreadable") from exc
+        current_value = _read_cgroup_int(current_path, "memory usage")
+        if max_raw == "max":
+            continue
+        if not re.fullmatch(r"[0-9]+", max_raw):
+            raise CapacityError("cgroup memory limit is malformed")
+        total = int(max_raw)
+        if total < 0 or total > MAX_CHECKED_BYTES:
+            raise CapacityError("cgroup memory limit is invalid")
+        headroom = 0 if current_value > total else total - current_value
+        minimum = headroom if minimum is None else min(minimum, headroom)
+    if minimum is None:
+        if meminfo_available is not None:
+            return meminfo_available
+        return _meminfo_available_bytes()
+    return minimum
 
 
 def _meminfo_available_bytes() -> int:
@@ -397,69 +677,60 @@ def _meminfo_available_bytes() -> int:
     return int(match.group(1)) * 1024
 
 
-def _cgroup_available_bytes() -> int:
-    cgroup_dir = Path("/sys/fs/cgroup")
-    try:
-        lines = Path("/proc/self/cgroup").read_text(encoding="ascii").splitlines()
-    except OSError as exc:
-        raise CapacityError("cgroup membership is unavailable") from exc
-    for line in lines:
-        parts = line.split(":", 2)
-        if len(parts) == 3 and parts[0] == "0":
-            relative = parts[2].lstrip("/")
-            if relative:
-                candidate = cgroup_dir / relative
-                if (candidate / "memory.max").exists():
-                    cgroup_dir = candidate
-            break
-    max_path = cgroup_dir / "memory.max"
-    current_path = cgroup_dir / "memory.current"
-    try:
-        max_raw = max_path.read_text(encoding="ascii").strip()
-    except OSError as exc:
-        raise CapacityError("cgroup memory limit is unavailable") from exc
-    current = _read_int_file(str(current_path))
-    if current is None:
-        raise CapacityError("cgroup memory usage is unavailable")
-    if max_raw == "max":
-        # No finite cgroup bound applies; the host MemAvailable observation is
-        # the applicable limit and is still checked independently.
-        return _meminfo_available_bytes()
-    try:
-        total = int(max_raw)
-    except ValueError as exc:
-        raise CapacityError("cgroup memory limit is malformed") from exc
-    if total < 0:
-        raise CapacityError("cgroup memory limit is invalid")
-    if current > total:
-        return 0
-    return total - current
-
-
-def observe_capacity(paths: Sequence[Path]) -> dict[str, int]:
+def observe_capacity(
+    paths: Sequence[Path],
+    *,
+    image_path: Path | None = None,
+) -> dict[str, Any]:
     if not paths:
         raise CapacityError("no host filesystem paths to observe")
     min_bytes = None
     min_inodes = None
-    seen_devices: set[tuple[int, int]] = set()
+    devices: dict[int, list[Path]] = {}
     for path in paths:
-        probe = path if path.exists() else path.parent
+        probe = _existing_probe_path(path)
         try:
             st = os.stat(probe)
         except OSError as exc:
             raise CapacityError("host filesystem observation is unavailable") from exc
-        key = (st.st_dev, st.st_ino)
-        if key in seen_devices:
-            continue
-        seen_devices.add(key)
+        devices.setdefault(st.st_dev, []).append(probe)
+    if image_path is not None:
+        probe = _existing_probe_path(image_path)
         try:
-            vfs = os.statvfs(probe)
+            st = os.stat(probe)
         except OSError as exc:
-            raise CapacityError("host filesystem capacity is unavailable") from exc
-        avail_bytes = vfs.f_bavail * vfs.f_frsize
-        avail_inodes = vfs.f_favail
-        min_bytes = avail_bytes if min_bytes is None else min(min_bytes, avail_bytes)
-        min_inodes = avail_inodes if min_inodes is None else min(min_inodes, avail_inodes)
+            raise CapacityError("host filesystem observation is unavailable") from exc
+        devices.setdefault(st.st_dev, []).append(probe)
+    device_available: dict[str, int] = {}
+    device_inodes: dict[str, int] = {}
+    for device, probes in sorted(devices.items()):
+        device_min_bytes = None
+        device_min_inodes = None
+        for probe in probes:
+            try:
+                vfs = os.statvfs(probe)
+            except OSError as exc:
+                raise CapacityError("host filesystem capacity is unavailable") from exc
+            avail_bytes = checked_add([vfs.f_bavail * vfs.f_frsize])
+            avail_inodes = int(vfs.f_favail)
+            if avail_inodes < 0:
+                raise CapacityError("host filesystem inode capacity is invalid")
+            device_min_bytes = (
+                avail_bytes if device_min_bytes is None else min(device_min_bytes, avail_bytes)
+            )
+            device_min_inodes = (
+                avail_inodes
+                if device_min_inodes is None
+                else min(device_min_inodes, avail_inodes)
+            )
+        if device_min_bytes is None or device_min_inodes is None:
+            raise CapacityError("no host filesystem observations collected")
+        device_available[str(device)] = device_min_bytes
+        device_inodes[str(device)] = device_min_inodes
+        min_bytes = device_min_bytes if min_bytes is None else min(min_bytes, device_min_bytes)
+        min_inodes = (
+            device_min_inodes if min_inodes is None else min(min_inodes, device_min_inodes)
+        )
     if min_bytes is None or min_inodes is None:
         raise CapacityError("no host filesystem observations collected")
     return {
@@ -468,12 +739,29 @@ def observe_capacity(paths: Sequence[Path]) -> dict[str, int]:
         "host_memory_available_bytes": _meminfo_available_bytes(),
         "cgroup_memory_available_bytes": _cgroup_available_bytes(),
         "swap_usable": False,
+        "device_available_bytes": device_available,
+        "device_available_inodes": device_inodes,
     }
 
 
-def preflight_capacity(profile: str, paths: Sequence[Path]) -> dict[str, int]:
+def preflight_capacity(
+    profile: str,
+    paths: Sequence[Path],
+    *,
+    image_path: Path | None = None,
+) -> dict[str, int]:
     requirements = capacity_requirements(profile)
-    observations = observe_capacity(paths)
+    resolved_image_path = (
+        image_path if image_path is not None else _default_image_path()
+    )
+    observations = observe_capacity(paths, image_path=resolved_image_path)
+    demands = _device_disk_demands(
+        profile, paths, image_path=resolved_image_path
+    )
+    requirements = dict(requirements)
+    requirements["device_demands"] = {
+        str(device): demand for device, demand in demands.items()
+    }
     return evaluate_capacity(observations, requirements)
 
 
@@ -543,15 +831,14 @@ class HostLock:
 
 
 def lock_key_for_paths(paths: Sequence[Path]) -> str:
-    identities: list[str] = []
-    for path in paths:
-        probe = path if path.exists() else path.parent
-        try:
-            st = os.stat(probe)
-        except OSError as exc:
-            raise FixtureError("LOCK_PATH_UNAVAILABLE", "fixture lock path is unavailable") from exc
-        identities.append(f"{st.st_dev}:{st.st_ino}")
-    payload = "\n".join(sorted(set(identities))).encode("ascii")
+    """Return one stable per-user host reservation key.
+
+    The reservation covers every owned fixture for the current user and must
+    not vary with checkout directory inode or path aliases, otherwise two
+    concurrent fixtures on the same host could double-spend host capacity.
+    """
+    _ = paths
+    payload = f"quervant-fixture-host-reservation:{os.geteuid()}".encode("ascii")
     return hashlib.sha256(payload).hexdigest()[:32]
 
 
@@ -826,34 +1113,251 @@ def _label_filter(session_id: str) -> list[str]:
     return ["--filter", f"label=quervant.fixture.session={session_id}"]
 
 
+def _parse_runtime_ids(stdout: str, label: str) -> list[str]:
+    ids: list[str] = []
+    seen: set[str] = set()
+    for raw in stdout.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}", line):
+            raise FixtureError(
+                "RESOURCE_INVENTORY_FAILED",
+                f"{label} listing returned malformed identity output",
+            )
+        if line in seen:
+            raise FixtureError(
+                "RESOURCE_INVENTORY_FAILED",
+                f"{label} listing returned a duplicate identity",
+            )
+        seen.add(line)
+        ids.append(line)
+    return ids
+
+
+def _list_runtime_ids(args: Sequence[str], label: str) -> list[str]:
+    completed = _run_runtime(args, check=False)
+    if completed.returncode != 0:
+        raise FixtureError(
+            "RESOURCE_INVENTORY_FAILED",
+            f"{label} listing failed with status {completed.returncode}",
+        )
+    return _parse_runtime_ids(completed.stdout, label)
+
+
 def list_labeled_resources(session_id: str) -> dict[str, list[str]]:
-    runtime = _runtime_is_podman()
-    args = ["ps", "-aq", *_label_filter(session_id)]
-    ps = _run_runtime(args, check=False)
-    containers: list[str] = []
-    if ps.returncode == 0:
-        containers = [line.strip() for line in ps.stdout.splitlines() if line.strip()]
-    volumes: list[str] = []
-    if runtime:
-        vol = _run_runtime(["volume", "ls", "-q", *_label_filter(session_id)], check=False)
-        if vol.returncode == 0:
-            volumes = [line.strip() for line in vol.stdout.splitlines() if line.strip()]
+    filters = _label_filter(session_id)
+    containers = _list_runtime_ids(["ps", "-aq", *filters], "session container")
+    volumes = _list_runtime_ids(
+        ["volume", "ls", "-q", *filters], "session volume"
+    )
     return {"containers": containers, "volumes": volumes}
 
 
 def list_any_owned_resources() -> dict[str, list[str]]:
-    runtime = _runtime_is_podman()
     filter_args = ["--filter", "label=quervant.fixture.owner=quervant"]
-    ps = _run_runtime(["ps", "-aq", *filter_args], check=False)
-    containers: list[str] = []
-    if ps.returncode == 0:
-        containers = [line.strip() for line in ps.stdout.splitlines() if line.strip()]
-    volumes: list[str] = []
-    if runtime:
-        vol = _run_runtime(["volume", "ls", "-q", *filter_args], check=False)
-        if vol.returncode == 0:
-            volumes = [line.strip() for line in vol.stdout.splitlines() if line.strip()]
+    containers = _list_runtime_ids(["ps", "-aq", *filter_args], "owned container")
+    volumes = _list_runtime_ids(
+        ["volume", "ls", "-q", *filter_args], "owned volume"
+    )
     return {"containers": containers, "volumes": volumes}
+
+
+def _list_all_volumes() -> list[str]:
+    return _list_runtime_ids(["volume", "ls", "-q"], "all volume")
+
+
+def _inspect_volume_labels(runtime: str, volume: str) -> dict[str, str]:
+    completed = _run_runtime(["volume", "inspect", volume], check=False)
+    if completed.returncode != 0:
+        raise FixtureError(
+            "RESOURCE_INVENTORY_FAILED",
+            "owned volume identity cannot be inspected",
+        )
+    try:
+        payload = json.loads(completed.stdout)
+    except json.JSONDecodeError as exc:
+        raise FixtureError(
+            "RESOURCE_INVENTORY_FAILED",
+            "owned volume identity metadata is invalid",
+        ) from exc
+    if not isinstance(payload, list) or len(payload) != 1 or not isinstance(payload[0], dict):
+        raise FixtureError(
+            "RESOURCE_INVENTORY_FAILED",
+            "owned volume identity metadata is malformed",
+        )
+    labels = payload[0].get("Labels")
+    if labels is None:
+        return {}
+    if not isinstance(labels, dict):
+        raise FixtureError(
+            "RESOURCE_INVENTORY_FAILED",
+            "owned volume labels are malformed",
+        )
+    return {str(key): str(value) for key, value in labels.items()}
+
+
+def _container_volume_names(config: Mapping[str, Any]) -> list[str]:
+    volumes: list[str] = []
+    seen: set[str] = set()
+    mounts = config.get("Mounts") or []
+    if not isinstance(mounts, list):
+        raise FixtureError("RESOURCE_INVENTORY_FAILED", "container mount metadata is malformed")
+    for mount in mounts:
+        if not isinstance(mount, dict):
+            raise FixtureError("RESOURCE_INVENTORY_FAILED", "container mount entry is malformed")
+        mount_type = mount.get("Type")
+        if mount_type not in (None, "volume", "bind", "tmpfs"):
+            raise FixtureError(
+                "RESOURCE_INVENTORY_FAILED",
+                "container mount type is unsupported",
+            )
+        if mount_type != "volume":
+            continue
+        name = mount.get("Name") or mount.get("Source")
+        if not isinstance(name, str) or not name:
+            raise FixtureError(
+                "RESOURCE_INVENTORY_FAILED",
+                "container volume identity is missing",
+            )
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}", name):
+            raise FixtureError(
+                "RESOURCE_INVENTORY_FAILED",
+                "container volume identity is malformed",
+            )
+        if name not in seen:
+            seen.add(name)
+            volumes.append(name)
+    return volumes
+
+
+def _inspect_container_identity(
+    runtime: str,
+    container_id: str,
+    session_id: str,
+    *,
+    expected_role: str | None = None,
+    expected_image_id: str | None = None,
+) -> tuple[dict[str, Any], list[str]]:
+    completed = _run_runtime(["inspect", container_id], check=False)
+    if completed.returncode != 0:
+        raise FixtureError(
+            "RESOURCE_INVENTORY_FAILED",
+            "container identity cannot be inspected",
+        )
+    try:
+        payload = json.loads(completed.stdout)
+    except json.JSONDecodeError as exc:
+        raise FixtureError(
+            "RESOURCE_INVENTORY_FAILED",
+            "container identity metadata is invalid",
+        ) from exc
+    if not isinstance(payload, list) or len(payload) != 1 or not isinstance(payload[0], dict):
+        raise FixtureError(
+            "RESOURCE_INVENTORY_FAILED",
+            "container identity metadata is malformed",
+        )
+    config = payload[0]
+    labels = config.get("Config", {}).get("Labels")
+    if not isinstance(labels, dict):
+        raise FixtureError(
+            "RESOURCE_INVENTORY_FAILED",
+            "container ownership labels are missing",
+        )
+    if labels.get("quervant.fixture.session") != session_id:
+        raise FixtureError(
+            "RESOURCE_OWNERSHIP_UNCERTAIN",
+            "container session identity does not match the owned session",
+        )
+    if labels.get("quervant.fixture.owner") != "quervant":
+        raise FixtureError(
+            "RESOURCE_OWNERSHIP_UNCERTAIN",
+            "container owner label does not match the owned fixture",
+        )
+    role = labels.get("quervant.fixture.role")
+    if expected_role is not None and role != expected_role:
+        raise FixtureError(
+            "RESOURCE_OWNERSHIP_UNCERTAIN",
+            "container role identity does not match the recorded owner",
+        )
+    if expected_image_id is not None and config.get("Image") != expected_image_id:
+        raise FixtureError(
+            "RESOURCE_OWNERSHIP_UNCERTAIN",
+            "container image identity does not match the recorded owner",
+        )
+    volumes = _container_volume_names(config)
+    return config, volumes
+
+
+def _stale_session_root() -> Path:
+    return Path(
+        os.environ.get("QUERVANT_FIXTURE_HOST_ROOT")
+        or os.environ.get("RUNNER_TEMP")
+        or tempfile.gettempdir()
+    )
+
+
+def _scrub_stale_sessions(current_session_dir: Path | None = None) -> None:
+    """Scrub credentials from verified stale owned sessions without touching
+    containers, volumes, or uncertain directories."""
+    root = _stale_session_root()
+    try:
+        entries = list(os.scandir(root))
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        raise FixtureError(
+            "STALE_SESSION_UNAVAILABLE",
+            "fixture host session root is unreadable",
+        ) from exc
+    for entry in entries:
+        if not entry.name.startswith("quervant-session-"):
+            continue
+        candidate = Path(entry.path)
+        try:
+            st = entry.stat(follow_symlinks=False)
+        except OSError as exc:
+            raise FixtureError(
+                "STALE_SESSION_UNSAFE",
+                "stale fixture session directory cannot be inspected",
+            ) from exc
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            raise FixtureError(
+                "STALE_SESSION_UNSAFE",
+                "stale fixture session path is not an owned directory",
+            )
+        if st.st_uid != os.geteuid() or st.st_mode & 0o077:
+            raise FixtureError(
+                "STALE_SESSION_UNSAFE",
+                "stale fixture session directory is not private and owned",
+            )
+        if current_session_dir is not None and candidate == current_session_dir:
+            continue
+        state_path = candidate / "session.json"
+        owner_alive = False
+        state_verified = False
+        try:
+            _private_regular(state_path, RESULT_MAX_BYTES * 2)
+            state = json.loads(state_path.read_text(encoding="utf-8"))
+        except (FixtureError, OSError, json.JSONDecodeError):
+            state = None
+        if isinstance(state, dict) and state.get("version") == 1:
+            state_verified = True
+            owner_pid = state.get("owner_pid")
+            owner_start = state.get("owner_starttime")
+            if isinstance(owner_pid, int) and isinstance(owner_start, int):
+                owner_alive = _owner_alive(owner_pid, owner_start, os.geteuid())
+        if state_verified and owner_alive:
+            continue
+        # Only exact private credential files in this verified private owned
+        # session directory are scrubbed.  Containers, volumes and uncertain
+        # directories are never adopted or deleted.
+        failures = _scrub_credential_files(candidate)
+        if failures:
+            raise FixtureError(
+                "STALE_SESSION_CREDENTIAL_RESIDUAL",
+                "stale fixture session credential scrubbing failed",
+            )
 
 
 def reject_stale_owned_resources(session_id: str) -> None:
@@ -1062,7 +1566,10 @@ def _make_usage_reader(
         state = state_reader()
         runtime = state.get("runtime") or _runtime_name()
         usage: dict[str, int] = {}
-        usage["host_bootstrap"] = _host_tree_usage(work_root)
+        # Count session metadata, credential env files, work and generated
+        # artifacts exactly once by walking the single owned session root.
+        _ = work_root
+        usage["host_bootstrap"] = _host_tree_usage(session_dir)
         containers = state.get("containers", {})
         for role, record in containers.items():
             if not isinstance(record, dict) or record.get("starting") or record.get("cleaning"):
@@ -1147,6 +1654,87 @@ def _free_loopback_port() -> int:
         return int(sock.getsockname()[1])
 
 
+def _scrub_credential_files(session_dir: Path) -> list[str]:
+    failures: list[str] = []
+    for name in CREDENTIAL_FILE_NAMES:
+        path = session_dir / name
+        try:
+            info = os.lstat(path)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            failures.append(f"{name}:credential file cannot be inspected")
+            continue
+        if (
+            stat.S_ISLNK(info.st_mode)
+            or not stat.S_ISREG(info.st_mode)
+            or info.st_uid != os.geteuid()
+            or info.st_nlink != 1
+            or info.st_mode & 0o777 != 0o600
+        ):
+            failures.append(f"{name}:credential file is not private regular data")
+            continue
+        try:
+            os.unlink(path)
+        except OSError:
+            failures.append(f"{name}:credential file removal failed")
+            continue
+        try:
+            os.lstat(path)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            failures.append(f"{name}:credential file absence cannot be verified")
+            continue
+        failures.append(f"{name}:credential file remains after removal")
+    return failures
+
+
+def _remove_credential_env_file(path: Path) -> str | None:
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return "credential environment file cannot be inspected"
+    if (
+        stat.S_ISLNK(info.st_mode)
+        or not stat.S_ISREG(info.st_mode)
+        or info.st_uid != os.geteuid()
+        or info.st_nlink != 1
+        or info.st_mode & 0o777 != 0o600
+    ):
+        return "credential environment file is not private regular data"
+    try:
+        os.unlink(path)
+    except OSError:
+        return "credential environment file removal failed"
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return "credential environment file absence cannot be verified"
+    return "credential environment file remains after removal"
+
+
+def _scrub_credentials(session_dir: Path) -> list[str]:
+    if not session_dir.exists():
+        return []
+    try:
+        info = os.lstat(session_dir)
+    except OSError:
+        return ["session:directory cannot be inspected"]
+    if (
+        stat.S_ISLNK(info.st_mode)
+        or not stat.S_ISDIR(info.st_mode)
+        or info.st_uid != os.geteuid()
+        or info.st_mode & 0o077
+    ):
+        return ["session:directory is not private owned state"]
+    return _scrub_credential_files(session_dir)
+
+
 def _write_env_file(path: Path, values: Mapping[str, str]) -> None:
     lines = []
     for key, value in values.items():
@@ -1158,15 +1746,31 @@ def _write_env_file(path: Path, values: Mapping[str, str]) -> None:
             raise FixtureError("ENV_INVALID", "invalid environment value for fixture child")
         lines.append(f"{key}={value}")
     data = ("\n".join(lines) + "\n").encode("utf-8")
+    if len(data) > MAX_ENV_FILE_BYTES:
+        raise FixtureError("ENV_TOO_LARGE", "fixture environment file exceeds its bound")
     temp = path.parent / f".{path.name}.tmp-{secrets.token_hex(8)}"
     fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
     try:
-        os.write(fd, data)
+        view = memoryview(data)
+        while view:
+            written = os.write(fd, view)
+            if written <= 0:
+                raise FixtureError("ENV_WRITE_FAILED", "fixture environment write failed")
+            view = view[written:]
         os.fsync(fd)
+    except Exception:
+        with contextlib.suppress(OSError):
+            os.unlink(temp)
+        raise
     finally:
         os.close(fd)
-    os.replace(temp, path)
-    os.chmod(path, 0o600)
+    try:
+        os.replace(temp, path)
+        os.chmod(path, 0o600)
+    except Exception:
+        with contextlib.suppress(OSError):
+            os.unlink(temp)
+        raise
 
 
 def _parse_mountinfo(text: str) -> list[dict[str, Any]]:
@@ -1622,24 +2226,278 @@ def _wait_provider_ready(endpoint: str, access: str, secret: str, region: str) -
             config_path.unlink()
 
 
-def _remove_container(runtime: str, container_id: str) -> str | None:
-    config_probe = _run_runtime(["inspect", container_id], check=False)
-    if config_probe.returncode != 0:
-        return None
+def _list_all_containers() -> list[str]:
+    return _list_runtime_ids(["ps", "-aq"], "all container")
+
+
+def _inspect_volume_records(
+    runtime: str,
+    volume_names: Sequence[str],
+    session_id: str,
+) -> tuple[list[dict[str, Any]], str | None]:
+    records: list[dict[str, Any]] = []
+    for name in volume_names:
+        try:
+            labels = _inspect_volume_labels(runtime, name)
+        except FixtureError as exc:
+            return [], f"volume {name}: identity inspection failed ({exc.reason})"
+        if (
+            labels.get("quervant.fixture.session") == session_id
+            and labels.get("quervant.fixture.owner") == "quervant"
+        ):
+            records.append({"name": name, "owned": True, "anonymous": False})
+        elif not labels:
+            # An unlabeled volume attached to an owned container is treated as
+            # that container's anonymous volume; container removal with -v must
+            # reclaim it and successful listings must prove absence.
+            records.append({"name": name, "owned": True, "anonymous": True})
+        else:
+            records.append({"name": name, "owned": False, "anonymous": False})
+    return records, None
+
+
+def _remove_container(
+    runtime: str,
+    container_id: str,
+    *,
+    session_id: str,
+    expected_role: str | None = None,
+    expected_image_id: str | None = None,
+) -> tuple[list[dict[str, Any]], str | None]:
     try:
-        payload = json.loads(config_probe.stdout)
-        labels = payload[0]["Config"]["Labels"]
-    except (json.JSONDecodeError, IndexError, KeyError, TypeError):
-        return "container identity inspection failed"
-    if not isinstance(labels, dict) or not labels.get("quervant.fixture.session"):
-        return "container lacks owned fixture labels"
-    stop = _run_runtime(["rm", "-f", container_id], timeout=30, check=False)
+        _config, volume_names = _inspect_container_identity(
+            runtime,
+            container_id,
+            session_id,
+            expected_role=expected_role,
+            expected_image_id=expected_image_id,
+        )
+    except FixtureError as exc:
+        return [], f"container identity inspection failed ({exc.reason})"
+    volume_records, volume_error = _inspect_volume_records(
+        runtime, volume_names, session_id
+    )
+    if volume_error is not None:
+        return [], volume_error
+    stop = _run_runtime(["rm", "-f", "-v", container_id], timeout=30, check=False)
     if stop.returncode != 0:
-        return f"container removal failed with status {stop.returncode}"
-    verify = _run_runtime(["inspect", container_id], check=False)
-    if verify.returncode == 0:
-        return "container remains after removal"
-    return None
+        return volume_records, f"container removal failed with status {stop.returncode}"
+    # Absence is established later from successful runtime listings; a failed
+    # inspect after removal is not proof of absence.
+    return volume_records, None
+
+
+def _remove_owned_resources(
+    runtime: str,
+    session_id: str,
+    container_records: dict[str, Any],
+    *,
+    owner_token: str | None = None,
+) -> dict[str, Any]:
+    failures: list[str] = []
+    removed: list[str] = []
+    removed_ids: set[str] = set()
+    uncertain_ids: set[str] = set()
+    recorded_containers: list[str] = []
+    recorded_volumes: list[dict[str, Any]] = []
+
+    def eligible(record_data: Any) -> bool:
+        if not isinstance(record_data, dict):
+            return False
+        if owner_token is not None and record_data.get("owner_token") != owner_token:
+            return False
+        return isinstance(record_data.get("id"), str)
+
+    ordered = sorted(
+        container_records.items(),
+        key=lambda item: (0 if item[0] == "worker" else 1, item[0]),
+    )
+    for role, record_data in ordered:
+        if not eligible(record_data):
+            continue
+        cid = record_data["id"]
+        recorded_containers.append(cid)
+        expected_role = role if role in ("provider", "worker") else None
+        expected_image = (
+            record_data.get("image_id")
+            if isinstance(record_data.get("image_id"), str)
+            else None
+        )
+        volumes, error = _remove_container(
+            runtime,
+            cid,
+            session_id=session_id,
+            expected_role=expected_role,
+            expected_image_id=expected_image,
+        )
+        record_data["volumes"] = volumes
+        record_data["cleaning"] = False
+        if error is not None:
+            failures.append(f"{role}:{error}")
+            record_data["residual"] = True
+            uncertain_ids.add(cid)
+            continue
+        removed.append(cid)
+        removed_ids.add(cid)
+        for volume in volumes:
+            recorded_volumes.append({"container": cid, "role": role, **volume})
+        del container_records[role]
+
+    # Partial-start fallback: enumerate labeled resources once successfully.
+    try:
+        found = list_labeled_resources(session_id)
+    except FixtureError as exc:
+        failures.append(f"resource inventory unavailable ({exc.reason})")
+        return {
+            "ok": False,
+            "unknown": True,
+            "removed": removed,
+            "failures": failures,
+            "residual": {"containers": [], "volumes": []},
+            "residual_bytes": 0,
+        }
+    for cid in found["containers"]:
+        if cid in removed_ids or cid in uncertain_ids:
+            continue
+        # If this ID belongs to a state record filtered out by owner token it
+        # must not be adopted or removed.
+        existing_role = None
+        for role, record_data in container_records.items():
+            if isinstance(record_data, dict) and record_data.get("id") == cid:
+                existing_role = role
+                break
+        if existing_role is not None:
+            continue
+        recorded_containers.append(cid)
+        try:
+            config, volume_names = _inspect_container_identity(
+                runtime, cid, session_id
+            )
+            labels = config.get("Config", {}).get("Labels", {})
+            role = labels.get("quervant.fixture.role")
+            if role not in ("provider", "worker"):
+                raise FixtureError(
+                    "RESOURCE_OWNERSHIP_UNCERTAIN",
+                    "partial-start container role is not an owned fixture role",
+                )
+        except FixtureError as exc:
+            failures.append(f"partial-start:{cid}:{exc.reason}")
+            uncertain_ids.add(cid)
+            continue
+        volumes, error = _remove_container(
+            runtime, cid, session_id=session_id, expected_role=role
+        )
+        if error is not None:
+            failures.append(f"partial-start:{cid}:{error}")
+            uncertain_ids.add(cid)
+            continue
+        removed.append(cid)
+        removed_ids.add(cid)
+        for volume in volumes:
+            recorded_volumes.append({"container": cid, "role": role, **volume})
+
+    try:
+        all_containers = _list_all_containers()
+        all_volumes = _list_all_volumes()
+        session_found = list_labeled_resources(session_id)
+    except FixtureError as exc:
+        failures.append(f"resource inventory unavailable ({exc.reason})")
+        return {
+            "ok": False,
+            "unknown": True,
+            "removed": removed,
+            "failures": failures,
+            "residual": {"containers": [], "volumes": []},
+            "residual_bytes": 0,
+        }
+
+    # Remove only proven-owned named volumes that survived container teardown.
+    for volume in recorded_volumes:
+        if not volume["owned"]:
+            if volume["name"] not in all_volumes:
+                failures.append(
+                    f"volume {volume['name']}: unowned volume disappeared during teardown"
+                )
+            continue
+        if volume["anonymous"]:
+            if volume["name"] in all_volumes:
+                failures.append(f"volume {volume['name']}: anonymous volume remains")
+            continue
+        if volume["name"] in all_volumes:
+            volume_rm = _run_runtime(
+                ["volume", "rm", "-f", volume["name"]], timeout=30, check=False
+            )
+            if volume_rm.returncode != 0:
+                failures.append(
+                    f"volume {volume['name']}: owned volume removal failed with status "
+                    f"{volume_rm.returncode}"
+                )
+
+    try:
+        final_containers = _list_all_containers()
+        final_volumes = _list_all_volumes()
+        final_session = list_labeled_resources(session_id)
+    except FixtureError as exc:
+        failures.append(f"resource inventory unavailable ({exc.reason})")
+        return {
+            "ok": False,
+            "unknown": True,
+            "removed": removed,
+            "failures": failures,
+            "residual": {"containers": [], "volumes": []},
+            "residual_bytes": 0,
+        }
+
+    residual_containers: list[str] = []
+    for cid in dict.fromkeys(recorded_containers + final_session["containers"]):
+        if cid in final_containers or cid in final_session["containers"]:
+            residual_containers.append(cid)
+    residual_volumes: list[str] = []
+    for name in final_session["volumes"]:
+        if name not in residual_volumes:
+            residual_volumes.append(name)
+    for volume in recorded_volumes:
+        if volume["owned"]:
+            if volume["name"] in final_volumes:
+                if volume["name"] not in residual_volumes:
+                    residual_volumes.append(volume["name"])
+            elif volume["anonymous"]:
+                # Absence from successful all-volume listing is required.
+                pass
+            else:
+                pass
+        else:
+            if volume["name"] not in final_volumes:
+                failures.append(
+                    f"volume {volume['name']}: unowned volume disappeared during teardown"
+                )
+    if residual_containers:
+        failures.append(
+            "residual containers: " + ",".join(residual_containers[:8])
+        )
+    if residual_volumes:
+        failures.append("residual volumes: " + ",".join(residual_volumes[:8]))
+    residual = {
+        "containers": residual_containers,
+        "volumes": residual_volumes,
+    }
+    ok = not failures and not residual_containers and not residual_volumes
+    residual_bytes = 0
+    if not ok:
+        residual_bytes = sum(
+            (mount.cap_bytes or 0)
+            for mount in mount_inventory("publication")
+            if mount.writable
+        )
+    return {
+        "ok": ok,
+        "unknown": False,
+        "removed": removed,
+        "failures": failures,
+        "residual": residual,
+        "residual_bytes": residual_bytes,
+        "recorded_volumes": recorded_volumes,
+    }
 
 
 def _stop_owned_containers(
@@ -1649,8 +2507,6 @@ def _stop_owned_containers(
 ) -> dict[str, Any]:
     cap, state, session_dir = validate_capability(capability)
     runtime = state.get("runtime") or _runtime_name()
-    failures: list[str] = []
-    removed: list[str] = []
 
     def mark_cleaning(state_payload: dict[str, Any]) -> None:
         containers = state_payload.setdefault("containers", {})
@@ -1662,72 +2518,87 @@ def _stop_owned_containers(
             record_data["cleaning"] = True
 
     update_state(session_dir, mark_cleaning)
+    working = json.loads(json.dumps(state))
+    result = _remove_owned_resources(
+        runtime, cap["session_id"], working.setdefault("containers", {}),
+        owner_token=owner_token,
+    )
 
-    def record(state_payload: dict[str, Any]) -> None:
-        containers = state_payload.setdefault("containers", {})
-        ordered = sorted(
-            containers.items(),
-            key=lambda item: (0 if item[0] == "worker" else 1, item[0]),
-        )
-        for role, record_data in ordered:
-            if not isinstance(record_data, dict):
-                continue
-            if owner_token is not None and record_data.get("owner_token") != owner_token:
-                continue
-            cid = record_data.get("id")
-            if not isinstance(cid, str):
-                continue
-            error = _remove_container(runtime, cid)
-            if error is not None:
-                failures.append(f"{role}:{error}")
-                record_data["residual"] = True
-                record_data["cleaning"] = False
-            else:
-                removed.append(cid)
-                del containers[role]
+    def persist(state_payload: dict[str, Any]) -> None:
+        state_payload["containers"] = working.get("containers", {})
 
-    update_state(session_dir, record)
-    # Verify no labeled resources from this session remain (owned by anyone).
-    found = list_labeled_resources(cap["session_id"])
-    residual_containers = found["containers"]
-    residual_volumes = found["volumes"]
-    if residual_containers or residual_volumes or failures:
-        return {
-            "ok": False,
-            "removed": removed,
-            "failures": failures,
-            "residual": found,
-            "residual_bytes": sum(
-                (mount.cap_bytes or 0)
-                for mount in mount_inventory(cap["profile"])
-                if mount.writable
-            ),
-        }
-    return {"ok": True, "removed": removed, "failures": [], "residual": found, "residual_bytes": 0}
+    update_state(session_dir, persist)
+    if not result["ok"] or result.get("recorded_volumes"):
+        result["residual_bytes"] = sum(
+            (mount.cap_bytes or 0)
+            for mount in mount_inventory(cap["profile"])
+            if mount.writable
+        ) if not result["ok"] else 0
+    return result
 
 
 def verify_cleanup(capability: str | Path) -> dict[str, Any]:
     cap, state, session_dir = validate_capability(capability)
-    _ = state
     found = list_labeled_resources(cap["session_id"])
-    private_env = session_dir / "provider.env"
-    has_private_env = private_env.exists()
+    all_containers = _list_all_containers()
+    all_volumes = _list_all_volumes()
+    failures: list[str] = []
+    residual_containers = list(found["containers"])
+    residual_volumes = list(found["volumes"])
+    for role, record in state.get("containers", {}).items():
+        if not isinstance(record, dict):
+            continue
+        cid = record.get("id")
+        if isinstance(cid, str) and cid in all_containers and cid not in residual_containers:
+            residual_containers.append(cid)
+        for volume in record.get("volumes", []) or []:
+            if not isinstance(volume, dict):
+                continue
+            name = volume.get("name")
+            if not isinstance(name, str):
+                continue
+            if volume.get("owned") and name in all_volumes and name not in residual_volumes:
+                residual_volumes.append(name)
+    credential_present = any(
+        (session_dir / name).exists() for name in CREDENTIAL_FILE_NAMES
+    )
+    fixture_failures = _scrub_credentials(session_dir)
+    if fixture_failures:
+        failures.extend(fixture_failures)
+    for label, path in (
+        ("session", session_dir),
+        ("work", Path(state.get("work_root", str(session_dir)))),
+    ):
+        try:
+            info = os.lstat(path)
+        except OSError:
+            failures.append(f"{label}:owned directory is unavailable")
+            continue
+        if (
+            stat.S_ISLNK(info.st_mode)
+            or not stat.S_ISDIR(info.st_mode)
+            or info.st_uid != os.geteuid()
+            or info.st_mode & 0o077
+        ):
+            failures.append(f"{label}:owned directory is not private and owned")
+    residual = {
+        "containers": residual_containers,
+        "volumes": residual_volumes,
+    }
     residual_bytes = 0
-    if found["containers"] or found["volumes"]:
+    if residual_containers or residual_volumes or failures:
         residual_bytes = sum(
             (mount.cap_bytes or 0)
             for mount in mount_inventory(cap["profile"])
             if mount.writable
         )
-    ok = not found["containers"] and not found["volumes"]
-    if ok:
-        with contextlib.suppress(OSError):
-            private_env.unlink()
+    ok = not residual_containers and not residual_volumes and not failures
     return {
         "ok": ok,
-        "residual": found,
+        "residual": residual,
         "residual_bytes": residual_bytes,
-        "private_env_present": has_private_env,
+        "private_env_present": credential_present,
+        "failures": failures,
     }
 
 
@@ -1792,8 +2663,12 @@ def _start_provider_and_worker(
         try:
             started = _run_runtime(args, timeout=120, check=False)
         finally:
-            with contextlib.suppress(OSError):
-                env_file.unlink()
+            scrub_error = _remove_credential_env_file(env_file)
+            if scrub_error is not None:
+                raise FixtureError(
+                    "CREDENTIAL_SCRUB_FAILED",
+                    "fixture credential environment file could not be removed",
+                )
         if started.returncode != 0:
             raise FixtureError(
                 "RUSTFS_FIXTURE_STARTUP_FAILED",
@@ -1849,6 +2724,18 @@ def _start_provider_and_worker(
             "QUERVANT_RUSTFS_SECRET_KEY": secret,
             "QUERVANT_FIXTURE_WORKER_ENDPOINT": endpoint_worker,
         }
+        credentials_path = session_dir / "provider-credentials.json"
+        write_private_json(
+            credentials_path,
+            {
+                "version": 1,
+                "session_id": cap["session_id"],
+                "access": access,
+                "secret": secret,
+            },
+            replace=False,
+        )
+
         def record_provider_env(state_payload: dict[str, Any]) -> None:
             provider_record = state_payload.setdefault("containers", {}).get("provider")
             if isinstance(provider_record, dict):
@@ -1859,8 +2746,6 @@ def _start_provider_and_worker(
                 "endpoint_worker": endpoint_worker,
                 "region": "us-east-1",
                 "bucket": bucket,
-                "access": access,
-                "secret": secret,
                 "owner_token": owner_token,
             }
         update_state(session_dir, record_provider_env)
@@ -1869,15 +2754,16 @@ def _start_provider_and_worker(
         provider_info = state.get("provider")
         if not isinstance(provider_info, dict):
             raise FixtureError("PROVIDER_STATE_INVALID", "provider attachment state is missing")
+        credentials = _load_provider_credentials(session_dir, cap)
         provider_env = {
-            "RUSTFS_ACCESS_KEY": provider_info["access"],
-            "RUSTFS_SECRET_KEY": provider_info["secret"],
+            "RUSTFS_ACCESS_KEY": credentials["access"],
+            "RUSTFS_SECRET_KEY": credentials["secret"],
             "RUSTFS_PORT": str(provider_info["port"]),
             "QUERVANT_RUSTFS_ENDPOINT": provider_info["endpoint_host"],
             "QUERVANT_RUSTFS_REGION": provider_info["region"],
             "QUERVANT_RUSTFS_BUCKET": provider_info["bucket"],
-            "QUERVANT_RUSTFS_ACCESS_KEY": provider_info["access"],
-            "QUERVANT_RUSTFS_SECRET_KEY": provider_info["secret"],
+            "QUERVANT_RUSTFS_ACCESS_KEY": credentials["access"],
+            "QUERVANT_RUSTFS_SECRET_KEY": credentials["secret"],
             "QUERVANT_FIXTURE_WORKER_ENDPOINT": provider_info["endpoint_worker"],
         }
         _ = existing_provider
@@ -1927,8 +2813,12 @@ def _start_provider_and_worker(
         try:
             started = _run_runtime(args, timeout=120, check=False)
         finally:
-            with contextlib.suppress(OSError):
-                env_file.unlink()
+            scrub_error = _remove_credential_env_file(env_file)
+            if scrub_error is not None:
+                raise FixtureError(
+                    "CREDENTIAL_SCRUB_FAILED",
+                    "fixture credential environment file could not be removed",
+                )
         if started.returncode != 0:
             if provider_container and owner_token:
                 _stop_owned_containers(capability, owner_token=owner_token)
@@ -2039,86 +2929,245 @@ def _print_budget(reading: UsageReading) -> None:
 
 
 def _cleanup_session_containers(session_dir: Path, session_id: str) -> list[str]:
-    failures: list[str] = []
     try:
         state = load_state(session_dir)
     except FixtureError:
         state = {}
     runtime = state.get("runtime") or _runtime_name()
     containers = state.get("containers", {})
-    seen_ids: set[str] = set()
-    ordered = sorted(
-        containers.items(),
-        key=lambda item: (0 if item[0] == "worker" else 1, item[0]),
-    )
-    for role, record in ordered:
-        if not isinstance(record, dict) or not isinstance(record.get("id"), str):
-            continue
-        seen_ids.add(record["id"])
-        error = _remove_container(runtime, record["id"])
-        if error is not None:
-            failures.append(f"{role}:{error}")
-    found = list_labeled_resources(session_id)
-    for cid in found["containers"]:
-        if cid in seen_ids:
-            # A failed identity/removal above is still residual.
-            continue
-        # Partial-start fallback: the label binds the exact unique session id.
-        config_probe = _run_runtime(["inspect", cid], check=False)
-        if config_probe.returncode != 0:
-            continue
-        try:
-            payload = json.loads(config_probe.stdout)
-            labels = payload[0]["Config"]["Labels"]
-        except (json.JSONDecodeError, IndexError, KeyError, TypeError):
-            failures.append(f"uninspectable container {cid}")
-            continue
-        if labels.get("quervant.fixture.session") != session_id:
-            failures.append(f"uncertain container ownership {cid}")
-            continue
-        error = _remove_container(runtime, cid)
-        if error is not None:
-            failures.append(f"{cid}:{error}")
-    found = list_labeled_resources(session_id)
-    if found["containers"]:
-        failures.append("residual containers: " + ",".join(found["containers"][:8]))
-    if found["volumes"]:
-        failures.append("residual volumes: " + ",".join(found["volumes"][:8]))
+    if not isinstance(containers, dict):
+        return ["fixture state container inventory is invalid"]
+    working = json.loads(json.dumps(containers))
+    try:
+        result = _remove_owned_resources(runtime, session_id, working)
+    except FixtureError as exc:
+        return [f"cleanup unavailable: {exc.reason}"]
+    try:
+        update_state(
+            session_dir,
+            lambda payload: payload.__setitem__("containers", working),
+        )
+    except Exception:
+        pass
+    failures = list(result["failures"])
+    if result.get("unknown"):
+        failures.append("cleanup inventory unknown")
     return failures
+
+
+def _load_artifact_module():
+    import importlib.util
+
+    path = Path(__file__).resolve().parents[1] / "qa" / "run_artifact.py"
+    spec = importlib.util.spec_from_file_location("fixture_run_artifact", path)
+    if spec is None or spec.loader is None:
+        raise FixtureError(
+            "ARTIFACT_HELPER_UNAVAILABLE",
+            "sanitized artifact writer is unavailable",
+        )
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def _validate_artifact_target(artifact_api: Any, raw: str) -> None:
+    try:
+        fd = artifact_api.validate_private_dir(raw)
+        os.close(fd)
+        os.lstat(os.path.join(raw, "result.json"))
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        if isinstance(exc, FileNotFoundError):
+            return
+        raise FixtureError(
+            "PUBLICATION_CONFLICT",
+            "supplied artifact directory cannot be inspected safely",
+        ) from exc
+    except Exception as exc:
+        if exc.__class__.__name__ == "ArtifactError":
+            raise FixtureError(
+                "ARTIFACT_DIRECTORY_INVALID",
+                "supplied artifact directory is not an owned private directory",
+            ) from exc
+        raise
+    raise FixtureError(
+        "PUBLICATION_CONFLICT",
+        "result.json already exists; earlier evidence is preserved",
+    )
+
+
+def _read_staged_evidence(
+    stage_dir: Path, artifact_api: Any
+) -> tuple[dict[str, Any] | None, list[dict[str, str]] | None, str | None]:
+    result_path = stage_dir / "result.json"
+    cases_path = stage_dir / "cases.json"
+    try:
+        result_info = os.lstat(result_path)
+    except FileNotFoundError:
+        return None, None, "missing"
+    except OSError:
+        return None, None, "invalid"
+    if not stat.S_ISREG(result_info.st_mode):
+        return None, None, "invalid"
+    try:
+        result = artifact_api.read_result(str(stage_dir))
+    except Exception:
+        return None, None, "invalid"
+    cases: list[dict[str, str]] | None = None
+    try:
+        cases_info = os.lstat(cases_path)
+    except FileNotFoundError:
+        cases_info = None
+    except OSError:
+        return result, None, "invalid_cases"
+    if cases_info is not None:
+        if not stat.S_ISREG(cases_info.st_mode):
+            return result, None, "invalid_cases"
+        try:
+            cases = artifact_api.read_cases(str(stage_dir))
+        except Exception:
+            return result, None, "invalid_cases"
+    return result, cases, None
+
+
+def _host_directory_error(path: Path, label: str) -> str | None:
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return f"{label}:owned host directory is unavailable"
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+        return f"{label}:owned host directory is not a regular directory"
+    if info.st_uid != os.geteuid() or info.st_mode & 0o077:
+        return f"{label}:owned host directory is not private and owned"
+    return None
+
+
+def _process_group_alive(pgid: int) -> bool:
+    if pgid <= 1:
+        return False
+    try:
+        os.killpg(pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def _terminate_child_group(child: subprocess.Popen[bytes], pgid: int) -> str | None:
+    if child.poll() is None:
+        with contextlib.suppress(OSError):
+            os.killpg(pgid, signal.SIGTERM)
+        try:
+            child.wait(timeout=3)
+        except Exception:
+            with contextlib.suppress(OSError):
+                os.killpg(pgid, signal.SIGKILL)
+            with contextlib.suppress(Exception):
+                child.wait(timeout=5)
+    deadline = time.monotonic() + 5.0
+    if _process_group_alive(pgid):
+        with contextlib.suppress(OSError):
+            os.killpg(pgid, signal.SIGTERM)
+    while _process_group_alive(pgid) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    if _process_group_alive(pgid):
+        with contextlib.suppress(OSError):
+            os.killpg(pgid, signal.SIGKILL)
+        kill_deadline = time.monotonic() + 2.0
+        while _process_group_alive(pgid) and time.monotonic() < kill_deadline:
+            time.sleep(0.05)
+    if child.poll() is None:
+        with contextlib.suppress(OSError):
+            child.kill()
+        with contextlib.suppress(Exception):
+            child.wait(timeout=2)
+    if _process_group_alive(pgid):
+        return "owned child process group did not terminate"
+    return None
 
 
 def _exec_supervisor(profile: str, command: Sequence[str]) -> int:
     if not command:
         raise FixtureError("INVALID_USAGE", "supervisor exec requires a command")
-    _ = _runtime_name()
+    artifact_raw = os.environ.get("CODEGRINDER_CHECK_ARTIFACT_DIR")
+    artifact_enabled = artifact_raw is not None and artifact_raw != ""
+    artifact_api = None
+    if artifact_enabled:
+        artifact_api = _load_artifact_module()
+        try:
+            _validate_artifact_target(artifact_api, artifact_raw or "")
+        except FixtureError as exc:
+            print(f"fixture-supervisor: {exc.reason}: {exc.message}", file=sys.stderr)
+            return 2
     repo_root = Path(
         os.environ.get("QUERVANT_FIXTURE_CHECKOUT")
         or Path(__file__).resolve().parents[2]
     )
-    lock = acquire_host_lock([repo_root, Path("/tmp")])
+    lock: HostLock | None = None
     session_id = secrets.token_hex(16)
-    session_root = _session_root()
-    session_dir = Path(tempfile.mkdtemp(prefix="quervant-session-", dir=session_root))
-    os.chmod(session_dir, 0o700)
-    work_root = session_dir / "work"
-    work_root.mkdir(mode=0o700)
-    mounts = mount_inventory(profile)
-    budget = Budget(mounts, RESERVES)
-    owner_pid = os.getpid()
-    owner_start = _proc_starttime(owner_pid)
-    if owner_start is None:
-        raise FixtureError("SUPERVISOR_IDENTITY_FAILED", "supervisor process identity is unavailable")
-    token = secrets.token_hex(16)
+    session_dir: Path | None = None
+    stage_dir: Path | None = None
+    work_root: Path | None = None
     monitor: StateMonitor | None = None
     child: subprocess.Popen[bytes] | None = None
+    child_pgid: int | None = None
     stop_admission = threading.Event()
     monitor_failure: list[Exception] = []
-    exit_code = 3
-    cleanup_failures: list[str] = []
+    child_status: int | None = None
     state_written = False
+    admission_failure: FixtureError | None = None
+    unexpected_failure = False
+    cleanup_failures: list[str] = []
+    infrastructure_cases: list[dict[str, str]] = []
+    descendant_failure: str | None = None
+    session_failure: str | None = None
+    staged_result: dict[str, Any] | None = None
+    staged_cases: list[dict[str, str]] | None = None
+    staged_error: str | None = None
+    exit_code = 3
+    final_outcome = "UNKNOWN"
+    final_reason = "INTERNAL_FAILURE"
     try:
+        _ = _runtime_name()
+        lock = acquire_host_lock([repo_root, Path("/tmp")])
+        session_root = _session_root()
+        try:
+            root_info = os.lstat(session_root)
+        except OSError as exc:
+            raise FixtureError(
+                "SESSION_ROOT_UNSAFE", "fixture host session root is unavailable"
+            ) from exc
+        if stat.S_ISLNK(root_info.st_mode) or not stat.S_ISDIR(root_info.st_mode):
+            raise FixtureError(
+                "SESSION_ROOT_UNSAFE", "fixture host session root is not a directory"
+            )
+        _scrub_stale_sessions()
+        session_dir = Path(tempfile.mkdtemp(prefix="quervant-session-", dir=session_root))
+        os.chmod(session_dir, 0o700)
+        session_error = _host_directory_error(session_dir, "session")
+        if session_error is not None:
+            raise FixtureError("SESSION_ROOT_UNSAFE", session_error)
+        stage_dir = session_dir / "stage"
+        stage_dir.mkdir(mode=0o700)
+        work_root = session_dir / "work"
+        work_root.mkdir(mode=0o700)
+        mounts = mount_inventory(profile)
+        budget = Budget(mounts, RESERVES)
+        owner_pid = os.getpid()
+        owner_start = _proc_starttime(owner_pid)
+        if owner_start is None:
+            raise FixtureError(
+                "SUPERVISOR_IDENTITY_FAILED",
+                "supervisor process identity is unavailable",
+            )
+        token = secrets.token_hex(16)
         reject_stale_owned_resources(session_id)
-        preflight_capacity(profile, [repo_root, work_root, session_dir, Path("/tmp")])
+        preflight_capacity(
+            profile, [repo_root, work_root, session_dir, Path("/tmp")]
+        )
         state = {
             "version": 1,
             "revision": 0,
@@ -2165,7 +3214,9 @@ def _exec_supervisor(profile: str, command: Sequence[str]) -> int:
                     os.killpg(child.pid, signal.SIGTERM)
 
         reader = _make_usage_reader(read_state, budget, session_dir, work_root)
-        monitor = StateMonitor(budget, reader, interval=1.0, on_failure=handle_monitor_failure)
+        monitor = StateMonitor(
+            budget, reader, interval=1.0, on_failure=handle_monitor_failure
+        )
         monitor.start()
         monitor.sample("startup")
 
@@ -2177,12 +3228,17 @@ def _exec_supervisor(profile: str, command: Sequence[str]) -> int:
                 "QUERVANT_FIXTURE_SESSION_ID": session_id,
                 "QUERVANT_FIXTURE_SESSION_DIR": str(session_dir),
                 "QUERVANT_FIXTURE_WORK_ROOT": str(work_root),
+                "QUERVANT_FIXTURE_STAGE_DIR": str(stage_dir),
                 "QUERVANT_FIXTURE_PROFILE": profile,
                 "QUERVANT_FIXTURE_CHECKOUT": str(repo_root),
                 "TMPDIR": str(work_root),
                 "RUNNER_TEMP": str(work_root),
             }
         )
+        # The outer supervisor is the sole artifact publisher for a supervised
+        # top-level check; the child receives only a private staging directory.
+        child_env.pop("CODEGRINDER_CHECK_ARTIFACT_DIR", None)
+        child_env.pop("QUERVANT_FIXTURE_LEGACY_EXTERNAL", None)
         # Child runners never inherit an ambient provider configuration; owned
         # child setup creates or attaches one through the capability instead.
         for key in (
@@ -2197,6 +3253,7 @@ def _exec_supervisor(profile: str, command: Sequence[str]) -> int:
             child_env.pop(key, None)
 
         child = subprocess.Popen(command, env=child_env, start_new_session=True)
+        child_pgid = child.pid
 
         def forward_signal(signum: int, _frame: Any) -> None:
             stop_admission.set()
@@ -2214,68 +3271,141 @@ def _exec_supervisor(profile: str, command: Sequence[str]) -> int:
             while True:
                 status = child.poll()
                 if status is not None:
-                    exit_code = status if status >= 0 else 128 + (-status)
+                    child_status = status if status >= 0 else 128 + (-status)
                     break
                 if monitor_failure:
                     if child.poll() is None:
                         time.sleep(2.0)
                         if child.poll() is None:
-                            os.killpg(child.pid, signal.SIGKILL)
+                            with contextlib.suppress(OSError):
+                                os.killpg(child.pid, signal.SIGKILL)
                     with contextlib.suppress(Exception):
                         child.wait(timeout=5)
-                    exit_code = 3
+                    status = child.poll()
+                    child_status = (
+                        status if status is not None and status >= 0
+                        else (128 + (-status) if status is not None else 3)
+                    )
                     break
                 time.sleep(0.2)
         finally:
             for signum, handler in old_handlers.items():
                 signal.signal(signum, handler)
-            if child.poll() is None:
-                with contextlib.suppress(OSError):
-                    os.killpg(child.pid, signal.SIGKILL)
-                with contextlib.suppress(Exception):
-                    child.wait(timeout=5)
-    except Exception as exc:
-        if isinstance(exc, FixtureError):
-            print(f"fixture-supervisor: {exc.reason}: {exc.message}", file=sys.stderr)
-            exit_code = exc.exit_code
-        elif isinstance(exc, CleanupError):
-            print(f"fixture-supervisor: CLEANUP_FAILED: {exc.message}", file=sys.stderr)
-            exit_code = exc.exit_code
-        else:
-            print("fixture-supervisor: INTERNAL_FAILURE", file=sys.stderr)
-            exit_code = 3
+    except FixtureError as exc:
+        admission_failure = exc
+        print(f"fixture-supervisor: {exc.reason}: {exc.message}", file=sys.stderr)
+    except Exception:
+        unexpected_failure = True
+        print("fixture-supervisor: INTERNAL_FAILURE", file=sys.stderr)
     finally:
+        if child is not None and child_pgid is not None:
+            descendant_failure = _terminate_child_group(child, child_pgid)
         if monitor is not None:
             monitor.stop_and_join()
-        if state_written:
-            try:
-                update_state(session_dir, lambda payload: payload.__setitem__("status", "cleaning"))
-                cleanup_failures = _cleanup_session_containers(session_dir, session_id)
-                if cleanup_failures:
-                    update_state(
-                        session_dir,
-                        lambda payload: payload.__setitem__("cleanup_failures", cleanup_failures),
-                    )
-            except Exception:
-                cleanup_failures.append("cleanup verification unavailable")
+            if monitor._thread is not None and monitor._thread.is_alive():
+                infrastructure_cases.append(
+                    {
+                        "id": "fixture_monitor",
+                        "status": "FAIL",
+                        "error_code": "MONITOR_FAILED",
+                        "source": "tests/fixture/supervisor.py",
+                        "context": "fixture monitor did not stop",
+                    }
+                )
+        if stage_dir is not None and artifact_api is not None:
+            staged_result, staged_cases, staged_error = _read_staged_evidence(
+                stage_dir, artifact_api
+            )
+        elif stage_dir is not None:
+            staged_result, staged_cases, staged_error = _read_staged_evidence(
+                stage_dir, _load_artifact_module()
+            )
         if monitor is not None:
             reading = monitor.report()
-            # Replace residual with verified residual after cleanup.
+            cleanup_preview = list(cleanup_failures)
             reading = UsageReading(
                 store=reading.store,
                 current_bytes=reading.current_bytes,
                 sampled_peak_bytes=reading.sampled_peak_bytes,
                 conservative_peak_bytes=reading.conservative_peak_bytes,
                 ceiling_bytes=reading.ceiling_bytes,
-                residual_bytes=0 if not cleanup_failures else reading.conservative_peak_bytes,
-                affected_store="all" if not cleanup_failures else "owned",
+                residual_bytes=0
+                if not cleanup_preview and not monitor_failure
+                else reading.conservative_peak_bytes,
+                affected_store="all"
+                if not cleanup_preview and not monitor_failure
+                else "owned",
                 cause=(
                     "cleanup verified"
-                    if not cleanup_failures
-                    else "cleanup failed: " + ",".join(cleanup_failures[:4])
+                    if not cleanup_preview and not monitor_failure
+                    else "cleanup or monitor failed"
                 ),
             )
             _print_budget(reading)
+        if session_dir is not None:
+            if state_written:
+                try:
+                    update_state(
+                        session_dir,
+                        lambda payload: payload.__setitem__("status", "cleaning"),
+                    )
+                    cleanup_failures = _cleanup_session_containers(
+                        session_dir, session_id
+                    )
+                    if cleanup_failures:
+                        update_state(
+                            session_dir,
+                            lambda payload: payload.__setitem__(
+                                "cleanup_failures", cleanup_failures
+                            ),
+                        )
+                except Exception:
+                    cleanup_failures.append("cleanup verification unavailable")
+            credential_failures = _scrub_credentials(session_dir)
+            if credential_failures:
+                cleanup_failures.extend(credential_failures)
+                infrastructure_cases.append(
+                    {
+                        "id": "fixture_credentials",
+                        "status": "FAIL",
+                        "error_code": "CREDENTIAL_SCRUB_FAILED",
+                        "source": "tests/fixture/supervisor.py",
+                        "context": "credential state could not be scrubbed",
+                    }
+                )
+            host_error = _host_directory_error(session_dir, "session")
+            if host_error is not None:
+                session_failure = host_error
+            if work_root is not None and work_root.exists() and session_failure is None:
+                work_error = _host_directory_error(work_root, "work")
+                if work_error is not None:
+                    session_failure = work_error
+            if (
+                not cleanup_failures
+                and not monitor_failure
+                and descendant_failure is None
+                and session_failure is None
+                and not infrastructure_cases
+            ):
+                try:
+                    shutil.rmtree(session_dir)
+                    try:
+                        os.lstat(session_dir)
+                        session_failure = "owned session directory remains after removal"
+                    except FileNotFoundError:
+                        pass
+                except OSError:
+                    session_failure = "owned session directory removal failed"
+            if session_failure is not None:
+                infrastructure_cases.append(
+                    {
+                        "id": "fixture_session",
+                        "status": "FAIL",
+                        "error_code": "SESSION_CLEANUP_FAILED",
+                        "source": "tests/fixture/supervisor.py",
+                        "context": "owned session directory cleanup failed",
+                    }
+                )
         if monitor_failure:
             first = monitor_failure[0]
             detail = (
@@ -2283,22 +3413,197 @@ def _exec_supervisor(profile: str, command: Sequence[str]) -> int:
                 if isinstance(first, FixtureError)
                 else f"{type(first).__name__}: {first}"
             )
-            print(
-                f"fixture-supervisor: MONITOR_FAILED: {detail}",
-                file=sys.stderr,
-            )
-            if exit_code == 0:
-                exit_code = 2
+            print(f"fixture-supervisor: MONITOR_FAILED: {detail}", file=sys.stderr)
+            if not any(
+                case["id"] == "fixture_monitor" for case in infrastructure_cases
+            ):
+                infrastructure_cases.append(
+                    {
+                        "id": "fixture_monitor",
+                        "status": "FAIL",
+                        "error_code": "MONITOR_FAILED",
+                        "source": "tests/fixture/supervisor.py",
+                        "context": "fixture monitor lost accounting",
+                    }
+                )
         if cleanup_failures:
             for failure in cleanup_failures[:8]:
                 print(f"fixture-supervisor: cleanup: {failure}", file=sys.stderr)
-            if exit_code == 0:
-                exit_code = 2
-        if not cleanup_failures and state_written:
-            with contextlib.suppress(OSError):
-                shutil.rmtree(session_dir)
-        lock.release()
-    return exit_code
+            if not any(
+                case["id"] in ("fixture_cleanup", "fixture_credentials")
+                for case in infrastructure_cases
+            ):
+                infrastructure_cases.append(
+                    {
+                        "id": "fixture_cleanup",
+                        "status": "FAIL",
+                        "error_code": "CLEANUP_FAILED",
+                        "source": "tests/fixture/supervisor.py",
+                        "context": "owned cleanup or removal verification failed",
+                    }
+                )
+        if descendant_failure is not None:
+            print(
+                f"fixture-supervisor: DESCENDANT_CLEANUP_FAILED: {descendant_failure}",
+                file=sys.stderr,
+            )
+            infrastructure_cases.append(
+                {
+                    "id": "fixture_descendants",
+                    "status": "FAIL",
+                    "error_code": "DESCENDANT_CLEANUP_FAILED",
+                    "source": "tests/fixture/supervisor.py",
+                    "context": "owned child process group did not terminate",
+                }
+            )
+        merged_cases: list[dict[str, str]] = list(staged_cases or [])
+        for extra_case in infrastructure_cases:
+            if not any(
+                case["id"] == extra_case["id"]
+                and case["status"] == extra_case["status"]
+                and case["error_code"] == extra_case["error_code"]
+                for case in merged_cases
+            ):
+                merged_cases.append(extra_case)
+
+        if admission_failure is not None and child is None:
+            final_outcome = "ENVIRONMENT_FAILURE"
+            final_exit = 2 if admission_failure.exit_code == 2 else admission_failure.exit_code
+            final_reason = admission_failure.reason
+            if final_exit < 1 or final_exit > 123:
+                final_outcome = "UNKNOWN"
+                final_exit = 3
+                final_reason = "ABNORMAL_SUPERVISOR_EXIT"
+        elif unexpected_failure and child is None:
+            final_outcome = "UNKNOWN"
+            final_exit = 3
+            final_reason = "INTERNAL_FAILURE"
+        elif staged_result is not None:
+            child_exit = staged_result.get("exit_code")
+            child_outcome = staged_result.get("outcome")
+            child_reason = staged_result.get("reason_code")
+            deterministic_child_exit = (
+                child_status
+                if child_status is not None and 1 <= child_status <= 123
+                else (0 if child_status == 0 else 3)
+            )
+            if staged_error is not None or child_exit != child_status:
+                if child_outcome == "PASS" and monitor_failure:
+                    final_outcome = "ENVIRONMENT_FAILURE"
+                    final_exit = 2
+                    final_reason = "MONITOR_FAILED"
+                else:
+                    final_outcome = "UNKNOWN"
+                    final_exit = deterministic_child_exit
+                    final_reason = "CHILD_RESULT_MISMATCH"
+                if staged_error == "invalid_cases":
+                    merged_cases.append(
+                        {
+                            "id": "fixture_result",
+                            "status": "FAIL",
+                            "error_code": "CHILD_EVIDENCE_INVALID",
+                            "source": "tests/fixture/supervisor.py",
+                            "context": "staged child case evidence is invalid",
+                        }
+                    )
+                else:
+                    merged_cases.append(
+                        {
+                            "id": "fixture_result",
+                            "status": "FAIL",
+                            "error_code": "CHILD_RESULT_MISMATCH",
+                            "source": "tests/fixture/supervisor.py",
+                            "context": "staged child result does not match process exit",
+                        }
+                    )
+            else:
+                final_outcome = str(child_outcome)
+                final_exit = int(child_exit)
+                final_reason = str(child_reason)
+                if final_outcome == "PASS" and infrastructure_cases:
+                    final_outcome = "ENVIRONMENT_FAILURE"
+                    final_exit = 2
+                    priority = [
+                        "MONITOR_FAILED",
+                        "CLEANUP_FAILED",
+                        "CREDENTIAL_SCRUB_FAILED",
+                        "SESSION_CLEANUP_FAILED",
+                        "DESCENDANT_CLEANUP_FAILED",
+                    ]
+                    codes = [
+                        case["error_code"]
+                        for case in infrastructure_cases
+                        if case.get("status") != "PASS"
+                    ]
+                    final_reason = next(
+                        (code for code in priority if code in codes),
+                        "CLEANUP_FAILED",
+                    )
+        else:
+            normalized_child_exit = (
+                child_status
+                if child_status is not None and 1 <= child_status <= 123
+                else (0 if child_status == 0 else 3)
+            )
+            if monitor_failure:
+                final_outcome = "ENVIRONMENT_FAILURE"
+                final_exit = 2
+                final_reason = "MONITOR_FAILED"
+            elif normalized_child_exit == 0:
+                if infrastructure_cases:
+                    final_outcome = "ENVIRONMENT_FAILURE"
+                    final_exit = 2
+                    final_reason = "CLEANUP_FAILED"
+                else:
+                    final_outcome = "UNKNOWN"
+                    final_exit = 3
+                    final_reason = "CHILD_EVIDENCE_MISSING"
+            else:
+                final_outcome = "UNKNOWN"
+                final_exit = normalized_child_exit
+                final_reason = "CHILD_EVIDENCE_MISSING"
+        if final_outcome == "PASS":
+            if final_exit != 0 or infrastructure_cases or stage_dir is None:
+                final_outcome = "ENVIRONMENT_FAILURE"
+                final_exit = 2
+                final_reason = "CLEANUP_FAILED"
+        elif final_exit < 1 or final_exit > 123:
+            final_outcome = "UNKNOWN"
+            final_exit = 3
+            final_reason = "ABNORMAL_SUPERVISOR_EXIT"
+        if infrastructure_cases or final_outcome != "PASS":
+            print(
+                f"fixture-supervisor: RESULT: outcome={final_outcome} "
+                f"exit_code={final_exit} reason={final_reason}",
+                file=sys.stderr,
+            )
+        if artifact_enabled and artifact_api is not None and artifact_raw:
+            try:
+                artifact_api.write_result(
+                    artifact_raw,
+                    final_outcome,
+                    final_exit,
+                    final_reason,
+                    merged_cases or None,
+                )
+            except Exception as exc:
+                if exc.__class__.__name__ == "ArtifactError":
+                    print(
+                        "fixture-supervisor: PUBLICATION_CONFLICT: "
+                        "sanitized result artifact could not be published",
+                        file=sys.stderr,
+                    )
+                else:
+                    print(
+                        "fixture-supervisor: PUBLICATION_FAILED: "
+                        "sanitized result artifact write failed",
+                        file=sys.stderr,
+                    )
+                if final_exit == 0:
+                    final_exit = 2
+        if lock is not None:
+            lock.release()
+    return final_exit
 
 
 def _run_in_worker(capability: str | Path, binary: str, args: Sequence[str]) -> int:
@@ -2358,6 +3663,36 @@ def _has_provider(capability: str | Path) -> int:
     return 0 if isinstance(provider, dict) and isinstance(provider.get("id"), str) else 1
 
 
+def _load_provider_credentials(session_dir: Path, cap: Mapping[str, Any]) -> dict[str, str]:
+    path = session_dir / "provider-credentials.json"
+    _private_regular(path, RESULT_MAX_BYTES)
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise FixtureError(
+            "PROVIDER_CREDENTIALS_UNAVAILABLE",
+            "provider attachment credentials are unavailable",
+        ) from exc
+    if (
+        not isinstance(payload, dict)
+        or set(payload) != {"version", "session_id", "access", "secret"}
+        or payload.get("version") != 1
+        or payload.get("session_id") != cap.get("session_id")
+    ):
+        raise FixtureError(
+            "PROVIDER_CREDENTIALS_INVALID",
+            "provider attachment credentials are invalid",
+        )
+    access = payload.get("access")
+    secret = payload.get("secret")
+    if not isinstance(access, str) or not isinstance(secret, str) or not access or not secret:
+        raise FixtureError(
+            "PROVIDER_CREDENTIALS_INVALID",
+            "provider attachment credentials are malformed",
+        )
+    return {"access": access, "secret": secret}
+
+
 def _attach_provider(capability: str | Path, env_out: Path) -> int:
     cap, state, session_dir = validate_capability(capability)
     provider_record = state.get("containers", {}).get("provider")
@@ -2369,12 +3704,13 @@ def _attach_provider(capability: str | Path, env_out: Path) -> int:
         or not isinstance(provider, dict)
     ):
         raise FixtureError("PROVIDER_BOUNDARY_UNVERIFIED", "no verified parent provider is reserved")
+    credentials = _load_provider_credentials(session_dir, cap)
     expected = {
         "QUERVANT_RUSTFS_ENDPOINT": provider.get("endpoint_host"),
         "QUERVANT_RUSTFS_REGION": provider.get("region"),
         "QUERVANT_RUSTFS_BUCKET": provider.get("bucket"),
-        "QUERVANT_RUSTFS_ACCESS_KEY": provider.get("access"),
-        "QUERVANT_RUSTFS_SECRET_KEY": provider.get("secret"),
+        "QUERVANT_RUSTFS_ACCESS_KEY": credentials["access"],
+        "QUERVANT_RUSTFS_SECRET_KEY": credentials["secret"],
     }
     supplied_present = any(
         os.environ.get(key) not in (None, "") for key in expected
@@ -2387,14 +3723,14 @@ def _attach_provider(capability: str | Path, env_out: Path) -> int:
                     "supplied provider does not match the verified parent reservation",
                 )
     values = {
-        "RUSTFS_ACCESS_KEY": str(provider.get("access", "")),
-        "RUSTFS_SECRET_KEY": str(provider.get("secret", "")),
+        "RUSTFS_ACCESS_KEY": credentials["access"],
+        "RUSTFS_SECRET_KEY": credentials["secret"],
         "RUSTFS_PORT": str(provider.get("port", "")),
         "QUERVANT_RUSTFS_ENDPOINT": str(provider.get("endpoint_host", "")),
         "QUERVANT_RUSTFS_REGION": str(provider.get("region", "")),
         "QUERVANT_RUSTFS_BUCKET": str(provider.get("bucket", "")),
-        "QUERVANT_RUSTFS_ACCESS_KEY": str(provider.get("access", "")),
-        "QUERVANT_RUSTFS_SECRET_KEY": str(provider.get("secret", "")),
+        "QUERVANT_RUSTFS_ACCESS_KEY": credentials["access"],
+        "QUERVANT_RUSTFS_SECRET_KEY": credentials["secret"],
         "QUERVANT_FIXTURE_WORKER_ENDPOINT": str(provider.get("endpoint_worker", "")),
     }
     _write_env_file(env_out, values)
@@ -2503,10 +3839,12 @@ def _cli(argv: Sequence[str]) -> int:
             result = verify_cleanup(args.capability)
             if not result["ok"]:
                 residual = result["residual"]
+                detail = "; ".join(result.get("failures", [])[:4])
                 print(
                     "fixture-supervisor: CLEANUP_FAILED: residual resources "
                     f"containers={len(residual['containers'])} volumes={len(residual['volumes'])} "
-                    f"residual_bytes={result['residual_bytes']}",
+                    f"residual_bytes={result['residual_bytes']}"
+                    + (f" failures={detail}" if detail else ""),
                     file=sys.stderr,
                 )
                 return 2

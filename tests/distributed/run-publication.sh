@@ -49,12 +49,33 @@ artifact_dir=""
 standalone_artifact_dir=""
 child_artifact_arg=""
 work=""
+case_log_overflow=0
+readonly CASE_LOG_MAX_BYTES=65536
 
 record_case() {
   local case_id="$1" status="$2" error_code="${3:-}" source="$4" context="${5:-}"
   [[ -n "$case_log" ]] || return 0
-  printf '%s\t%s\t%s\t%s\t%s\n' \
-    "$case_id" "$status" "$error_code" "$source" "$context" >> "$case_log"
+  local line existing
+  line="$(printf '%s\t%s\t%s\t%s\t%s\n' \
+    "$case_id" "$status" "$error_code" "$source" "$context")"
+  existing="$(wc -c < "$case_log" 2>/dev/null || printf '65536')"
+  if [[ "$existing" =~ ^[0-9]+$ ]] && (( existing + ${#line} > CASE_LOG_MAX_BYTES )); then
+    case_log_overflow=1
+    printf 'run-publication.sh: private case evidence exceeds its byte bound\n' >&2
+    return 0
+  fi
+  printf '%s\n' "$line" >> "$case_log"
+}
+append_case_log_text() {
+  local text="$1" existing bytes
+  existing="$(wc -c < "$case_log" 2>/dev/null || printf '65536')"
+  bytes="$(printf '%s\n' "$text" | wc -c 2>/dev/null || printf '65536')"
+  if [[ ! "$existing" =~ ^[0-9]+$ || ! "$bytes" =~ ^[0-9]+$ ]]     || (( existing + bytes > CASE_LOG_MAX_BYTES )); then
+    case_log_overflow=1
+    printf 'run-publication.sh: private case evidence exceeds its byte bound\n' >&2
+    return 1
+  fi
+  printf '%s\n' "$text" >> "$case_log"
 }
 fail() {
   printf 'run-publication.sh: %s\n' "$*" >&2
@@ -158,6 +179,11 @@ finish_exit() {
       exit_code=2
     fi
   fi
+  if [[ "$case_log_overflow" -ne 0 && "$outcome" == "PASS" ]]; then
+    outcome="TEST_FAILURE"
+    reason="CASE_EVIDENCE_BOUND"
+    exit_code=1
+  fi
   local write_status=0
   if [[ -s "$case_log" ]]; then
     python3 tests/qa/run_artifact.py write-result \
@@ -205,7 +231,19 @@ if ! case_log="$(umask 077 && mktemp "${TMPDIR:-/tmp}/quervant-publication-cases
   exit 2
 fi
 chmod 600 "$case_log" || true
-if [[ -n "${CODEGRINDER_CHECK_ARTIFACT_DIR:-}" ]]; then
+stage_dir="${QUERVANT_FIXTURE_STAGE_DIR:-}"
+early_supervised=0
+if [[ -n "${QUERVANT_FIXTURE_ACTIVE:-}" && "${QUERVANT_FIXTURE_LEGACY_EXTERNAL:-0}" != "1" ]]; then
+  early_supervised=1
+fi
+if [[ "$early_supervised" == "1" && -n "$stage_dir" ]]; then
+  artifact_dir="$stage_dir"
+  if ! python3 tests/qa/run_artifact.py validate-dir "$artifact_dir"; then
+    rm -f -- "$case_log" || true
+    printf 'run-publication.sh: staged artifact directory is not private\n' >&2
+    exit 2
+  fi
+elif [[ -n "${CODEGRINDER_CHECK_ARTIFACT_DIR:-}" ]]; then
   artifact_dir="${CODEGRINDER_CHECK_ARTIFACT_DIR}"
   if ! python3 tests/qa/run_artifact.py validate-dir "$artifact_dir"; then
     rm -f -- "$case_log" || true
@@ -759,7 +797,7 @@ if [[ "$child_status" -ne 0 ]]; then
     exit 3
   fi
   if [[ "$child_cases_valid" -eq 1 ]]; then
-    printf '%s\n' "$child_cases_text" >> "$case_log"
+    append_case_log_text "$child_cases_text" || true
   fi
   record_case "rustfs_child_${mode}" FAIL "CHILD_EXIT_${child_status}" "tests/distributed/run-publication.sh" "delegated real-service runner failed"
   printf 'run-publication.sh: delegated RustFS child failed with status %s (outcome=%s reason=%s)\n' \
@@ -866,7 +904,7 @@ if ! validate_delegated_roster "$mode" "${expected_roster[@]}"; then
   printf 'run-publication.sh: delegated child case roster is incomplete or unexpected\n' >&2
   exit 1
 fi
-printf '%s\n' "$child_cases_text" >> "$case_log"
+append_case_log_text "$child_cases_text" || true
 record_case "rustfs_child_${mode}" PASS "" "tests/distributed/run-publication.sh" "delegated real-service runner passed"
 case "$mode" in
   integration-smoke)

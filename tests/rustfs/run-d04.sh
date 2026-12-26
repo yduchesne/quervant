@@ -339,12 +339,23 @@ readiness_config=""
 owned_project=0
 runtime=""
 project=""
+case_log_overflow=0
+readonly CASE_LOG_MAX_BYTES=65536
+readonly CAPTURE_MAX_BYTES=1048576
 
 record_case() {
   local case_id="$1" status="$2" error_code="${3:-}" source="$4" context="${5:-}"
   [[ -n "$case_log" ]] || return 0
-  printf '%s\t%s\t%s\t%s\t%s\n' \
-    "$case_id" "$status" "$error_code" "$source" "$context" >> "$case_log"
+  local line existing
+  line="$(printf '%s\t%s\t%s\t%s\t%s\n' \
+    "$case_id" "$status" "$error_code" "$source" "$context")"
+  existing="$(wc -c < "$case_log" 2>/dev/null || printf '65536')"
+  if [[ "$existing" =~ ^[0-9]+$ ]] && (( existing + ${#line} > CASE_LOG_MAX_BYTES )); then
+    case_log_overflow=1
+    printf '[rustfs-d04] ERROR: private case evidence exceeds its byte bound\n' >&2
+    return 0
+  fi
+  printf '%s\n' "$line" >> "$case_log"
 }
 result_failure() {
   local kind="$1" reason="$2" code="$3"
@@ -466,6 +477,11 @@ finish_exit() {
       exit_code=2
     fi
   fi
+  if [[ "$case_log_overflow" -ne 0 && "$outcome" == "PASS" ]]; then
+    outcome="TEST_FAILURE"
+    reason="CASE_EVIDENCE_BOUND"
+    exit_code=1
+  fi
   local write_status=0
   if [[ -s "$case_log" ]]; then
     python3 "${REPO_ROOT}/tests/qa/run_artifact.py" write-result \
@@ -503,14 +519,18 @@ run_sanitized() {
 run_sanitized_capture() {
   local -a pipeline_status
   local filter_status
-  : > "$capture_file"
   set +e
-  "$@" 2>&1 | python3 "${REPO_ROOT}/tests/qa/run_artifact.py" filter-output > "$capture_file"
+  "$@" 2>&1 | python3 "${REPO_ROOT}/tests/qa/run_artifact.py" filter-output \
+    --capture "$capture_file" --max-bytes "$CAPTURE_MAX_BYTES"
   pipeline_status=("${PIPESTATUS[@]}")
   set -e
   capture_child_status="${pipeline_status[0]:-1}"
   filter_status="${pipeline_status[1]:-1}"
-  capture_output="$(<"$capture_file")"
+  if [[ -f "$capture_file" ]]; then
+    capture_output="$(<"$capture_file")"
+  else
+    capture_output=""
+  fi
   if [[ "$filter_status" -ne 0 ]]; then
     capture_filter_failed=1
     printf '[rustfs-d04] ERROR: sanitized output filter failed (status %s)\n' "$filter_status" >&2
@@ -804,7 +824,25 @@ while [[ "$#" -gt 0 ]]; do
       ;;
   esac
 done
-if [[ -n "${CODEGRINDER_CHECK_ARTIFACT_DIR:-}" ]]; then
+if [[ -n "${QUERVANT_FIXTURE_ACTIVE:-}" && "${QUERVANT_FIXTURE_LEGACY_EXTERNAL:-0}" != "1" ]]; then
+  fixture_supervised=1
+fi
+stage_dir="${QUERVANT_FIXTURE_STAGE_DIR:-}"
+if [[ "$fixture_supervised" == "1" && -n "$child_artifact_arg" ]]; then
+  artifact_dir="$child_artifact_arg"
+  if ! python3 "${REPO_ROOT}/tests/qa/run_artifact.py" validate-dir "$artifact_dir"; then
+    cleanup_artifact_temp
+    printf '[rustfs-d04] ERROR: --artifact-dir is not an owned private directory\n' >&2
+    exit 2
+  fi
+elif [[ "$fixture_supervised" == "1" && -n "$stage_dir" ]]; then
+  artifact_dir="$stage_dir"
+  if ! python3 "${REPO_ROOT}/tests/qa/run_artifact.py" validate-dir "$artifact_dir"; then
+    cleanup_artifact_temp
+    printf '[rustfs-d04] ERROR: staged artifact directory is not private\n' >&2
+    exit 2
+  fi
+elif [[ -n "${CODEGRINDER_CHECK_ARTIFACT_DIR:-}" ]]; then
   artifact_dir="${CODEGRINDER_CHECK_ARTIFACT_DIR}"
   if ! python3 "${REPO_ROOT}/tests/qa/run_artifact.py" validate-dir "$artifact_dir"; then
     cleanup_artifact_temp
@@ -831,9 +869,6 @@ trap finish_exit EXIT
 trap 'result_outcome="UNKNOWN"; result_reason="INTERRUPTED"; result_exit=3; exit 3' TERM INT
 if [[ "$usage_error" -eq 1 ]]; then
   usage_fail "$usage_text"
-fi
-if [[ -n "${QUERVANT_FIXTURE_ACTIVE:-}" && "${QUERVANT_FIXTURE_LEGACY_EXTERNAL:-0}" != "1" ]]; then
-  fixture_supervised=1
 fi
 
 required_env=(
@@ -871,14 +906,15 @@ cleanup() {
         cleanup_status=1
       fi
     fi
+    if [[ -n "$fixture_env_file" ]]; then
+      rm -f "${fixture_env_file}" || cleanup_status=1
+      [[ ! -e "${fixture_env_file}" && ! -L "${fixture_env_file}" ]] || cleanup_status=1
+    fi
     if [[ "${fixture_provider_reused:-0}" != "1" ]]; then
       if ! python3 "${REPO_ROOT}/tests/fixture/supervisor.py" verify-cleanup \
         --capability "${QUERVANT_FIXTURE_CAPABILITY}"; then
         cleanup_status=1
       fi
-    fi
-    if [[ -n "$fixture_env_file" ]]; then
-      rm -f "${fixture_env_file}" || cleanup_status=1
     fi
   elif [[ "$owned_project" == "1" && -n "$runtime" && -n "$project" ]]; then
     log "stopping and removing only the owned RustFS project ${project}"
@@ -1000,10 +1036,14 @@ curl_escape() {
   value="${value//\"/\\\"}"
   printf '%s' "$value"
 }
-printf 'silent\nshow-error\nmax-time = 5\nretry = 0\nuser = "%s"\naws-sigv4 = "%s"\nurl = "%s/"\n' \
+readiness_payload="$(printf 'silent\nshow-error\nmax-time = 5\nretry = 0\nuser = "%s"\naws-sigv4 = "%s"\nurl = "%s/"\n' \
   "$(curl_escape "${QUERVANT_RUSTFS_ACCESS_KEY}:${QUERVANT_RUSTFS_SECRET_KEY}")" \
   "$(curl_escape "aws:amz:${QUERVANT_RUSTFS_REGION}:s3")" \
-  "$(curl_escape "${QUERVANT_RUSTFS_ENDPOINT}")" > "$readiness_config"
+  "$(curl_escape "${QUERVANT_RUSTFS_ENDPOINT}")")"
+if [[ "${#readiness_payload}" -gt 4096 ]]; then
+  RESULT_REASON=READINESS_CONFIG_BOUND env_fail "fixture readiness configuration exceeds its bound"
+fi
+printf '%s' "$readiness_payload" > "$readiness_config"
 
 log "waiting for the S3 API health and authenticated readiness"
 ready=0

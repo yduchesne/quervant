@@ -460,77 +460,132 @@ def write_result(
         os.close(dir_fd)
 
 
-def filter_output_stream() -> int:
+DEFAULT_CAPTURE_BYTES = 1_048_576
+
+
+def filter_output_stream(
+    *, capture_path: str | None = None, max_bytes: int | None = None
+) -> int:
     """Stream child output, emitting only bounded allowlisted safe lines.
 
     Lines are drained incrementally with bounded per-line memory and a bounded
     number of emitted records.  Arbitrary child output, credentials and secret
-    markers never reach retained stdout/stderr or persisted evidence.
+    markers never reach retained stdout/stderr or persisted evidence.  When a
+    capture path is supplied every byte is counted before writing and an
+    over-limit stream fails without writing any excess byte.
     """
     stdin = sys.stdin.buffer
     stdout = sys.stdout
     emitted = 0
     suppressed = False
+    limit = DEFAULT_CAPTURE_BYTES if max_bytes is None else max_bytes
+    if not isinstance(limit, int) or isinstance(limit, bool) or limit < 1:
+        raise ArtifactError("capture byte limit is invalid")
+    capture_fd: int | None = None
+    written = 0
+    if capture_path is not None:
+        try:
+            info = os.lstat(capture_path)
+        except OSError as error:
+            raise ArtifactError("capture destination is unavailable") from error
+        if (
+            stat.S_ISLNK(info.st_mode)
+            or not stat.S_ISREG(info.st_mode)
+            or info.st_uid != os.geteuid()
+            or info.st_nlink != 1
+        ):
+            raise ArtifactError("capture destination is not private regular data")
+        capture_fd = os.open(
+            capture_path,
+            os.O_WRONLY | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0),
+        )
+        try:
+            os.fchmod(capture_fd, 0o600)
+        except OSError:
+            pass
+
+    def write_line(line: str) -> None:
+        nonlocal written
+        encoded = (line + "\n").encode("utf-8")
+        if capture_fd is not None:
+            if written + len(encoded) > limit:
+                raise ArtifactError("capture output exceeds its byte bound")
+            view = memoryview(encoded)
+            while view:
+                count = os.write(capture_fd, view)
+                if count <= 0:
+                    raise ArtifactError("capture write failed")
+                view = view[count:]
+                written += count
+        else:
+            stdout.write(line + "\n")
 
     def emit(line: str) -> None:
         nonlocal emitted, suppressed
         if emitted < MAX_STREAM_EMIT:
-            stdout.write(line + "\n")
+            write_line(line)
             emitted += 1
         else:
             suppressed = True
 
-    while True:
-        chunk = stdin.readline(MAX_STREAM_LINE + 2)
-        if not chunk:
-            break
-        if not chunk.endswith(b"\n") and len(chunk) >= MAX_STREAM_LINE + 2:
-            while True:
-                tail = stdin.readline(4096)
-                if not tail or tail.endswith(b"\n"):
-                    break
-            continue
-        raw = chunk.rstrip(b"\r\n")
-        if len(raw) > MAX_STREAM_LINE:
-            continue
-        try:
-            line = raw.decode("ascii")
-        except UnicodeDecodeError:
-            continue
-        case_match = STREAM_CASE_RE.fullmatch(line)
-        if case_match is not None:
-            emit(f"test {case_match.group(1)} ... {case_match.group(2)}")
-            continue
-        list_match = STREAM_LIST_RE.fullmatch(line)
-        if list_match is not None:
-            emit(f"{list_match.group(1)}: test")
-            continue
-        result_match = STREAM_RESULT_RE.fullmatch(line)
-        if result_match is not None:
-            emit(
-                "test result: "
-                f"{result_match.group(1)}. {result_match.group(2)} passed; "
-                f"{result_match.group(3)} failed; {result_match.group(4)} ignored; "
-                f"{result_match.group(5)} measured; {result_match.group(6)} filtered out"
-            )
-            continue
-        panic_match = PANIC_LOCATION_RE.fullmatch(line)
-        if panic_match is not None:
-            path = panic_match.group(1)
-            if (
-                len(path) <= MAX_SOURCE
-                and all(
-                    part not in ("", ".", "..") for part in path.split("/")
-                )
-            ):
+    try:
+        while True:
+            chunk = stdin.readline(MAX_STREAM_LINE + 2)
+            if not chunk:
+                break
+            if not chunk.endswith(b"\n") and len(chunk) >= MAX_STREAM_LINE + 2:
+                while True:
+                    tail = stdin.readline(4096)
+                    if not tail or tail.endswith(b"\n"):
+                        break
+                continue
+            raw = chunk.rstrip(b"\r\n")
+            if len(raw) > MAX_STREAM_LINE:
+                continue
+            try:
+                line = raw.decode("ascii")
+            except UnicodeDecodeError:
+                continue
+            case_match = STREAM_CASE_RE.fullmatch(line)
+            if case_match is not None:
+                emit(f"test {case_match.group(1)} ... {case_match.group(2)}")
+                continue
+            list_match = STREAM_LIST_RE.fullmatch(line)
+            if list_match is not None:
+                emit(f"{list_match.group(1)}: test")
+                continue
+            result_match = STREAM_RESULT_RE.fullmatch(line)
+            if result_match is not None:
                 emit(
-                    "panic-location "
-                    f"{path}:{panic_match.group(2)}:{panic_match.group(3)}"
+                    "test result: "
+                    f"{result_match.group(1)}. {result_match.group(2)} passed; "
+                    f"{result_match.group(3)} failed; {result_match.group(4)} ignored; "
+                    f"{result_match.group(5)} measured; {result_match.group(6)} filtered out"
                 )
-    if suppressed:
-        stdout.write("output sanitized: additional lines suppressed\n")
-    stdout.flush()
-    return 0
+                continue
+            panic_match = PANIC_LOCATION_RE.fullmatch(line)
+            if panic_match is not None:
+                path = panic_match.group(1)
+                if (
+                    len(path) <= MAX_SOURCE
+                    and all(
+                        part not in ("", ".", "..") for part in path.split("/")
+                    )
+                ):
+                    emit(
+                        "panic-location "
+                        f"{path}:{panic_match.group(2)}:{panic_match.group(3)}"
+                    )
+        if suppressed:
+            write_line("output sanitized: additional lines suppressed")
+        if capture_fd is not None:
+            os.fsync(capture_fd)
+        else:
+            stdout.flush()
+        return 0
+    finally:
+        if capture_fd is not None:
+            os.close(capture_fd)
 
 
 def _parse_args(argv: list[str]) -> argparse.Namespace:
@@ -538,7 +593,9 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     sub = parser.add_subparsers(dest="command", required=True)
     validate = sub.add_parser("validate-dir")
     validate.add_argument("directory")
-    sub.add_parser("filter-output")
+    filter_parser = sub.add_parser("filter-output")
+    filter_parser.add_argument("--capture")
+    filter_parser.add_argument("--max-bytes", type=int)
     read_result_parser = sub.add_parser("read-result")
     read_result_parser.add_argument("--dir", required=True)
     emit_cases_parser = sub.add_parser("emit-cases")
@@ -562,7 +619,9 @@ def main(argv: list[str] | None = None) -> int:
             os.close(fd)
             return 0
         if args.command == "filter-output":
-            return filter_output_stream()
+            return filter_output_stream(
+                capture_path=args.capture, max_bytes=args.max_bytes
+            )
         if args.command == "read-result":
             result = read_result(args.dir)
             print(

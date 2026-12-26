@@ -716,8 +716,8 @@ class T3RunnerLifecycleTests(unittest.TestCase):
             self.assertNotIn("RUSTFS_SECRET_KEY", proc.stdout + proc.stderr)
             log = Path(env["FAKE_RUNTIME_LOG"]).read_text(encoding="utf-8")
             self.assertIn("run -d", log)
-            self.assertIn("rm -f fake-worker", log)
-            self.assertLess(log.index("rm -f fake-worker"), log.index("rm -f fake-provider"))
+            self.assertIn("rm -f -v fake-worker", log)
+            self.assertLess(log.index("rm -f -v fake-worker"), log.index("rm -f -v fake-provider"))
 
             # Nonzero native test status propagates as UNKNOWN, never PASS.
             env, art, _bin, _tmp = self._setup(base / "native-fail", QA_FAIL_RUN="1")
@@ -776,7 +776,7 @@ class T3RunnerLifecycleTests(unittest.TestCase):
             state = json.loads(Path(env["FAKE_RUNTIME_STATE"]).read_text(encoding="utf-8"))
             self.assertEqual(state["containers"], {})
             log = Path(env["FAKE_RUNTIME_LOG"]).read_text(encoding="utf-8")
-            self.assertLess(log.index("rm -f fake-worker"), log.index("rm -f fake-provider"))
+            self.assertLess(log.index("rm -f -v fake-worker"), log.index("rm -f -v fake-provider"))
 
             # Cleanup failure cannot become PASS and reports the residual.
             env, art, _bin, _tmp = self._setup(
@@ -933,9 +933,10 @@ class T3RunnerLifecycleTests(unittest.TestCase):
             )
             self.assertEqual(proc.returncode, 2, proc.stderr)
             self.assertIn("STALE_OWNED_RESOURCE", proc.stderr)
+            result = assert_result_schema(self, art, "ENVIRONMENT_FAILURE", 2)
+            self.assertEqual(result["reason_code"], "STALE_OWNED_RESOURCE")
             log = Path(env["FAKE_RUNTIME_LOG"]).read_text(encoding="utf-8")
             self.assertNotIn("run -d", log)
-            self.assertFalse((art / "result.json").exists())
 
     def test_t3_nested_child_cannot_mint_reservation(self) -> None:
         env = cleanup_env({"QUERVANT_FIXTURE_ACTIVE": "1"})
@@ -1018,12 +1019,23 @@ class T3RunnerLifecycleTests(unittest.TestCase):
             (pre / "tests" / "qa").symlink_to(ROOT / "tests" / "qa")
             (pre / "tests" / "etcd").symlink_to(ROOT / "tests" / "etcd")
             original = subprocess.run(
-                ["git", "-C", str(ROOT), "show", "HEAD:tests/rustfs/run-d04.sh"],
+                [
+                    "git",
+                    "-C",
+                    str(ROOT),
+                    "show",
+                    "142da822fa785080a4a4a6a9254d6377fbf9700e:tests/rustfs/run-d04.sh",
+                ],
                 capture_output=True,
                 text=True,
                 check=True,
             ).stdout
             self.assertIn("down -v --remove-orphans >/dev/null 2>&1 || true", original)
+            current_source = RUN_D04.read_text(encoding="utf-8")
+            self.assertNotIn(
+                "down -v --remove-orphans >/dev/null 2>&1 || true",
+                current_source,
+            )
             prefix_runner = pre / "tests" / "rustfs" / "run-d04.sh"
             prefix_runner.write_text(original, encoding="utf-8")
             prefix_runner.chmod(0o755)

@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -1914,9 +1915,9 @@ class StandardWorkflowContractTests(unittest.TestCase):
             rustc.chmod(0o755)
             curl = bin_dir / "curl"
             curl.write_text(
-                "#!/usr/bin/env bash\n"
-                'out=""\nwhile [[ $# -gt 0 ]]; do if [[ "$1" == "--output" ]]; then out="$2"; shift 2; continue; fi; shift; done\n'
-                '[[ -n "$out" ]] && printf archive > "$out"\nexit 0\n',
+                f"#!{sys.executable}\n"
+                "import runpy, sys\n"
+                f"runpy.run_path({str(ROOT / 'tests' / 'qa' / 'etcd_fake_curl.py')!r}, run_name='__main__')\n",
                 encoding="utf-8",
             )
             curl.chmod(0o755)
@@ -2394,14 +2395,7 @@ fi
 exec "{sys.executable}" "$@"
 ''')
             stub("protoc", 'echo "libprotoc 31.1"\n')
-            stub("curl", r'''
-out=""
-while [[ $# -gt 0 ]]; do
-  if [[ "$1" == "--output" ]]; then out="$2"; shift 2; continue; fi
-  shift
-done
-printf 'archive' > "$out"
-''')
+            stub("curl", f'''exec "{sys.executable}" "{ROOT / 'tests' / 'qa' / 'etcd_fake_curl.py'}"''')
             stub("sha256sum", 'exit 0\n')
             stub("stat", r'''
 if [[ "$*" == *"-c %s"* ]]; then echo 25282039; else /usr/bin/stat "$@"; fi
@@ -3107,9 +3101,9 @@ chmod +x "$dir/etcd" "$dir/etcdctl"
             rustc.chmod(0o755)
             curl = bin_dir / "curl"
             curl.write_text(
-                "#!/usr/bin/env bash\n"
-                'out=""\nwhile [[ $# -gt 0 ]]; do if [[ "$1" == "--output" ]]; then out="$2"; shift 2; continue; fi; shift; done\n'
-                '[[ -n "$out" ]] && printf archive > "$out"\nexit 0\n',
+                f"#!{sys.executable}\n"
+                "import runpy, sys\n"
+                f"runpy.run_path({str(ROOT / 'tests' / 'qa' / 'etcd_fake_curl.py')!r}, run_name='__main__')\n",
                 encoding="utf-8",
             )
             curl.chmod(0o755)
@@ -3312,6 +3306,370 @@ chmod +x "$dir/etcd" "$dir/etcdctl"
             self.assertIn("failed with status 42", failed.stderr)
             self.assertEqual(list(tmp.iterdir()), [])
 
+
+    def test_direct_ci_runner_proves_exact_native_selections(self) -> None:
+        mapping = {
+            ("quervant-objectstore", "pr13_s3_rustfs", ""): [
+                "s01_concurrent_if_absent_single_winner",
+                "s02_concurrent_if_match_single_winner",
+                "s03_read_after_write_exact_bytes",
+                "s04_exact_ranged_read",
+                "s08_existing_identical_and_different",
+                "s09_rejects_oversize_before_network",
+                "s10_unqualified_endpoint_fails_closed",
+                "s11_delete_is_idempotent",
+            ],
+            ("quervant-objectstore", "pr13_proxy_rustfs", ""): [
+                "h01_transparent_proxy_preserves_signed_cas_and_ranges",
+                "h02_truncated_ranged_response_is_a_typed_failure",
+                "h03_ranged_request_returning_200_is_rejected",
+                "h04_invalid_content_range_is_rejected",
+                "h06_transient_503_then_success",
+            ],
+            ("quervant-core", "pr13_remote", ""): [
+                "real::a3_r01_split_postings_rustfs_cold_reopen",
+                "real::rustfs_write_cold_open_query_and_restart",
+                "real::rustfs_ranged_segment_transfer_matches_whole",
+                "real::rustfs_stale_writer_cannot_overwrite_current",
+                "real::a5_r01_adaptive_postings_rustfs_cold_reopen",
+            ],
+            ("quervant-core", "pr13_oracle", ""): ["o01_o02_o03_o09_o10_real_rustfs"],
+            ("quervant-core", "pr13_oracle_geo", ""): ["o04_o05_o06_real_rustfs"],
+            ("quervant-core", "pr15g_a_rustfs", ""): [
+                "ga_i07_real_rustfs_cold_bootstrap_typed_sort_and_warm_reread"
+            ],
+            ("quervant-core", "pr15g_b_rustfs", ""): [
+                "gb_r01_real_rustfs_cold_bootstrap_selected_access",
+                "perf07a_rf01_real_rustfs_multi_hit_cold_and_warm_projection",
+                "perf07b_rf01_real_rustfs_lexical_cold_and_warm",
+                "perf07c_rf01_real_rustfs_effective_live_pit_mutations",
+                "perf07d_rf01_real_rustfs_demand_cold_and_pit",
+                "perf07e_rf01_real_rustfs_postings_detail_lifecycle",
+                "perf07f_rf01_real_rustfs_bounded_execution_lifecycle",
+                "perf07h_rf01_real_rustfs_sort_bound_lifecycle",
+            ],
+            ("quervant-core", "pr15g_c_rustfs", ""): [
+                "gc_r01_real_rustfs_cold_bootstrap_fused_query_and_warm_reuse"
+            ],
+            ("quervant-core", "pr15g_d_rustfs", ""): [
+                "gd_r01_real_rustfs_cold_bootstrap_miss_and_present"
+            ],
+            ("quervant-core", "perf06_b1_rustfs", ""): [
+                "b1_r01_cold_shared_ordinals_and_pit"
+            ],
+            ("quervant-core", "m1_batches", ""): [
+                "m1_v04_real_rustfs_batch_replay_and_generation_consistency"
+            ],
+            ("quervant-core", "pr15i_a_rustfs", ""): [
+                "r01_v3_cold_bootstrap_after_workspace_delete",
+                "r02_v3_batch_replay_after_restart",
+                "r03_v3_compaction_and_pit",
+                "r04_v3_missing_sidecar_fails_closed",
+            ],
+            ("quervant-core", "pr15i_b_rustfs", ""): [
+                "r01_v2_cold_bootstrap_after_workspace_delete",
+                "r02_v2_pit_and_compaction_across_generations",
+                "r03_withheld_segment_fails_closed",
+                "r04_failure_before_current_keeps_previous_generation",
+                "r05_uncached_reader_validates_remote_v2_segment",
+                "r06_repeated_cold_bootstrap_has_no_stale_certificate",
+            ],
+            ("quervant-core", "m2_patches", ""): [
+                "m2_v04_real_rustfs_patch_reopen_replay"
+            ],
+            ("quervant-core", "m3_delete_by_query", ""): [
+                "m3_t24_real_rustfs_delete_by_query_reopen_and_replay"
+            ],
+            ("quervant-core", "m5_mutation_qualification", ""): [
+                "m5_t43_real_rustfs_mutation_qualification"
+            ],
+            ("quervant-core", "pr13_remote_proxy", ""): [
+                "h06_segment_transient_503_is_retried",
+                "h07_persistent_503_exhausts_attempts",
+                "h10_cas_applied_response_dropped_reconciles",
+                "h11_cas_blocked_then_timeout_requires_recovery",
+                "h12_concurrent_stale_writers_one_winner",
+                "h08_nontransient_403_is_not_retried",
+                "h09_cancel_during_delayed_get_publishes_nothing",
+            ],
+            ("quervant-core", "pr13_crash_rustfs", "k0"): [
+                "k01_crash_after_segment_before_state",
+                "k02_crash_after_state_before_manifest",
+                "k03_crash_after_manifest_before_current",
+                "k04_crash_after_cas_before_ack",
+            ],
+            ("quervant-core", "pr13_crash_rustfs", "k05"): [
+                "k05_crash_during_partial_ranged_download"
+            ],
+        }
+        script_source = (ROOT / "tests" / "rustfs" / "run-ci-supervised.sh").read_text(
+            encoding="utf-8"
+        )
+        for cases in mapping.values():
+            for case in cases:
+                self.assertIn(case, script_source)
+
+        mapping_json = json.dumps({f"{pkg}|{target}|{flt}": cases for (pkg, target, flt), cases in mapping.items()})
+
+        def build_harness(base: Path) -> tuple[dict, Path, Path]:
+            base.mkdir(mode=0o700, parents=True, exist_ok=True)
+            bin_dir = base / "bin"
+            bin_dir.mkdir()
+            tmp = base / "tmp"
+            tmp.mkdir(mode=0o700)
+            real_python = subprocess.run(
+                ["python3", "-c", "import sys; print(sys.executable)"],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            ).stdout.strip()
+            real_bash = shutil.which("bash")
+            protoc = bin_dir / "protoc"
+            protoc.write_text(
+                f"#!{real_python}\n"
+                "import sys\n"
+                "if sys.argv[1:] == ['--version']:\n"
+                "    print('libprotoc 31.1')\n"
+                "raise SystemExit(0)\n",
+                encoding="utf-8",
+            )
+            protoc.chmod(0o755)
+            python_stub = bin_dir / "python3"
+            python_stub.write_text(
+                f"#!{real_python}\n"
+                "import os, sys\n"
+                "if sys.argv[1:2] == ['tests/etcd/protoc-path.py']:\n"
+                f"    print({str(protoc)!r})\n"
+                "    raise SystemExit(0)\n"
+                f"os.execv({real_python!r}, [{real_python!r}, *sys.argv[1:]])\n",
+                encoding="utf-8",
+            )
+            python_stub.chmod(0o755)
+            cargo_stub = bin_dir / "cargo"
+            cargo_stub.write_text(
+                f"#!{sys.executable}\n"
+                "import json, os, sys\n"
+                f"ROSTER = json.loads({mapping_json!r})\n"
+                "args = sys.argv[1:]\n"
+                "log = os.environ.get('QA_CARGO_LOG')\n"
+                "if log:\n"
+                "    with open(log, 'a', encoding='utf-8') as handle:\n"
+                "        handle.write(' '.join(args) + '\\n')\n"
+                "if args and args[0] == '--version':\n"
+                "    print('cargo 1.98.1 (stub)'); raise SystemExit(0)\n"
+                "if args and args[0] == 'fetch':\n"
+                "    raise SystemExit(0)\n"
+                "if '--no-run' in args:\n"
+                "    raise SystemExit(0)\n"
+                "before = args[:args.index('--')] if '--' in args else args\n"
+                "after = args[args.index('--') + 1:] if '--' in args else []\n"
+                "pkg = before[before.index('-p') + 1] if '-p' in before else ''\n"
+                "target = before[before.index('--test') + 1] if '--test' in before else ''\n"
+                "flt = ''\n"
+                "if '--test' in before:\n"
+                "    idx = before.index('--test') + 2\n"
+                "    if idx < len(before) and not before[idx].startswith('-'):\n"
+                "        flt = before[idx]\n"
+                "key = f'{pkg}|{target}|{flt}'\n"
+                "cases = list(ROSTER.get(key, []))\n"
+                "if not cases:\n"
+                "    print(f'unknown selection {key}', file=sys.stderr); raise SystemExit(64)\n"
+                "mutate = os.environ.get('QA_MUTATE_TARGET', '')\n"
+                "mode = os.environ.get('QA_MUTATE_MODE', '')\n"
+                "active = bool(mutate and mutate in (target, f'{target}:{flt}'))\n"
+                "if '--list' in after:\n"
+                "    listed = list(cases)\n"
+                "    if active and mode == 'discovery_zero': listed = []\n"
+                "    elif active and mode == 'discovery_omit': listed = listed[1:]\n"
+                "    elif active and mode == 'discovery_dup': listed = listed + [listed[0]]\n"
+                "    for name in listed:\n"
+                "        print(f'{name}: test')\n"
+                "    raise SystemExit(0)\n"
+                "if os.environ.get('QA_FAIL_TARGET') == (target if not flt else f'{target}:{flt}'):\n"
+                "    raise SystemExit(int(os.environ.get('QA_FAIL_STATUS', '42')))\n"
+                "if active and mode == 'exec_zero':\n"
+                "    print('test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out')\n"
+                "    raise SystemExit(0)\n"
+                "if active and mode == 'exec_ignored':\n"
+                "    print(f'test {cases[0]} ... ignored')\n"
+                "    print('test result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out')\n"
+                "    raise SystemExit(0)\n"
+                "executed = list(cases)\n"
+                "if active and mode == 'exec_omit': executed = executed[1:]\n"
+                "if active and mode == 'exec_dup': executed = executed + [executed[0]]\n"
+                "if active and mode == 'exec_extra': executed = executed + ['unexpected_extra_case']\n"
+                "for name in executed:\n"
+                "    print(f'test {name} ... ok')\n"
+                "if active and mode == 'exec_malformed_summary':\n"
+                "    print(f'test result: ok. {len(executed)} passed; 0 failed')\n"
+                "else:\n"
+                "    print(f'test result: ok. {len(executed)} passed; 0 failed; 0 ignored; 0 measured; 0 filtered out')\n"
+                "raise SystemExit(0)\n",
+                encoding="utf-8",
+            )
+            cargo_stub.chmod(0o755)
+            bash_stub = bin_dir / "bash"
+            bash_stub.write_text(
+                f"#!{real_python}\n"
+                "import json, os, sys\n"
+                "from pathlib import Path\n"
+                "args = sys.argv[1:]\n"
+                f"REAL_BASH = {real_bash!r}\n"
+                "if args and (args[0].endswith('tests/rustfs/run-d04.sh') or args[0].endswith('tests/distributed/run-publication.sh')):\n"
+                "    if args[0].endswith('tests/rustfs/run-d04.sh'):\n"
+                "        aux = args[args.index('--artifact-dir') + 1] if '--artifact-dir' in args else os.environ.get('QUERVANT_FIXTURE_STAGE_DIR', '')\n"
+                "        case_id = 'd04_delegated_case'\n"
+                "        source = 'tests/rustfs/run-d04.sh'\n"
+                "    else:\n"
+                "        aux = os.environ.get('QUERVANT_FIXTURE_STAGE_DIR', '')\n"
+                "        case_id = 'publication_delegated_case'\n"
+                "        source = 'tests/distributed/run-publication.sh'\n"
+                "    directory = Path(aux)\n"
+                "    mismatch = os.environ.get('QA_CHILD_MISMATCH', '')\n"
+                "    fail = os.environ.get('QA_CHILD_FAIL', '')\n"
+                "    outcome = 'PASS'; exit_code = 0; reason = 'PASSED'\n"
+                "    if mismatch == case_id:\n"
+                "        result = {'version':1,'outcome':'PASS','exit_code':0,'reason_code':'PASSED'}\n"
+                "        (directory / 'result.json').write_text(json.dumps(result,separators=(',',':'))+'\\n')\n"
+                "        os.chmod(directory / 'result.json', 0o600)\n"
+                "        raise SystemExit(7)\n"
+                "    if fail == case_id:\n"
+                "        outcome = 'UNKNOWN'; exit_code = 42; reason = 'CHILD_UNKNOWN'\n"
+                "    result = {'version':1,'outcome':outcome,'exit_code':exit_code,'reason_code':reason}\n"
+                "    rp = directory / 'result.json'\n"
+                "    rp.write_text(json.dumps(result,separators=(',',':'))+'\\n')\n"
+                "    os.chmod(rp, 0o600)\n"
+                "    cases = {'version':1,'cases':[{'id':case_id,'status':'PASS' if exit_code==0 else 'FAIL','error_code':'' if exit_code==0 else f'CHILD_EXIT_{exit_code}','source':source,'context':'oracle'}]}\n"
+                "    cp = directory / 'cases.json'\n"
+                "    cp.write_text(json.dumps(cases,separators=(',',':'))+'\\n')\n"
+                "    os.chmod(cp, 0o600)\n"
+                "    raise SystemExit(exit_code)\n"
+                "os.execv(REAL_BASH, [REAL_BASH, *args])\n",
+                encoding="utf-8",
+            )
+            bash_stub.chmod(0o755)
+            art = base / "artifact"
+            art.mkdir(mode=0o700)
+            os.chmod(art, 0o700)
+            log = base / "cargo.log"
+            env = isolated_runner_env()
+            env.pop("PROTOC", None)
+            env.update(
+                {
+                    "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+                    "TMPDIR": str(tmp),
+                    "RUNNER_TEMP": str(tmp),
+                    "CODEGRINDER_CHECK_ARTIFACT_DIR": str(art),
+                    "QA_CARGO_LOG": str(log),
+                }
+            )
+            return env, art, log
+
+        runner = ROOT / "tests" / "rustfs" / "run-ci-supervised.sh"
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            os.chmod(base, 0o700)
+            env, art, log = build_harness(base / "positive")
+            positive = subprocess.run(
+                ["bash", str(runner)],
+                cwd=ROOT,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            self.assertEqual(positive.returncode, 0, positive.stderr)
+            payload = json.loads((art / "result.json").read_text(encoding="utf-8"))
+            self.assertEqual(payload["outcome"], "PASS")
+            cases = json.loads((art / "cases.json").read_text(encoding="utf-8"))["cases"]
+            ids = [case["id"] for case in cases]
+            self.assertEqual(ids.count("m3_t24_real_rustfs_delete_by_query_reopen_and_replay"), 3, ids)
+            self.assertEqual(ids.count("m5_t43_real_rustfs_mutation_qualification"), 3, ids)
+            self.assertEqual(ids.count("k05_crash_during_partial_ranged_download"), 10, ids)
+            self.assertEqual(ids.count("k01_crash_after_segment_before_state"), 1, ids)
+            calls = log.read_text(encoding="utf-8").splitlines()
+            discovery = [call for call in calls if "--list --ignored" in call]
+            self.assertEqual(len(discovery), len(mapping), discovery)
+            # One discovery per stable selection while repeated executions are
+            # each proven separately.
+            k05_runs = [
+                call for call in calls
+                if "--test pr13_crash_rustfs k05" in call and "--list" not in call
+            ]
+            self.assertEqual(len(k05_runs), 10, calls)
+            m3_runs = [
+                call for call in calls
+                if "--test m3_delete_by_query" in call and "--list" not in call
+            ]
+            self.assertEqual(len(m3_runs), 3, calls)
+            self.assertEqual(list((base / "positive" / "tmp").iterdir()), [])
+
+            for mode in (
+                "discovery_zero",
+                "discovery_omit",
+                "discovery_dup",
+                "exec_zero",
+                "exec_omit",
+                "exec_dup",
+                "exec_ignored",
+                "exec_malformed_summary",
+                "exec_extra",
+            ):
+                with self.subTest(mode=mode):
+                    case_dir = base / mode
+                    case_dir.mkdir(mode=0o700)
+                    env_bad, art_bad, _log = build_harness(case_dir)
+                    env_bad["QA_MUTATE_TARGET"] = "pr13_s3_rustfs"
+                    env_bad["QA_MUTATE_MODE"] = mode
+                    result = subprocess.run(
+                        ["bash", str(runner)],
+                        cwd=ROOT,
+                        env=env_bad,
+                        capture_output=True,
+                        text=True,
+                        timeout=120,
+                    )
+                    self.assertEqual(result.returncode, 1, (mode, result.stderr))
+                    payload_bad = json.loads(
+                        (art_bad / "result.json").read_text(encoding="utf-8")
+                    )
+                    self.assertEqual(payload_bad["outcome"], "TEST_FAILURE", mode)
+                    self.assertEqual(payload_bad["exit_code"], 1, mode)
+                    self.assertNotEqual(payload_bad["reason_code"], "PASSED", mode)
+                    if (art_bad / "cases.json").exists():
+                        rows = json.loads(
+                            (art_bad / "cases.json").read_text(encoding="utf-8")
+                        )["cases"]
+                        self.assertFalse(
+                            any(
+                                row["id"] == "s01_concurrent_if_absent_single_winner"
+                                and row["status"] == "PASS"
+                                for row in rows
+                            ),
+                            (mode, rows),
+                        )
+
+            # A delegated child result that disagrees with its exit status is
+            # non-PASS and keeps the exit/result contract truthful.
+            mismatch_dir = base / "mismatch"
+            mismatch_dir.mkdir(mode=0o700)
+            env_mis, art_mis, _log = build_harness(mismatch_dir)
+            env_mis["QA_CHILD_MISMATCH"] = "d04_delegated_case"
+            mismatch = subprocess.run(
+                ["bash", str(runner)],
+                cwd=ROOT,
+                env=env_mis,
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            self.assertEqual(mismatch.returncode, 7, mismatch.stderr)
+            payload_mis = json.loads(
+                (art_mis / "result.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(payload_mis["outcome"], "UNKNOWN")
+            self.assertEqual(payload_mis["exit_code"], 7)
+            self.assertEqual(payload_mis["reason_code"], "CHILD_RESULT_MISMATCH")
 
 
 if __name__ == "__main__":

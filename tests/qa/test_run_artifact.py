@@ -1816,9 +1816,9 @@ class SyntheticRunnerProtocolTests(unittest.TestCase):
         tar.chmod(0o755)
         curl = bin_dir / "curl"
         curl.write_text(
-            "#!/usr/bin/env bash\n"
-            'out=""\nwhile [[ $# -gt 0 ]]; do if [[ "$1" == "--output" ]]; then out="$2"; shift 2; continue; fi; shift; done\n'
-            '[[ -n "$out" ]] && printf archive > "$out"\nexit 0\n',
+            f"#!{sys.executable}\n"
+            "import runpy, sys\n"
+            f"runpy.run_path({str(ROOT / 'tests' / 'qa' / 'etcd_fake_curl.py')!r}, run_name='__main__')\n",
             encoding="utf-8",
         )
         curl.chmod(0o755)
@@ -3623,9 +3623,9 @@ class EtcdRunnerProtocolTests(unittest.TestCase):
         python.chmod(0o755)
         curl = bin_dir / "curl"
         curl.write_text(
-            "#!/usr/bin/env bash\n"
-            'out=""\nwhile [[ $# -gt 0 ]]; do if [[ "$1" == "--output" ]]; then out="$2"; shift 2; continue; fi; shift; done\n'
-            '[[ -n "$out" ]] && printf archive > "$out"\nexit 0\n',
+            f"#!{sys.executable}\n"
+            "import runpy, sys\n"
+            f"runpy.run_path({str(ROOT / 'tests' / 'qa' / 'etcd_fake_curl.py')!r}, run_name='__main__')\n",
             encoding="utf-8",
         )
         curl.chmod(0o755)
