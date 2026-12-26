@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import gzip
 import importlib.util
 import io
@@ -13,6 +14,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -82,7 +84,7 @@ def cleanup_env(extra: dict | None = None) -> dict:
 
 
 FAKE_RUNTIME_SOURCE = r'''#!/usr/bin/env python3
-import json, os, sys
+import json, os, sys, time
 from pathlib import Path
 
 state_path = Path(os.environ["FAKE_RUNTIME_STATE"])
@@ -108,6 +110,12 @@ def save(state):
     tmp.write_text(json.dumps(state), encoding="utf-8")
     os.replace(tmp, state_path)
 
+def emit_overflow(stream=1):
+    marker = os.environ.get("FAKE_RUNTIME_OVERFLOW_MARKER", "RAW_RUNTIME_MARKER").encode()
+    data = marker + b"x" * (1048577 - len(marker))
+    os.write(stream, data)
+    time.sleep(30)
+
 def label_filter():
     for idx, arg in enumerate(args):
         if arg == "--filter" and idx + 1 < len(args):
@@ -117,7 +125,53 @@ def label_filter():
                 return key, value
     return None
 
+if args and args[0] == "info":
+    raw = os.environ.get("FAKE_RUNTIME_INFO_JSON")
+    if raw == "FAIL":
+        raise SystemExit(1)
+    if raw is not None:
+        print(raw)
+        raise SystemExit(0)
+    graph = Path(os.environ.get("FAKE_RUNTIME_GRAPH_ROOT") or (state_path.parent / "runtime-graph"))
+    run_root = Path(os.environ.get("FAKE_RUNTIME_RUN_ROOT") or (state_path.parent / "runtime-run"))
+    graph.mkdir(parents=True, exist_ok=True)
+    run_root.mkdir(parents=True, exist_ok=True)
+    print(json.dumps({"store": {"graphRoot": str(graph), "runRoot": str(run_root)}}))
+    raise SystemExit(0)
 state = load()
+if args and args[0] == "image":
+    print(json.dumps([{"Id": "fake-image-id"}]))
+    raise SystemExit(0)
+if args and args[0] == "pull":
+    print("pulling progress")
+    raise SystemExit(0)
+if args and args[0] == "run":
+    labels = {}
+    env_file = None
+    idx = 0
+    while idx < len(args):
+        if args[idx] == "-l" and idx + 1 < len(args):
+            key, _, value = args[idx + 1].partition("=")
+            labels[key] = value
+            idx += 2
+            continue
+        if args[idx] == "--env-file" and idx + 1 < len(args):
+            env_file = args[idx + 1]
+            idx += 2
+            continue
+        idx += 1
+    cid = f"fake-run-{len(state['containers']) + 1}"
+    state["containers"][cid] = {
+        "labels": labels,
+        "volume_mounts": [],
+        "image": "fake-image-id",
+        "env": {},
+    }
+    save(state)
+    if os.environ.get("FAKE_RUNTIME_RUN_OVERFLOW") == "1":
+        emit_overflow(1)
+    print(cid)
+    raise SystemExit(0)
 if args and args[0] == "ps":
     if marker("FAKE_RUNTIME_FAIL_PS_MARKER"):
         print("listing failed", file=sys.stderr)
@@ -190,6 +244,8 @@ if args and args[0] == "rm":
             # Simulate anonymous volume reclamation by container -v.
             state["volumes"].pop(name, None)
     save(state)
+    if os.environ.get("FAKE_RUNTIME_RM_OVERFLOW") == "1":
+        emit_overflow(1)
     print(cid)
     raise SystemExit(0)
 if args and args[0] == "exec":
@@ -202,6 +258,12 @@ if args and args[0] == "exec":
         if marker("FAKE_RUNTIME_DF_FAIL_MARKER"):
             print("df failed", file=sys.stderr)
             raise SystemExit(1)
+        sleep_value = os.environ.get("FAKE_RUNTIME_DF_SLEEP_SECONDS")
+        if sleep_value:
+            pid_file = os.environ.get("FAKE_RUNTIME_DF_PID_FILE")
+            if pid_file:
+                Path(pid_file).write_text(str(os.getpid()), encoding="utf-8")
+            time.sleep(float(sleep_value))
         print("Filesystem 1K-blocks Used Available Use% Mounted on")
         for path in cmd[2:]:
             print(f"tmpfs 1048576 0 1048576 0% {path}")
@@ -751,15 +813,34 @@ class O5CapacityHierarchyTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as raw:
             base = Path(raw)
             os.chmod(base, 0o700)
-            with mock.patch.object(supervisor, "_device_of_path", return_value=7):
-                demands = supervisor._device_disk_demands(
-                    "etcd", [base / "checkout", base / "work", base / "session"]
-                )
+            locations = [
+                supervisor.HostLocation(
+                    "cargo_home", str(base / "cargo"), "build", False, 7, 1, str(base)
+                ),
+                supervisor.HostLocation(
+                    "cargo_target", str(base / "target"), "build", False, 7, 2, str(base)
+                ),
+                supervisor.HostLocation(
+                    "image", str(base / "image"), "image", True, 7, 3, str(base)
+                ),
+                supervisor.HostLocation(
+                    "runtime", str(base / "run"), "runtime_bookkeeping", True, 7, 4, str(base)
+                ),
+                supervisor.HostLocation(
+                    "session", str(base / "session"), "controlled_writes", True, 7, 5, str(base)
+                ),
+                supervisor.HostLocation(
+                    "checkout", str(base), "host_bootstrap", True, 7, 6, str(base)
+                ),
+            ]
+            demands = supervisor.device_disk_demands(locations)
             self.assertEqual(list(demands), [7])
             self.assertEqual(
                 demands[7]["bytes"],
                 supervisor.BUILD_SPACE_ALLOWANCE
                 + supervisor.IMAGE_SPACE_ALLOWANCE
+                + supervisor.RESERVES["runtime_bookkeeping"]
+                + supervisor.RESERVES["controlled_writes"]
                 + supervisor.RESERVES["host_bootstrap"],
             )
             lock_root = base / "locks"
@@ -1059,6 +1140,1150 @@ class O7CredentialLifetimeTests(unittest.TestCase):
                     self.assertNotIn("access", json.dumps(session_payload))
                     self.assertNotIn("secret", json.dumps(session_payload))
                     self.assertNotIn(secret, (path / "session.json").read_text(encoding="utf-8"))
+
+
+
+def _run_inprocess_supervisor(
+    base: Path,
+    command: list[str],
+    *,
+    profile: str = "etcd",
+    extra_env: dict | None = None,
+) -> tuple[int, Path, dict, str]:
+    runtime, runtime_env = make_fake_runtime(base)
+    host = private_dir(base, "host")
+    art = private_dir(base, "artifact")
+    env = cleanup_env(
+        {
+            "PATH": os.environ.get("PATH", ""),
+            "TMPDIR": str(base),
+            "RUNNER_TEMP": str(base),
+            "QUERVANT_FIXTURE_LOCK_ROOT": str(base / "locks"),
+            "QUERVANT_FIXTURE_HOST_ROOT": str(host),
+            "CODEGRINDER_CHECK_ARTIFACT_DIR": str(art),
+            **runtime_env,
+        }
+    )
+    if extra_env:
+        env.update(extra_env)
+    stderr = io.StringIO()
+    with mock.patch.dict(os.environ, env, clear=True):
+        with contextlib.redirect_stderr(stderr):
+            rc = supervisor._exec_supervisor(profile, command)
+    return rc, art, env, stderr.getvalue()
+
+
+def _write_marker_child(base: Path, marker: Path) -> Path:
+    return write_child_script(
+        base / "marker-child.py",
+        f"""import os, sys
+from pathlib import Path
+sys.path.insert(0, {str(ROOT / 'tests' / 'qa')!r})
+from test_fixup_oracles import write_staged_pass
+Path({str(marker)!r}).write_text("child-ran", encoding="utf-8")
+write_staged_pass(os.environ["QUERVANT_FIXTURE_STAGE_DIR"], [("case_one", "PASS")])
+""",
+    )
+
+
+class B1FinalBudgetDiagnosticTests(unittest.TestCase):
+    def _summary_line(self, stderr: str) -> str:
+        lines = [line for line in stderr.splitlines() if line.startswith("FIXTURE_BUDGET ")]
+        self.assertEqual(len(lines), 1, stderr)
+        return lines[0]
+
+    def test_b1_success_zero_after_absence_and_late_failure_unknown(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            os.chmod(base, 0o700)
+            child = write_child_script(
+                base / "child.py",
+                """import os, sys
+from pathlib import Path
+sys.path.insert(0, os.environ["ROOT_QA"])
+from test_fixup_oracles import write_staged_pass
+Path(os.environ["CHILD_MARKER"]).write_text("ran", encoding="utf-8")
+write_staged_pass(os.environ["QUERVANT_FIXTURE_STAGE_DIR"], [("case_one", "PASS")])
+""",
+            )
+            marker = base / "child-marker"
+            proc, art, env = run_supervisor(
+                base,
+                [sys.executable, str(child)],
+                extra_env={"ROOT_QA": str(ROOT / "tests" / "qa"), "CHILD_MARKER": str(marker)},
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(read_result(art)["outcome"], "PASS")
+            line = self._summary_line(proc.stderr)
+            self.assertIn("current=0", line)
+            self.assertIn("residual=0", line)
+            self.assertIn("residual_bound=0", line)
+            self.assertIn("cause=cleanup verified", line)
+            self.assertFalse(list((base / "host").glob("quervant-session-*")))
+            runtime_log = Path(env["FAKE_RUNTIME_LOG"]).read_text(encoding="utf-8")
+            self.assertIn("ps -aq --filter label=quervant.fixture.session=", runtime_log)
+            self.assertIn("volume ls -q --filter label=quervant.fixture.session=", runtime_log)
+
+            # Late removal failure must never print verified zero or claim
+            # cleanup before the non-PASS result.
+            fail_base = base / "remove-fail"
+            fail_base.mkdir(mode=0o700)
+            fail_marker = fail_base / "fail-rm"
+            child_fail = write_child_script(
+                fail_base / "child.py",
+                """import json, os, sys
+from pathlib import Path
+sys.path.insert(0, os.environ["ROOT_QA"])
+from test_fixup_oracles import write_staged_pass
+session = os.environ["QUERVANT_FIXTURE_SESSION_ID"]
+state = {"containers": {"owned": {
+    "labels": {"quervant.fixture.session": session, "quervant.fixture.owner": "quervant", "quervant.fixture.role": "provider"},
+    "volume_mounts": [],
+}}, "volumes": {}}
+Path(os.environ["FAKE_RUNTIME_STATE"]).write_text(json.dumps(state), encoding="utf-8")
+Path(os.environ["FAKE_RUNTIME_FAIL_RM_MARKER"]).write_text("x")
+write_staged_pass(os.environ["QUERVANT_FIXTURE_STAGE_DIR"], [("case_one", "PASS")])
+""",
+            )
+            proc2, art2, _env2 = run_supervisor(
+                fail_base,
+                [sys.executable, str(child_fail)],
+                extra_env={
+                    "ROOT_QA": str(ROOT / "tests" / "qa"),
+                    "FAKE_RUNTIME_FAIL_RM_MARKER": str(fail_marker),
+                },
+            )
+            self.assertEqual(proc2.returncode, 2, proc2.stderr)
+            result2 = read_result(art2)
+            self.assertEqual(result2["outcome"], "ENVIRONMENT_FAILURE")
+            self.assertEqual(result2["reason_code"], "CLEANUP_FAILED")
+            self.assertNotIn("cleanup verified", proc2.stderr)
+            line = self._summary_line(proc2.stderr)
+            self.assertIn("residual=unknown", line)
+            self.assertIn("residual_bound=", line)
+            self.assertLess(proc2.stderr.index("fixture-supervisor: cleanup:"), proc2.stderr.index("FIXTURE_BUDGET"))
+            self.assertLess(proc2.stderr.index("FIXTURE_BUDGET"), proc2.stderr.index("RESULT:"))
+
+    def test_b1_listing_failure_session_delete_absent_startup_and_child_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            os.chmod(base, 0o700)
+            # Listing failure during cleanup.
+            listing_base = base / "listing"
+            listing_base.mkdir(mode=0o700)
+            marker = listing_base / "fail-ps"
+            child = write_child_script(
+                listing_base / "child.py",
+                """import json, os, sys
+from pathlib import Path
+sys.path.insert(0, os.environ["ROOT_QA"])
+from test_fixup_oracles import write_staged_pass
+session = os.environ["QUERVANT_FIXTURE_SESSION_ID"]
+state = {"containers": {"owned": {
+    "labels": {"quervant.fixture.session": session, "quervant.fixture.owner": "quervant", "quervant.fixture.role": "provider"},
+    "volume_mounts": [],
+}}, "volumes": {}}
+Path(os.environ["FAKE_RUNTIME_STATE"]).write_text(json.dumps(state), encoding="utf-8")
+Path(os.environ["FAKE_RUNTIME_FAIL_PS_MARKER"]).write_text("x")
+write_staged_pass(os.environ["QUERVANT_FIXTURE_STAGE_DIR"], [("case_one", "PASS")])
+""",
+            )
+            proc, art, _env = run_supervisor(
+                listing_base,
+                [sys.executable, str(child)],
+                extra_env={
+                    "ROOT_QA": str(ROOT / "tests" / "qa"),
+                    "FAKE_RUNTIME_FAIL_PS_MARKER": str(marker),
+                },
+            )
+            self.assertEqual(proc.returncode, 2, proc.stderr)
+            self.assertNotEqual(read_result(art)["outcome"], "PASS")
+            self.assertNotIn("cleanup verified", proc.stderr)
+            self.assertIn("residual=unknown", self._summary_line(proc.stderr))
+
+            # Session directory deletion failure.
+            delete_base = base / "delete"
+            delete_base.mkdir(mode=0o700)
+            child_delete = _write_marker_child(delete_base, delete_base / "marker")
+            original_rmtree = supervisor.shutil.rmtree
+
+            def fail_rmtree(*_args, **_kwargs):
+                raise OSError("simulated removal failure")
+
+            with mock.patch.object(supervisor.shutil, "rmtree", side_effect=fail_rmtree):
+                rc, art_delete, env_delete, stderr = _run_inprocess_supervisor(
+                    delete_base,
+                    [sys.executable, str(child_delete)],
+                    extra_env={
+                        "ROOT_QA": str(ROOT / "tests" / "qa"),
+                    },
+                )
+            self.assertNotEqual(rc, 0)
+            self.assertNotEqual(read_result(art_delete)["outcome"], "PASS")
+            self.assertNotIn("cleanup verified", stderr)
+            self.assertIn("residual=unknown", self._summary_line(stderr))
+            self.assertTrue(list((delete_base / "host").glob("quervant-session-*")))
+
+            # Absent initial sample cannot PASS or claim verified cleanup.
+            start_base = base / "startup"
+            start_base.mkdir(mode=0o700)
+            child_start = _write_marker_child(start_base, start_base / "startup-child")
+            original_sample = supervisor.StateMonitor.sample
+
+            def fail_startup(self, label, **kwargs):
+                if label == "startup":
+                    raise supervisor.FixtureError(
+                        "MONITOR_LOST_ACCOUNTING", "simulated missing initial sample"
+                    )
+                return original_sample(self, label, **kwargs)
+
+            with mock.patch.object(supervisor.StateMonitor, "sample", fail_startup):
+                rc, art_start, _env_start, stderr = _run_inprocess_supervisor(
+                    start_base,
+                    [sys.executable, str(child_start)],
+                    extra_env={"ROOT_QA": str(ROOT / "tests" / "qa")},
+                )
+            self.assertNotEqual(rc, 0)
+            self.assertNotEqual(read_result(art_start)["outcome"], "PASS")
+            self.assertFalse((start_base / "startup-child").exists())
+            self.assertNotIn("cleanup verified", stderr)
+            self.assertIn("residual=unknown", self._summary_line(stderr))
+
+            # Original proven child failure survives cleanup failure and is
+            # not relabeled as PASS or CLEANUP_FAILED.
+            preserve_base = base / "preserve"
+            preserve_base.mkdir(mode=0o700)
+            preserve_marker = preserve_base / "fail-rm"
+            child_preserve = write_child_script(
+                preserve_base / "child.py",
+                """import json, os, sys
+from pathlib import Path
+sys.path.insert(0, os.environ["ROOT_QA"])
+session = os.environ["QUERVANT_FIXTURE_SESSION_ID"]
+state = {"containers": {"owned": {
+    "labels": {"quervant.fixture.session": session, "quervant.fixture.owner": "quervant", "quervant.fixture.role": "provider"},
+    "volume_mounts": [],
+}}, "volumes": {}}
+Path(os.environ["FAKE_RUNTIME_STATE"]).write_text(json.dumps(state), encoding="utf-8")
+Path(os.environ["FAKE_RUNTIME_FAIL_RM_MARKER"]).write_text("x")
+stage = Path(os.environ["QUERVANT_FIXTURE_STAGE_DIR"])
+result = {"version": 1, "outcome": "UNKNOWN", "exit_code": 42, "reason_code": "PROVEN_CHILD_FAILURE"}
+path = stage / "result.json"
+path.write_text(json.dumps(result, separators=(",", ":")) + "\\n", encoding="utf-8")
+os.chmod(path, 0o600)
+sys.exit(42)
+""",
+            )
+            proc_preserve, art_preserve, _env_preserve = run_supervisor(
+                preserve_base,
+                [sys.executable, str(child_preserve)],
+                extra_env={
+                    "ROOT_QA": str(ROOT / "tests" / "qa"),
+                    "FAKE_RUNTIME_FAIL_RM_MARKER": str(preserve_marker),
+                },
+            )
+            self.assertEqual(proc_preserve.returncode, 42, proc_preserve.stderr)
+            preserved = read_result(art_preserve)
+            self.assertEqual(preserved["outcome"], "UNKNOWN")
+            self.assertEqual(preserved["exit_code"], 42)
+            self.assertEqual(preserved["reason_code"], "PROVEN_CHILD_FAILURE")
+            self.assertNotIn("cleanup verified", proc_preserve.stderr)
+            self.assertIn("residual=unknown", self._summary_line(proc_preserve.stderr))
+
+
+    def test_b1_frozen_candidate_premature_cleanup_verified_negative_control(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            os.chmod(base, 0o700)
+            prefix = base / "prefix"
+            (prefix / "tests" / "fixture").mkdir(parents=True, mode=0o700)
+            (prefix / "tests" / "qa").symlink_to(ROOT / "tests" / "qa")
+            original = subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    str(ROOT),
+                    "show",
+                    "0359c091131cff75e10eadc6dcc84bb79a226839:tests/fixture/supervisor.py",
+                ],
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout
+            self.assertIn("cleanup verified", original)
+            self.assertLess(
+                original.index('"cleanup verified"'),
+                original.index("cleanup_failures = _cleanup_session_containers("),
+            )
+            frozen = prefix / "tests" / "fixture" / "supervisor.py"
+            frozen.write_text(original, encoding="utf-8")
+            frozen.chmod(0o755)
+            runtime, runtime_env = make_fake_runtime(base)
+            host = private_dir(base, "host")
+            art = private_dir(base, "artifact")
+            fail_marker = base / "fail-rm"
+            child = write_child_script(
+                base / "child.py",
+                """import json, os, sys
+from pathlib import Path
+sys.path.insert(0, os.environ["ROOT_QA"])
+from test_fixup_oracles import write_staged_pass
+session = os.environ["QUERVANT_FIXTURE_SESSION_ID"]
+state = {"containers": {"owned": {
+    "labels": {"quervant.fixture.session": session, "quervant.fixture.owner": "quervant", "quervant.fixture.role": "provider"},
+    "volume_mounts": [],
+}}, "volumes": {}}
+Path(os.environ["FAKE_RUNTIME_STATE"]).write_text(json.dumps(state), encoding="utf-8")
+Path(os.environ["FAKE_RUNTIME_FAIL_RM_MARKER"]).write_text("x")
+write_staged_pass(os.environ["QUERVANT_FIXTURE_STAGE_DIR"], [("case_one", "PASS")])
+""",
+            )
+            env = cleanup_env(
+                {
+                    "PATH": os.environ.get("PATH", ""),
+                    "TMPDIR": str(base),
+                    "RUNNER_TEMP": str(base),
+                    "QUERVANT_FIXTURE_LOCK_ROOT": str(base / "locks"),
+                    "QUERVANT_FIXTURE_HOST_ROOT": str(host),
+                    "CODEGRINDER_CHECK_ARTIFACT_DIR": str(art),
+                    "ROOT_QA": str(ROOT / "tests" / "qa"),
+                    "FAKE_RUNTIME_FAIL_RM_MARKER": str(fail_marker),
+                    **runtime_env,
+                }
+            )
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(frozen),
+                    "exec",
+                    "--profile",
+                    "etcd",
+                    "--",
+                    sys.executable,
+                    str(child),
+                ],
+                cwd=ROOT,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            self.assertEqual(proc.returncode, 2, proc.stderr)
+            self.assertEqual(read_result(art)["outcome"], "ENVIRONMENT_FAILURE")
+            self.assertIn("cleanup verified", proc.stderr)
+            self.assertLess(
+                proc.stderr.index("cleanup verified"), proc.stderr.index("RESULT:")
+            )
+
+
+class B2HostLocationTests(unittest.TestCase):
+    def test_b2_device_demands_aliases_overflow_and_exact_headroom(self) -> None:
+        locations = [
+            supervisor.HostLocation("cargo_home", "/a", "build", False, 11, 1, "/a"),
+            supervisor.HostLocation("cargo_target", "/b", "build", False, 12, 2, "/b"),
+            supervisor.HostLocation("cargo_build", "/c", "build", False, 12, 3, "/c"),
+            supervisor.HostLocation("image", "/d", "image", True, 13, 4, "/d"),
+            supervisor.HostLocation("runtime", "/e", "runtime_bookkeeping", True, 11, 5, "/e"),
+            supervisor.HostLocation("session", "/f", "controlled_writes", True, 14, 6, "/f"),
+            supervisor.HostLocation("checkout", "/g", "host_bootstrap", True, 14, 7, "/g"),
+        ]
+        build = 6 * 1024**3
+        image = 2 * 1024**3
+        demands = supervisor.device_disk_demands(locations)
+        self.assertEqual(
+            {device: demand["bytes"] for device, demand in demands.items()},
+            {
+                11: build + 536_870_912,
+                12: build,
+                13: image,
+                14: 536_870_912 + 268_435_456,
+            },
+        )
+        with mock.patch.dict(
+            supervisor.ALLOWANCE_BYTES, {"build": supervisor.MAX_CHECKED_BYTES, "image": 1}
+        ):
+            with self.assertRaises(supervisor.BudgetError):
+                supervisor.device_disk_demands(
+                    [
+                        supervisor.HostLocation("a", "/a", "build", False, 1, 1, "/a"),
+                        supervisor.HostLocation("b", "/b", "image", True, 1, 2, "/b"),
+                    ]
+                )
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            os.chmod(base, 0o700)
+            build_dir = private_dir(base, "build-loc")
+            image_dir = private_dir(base, "image-loc")
+            out_dir = private_dir(base, "out-loc")
+            locations = [
+                supervisor.HostLocation("cargo_home", str(build_dir), "build", False, 901, os.lstat(build_dir).st_ino, str(build_dir)),
+                supervisor.HostLocation("image", str(image_dir), "image", True, 902, os.lstat(image_dir).st_ino, str(image_dir)),
+                supervisor.HostLocation("session", str(out_dir), "controlled_writes", True, 903, os.lstat(out_dir).st_ino, str(out_dir)),
+            ]
+            device_by_path = {str(build_dir): 901, str(image_dir): 902, str(out_dir): 903}
+            demands = supervisor.device_disk_demands(locations)
+            available = {
+                str(build_dir): (demands[901]["bytes"], 100_000),
+                str(image_dir): (demands[902]["bytes"], 100_000),
+                str(out_dir): (demands[903]["bytes"], 100_000),
+            }
+            with mock.patch.object(
+                supervisor, "_device_of_path", side_effect=lambda path: device_by_path[str(path)]
+            ):
+                with mock.patch.object(
+                    supervisor, "_filesystem_capacity", side_effect=lambda probe: available[str(probe)]
+                ):
+                    with mock.patch.object(supervisor, "_meminfo_available_bytes", return_value=1 << 40):
+                        with mock.patch.object(
+                            supervisor, "_cgroup_available_bytes", return_value=1 << 40
+                        ):
+                            supervisor._recheck_host_locations("etcd", locations)
+                            available[str(image_dir)] = (
+                                demands[902]["bytes"] - 1,
+                                100_000,
+                            )
+                            with self.assertRaises(supervisor.CapacityError):
+                                supervisor._recheck_host_locations("etcd", locations)
+
+    def test_b2_low_space_image_and_cargo_reject_before_child(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            os.chmod(base, 0o700)
+            image_root = private_dir(base, "injected-image")
+            run_root = private_dir(base, "runtime-run")
+            conventional = private_dir(base, "conventional-image")
+            marker = base / "child-ran"
+            child = _write_marker_child(base, marker)
+            real_device = supervisor._device_of_path
+            real_capacity = supervisor._filesystem_capacity
+
+            def device_map(path: Path) -> int:
+                text = str(path)
+                if text == str(image_root):
+                    return 501
+                if text == str(conventional):
+                    return 500
+                return real_device(path)
+
+            def capacity_map(probe: Path) -> tuple[int, int]:
+                if str(probe) == str(image_root):
+                    return 100, 100_000
+                if str(probe) == str(conventional):
+                    return 1 << 45, 100_000
+                return real_capacity(probe)
+
+            with mock.patch.object(supervisor, "_device_of_path", side_effect=device_map):
+                with mock.patch.object(
+                    supervisor, "_filesystem_capacity", side_effect=capacity_map
+                ):
+                    with mock.patch.object(
+                        supervisor, "_meminfo_available_bytes", return_value=1 << 40
+                    ):
+                        with mock.patch.object(
+                            supervisor, "_cgroup_available_bytes", return_value=1 << 40
+                        ):
+                            rc, art, env, stderr = _run_inprocess_supervisor(
+                                base,
+                                [sys.executable, str(child)],
+                                extra_env={
+                                    "ROOT_QA": str(ROOT / "tests" / "qa"),
+                                    "FAKE_RUNTIME_GRAPH_ROOT": str(image_root),
+                                    "FAKE_RUNTIME_RUN_ROOT": str(run_root),
+                                },
+                            )
+            self.assertEqual(rc, 2, stderr)
+            result = read_result(art)
+            self.assertEqual(result["outcome"], "ENVIRONMENT_FAILURE")
+            self.assertEqual(result["reason_code"], "CAPACITY_UNAVAILABLE")
+            self.assertFalse(marker.exists())
+            log = Path(env["FAKE_RUNTIME_LOG"]).read_text(encoding="utf-8")
+            self.assertIn("info --format json", log)
+            self.assertNotIn("pull ", log)
+            self.assertNotIn("run -d", log)
+
+            for key in ("CARGO_HOME", "CARGO_TARGET_DIR", "CARGO_BUILD_BUILD_DIR"):
+                with self.subTest(selector=key):
+                    case_base = base / f"cargo-{key.lower()}"
+                    case_base.mkdir(mode=0o700)
+                    cargo_home = private_dir(case_base, "home")
+                    target = private_dir(case_base, "target")
+                    build_dir = private_dir(case_base, "build")
+                    low_path = {
+                        "CARGO_HOME": cargo_home,
+                        "CARGO_TARGET_DIR": target,
+                        "CARGO_BUILD_BUILD_DIR": build_dir,
+                    }[key]
+                    cargo_marker = case_base / "child-ran"
+                    cargo_child = _write_marker_child(case_base, cargo_marker)
+                    mapping = {
+                        str(cargo_home): 611,
+                        str(target): 612,
+                        str(build_dir): 613,
+                    }
+
+                    def cargo_device(path: Path) -> int:
+                        text = str(path)
+                        if text in mapping:
+                            return mapping[text]
+                        return real_device(path)
+
+                    def cargo_capacity(probe: Path) -> tuple[int, int]:
+                        if str(probe) == str(low_path):
+                            return 100, 100_000
+                        return real_capacity(probe)
+
+                    with mock.patch.object(supervisor, "_device_of_path", side_effect=cargo_device):
+                        with mock.patch.object(
+                            supervisor, "_filesystem_capacity", side_effect=cargo_capacity
+                        ):
+                            with mock.patch.object(
+                                supervisor, "_meminfo_available_bytes", return_value=1 << 40
+                            ):
+                                with mock.patch.object(
+                                    supervisor,
+                                    "_cgroup_available_bytes",
+                                    return_value=1 << 40,
+                                ):
+                                    rc, art, env, stderr = _run_inprocess_supervisor(
+                                        case_base,
+                                        [sys.executable, str(cargo_child)],
+                                        extra_env={
+                                            "ROOT_QA": str(ROOT / "tests" / "qa"),
+                                            "CARGO_HOME": str(cargo_home),
+                                            "CARGO_TARGET_DIR": str(target),
+                                            "CARGO_BUILD_BUILD_DIR": str(build_dir),
+                                            "FAKE_RUNTIME_GRAPH_ROOT": str(
+                                                private_dir(case_base, "graph")
+                                            ),
+                                            "FAKE_RUNTIME_RUN_ROOT": str(
+                                                private_dir(case_base, "run")
+                                            ),
+                                        },
+                                    )
+                    self.assertEqual(rc, 2, stderr)
+                    self.assertEqual(read_result(art)["reason_code"], "CAPACITY_UNAVAILABLE")
+                    self.assertFalse(cargo_marker.exists())
+                    log = Path(env["FAKE_RUNTIME_LOG"]).read_text(encoding="utf-8")
+                    self.assertNotIn("run -d", log)
+                    self.assertNotIn("pull ", log)
+
+    def test_b2_runtime_cargo_rejections_and_override_audit(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            os.chmod(base, 0o700)
+            graph = private_dir(base, "graph")
+            run_root = private_dir(base, "run")
+            other_graph = private_dir(base, "other-graph")
+            runtime, runtime_env = make_fake_runtime(base)
+            with mock.patch.dict(os.environ, runtime_env, clear=False):
+                with mock.patch.dict(
+                    os.environ,
+                    {
+                        "FAKE_RUNTIME_GRAPH_ROOT": str(graph),
+                        "FAKE_RUNTIME_RUN_ROOT": str(run_root),
+                    },
+                ):
+                    image_root, state_root, name = supervisor._runtime_storage_roots()
+                    self.assertEqual((image_root, state_root, name), (graph, run_root, "podman"))
+                    with mock.patch.dict(
+                        os.environ,
+                        {"QUERVANT_FIXTURE_IMAGE_ROOT": str(other_graph)},
+                    ):
+                        with self.assertRaises(supervisor.CapacityError):
+                            supervisor._runtime_storage_roots()
+                    separate = json.dumps(
+                        {
+                            "store": {
+                                "graphRoot": str(graph),
+                                "runRoot": str(run_root),
+                                "imageStore": {"graphRoot": str(other_graph)},
+                            }
+                        }
+                    )
+                    with mock.patch.dict(
+                        os.environ, {"FAKE_RUNTIME_INFO_JSON": separate}
+                    ):
+                        with self.assertRaises(supervisor.CapacityError):
+                            supervisor._runtime_storage_roots()
+            # Docker containerd image store is rejected; classic root is accepted.
+            docker_dir = private_dir(base, "docker-bin")
+            docker = docker_dir / "docker"
+            docker.write_text(
+                "#!/usr/bin/env python3\nimport os\nprint(os.environ['DOCKER_INFO_JSON'])\n",
+                encoding="utf-8",
+            )
+            docker.chmod(0o755)
+            classic = json.dumps({"Driver": "overlay2", "DockerRootDir": str(graph)})
+            containerd = json.dumps(
+                {
+                    "Driver": "overlay2",
+                    "DockerRootDir": str(graph),
+                    "DriverStatus": [["driver-type", "io.containerd.snapshotter.v1"]],
+                }
+            )
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "QUERVANT_FIXTURE_RUNTIME": str(docker),
+                    "DOCKER_INFO_JSON": classic,
+                },
+            ):
+                image_root, state_root, name = supervisor._runtime_storage_roots()
+                self.assertEqual((image_root, state_root, name), (graph, graph, "docker"))
+                with mock.patch.dict(os.environ, {"DOCKER_INFO_JSON": containerd}):
+                    with self.assertRaises(supervisor.CapacityError):
+                        supervisor._runtime_storage_roots()
+            # Unsupported/unmapped runtime root and missing parent reject.
+            with self.assertRaises(supervisor.CapacityError):
+                supervisor._location_request(
+                    "runtime_image",
+                    base / "missing-root",
+                    "image",
+                    must_exist=True,
+                )
+            with self.assertRaises(supervisor.CapacityError):
+                supervisor._location_request(
+                    "cargo_home",
+                    base / "missing-parent" / "child",
+                    "build",
+                    must_exist=False,
+                )
+            # Conflicting Cargo overrides and unaudited command-level target overrides.
+            home = private_dir(base, "home")
+            target = private_dir(base, "target")
+            build_dir = private_dir(base, "build-dir")
+            checkout = private_dir(base, "checkout")
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "HOME": str(home),
+                    "CARGO_HOME": str(private_dir(base, "cargo-home")),
+                    "CARGO_TARGET_DIR": str(target),
+                    "CARGO_BUILD_BUILD_DIR": str(build_dir),
+                },
+            ):
+                paths, env_out = supervisor._resolve_cargo_paths(checkout, [])
+                self.assertEqual(env_out["CARGO_TARGET_DIR"], str(target))
+                self.assertEqual(env_out["CARGO_BUILD_BUILD_DIR"], str(build_dir))
+                with mock.patch.dict(
+                    os.environ, {"CARGO_BUILD_TARGET_DIR": str(build_dir)}
+                ):
+                    with self.assertRaises(supervisor.CapacityError):
+                        supervisor._resolve_cargo_paths(checkout, [])
+            override_script = write_child_script(
+                base / "override.sh", "#!/usr/bin/env bash\ncargo test --target-dir /tmp/x\n"
+            )
+            with self.assertRaises(supervisor.FixtureError) as caught:
+                supervisor._reject_command_target_overrides(
+                    [str(override_script)], checkout
+                )
+            self.assertEqual(caught.exception.reason, "CARGO_PATH_OVERRIDE")
+
+    def test_b2_identity_change_and_single_discovery_phase_recheck(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            os.chmod(base, 0o700)
+            path = private_dir(base, "location")
+            identity = os.lstat(path)
+            location = supervisor.HostLocation(
+                "session",
+                str(path),
+                "controlled_writes",
+                True,
+                71,
+                int(identity.st_ino),
+                str(path),
+            )
+            with mock.patch.object(supervisor, "_device_of_path", return_value=71):
+                supervisor.verify_host_locations([location])
+                with mock.patch.object(supervisor, "_device_of_path", return_value=72):
+                    with self.assertRaises(supervisor.CapacityError):
+                        supervisor.verify_host_locations([location])
+            other = private_dir(base, "replacement")
+            path.rename(base / "old-location")
+            other.rename(path)
+            with mock.patch.object(supervisor, "_device_of_path", return_value=71):
+                with self.assertRaises(supervisor.CapacityError):
+                    supervisor.verify_host_locations([location])
+            path.rmdir()
+            path.symlink_to(base)
+            with self.assertRaises(supervisor.CapacityError):
+                supervisor.verify_host_locations([location])
+
+            # One runtime discovery for the owner; phase rechecks reuse the
+            # immutable snapshot without querying runtime info again.
+            phase_base = base / "phase"
+            phase_base.mkdir(mode=0o700)
+            child = write_child_script(
+                phase_base / "child.py",
+                f"""import os, subprocess, sys
+from pathlib import Path
+sys.path.insert(0, {str(ROOT / 'tests' / 'qa')!r})
+from test_fixup_oracles import write_staged_pass
+cap = os.environ["QUERVANT_FIXTURE_CAPABILITY"]
+for label in ("one", "two"):
+    subprocess.run(
+        [sys.executable, os.environ["SUPERVISOR_PATH"], "phase", "--capability", cap, "--label", label],
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+write_staged_pass(os.environ["QUERVANT_FIXTURE_STAGE_DIR"], [("case_one", "PASS")])
+""",
+            )
+            rc, art, env, stderr = _run_inprocess_supervisor(
+                phase_base,
+                [sys.executable, str(child)],
+                extra_env={
+                    "ROOT_QA": str(ROOT / "tests" / "qa"),
+                    "SUPERVISOR_PATH": str(SUPERVISOR_PATH),
+                },
+            )
+            self.assertEqual(rc, 0, stderr)
+            self.assertEqual(read_result(art)["outcome"], "PASS")
+            log = Path(env["FAKE_RUNTIME_LOG"]).read_text(encoding="utf-8")
+            info_calls = [line for line in log.splitlines() if line.startswith("info ")]
+            self.assertEqual(len(info_calls), 1, log)
+
+
+class B3MonitorDeadlineTests(unittest.TestCase):
+    def test_b3_fixed_deadlines_fast_and_missed_cancellation(self) -> None:
+        mounts = [supervisor.MountSpec("worker", "/tmp", 1024, 16, "tmp")]
+        budget = supervisor.Budget(mounts, {}, ceiling=1024)
+        clock = [0.0]
+        waits: list[float] = []
+        sample_times: list[float] = []
+        monitor: supervisor.StateMonitor | None = None
+
+        def waiter(delay: float) -> bool:
+            waits.append(round(delay, 6))
+            clock[0] += delay
+            if len(waits) >= 3:
+                assert monitor is not None
+                monitor._stop.set()
+                return True
+            return False
+
+        def reader():
+            sample_times.append(clock[0])
+            return ({"/tmp": 0}, "sampled")
+
+        monitor = supervisor.StateMonitor(
+            budget,
+            reader,
+            interval=1.0,
+            clock=lambda: clock[0],
+            waiter=waiter,
+        )
+        monitor.sample("startup")
+        monitor.start()
+        monitor.stop_and_join()
+        self.assertEqual(waits, [1.0, 1.0, 1.0])
+        self.assertEqual(sample_times, [0.0, 1.0, 2.0])
+        self.assertEqual(monitor.samples, 3)
+        self.assertEqual(set(sample_times), {0.0, 1.0, 2.0})
+        self.assertIsNotNone(monitor.startup_sampled)
+        self.assertTrue(monitor.startup_sampled)
+
+        # A controlled barrier makes a usage read exceed its interval. The
+        # owner detects the missed deadline, cancels, and never starts another
+        # sample.
+        clock2 = [0.0]
+        started = threading.Event()
+        release = threading.Event()
+        calls = [0]
+        failures: list[Exception] = []
+
+        def blocking_reader():
+            calls[0] += 1
+            if calls[0] == 1:
+                return ({"/tmp": 0}, "sampled")
+            started.set()
+            release.wait(timeout=5)
+            return ({"/tmp": 0}, "sampled")
+
+        def advance_waiter(delay: float) -> bool:
+            clock2[0] += delay
+            return False
+
+        monitor2 = supervisor.StateMonitor(
+            budget,
+            blocking_reader,
+            interval=1.0,
+            clock=lambda: clock2[0],
+            waiter=advance_waiter,
+            on_failure=failures.append,
+        )
+        monitor2.sample("startup")
+        monitor2.start()
+        self.assertTrue(started.wait(timeout=5))
+        clock2[0] = 2.5
+        monitor2.check_deadline()
+        self.assertEqual(len(failures), 1)
+        self.assertEqual(getattr(failures[0], "reason", ""), "MONITOR_DEADLINE_MISSED")
+        release.set()
+        monitor2.stop_and_join()
+        self.assertEqual(calls[0], 2)
+        self.assertEqual(monitor2.samples, 1)
+        self.assertFalse(monitor2._thread.is_alive())
+
+        # stop_and_join blocks while the sampler/reader is alive and only
+        # reports proof after the reader exits.
+        started3 = threading.Event()
+        release3 = threading.Event()
+        calls3 = [0]
+
+        def blocking_reader3():
+            calls3[0] += 1
+            if calls3[0] == 1:
+                return ({"/tmp": 0}, "sampled")
+            started3.set()
+            release3.wait(timeout=5)
+            return ({"/tmp": 0}, "sampled")
+
+        monitor3 = supervisor.StateMonitor(
+            budget,
+            blocking_reader3,
+            interval=1.0,
+            clock=lambda: 0.0,
+            waiter=lambda _delay: False,
+        )
+        monitor3.sample("startup")
+        monitor3.start()
+        self.assertTrue(started3.wait(timeout=5))
+        joined = threading.Event()
+
+        def do_join() -> None:
+            monitor3.stop_and_join()
+            joined.set()
+
+        join_thread = threading.Thread(target=do_join)
+        join_thread.start()
+        self.assertFalse(joined.wait(timeout=0.2))
+        release3.set()
+        self.assertTrue(joined.wait(timeout=5))
+        join_thread.join(timeout=5)
+        self.assertFalse(monitor3._thread.is_alive())
+
+    def test_b3_cleaning_reservation_omitted_df_and_forbidden_probe(self) -> None:
+        mounts = [
+            supervisor.MountSpec("provider", "/data", 400, 16, "p-data"),
+            supervisor.MountSpec("provider", "/tmp", 100, 16, "p-tmp"),
+        ]
+        budget = supervisor.Budget(mounts, {}, ceiling=500)
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            session = private_dir(base, "session")
+            state = {
+                "runtime": "podman",
+                "containers": {
+                    "provider": {
+                        "id": "cid",
+                        "owner_token": "owned",
+                        "cleaning": True,
+                    }
+                },
+            }
+            reader = supervisor._make_usage_reader(
+                lambda: state, budget, session, session
+            )
+            with mock.patch.object(
+                supervisor,
+                "_run_runtime",
+                side_effect=AssertionError("cleaning role must not be probed"),
+            ):
+                usage, _cause = reader(deadline=None)
+            self.assertEqual(usage["provider:reserved"], 500)
+            self.assertNotIn("provider:/data", usage)
+        # Omitted requested path is accounting loss, not zero.
+        completed = subprocess.CompletedProcess(
+            ["podman"], 0, "Filesystem 1K-blocks Used Available Use% Mounted on\n"
+            "tmpfs 1 0 1 0% /other\n", ""
+        )
+        with mock.patch.object(supervisor, "_run_runtime", return_value=completed):
+            with self.assertRaises(supervisor.FixtureError) as caught:
+                supervisor._container_usage("podman", "cid", ["/tmp"])
+            self.assertEqual(caught.exception.reason, "MONITOR_LOST_ACCOUNTING")
+
+    def test_b3_proc_mount_fast_path_and_bounded_fallback(self) -> None:
+        pid = os.getpid()
+        starttime = supervisor._proc_starttime(pid)
+        self.assertIsNotNone(starttime)
+        record = {
+            "id": "owned",
+            "pid": pid,
+            "pid_starttime": starttime,
+        }
+        measured = supervisor._proc_container_usage(record, ["/tmp"])
+        self.assertIsNotNone(measured)
+        self.assertIn("/tmp", measured)
+        self.assertGreaterEqual(measured["/tmp"], 0)
+        self.assertIsNone(
+            supervisor._proc_container_usage(
+                {**record, "pid_starttime": (starttime or 0) + 1}, ["/tmp"]
+            )
+        )
+        self.assertIsNone(supervisor._proc_container_usage({"id": "owned"}, ["/tmp"]))
+        # A verified live PID measures the fixed mount inventory without a
+        # runtime client; invalid identity falls back to the bounded probe.
+        mounts = [supervisor.MountSpec("worker", "/tmp", 1024, 16, "tmp")]
+        budget = supervisor.Budget(mounts, {}, ceiling=1024)
+        with tempfile.TemporaryDirectory() as raw:
+            session = private_dir(Path(raw), "session")
+            state = {
+                "runtime": "podman",
+                "containers": {"worker": record},
+            }
+            reader = supervisor._make_usage_reader(
+                lambda: state, budget, session, session
+            )
+            with mock.patch.object(
+                supervisor,
+                "_run_runtime_batch",
+                side_effect=AssertionError("verified proc mount root must be used"),
+            ):
+                usage, _cause = reader(deadline=None)
+            self.assertIn("worker:/tmp", usage)
+            self.assertGreaterEqual(usage["worker:/tmp"], 0)
+
+    def test_b3_slow_runtime_probe_cancels_reaps_and_blocks_next_case(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            os.chmod(base, 0o700)
+            session_marker = base / "next-case-marker"
+            child_started = base / "child-started"
+            df_pid_file = base / "df-pid"
+            child = write_child_script(
+                base / "child.py",
+                f"""import json, os, sys, time
+from pathlib import Path
+session = os.environ["QUERVANT_FIXTURE_SESSION_ID"]
+session_dir = Path(os.environ["QUERVANT_FIXTURE_SESSION_DIR"])
+state = {{"containers": {{"blocked": {{
+    "labels": {{"quervant.fixture.session": session, "quervant.fixture.owner": "quervant", "quervant.fixture.role": "worker"}},
+    "volume_mounts": [],
+}}}}, "volumes": {{}}}}
+Path(os.environ["FAKE_RUNTIME_STATE"]).write_text(json.dumps(state), encoding="utf-8")
+session_path = session_dir / "session.json"
+payload = json.loads(session_path.read_text(encoding="utf-8"))
+payload.setdefault("containers", {{}})["worker"] = {{
+    "id": "blocked",
+    "owner_token": "owned",
+    "image_id": "img",
+    "started": True,
+}}
+session_path.write_text(json.dumps(payload, separators=(",", ":"), sort_keys=True) + "\\n", encoding="utf-8")
+os.chmod(session_path, 0o600)
+Path({str(child_started)!r}).write_text("started", encoding="utf-8")
+time.sleep(20)
+Path({str(session_marker)!r}).write_text("would-run-next-case", encoding="utf-8")
+""",
+            )
+            rc, art, env, stderr = _run_inprocess_supervisor(
+                base,
+                [sys.executable, str(child)],
+                extra_env={
+                    "FAKE_RUNTIME_DF_SLEEP_SECONDS": "10",
+                    "FAKE_RUNTIME_DF_PID_FILE": str(df_pid_file),
+                },
+            )
+            self.assertNotEqual(rc, 0, stderr)
+            result = read_result(art)
+            self.assertEqual(result["outcome"], "ENVIRONMENT_FAILURE")
+            self.assertEqual(result["reason_code"], "MONITOR_FAILED")
+            self.assertNotIn("cleanup verified", stderr)
+            self.assertIn("residual=unknown", stderr)
+            self.assertTrue(df_pid_file.exists())
+            pid = int(df_pid_file.read_text(encoding="utf-8"))
+            with self.assertRaises(ProcessLookupError):
+                os.kill(pid, 0)
+            # The child was terminated before its sleep completed; no next case.
+            self.assertTrue(child_started.exists())
+            self.assertFalse(session_marker.exists())
+
+
+class B4RuntimeBoundTests(unittest.TestCase):
+    def _runtime_script(self, base: Path, body: str) -> dict[str, str]:
+        base.mkdir(mode=0o700, parents=True, exist_ok=True)
+        bin_dir = private_dir(base, "runtime-bin")
+        script = bin_dir / "podman"
+        script.write_text("#!/usr/bin/env python3\n" + body, encoding="utf-8")
+        script.chmod(0o755)
+        return {"QUERVANT_FIXTURE_RUNTIME": str(script)}
+
+    def test_b4_runtime_bounds_overflow_reap_pull_and_invalid_encoding(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            os.chmod(base, 0o700)
+            self.assertEqual(supervisor.RUNTIME_STREAM_LIMIT, 1_048_576)
+            # Exact cap parses and returns.
+            env = self._runtime_script(
+                base / "exact",
+                "import sys\nsys.stdout.write('a' * 1048576)\n",
+            )
+            with mock.patch.dict(os.environ, env, clear=False):
+                completed = supervisor._run_runtime(["info"], timeout=10)
+            self.assertEqual(completed.returncode, 0)
+            self.assertEqual(len(completed.stdout), 1_048_576)
+            self.assertEqual(completed.stderr, "")
+            # One byte over on stdout or stderr fails closed, kills and reaps,
+            # and never echoes the raw marker.
+            for stream in (1, 2):
+                with self.subTest(stream=stream):
+                    case_base = base / f"over-{stream}"
+                    case_base.mkdir(mode=0o700)
+                    pid_file = case_base / "pid"
+                    body = (
+                        "import os, sys, time\n"
+                        f"Path = __import__('pathlib').Path\n"
+                        f"Path({str(pid_file)!r}).write_text(str(os.getpid()), encoding='utf-8')\n"
+                        "marker = b'RAW_RUNTIME_MARKER'\n"
+                        f"stream = {stream}\n"
+                        "os.write(stream, marker + b'x' * (1048577 - len(marker)))\n"
+                        "time.sleep(30)\n"
+                    )
+                    case_env = self._runtime_script(case_base, body)
+                    with mock.patch.dict(os.environ, case_env, clear=False):
+                        with self.assertRaises(supervisor.FixtureError) as caught:
+                            supervisor._run_runtime(["info"], timeout=10)
+                    self.assertEqual(caught.exception.reason, "RUNTIME_OUTPUT_OVERFLOW")
+                    self.assertNotIn("RAW_RUNTIME_MARKER", str(caught.exception))
+                    self.assertTrue(pid_file.exists())
+                    pid = int(pid_file.read_text(encoding="utf-8"))
+                    with self.assertRaises(ProcessLookupError):
+                        os.kill(pid, 0)
+            # Pull progress is discarded while status is retained.
+            pull_base = base / "pull"
+            pull_base.mkdir(mode=0o700)
+            pull_env = self._runtime_script(
+                pull_base,
+                "import os, sys\n"
+                "if sys.argv[1] == 'pull':\n"
+                "    data = b'PULL_RAW_MARKER' + b'p' * 2_000_000\n"
+                "    os.write(1, data)\n"
+                "    os.write(2, data)\n"
+                "    raise SystemExit(0)\n"
+                "raise SystemExit(1)\n",
+            )
+            with mock.patch.dict(os.environ, pull_env, clear=False):
+                completed = supervisor._run_runtime(["pull", "image"], timeout=10)
+            self.assertEqual(completed.returncode, 0)
+            self.assertEqual(completed.stdout, "")
+            self.assertEqual(completed.stderr, "")
+            # Invalid encoding is rejected without echoing bytes.
+            invalid_base = base / "invalid"
+            invalid_base.mkdir(mode=0o700)
+            invalid_env = self._runtime_script(
+                invalid_base, "import os\nos.write(1, b'\\xff\\xfe\\xfd')\n"
+            )
+            with mock.patch.dict(os.environ, invalid_env, clear=False):
+                with self.assertRaises(supervisor.FixtureError) as caught:
+                    supervisor._run_runtime(["info"], timeout=10)
+            self.assertEqual(caught.exception.reason, "RUNTIME_OUTPUT_INVALID")
+            # Timeout terminates and reaps an active client.
+            timeout_base = base / "timeout"
+            timeout_base.mkdir(mode=0o700)
+            timeout_pid = timeout_base / "pid"
+            timeout_env = self._runtime_script(
+                timeout_base,
+                "import os, time\n"
+                "from pathlib import Path\n"
+                f"Path({str(timeout_pid)!r}).write_text(str(os.getpid()), encoding='utf-8')\n"
+                "time.sleep(30)\n",
+            )
+            with mock.patch.dict(os.environ, timeout_env, clear=False):
+                with self.assertRaises(supervisor.FixtureError) as caught:
+                    supervisor._run_runtime(["info"], timeout=0.3)
+            self.assertEqual(caught.exception.reason, "RUNTIME_TIMEOUT")
+            pid = int(timeout_pid.read_text(encoding="utf-8"))
+            with self.assertRaises(ProcessLookupError):
+                os.kill(pid, 0)
+
+    def test_b4_partial_start_and_removal_output_failure_use_inventory(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            os.chmod(base, 0o700)
+            # A runtime run that creates a container then overflows its output
+            # is cleaned by the owner's labeled partial-start inventory.
+            run_base = base / "run-overflow"
+            run_base.mkdir(mode=0o700)
+            child = write_child_script(
+                run_base / "child.py",
+                f"""import os, subprocess, sys
+cap = os.environ["QUERVANT_FIXTURE_CAPABILITY"]
+env_out = os.path.join(os.environ["QUERVANT_FIXTURE_STAGE_DIR"], "fixture.env")
+result = subprocess.run(
+    [sys.executable, os.environ["SUPERVISOR_PATH"], "start", "--capability", cap, "--env-out", env_out, "--with-provider"]
+)
+sys.exit(result.returncode)
+""",
+            )
+            rc, art, env, stderr = _run_inprocess_supervisor(
+                run_base,
+                [sys.executable, str(child)],
+                profile="rustfs",
+                extra_env={
+                    "SUPERVISOR_PATH": str(SUPERVISOR_PATH),
+                    "FAKE_RUNTIME_RUN_OVERFLOW": "1",
+                    "FAKE_RUNTIME_OVERFLOW_MARKER": "RAW_RUN_MARKER",
+                    "FAKE_RUNTIME_GRAPH_ROOT": str(private_dir(run_base, "graph")),
+                    "FAKE_RUNTIME_RUN_ROOT": str(private_dir(run_base, "run")),
+                },
+            )
+            self.assertNotEqual(rc, 0, stderr)
+            self.assertNotEqual(read_result(art)["outcome"], "PASS")
+            state = json.loads(Path(env["FAKE_RUNTIME_STATE"]).read_text(encoding="utf-8"))
+            self.assertEqual(state["containers"], {})
+            log = Path(env["FAKE_RUNTIME_LOG"]).read_text(encoding="utf-8")
+            self.assertIn("rm -f -v fake-run-1", log)
+            self.assertIn("ps -aq --filter label=quervant.fixture.session=", log)
+            self.assertNotIn("RAW_RUN_MARKER", stderr)
+            for path in art.iterdir():
+                self.assertNotIn("RAW_RUN_MARKER", path.read_text(encoding="utf-8"))
+
+            # Removal output overflow still performs final inventory before
+            # deciding absence and cannot produce PASS.
+            rm_base = base / "rm-overflow"
+            rm_base.mkdir(mode=0o700)
+            child_rm = write_child_script(
+                rm_base / "child.py",
+                """import json, os, sys
+from pathlib import Path
+sys.path.insert(0, os.environ["ROOT_QA"])
+from test_fixup_oracles import write_staged_pass
+session = os.environ["QUERVANT_FIXTURE_SESSION_ID"]
+state = {"containers": {"owned": {
+    "labels": {"quervant.fixture.session": session, "quervant.fixture.owner": "quervant", "quervant.fixture.role": "provider"},
+    "volume_mounts": [],
+}}, "volumes": {}}
+Path(os.environ["FAKE_RUNTIME_STATE"]).write_text(json.dumps(state), encoding="utf-8")
+write_staged_pass(os.environ["QUERVANT_FIXTURE_STAGE_DIR"], [("case_one", "PASS")])
+""",
+            )
+            proc, art_rm, env_rm = run_supervisor(
+                rm_base,
+                [sys.executable, str(child_rm)],
+                extra_env={
+                    "ROOT_QA": str(ROOT / "tests" / "qa"),
+                    "FAKE_RUNTIME_RM_OVERFLOW": "1",
+                    "FAKE_RUNTIME_OVERFLOW_MARKER": "RAW_RM_MARKER",
+                },
+            )
+            self.assertEqual(proc.returncode, 2, proc.stderr)
+            result = read_result(art_rm)
+            self.assertEqual(result["outcome"], "ENVIRONMENT_FAILURE")
+            self.assertEqual(result["reason_code"], "CLEANUP_FAILED")
+            self.assertNotIn("cleanup verified", proc.stderr)
+            self.assertNotIn("RAW_RM_MARKER", proc.stderr)
+            log = Path(env_rm["FAKE_RUNTIME_LOG"]).read_text(encoding="utf-8")
+            rm_index = log.index("rm -f -v owned")
+            self.assertGreater(
+                log.index("ps -aq --filter label=quervant.fixture.session=", rm_index),
+                rm_index,
+            )
+            self.assertGreater(log.index("ps -aq\n", rm_index), rm_index)
+            state = json.loads(Path(env_rm["FAKE_RUNTIME_STATE"]).read_text(encoding="utf-8"))
+            self.assertEqual(state["containers"], {})
 
 
 if __name__ == "__main__":

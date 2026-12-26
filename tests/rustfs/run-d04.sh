@@ -939,6 +939,9 @@ if [[ "$fixture_supervised" == "1" ]]; then
     fi
     rm -f "${QUERVANT_FIXTURE_SESSION_DIR}/attach.env"
   fi
+  fixture_phase "pre-prebuild" || {
+    RESULT_REASON=CAPACITY_UNAVAILABLE env_fail "fixture capacity check failed before prebuild"
+  }
   prebuild_status=0
   case "$mode" in
     credential-smoke|credential-boundary-smoke)
@@ -1240,6 +1243,9 @@ require_pinned_protoc() {
   local resolved
   log "resolving and checking the pinned vendored protoc"
   local fetch_status=0
+  fixture_phase "pre-protoc-fetch" || {
+    RESULT_REASON=CAPACITY_UNAVAILABLE env_fail "fixture capacity check failed before protoc resolution"
+  }
   if [[ -n "${PROTOC:-}" ]]; then
     if ! resolved="$(python3 tests/etcd/protoc-path.py 2>/dev/null)"; then
       RESULT_REASON=PROTOC_UNAVAILABLE env_fail "could not resolve the pinned vendored protoc"

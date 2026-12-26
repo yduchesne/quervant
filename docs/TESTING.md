@@ -1764,19 +1764,57 @@ external activation RPC, arbitrary S3 provider or timing claim is included.
 owned real fixtures.  One outer supervisor admits a checked mount inventory,
 holds a process-safe host lock keyed by the relevant filesystem identities,
 creates a private capability for nested runners, samples owned usage at phase
-boundaries and at most once per second, and verifies exact owned removal before
-release.  The declared hard caps are provider `/data` 805,306,368 bytes, `/tmp`
-33,554,432, `/logs` 16,777,216, `/run` 16,777,216, `/dev/shm` 16,777,216 and
-`/dev` at most 67,108,864 bytes; worker `/tmp` 2,147,483,648, `/run`
-33,554,432, `/dev/shm` 67,108,864 and `/dev` at most 67,108,864 bytes.  Reserves
-of 268,435,456 bytes for bounded host bootstrap/output/result publication,
-536,870,912 for runtime bookkeeping and 536,870,912 for replacement, shutdown
-and rounding are charged with checked arithmetic against the inclusive
-20,000,000,000-byte ceiling.  The conservative between-sample bound is the
-checked sum of distinct enforced caps and reserves; sampled peaks are reported
-separately and never labeled as the true between-sample peak.  Host/build/image
-capacity and host/cgroup memory headroom are checked before expensive phases
-and before each case; an unavailable or insufficient observation fails closed.
+boundaries and on absolute one-second monotonic deadlines from the completed
+startup sample, and verifies exact owned removal before release.  Read duration
+consumes its interval: a missed deadline cancels admission, stops and reaps the
+owned child, cancels and reaps any in-flight runtime client, and prevents the
+next case.  The owner joins the sampler and its subprocess proof before final
+classification and publication rather than relying on a timed join; teardown
+samples remain bounded by their remaining deadline.  The declared hard caps are
+provider `/data` 805,306,368 bytes, `/tmp` 33,554,432, `/logs` 16,777,216,
+`/run` 16,777,216, `/dev/shm` 16,777,216 and `/dev` at most 67,108,864 bytes;
+worker `/tmp` 2,147,483,648, `/run` 33,554,432, `/dev/shm` 67,108,864 and `/dev`
+at most 67,108,864 bytes.  Reserves of 268,435,456 bytes for bounded host
+bootstrap/output/result publication, 536,870,912 for runtime bookkeeping and
+536,870,912 for replacement, shutdown and rounding are charged with checked
+arithmetic against the inclusive 20,000,000,000-byte ceiling.  The conservative
+between-sample bound is the checked sum of distinct enforced caps and reserves;
+sampled peaks are reported separately and never labeled as the true
+between-sample peak.
+
+Before the first child the owner resolves one immutable host write-location
+snapshot.  It queries Podman's bounded JSON `store.graphRoot` and
+`store.runRoot`, or Docker's `DockerRootDir` only with a verified classic
+storage driver; a separate image store, a Docker containerd image store without
+a verified effective root, an override that disagrees with runtime evidence, and
+missing or symlinked roots fail closed.  Effective `CARGO_HOME`, target
+directory and separate intermediate build directory are normalized from the
+inherited environment and repository Cargo configuration, conflicting overrides
+and unaudited command-level target overrides are rejected, and the chosen paths
+are exported and verified for every descendant before fetch, prebuild or case
+execution.  Session, work, lock, temporary and supplied artifact output paths
+are resolved too.  Uncreated roots require an existing real parent, are
+reserved before creation, and are identity-checked afterward.  Each distinct
+filesystem is charged the full applicable build, image, runtime-bookkeeping,
+controlled-write and host-bootstrap allowance once (aliases collapse on one
+device), and free bytes, inodes, cgroup ancestors, memory headroom, path
+identity and environment values are rechecked before image pull, prebuild,
+container creation and each case without rediscovering runtime storage.
+Runtime commands stream bounded fixed-size chunks in their own process group,
+retain at most 1 MiB per parsed stream, discard pull progress, and kill and reap
+the client on overflow, timeout, cancellation or invalid encoding with only
+fixed safe diagnostics.  Container mounts are measured each sample through the
+PID and process starttime verified at the lifecycle boundary and the process
+mount root when accessible, falling back to bounded concurrent `df` probes
+under the same remaining deadline; an identity mismatch, missing mount root or
+unreadable accounting fails closed.  Deliberate container removal transfers an
+in-flight role to its conservative reservation; cleaning roles and omitted `df`
+paths are never treated as zero.  The final `FIXTURE_BUDGET` is printed exactly once after
+teardown and exact inventory/host proof: `current=0 residual=0` is reported only
+when absence is proven; otherwise the result fails closed with `unknown` and a
+separately labeled conservative residual bound.  Host/build/image capacity and
+host/cgroup memory headroom are checked before expensive phases and before each
+case; an unavailable or insufficient observation fails closed.
 
 The provider is the pinned RustFS `1.0.7` digest
 `sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c` with a

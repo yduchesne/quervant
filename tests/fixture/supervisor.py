@@ -14,10 +14,12 @@ import contextlib
 import errno
 import fcntl
 import hashlib
+import inspect
 import json
 import os
 import re
 import secrets
+import selectors
 import shutil
 import signal
 import socket
@@ -27,6 +29,7 @@ import sys
 import tempfile
 import threading
 import time
+import tomllib
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Sequence
@@ -83,6 +86,29 @@ CASE_FILE_MAX_BYTES = 65_536
 MAX_ENV_FILE_BYTES = 65_536
 CGROUP_MOUNTINFO_PATH = Path("/proc/self/mountinfo")
 CGROUP_MEMBERSHIP_PATH = Path("/proc/self/cgroup")
+RUNTIME_STREAM_LIMIT = 1_048_576
+RUNTIME_READ_CHUNK = 65_536
+HOST_LOCATION_VERSION = 1
+AUDITED_RUNNER_SCRIPTS = frozenset(
+    {
+        "tests/etcd/run.sh",
+        "tests/rustfs/run-d04.sh",
+        "tests/distributed/run-publication.sh",
+        "tests/rustfs/run-ci-supervised.sh",
+    }
+)
+CLASSIC_DOCKER_DRIVERS = frozenset(
+    {"overlay2", "overlay", "aufs", "btrfs", "zfs", "vfs", "devicemapper"}
+)
+ALLOWANCE_BYTES: dict[str, int] = {
+    "build": 6 * 1024**3,
+    "image": 2 * 1024**3,
+    "runtime_bookkeeping": 536_870_912,
+    "controlled_writes": 536_870_912,
+    "host_bootstrap": 268_435_456,
+}
+
+_runtime_thread_local = threading.local()
 CREDENTIAL_FILE_NAMES = (
     "provider-start.env",
     "worker-start.env",
@@ -365,23 +391,355 @@ def _device_of_path(path: Path) -> int:
     return st.st_dev
 
 
-def _default_image_path() -> Path:
-    override = os.environ.get("QUERVANT_FIXTURE_IMAGE_ROOT")
-    if override:
-        return Path(override)
-    candidates = (
-        Path("/var/lib/containers/storage"),
-        Path("/var/lib/docker"),
-        Path.home() / ".local/share/containers/storage",
-        Path.home() / ".local/share/docker",
-    )
-    for candidate in candidates:
+@dataclass(frozen=True)
+class HostLocation:
+    """One immutable owner-verified host write location."""
+
+    name: str
+    path: str
+    allowance: str
+    must_exist: bool
+    device: int
+    inode: int
+    probe: str
+
+
+def _normalize_location_path(raw: str, base: Path, label: str) -> Path:
+    if not isinstance(raw, str) or not raw or "\x00" in raw or "\n" in raw or "\r" in raw:
+        raise CapacityError(f"{label} path is invalid")
+    if raw.startswith("~"):
+        raise CapacityError(f"{label} path is not an explicit absolute path")
+    candidate = Path(raw)
+    if not candidate.is_absolute():
+        candidate = base / candidate
+    normalized = Path(os.path.normpath(str(candidate)))
+    if not normalized.is_absolute():
+        raise CapacityError(f"{label} path is not absolute")
+    return normalized
+
+
+def _inspect_location_target(path: Path, *, must_exist: bool, label: str) -> tuple[Path, bool, os.stat_result]:
+    """Validate an existing directory or an uncreated root whose parent exists."""
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        if must_exist:
+            raise CapacityError(f"{label} location is unavailable")
+        parent = path.parent
+        if parent == path:
+            raise CapacityError(f"{label} location has no existing parent")
         try:
-            if candidate.exists():
-                return candidate
+            parent_info = os.lstat(parent)
+        except OSError as exc:
+            raise CapacityError(f"{label} location parent is unavailable") from exc
+        if stat.S_ISLNK(parent_info.st_mode) or not stat.S_ISDIR(parent_info.st_mode):
+            raise CapacityError(f"{label} location parent is not a real directory")
+        return parent, False, parent_info
+    except OSError as exc:
+        raise CapacityError(f"{label} location is unavailable") from exc
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+        raise CapacityError(f"{label} location is not a real directory")
+    return path, True, info
+
+
+def _cargo_config_value(
+    checkout: Path, key: str, cargo_home: Path | None = None
+) -> Path | None:
+    """Read build.target-dir/build.build-dir from repository Cargo configs."""
+    key_name = {"target_dir": "target-dir", "build_dir": "build-dir"}[key]
+    candidates: list[Path] = []
+    for directory in [checkout, *checkout.parents]:
+        candidates.append(directory / ".cargo" / "config.toml")
+        candidates.append(directory / ".cargo" / "config")
+    if cargo_home is not None:
+        candidates.append(cargo_home / "config.toml")
+        candidates.append(cargo_home / "config")
+    found: list[Path] = []
+    for config_path in candidates:
+        try:
+            info = os.lstat(config_path)
         except OSError:
             continue
-    return Path("/tmp")
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+            raise CapacityError("Cargo configuration is not a regular file")
+        if info.st_size > RESULT_MAX_BYTES * 4:
+            raise CapacityError("Cargo configuration exceeds its bound")
+        try:
+            payload = tomllib.loads(config_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
+            raise CapacityError("Cargo configuration is unreadable") from exc
+        build = payload.get("build")
+        if not isinstance(build, dict):
+            continue
+        value = build.get(key_name)
+        if value is None:
+            continue
+        if not isinstance(value, str) or not value:
+            raise CapacityError("Cargo configuration target path is invalid")
+        config_root = config_path.parent.parent if config_path.parent.name == ".cargo" else config_path.parent
+        found.append(_normalize_location_path(value, config_root, f"Cargo {key_name}"))
+    if not found:
+        return None
+    first = found[0]
+    for other in found[1:]:
+        if os.path.normpath(str(other)) != os.path.normpath(str(first)):
+            raise CapacityError("Cargo configuration target paths conflict")
+    return first
+
+
+def _reject_command_target_overrides(command: Sequence[str], checkout: Path) -> None:
+    tokens = [str(token) for token in command]
+    for token in tokens:
+        if token == "--target-dir" or token.startswith("--target-dir="):
+            raise FixtureError(
+                "CARGO_PATH_OVERRIDE",
+                "command-level Cargo target override is not in the audited runner roster",
+            )
+    seen: set[Path] = set()
+    for token in tokens:
+        if token.startswith("-") or "\n" in token:
+            continue
+        candidate = Path(token)
+        candidates = [candidate] if candidate.is_absolute() else [checkout / candidate]
+        for path in candidates:
+            try:
+                resolved = path.resolve(strict=True)
+            except OSError:
+                continue
+            if resolved in seen or not resolved.is_file():
+                continue
+            seen.add(resolved)
+            try:
+                relative = resolved.relative_to(checkout.resolve()).as_posix()
+            except ValueError:
+                relative = ""
+            if resolved.suffix not in (".sh", ".py", ".bash") and relative not in AUDITED_RUNNER_SCRIPTS:
+                continue
+            try:
+                info = os.lstat(resolved)
+                if stat.S_ISLNK(info.st_mode) or info.st_size > RESULT_MAX_BYTES * 16:
+                    continue
+                text = resolved.read_text(encoding="utf-8")
+            except OSError:
+                continue
+            if re.search(r"(?<![A-Za-z0-9_])--target-dir(?:=|\s|$)", text) or re.search(
+                r"(?<![A-Za-z0-9_])(?:CARGO_TARGET_DIR|CARGO_BUILD_TARGET_DIR|CARGO_BUILD_BUILD_DIR)=",
+                text,
+            ):
+                raise FixtureError(
+                    "CARGO_PATH_OVERRIDE",
+                    "runner command contains an unaudited Cargo target override",
+                )
+
+
+def _resolve_cargo_paths(checkout: Path, command: Sequence[str]) -> tuple[dict[str, Path], dict[str, str]]:
+    _reject_command_target_overrides(command, checkout)
+    home = os.environ.get("HOME")
+    cargo_home_raw = os.environ.get("CARGO_HOME")
+    if cargo_home_raw:
+        cargo_home = _normalize_location_path(cargo_home_raw, checkout, "CARGO_HOME")
+    elif home:
+        cargo_home = _normalize_location_path(os.path.join(home, ".cargo"), checkout, "Cargo home")
+    else:
+        raise CapacityError("Cargo home cannot be resolved")
+    config_target = _cargo_config_value(checkout, "target_dir", cargo_home)
+    config_build = _cargo_config_value(checkout, "build_dir", cargo_home)
+    env_targets: list[Path] = []
+    for key in ("CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR"):
+        raw = os.environ.get(key)
+        if raw:
+            env_targets.append(_normalize_location_path(raw, checkout, key))
+    if env_targets:
+        first = env_targets[0]
+        if any(os.path.normpath(str(item)) != os.path.normpath(str(first)) for item in env_targets[1:]):
+            raise CapacityError("Cargo target directory overrides conflict")
+        env_target = first
+    else:
+        env_target = None
+    if env_target is not None and config_target is not None:
+        if os.path.normpath(str(env_target)) != os.path.normpath(str(config_target)):
+            raise CapacityError("Cargo target directory overrides conflict")
+    target_dir = env_target or config_target or (checkout / "target")
+    env_build_raw = os.environ.get("CARGO_BUILD_BUILD_DIR")
+    env_build = (
+        _normalize_location_path(env_build_raw, checkout, "CARGO_BUILD_BUILD_DIR")
+        if env_build_raw
+        else None
+    )
+    if env_build is not None and config_build is not None:
+        if os.path.normpath(str(env_build)) != os.path.normpath(str(config_build)):
+            raise CapacityError("Cargo build directory overrides conflict")
+    build_dir = env_build or config_build or target_dir
+    paths = {
+        "CARGO_HOME": cargo_home,
+        "CARGO_TARGET_DIR": target_dir,
+        "CARGO_BUILD_BUILD_DIR": build_dir,
+    }
+    env_out = {key: str(value) for key, value in paths.items()}
+    return paths, env_out
+
+
+def _runtime_storage_roots() -> tuple[Path, Path, str]:
+    runtime = _runtime_name()
+    if runtime == "podman":
+        completed = _run_runtime(["info", "--format", "json"], timeout=30, check=False)
+        if completed.returncode != 0:
+            raise CapacityError("container runtime storage information is unavailable")
+        try:
+            payload = json.loads(completed.stdout)
+        except json.JSONDecodeError as exc:
+            raise CapacityError("container runtime storage information is invalid") from exc
+        store = payload.get("store") if isinstance(payload, dict) else None
+        if not isinstance(store, dict):
+            raise CapacityError("container runtime storage information is incomplete")
+        if payload.get("remote") is True:
+            raise CapacityError("remote container runtime storage root is unsupported")
+        if store.get("transientStore") is True or store.get("separateImageStore") is True:
+            raise CapacityError("container runtime uses an unsupported transient or separate image store")
+        host_info = payload.get("host") if isinstance(payload, dict) else None
+        if isinstance(host_info, dict) and host_info.get("remote") is True:
+            raise CapacityError("remote container runtime storage root is unsupported")
+        graph = store.get("graphRoot")
+        run_root = store.get("runRoot")
+        if (
+            not isinstance(graph, str)
+            or not graph
+            or not isinstance(run_root, str)
+            or not run_root
+            or not os.path.isabs(graph)
+            or not os.path.isabs(run_root)
+        ):
+            raise CapacityError("container runtime storage roots are unavailable")
+        image_store = store.get("imageStore")
+        if image_store is not None:
+            if isinstance(image_store, dict):
+                for key_name in ("graphRoot", "GraphRoot", "root", "path"):
+                    separate = image_store.get(key_name)
+                    if isinstance(separate, str) and separate:
+                        if os.path.normpath(separate) != os.path.normpath(graph):
+                            raise CapacityError(
+                                "container runtime separate image store is unsupported"
+                            )
+            elif isinstance(image_store, str):
+                if os.path.normpath(image_store) != os.path.normpath(graph):
+                    raise CapacityError("container runtime separate image store is unsupported")
+            else:
+                raise CapacityError("container runtime image store metadata is invalid")
+        graph_path = _normalize_location_path(graph, Path.cwd(), "runtime image root")
+        run_path = _normalize_location_path(run_root, Path.cwd(), "runtime state root")
+    else:
+        completed = _run_runtime(["info", "--format", "{{json .}}"], timeout=30, check=False)
+        if completed.returncode != 0:
+            raise CapacityError("container runtime storage information is unavailable")
+        try:
+            payload = json.loads(completed.stdout)
+        except json.JSONDecodeError as exc:
+            raise CapacityError("container runtime storage information is invalid") from exc
+        if not isinstance(payload, dict):
+            raise CapacityError("container runtime storage information is invalid")
+        driver = payload.get("Driver")
+        if not isinstance(driver, str) or driver not in CLASSIC_DOCKER_DRIVERS:
+            raise CapacityError("Docker storage driver is not a verified classic backend")
+        indicators = " ".join(
+            str(value)
+            for value in (
+                driver,
+                payload.get("ContainerdImageStore"),
+                payload.get("UseContainerdSnapshotter"),
+                payload.get("Snapshotter"),
+                payload.get("DriverStatus"),
+                payload.get("Features"),
+            )
+            if value is not None
+        ).lower()
+        if "containerd" in indicators:
+            raise CapacityError(
+                "Docker containerd image store root is not exposed by a verified probe"
+            )
+        graph = payload.get("DockerRootDir")
+        if not isinstance(graph, str) or not graph or not os.path.isabs(graph):
+            raise CapacityError("Docker storage root is unavailable")
+        graph_path = _normalize_location_path(graph, Path.cwd(), "runtime image root")
+        run_path = graph_path
+    override = os.environ.get("QUERVANT_FIXTURE_IMAGE_ROOT")
+    if override:
+        if not override.startswith("/"):
+            raise CapacityError("fixture image root override is not absolute")
+        normalized_override = Path(os.path.normpath(override))
+        if os.path.normpath(str(graph_path)) != os.path.normpath(str(normalized_override)):
+            raise CapacityError(
+                "fixture image root override does not match runtime storage evidence"
+            )
+    return graph_path, run_path, runtime
+
+
+def _location_request(
+    name: str,
+    path: Path,
+    allowance: str,
+    *,
+    must_exist: bool,
+) -> HostLocation:
+    normalized = Path(os.path.normpath(str(path)))
+    probe, exists, info = _inspect_location_target(
+        normalized, must_exist=must_exist, label=name
+    )
+    return HostLocation(
+        name=name,
+        path=str(normalized),
+        allowance=allowance,
+        must_exist=must_exist,
+        device=_device_of_path(normalized if exists else normalized.parent),
+        inode=int(info.st_ino),
+        probe=str(probe if exists else normalized.parent),
+    )
+
+
+def _create_location_root(path: Path, label: str) -> HostLocationIdentity:
+    parent = path.parent
+    try:
+        parent_info = os.lstat(parent)
+    except OSError as exc:
+        raise CapacityError(f"{label} location parent is unavailable") from exc
+    if stat.S_ISLNK(parent_info.st_mode) or not stat.S_ISDIR(parent_info.st_mode):
+        raise CapacityError(f"{label} location parent is not a real directory")
+    try:
+        os.mkdir(path, 0o700)
+    except FileExistsError:
+        pass
+    except OSError as exc:
+        raise CapacityError(f"{label} location cannot be created") from exc
+    try:
+        info = os.lstat(path)
+    except OSError as exc:
+        raise CapacityError(f"{label} location is unavailable after creation") from exc
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+        raise CapacityError(f"{label} location is not a real directory after creation")
+    return HostLocationIdentity(device=_device_of_path(path), inode=int(info.st_ino))
+
+
+@dataclass(frozen=True)
+class HostLocationIdentity:
+    device: int
+    inode: int
+
+
+def device_disk_demands(locations: Sequence[HostLocation]) -> dict[int, dict[str, int]]:
+    if not locations:
+        raise CapacityError("no host filesystem locations to observe")
+    categories_by_device: dict[int, set[str]] = {}
+    for location in locations:
+        if location.allowance not in ALLOWANCE_BYTES:
+            raise CapacityError("unknown host filesystem allowance")
+        categories_by_device.setdefault(location.device, set()).add(location.allowance)
+    devices = set(categories_by_device)
+    demands: dict[int, dict[str, int]] = {}
+    for dev in sorted(devices):
+        demand_bytes = checked_add(
+            ALLOWANCE_BYTES[category] for category in sorted(categories_by_device[dev])
+        )
+        demands[dev] = {"bytes": demand_bytes, "inodes": 65_536}
+    return demands
 
 
 def _device_disk_demands(
@@ -390,27 +748,50 @@ def _device_disk_demands(
     *,
     image_path: Path | None = None,
 ) -> dict[int, dict[str, int]]:
+    """Compatibility helper for explicit location testing.
+
+    Runtime admission uses :func:`device_disk_demands` over resolved
+    :class:`HostLocation` values; this helper never guesses a path.
+    """
+    _ = profile
     if not paths:
         raise CapacityError("no host filesystem paths to observe")
-    build_dev = _device_of_path(paths[0])
-    output_devs = {_device_of_path(path) for path in paths[1:]} or {build_dev}
-    image_dev = _device_of_path(image_path if image_path is not None else _default_image_path())
-    devices = set(output_devs)
-    devices.update({build_dev, image_dev})
-    demands: dict[int, dict[str, int]] = {}
-    for dev in sorted(devices):
-        demand_bytes = 0
-        if dev == build_dev:
-            demand_bytes = checked_add([demand_bytes, BUILD_SPACE_ALLOWANCE])
-        if dev == image_dev:
-            demand_bytes = checked_add([demand_bytes, IMAGE_SPACE_ALLOWANCE])
-        if dev in output_devs:
-            demand_bytes = checked_add([demand_bytes, RESERVES["host_bootstrap"]])
-        demands[dev] = {
-            "bytes": demand_bytes,
-            "inodes": 65_536,
-        }
-    return demands
+    locations: list[HostLocation] = []
+    for index, path in enumerate(paths):
+        probe = _existing_probe_path(path)
+        try:
+            info = os.stat(probe)
+        except OSError as exc:
+            raise CapacityError("host filesystem observation is unavailable") from exc
+        locations.append(
+            HostLocation(
+                name=f"path{index}",
+                path=str(path),
+                allowance="controlled_writes",
+                must_exist=False,
+                device=int(info.st_dev),
+                inode=int(info.st_ino),
+                probe=str(probe),
+            )
+        )
+    if image_path is not None:
+        probe = _existing_probe_path(image_path)
+        try:
+            info = os.stat(probe)
+        except OSError as exc:
+            raise CapacityError("host filesystem observation is unavailable") from exc
+        locations.append(
+            HostLocation(
+                name="image",
+                path=str(image_path),
+                allowance="image",
+                must_exist=True,
+                device=int(info.st_dev),
+                inode=int(info.st_ino),
+                probe=str(probe),
+            )
+        )
+    return device_disk_demands(locations)
 
 
 def evaluate_capacity(
@@ -677,60 +1058,41 @@ def _meminfo_available_bytes() -> int:
     return int(match.group(1)) * 1024
 
 
-def observe_capacity(
-    paths: Sequence[Path],
-    *,
-    image_path: Path | None = None,
-) -> dict[str, Any]:
-    if not paths:
+def _filesystem_capacity(probe: Path) -> tuple[int, int]:
+    try:
+        vfs = os.statvfs(probe)
+    except OSError as exc:
+        raise CapacityError("host filesystem capacity is unavailable") from exc
+    avail_bytes = checked_add([vfs.f_bavail * vfs.f_frsize])
+    avail_inodes = int(vfs.f_favail)
+    if avail_inodes < 0:
+        raise CapacityError("host filesystem inode capacity is invalid")
+    return avail_bytes, avail_inodes
+
+
+def observe_capacity_locations(locations: Sequence[HostLocation]) -> dict[str, Any]:
+    if not locations:
         raise CapacityError("no host filesystem paths to observe")
-    min_bytes = None
-    min_inodes = None
-    devices: dict[int, list[Path]] = {}
-    for path in paths:
-        probe = _existing_probe_path(path)
-        try:
-            st = os.stat(probe)
-        except OSError as exc:
-            raise CapacityError("host filesystem observation is unavailable") from exc
-        devices.setdefault(st.st_dev, []).append(probe)
-    if image_path is not None:
-        probe = _existing_probe_path(image_path)
-        try:
-            st = os.stat(probe)
-        except OSError as exc:
-            raise CapacityError("host filesystem observation is unavailable") from exc
-        devices.setdefault(st.st_dev, []).append(probe)
     device_available: dict[str, int] = {}
     device_inodes: dict[str, int] = {}
-    for device, probes in sorted(devices.items()):
-        device_min_bytes = None
-        device_min_inodes = None
-        for probe in probes:
-            try:
-                vfs = os.statvfs(probe)
-            except OSError as exc:
-                raise CapacityError("host filesystem capacity is unavailable") from exc
-            avail_bytes = checked_add([vfs.f_bavail * vfs.f_frsize])
-            avail_inodes = int(vfs.f_favail)
-            if avail_inodes < 0:
-                raise CapacityError("host filesystem inode capacity is invalid")
-            device_min_bytes = (
-                avail_bytes if device_min_bytes is None else min(device_min_bytes, avail_bytes)
-            )
-            device_min_inodes = (
-                avail_inodes
-                if device_min_inodes is None
-                else min(device_min_inodes, avail_inodes)
-            )
+    min_bytes: int | None = None
+    min_inodes: int | None = None
+    by_device: dict[int, list[HostLocation]] = {}
+    for location in locations:
+        by_device.setdefault(location.device, []).append(location)
+    for device, entries in sorted(by_device.items()):
+        device_min_bytes: int | None = None
+        device_min_inodes: int | None = None
+        for entry in entries:
+            available, inodes = _filesystem_capacity(Path(entry.probe))
+            device_min_bytes = available if device_min_bytes is None else min(device_min_bytes, available)
+            device_min_inodes = inodes if device_min_inodes is None else min(device_min_inodes, inodes)
         if device_min_bytes is None or device_min_inodes is None:
             raise CapacityError("no host filesystem observations collected")
         device_available[str(device)] = device_min_bytes
         device_inodes[str(device)] = device_min_inodes
         min_bytes = device_min_bytes if min_bytes is None else min(min_bytes, device_min_bytes)
-        min_inodes = (
-            device_min_inodes if min_inodes is None else min(min_inodes, device_min_inodes)
-        )
+        min_inodes = device_min_inodes if min_inodes is None else min(min_inodes, device_min_inodes)
     if min_bytes is None or min_inodes is None:
         raise CapacityError("no host filesystem observations collected")
     return {
@@ -744,25 +1106,269 @@ def observe_capacity(
     }
 
 
+def verify_host_locations(locations: Sequence[HostLocation]) -> None:
+    if not locations:
+        raise CapacityError("resolved host locations are empty")
+    for location in locations:
+        path = Path(location.path)
+        try:
+            info = os.lstat(path)
+        except OSError as exc:
+            raise CapacityError(f"host location {location.name} is unavailable") from exc
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+            raise CapacityError(f"host location {location.name} is not a real directory")
+        if int(info.st_ino) != location.inode:
+            raise CapacityError(f"host location {location.name} identity changed")
+        if _device_of_path(path) != location.device:
+            raise CapacityError(f"host location {location.name} device changed")
+
+
+def _verify_cargo_environment(cargo_env: Mapping[str, str]) -> None:
+    for key in ("CARGO_HOME", "CARGO_TARGET_DIR", "CARGO_BUILD_BUILD_DIR"):
+        expected = cargo_env.get(key)
+        if not isinstance(expected, str) or not expected:
+            raise CapacityError("resolved Cargo paths are incomplete")
+        actual = os.environ.get(key)
+        if actual is None or os.path.normpath(actual) != os.path.normpath(expected):
+            raise CapacityError(f"descendant {key} does not match the resolved path")
+    alias = os.environ.get("CARGO_BUILD_TARGET_DIR")
+    if alias is not None and os.path.normpath(alias) != os.path.normpath(
+        str(cargo_env["CARGO_TARGET_DIR"])
+    ):
+        raise CapacityError("descendant CARGO_BUILD_TARGET_DIR conflicts with the resolved target path")
+
+
+def _recheck_host_locations(profile: str, locations: Sequence[HostLocation]) -> dict[str, int]:
+    verify_host_locations(locations)
+    requirements = dict(capacity_requirements(profile))
+    demands = device_disk_demands(locations)
+    observations = observe_capacity_locations(locations)
+    requirements["device_demands"] = {
+        str(device): demand for device, demand in demands.items()
+    }
+    return evaluate_capacity(observations, requirements)
+
+
+def _load_host_locations(state: Mapping[str, Any]) -> tuple[list[HostLocation], dict[str, str]]:
+    raw = state.get("host_locations")
+    cargo_raw = state.get("cargo_env")
+    if (
+        not isinstance(raw, list)
+        or not raw
+        or not isinstance(cargo_raw, dict)
+        or set(cargo_raw) != {"CARGO_HOME", "CARGO_TARGET_DIR", "CARGO_BUILD_BUILD_DIR"}
+        or not all(isinstance(cargo_raw.get(key), str) and cargo_raw.get(key) for key in cargo_raw)
+    ):
+        raise CapacityError("owner host location snapshot is unavailable")
+    locations: list[HostLocation] = []
+    for entry in raw:
+        if not isinstance(entry, dict) or set(entry) != {
+            "name",
+            "path",
+            "allowance",
+            "must_exist",
+            "device",
+            "inode",
+            "probe",
+        }:
+            raise CapacityError("owner host location snapshot is invalid")
+        if (
+            not isinstance(entry["name"], str)
+            or not isinstance(entry["path"], str)
+            or not entry["path"].startswith("/")
+            or entry["allowance"] not in ALLOWANCE_BYTES
+            or not isinstance(entry["must_exist"], bool)
+            or not isinstance(entry["device"], int)
+            or isinstance(entry["device"], bool)
+            or not isinstance(entry["inode"], int)
+            or isinstance(entry["inode"], bool)
+            or not isinstance(entry["probe"], str)
+        ):
+            raise CapacityError("owner host location snapshot is malformed")
+        locations.append(HostLocation(**entry))
+    cargo_env = {key: str(value) for key, value in cargo_raw.items()}
+    return locations, cargo_env
+
+
+def resolve_host_locations(
+    profile: str,
+    *,
+    checkout: Path,
+    session_dir: Path,
+    work_root: Path,
+    stage_dir: Path,
+    artifact_dir: Path | None,
+    command: Sequence[str],
+) -> tuple[list[HostLocation], dict[str, str]]:
+    _ = profile
+    cargo_paths, cargo_env = _resolve_cargo_paths(checkout, command)
+    graph_root, run_root, _runtime = _runtime_storage_roots()
+    lock_root = _lock_root_path()
+    temp_root = _normalize_location_path(
+        os.environ.get("TMPDIR") or tempfile.gettempdir(), checkout, "temporary directory"
+    )
+    requests: list[tuple[str, Path, str, bool]] = [
+        ("checkout", checkout, "host_bootstrap", True),
+        ("session", session_dir, "controlled_writes", True),
+        ("work", work_root, "controlled_writes", True),
+        ("stage", stage_dir, "controlled_writes", True),
+        ("lock_root", lock_root, "controlled_writes", True),
+        ("temp", temp_root, "controlled_writes", True),
+        ("system_tmp", Path("/tmp"), "controlled_writes", True),
+        ("cargo_home", cargo_paths["CARGO_HOME"], "build", False),
+        ("cargo_target", cargo_paths["CARGO_TARGET_DIR"], "build", False),
+        ("cargo_build", cargo_paths["CARGO_BUILD_BUILD_DIR"], "build", False),
+        ("runtime_image", graph_root, "image", True),
+        ("runtime_state", run_root, "runtime_bookkeeping", True),
+    ]
+    if artifact_dir is not None:
+        requests.append(("artifact", artifact_dir, "controlled_writes", True))
+    provisional: list[HostLocation] = []
+    for name, path, allowance, must_exist in requests:
+        provisional.append(
+            _location_request(name, path, allowance, must_exist=must_exist)
+        )
+    requirements = dict(capacity_requirements(profile))
+    demands = device_disk_demands(provisional)
+    observations = observe_capacity_locations(provisional)
+    requirements["device_demands"] = {
+        str(device): demand for device, demand in demands.items()
+    }
+    evaluate_capacity(observations, requirements)
+    if not os.access("/proc/meminfo", os.R_OK):
+        raise CapacityError("host memory observation is unavailable")
+    final: list[HostLocation] = []
+    created_any = False
+    for location in provisional:
+        path = Path(location.path)
+        try:
+            info = os.lstat(path)
+        except FileNotFoundError:
+            if location.must_exist:
+                raise CapacityError(f"host location {location.name} is unavailable")
+            identity = _create_location_root(path, location.name)
+            created_any = True
+            final.append(
+                HostLocation(
+                    name=location.name,
+                    path=location.path,
+                    allowance=location.allowance,
+                    must_exist=location.must_exist,
+                    device=identity.device,
+                    inode=identity.inode,
+                    probe=location.path,
+                )
+            )
+            continue
+        except OSError as exc:
+            raise CapacityError(f"host location {location.name} is unavailable") from exc
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+            raise CapacityError(f"host location {location.name} is not a real directory")
+        final.append(
+            HostLocation(
+                name=location.name,
+                path=location.path,
+                allowance=location.allowance,
+                must_exist=location.must_exist,
+                device=_device_of_path(path),
+                inode=int(info.st_ino),
+                probe=location.path,
+            )
+        )
+    if created_any:
+        _recheck_host_locations(profile, final)
+    return final, cargo_env
+
+
+def observe_capacity(
+    paths: Sequence[Path],
+    *,
+    image_path: Path | None = None,
+) -> dict[str, Any]:
+    if not paths:
+        raise CapacityError("no host filesystem paths to observe")
+    locations: list[HostLocation] = []
+    for index, path in enumerate(paths):
+        probe = _existing_probe_path(path)
+        try:
+            info = os.stat(probe)
+        except OSError as exc:
+            raise CapacityError("host filesystem observation is unavailable") from exc
+        locations.append(
+            HostLocation(
+                name=f"path{index}",
+                path=str(path),
+                allowance="controlled_writes",
+                must_exist=False,
+                device=int(info.st_dev),
+                inode=int(info.st_ino),
+                probe=str(probe),
+            )
+        )
+    if image_path is not None:
+        probe = _existing_probe_path(image_path)
+        try:
+            info = os.stat(probe)
+        except OSError as exc:
+            raise CapacityError("host filesystem observation is unavailable") from exc
+        locations.append(
+            HostLocation(
+                name="image",
+                path=str(image_path),
+                allowance="image",
+                must_exist=True,
+                device=int(info.st_dev),
+                inode=int(info.st_ino),
+                probe=str(probe),
+            )
+        )
+    return observe_capacity_locations(locations)
+
+
 def preflight_capacity(
     profile: str,
     paths: Sequence[Path],
     *,
     image_path: Path | None = None,
 ) -> dict[str, int]:
-    requirements = capacity_requirements(profile)
-    resolved_image_path = (
-        image_path if image_path is not None else _default_image_path()
-    )
-    observations = observe_capacity(paths, image_path=resolved_image_path)
-    demands = _device_disk_demands(
-        profile, paths, image_path=resolved_image_path
-    )
-    requirements = dict(requirements)
-    requirements["device_demands"] = {
-        str(device): demand for device, demand in demands.items()
-    }
-    return evaluate_capacity(observations, requirements)
+    if not paths:
+        raise CapacityError("no host filesystem paths to observe")
+    locations: list[HostLocation] = []
+    for index, path in enumerate(paths):
+        probe = _existing_probe_path(path)
+        try:
+            info = os.stat(probe)
+        except OSError as exc:
+            raise CapacityError("host filesystem observation is unavailable") from exc
+        locations.append(
+            HostLocation(
+                name=f"path{index}",
+                path=str(path),
+                allowance="controlled_writes",
+                must_exist=False,
+                device=int(info.st_dev),
+                inode=int(info.st_ino),
+                probe=str(probe),
+            )
+        )
+    if image_path is not None:
+        probe = _existing_probe_path(image_path)
+        try:
+            info = os.stat(probe)
+        except OSError as exc:
+            raise CapacityError("host filesystem observation is unavailable") from exc
+        locations.append(
+            HostLocation(
+                name="image",
+                path=str(image_path),
+                allowance="image",
+                must_exist=True,
+                device=int(info.st_dev),
+                inode=int(info.st_ino),
+                probe=str(probe),
+            )
+        )
+    return _recheck_host_locations(profile, locations)
 
 
 def _runtime_name() -> str:
@@ -790,30 +1396,359 @@ def _runtime_is_podman() -> bool:
     return _runtime_name() == "podman"
 
 
+def _terminate_runtime_process(proc: subprocess.Popen[bytes]) -> None:
+    pgid = proc.pid
+    if proc.poll() is None:
+        with contextlib.suppress(OSError):
+            os.killpg(pgid, signal.SIGTERM)
+        with contextlib.suppress(Exception):
+            proc.wait(timeout=1.0)
+    deadline = time.monotonic() + 1.0
+    while _process_group_alive(pgid) and time.monotonic() < deadline:
+        time.sleep(0.02)
+    if _process_group_alive(pgid):
+        with contextlib.suppress(OSError):
+            os.killpg(pgid, signal.SIGKILL)
+        kill_deadline = time.monotonic() + 1.0
+        while _process_group_alive(pgid) and time.monotonic() < kill_deadline:
+            time.sleep(0.02)
+    if proc.poll() is None:
+        with contextlib.suppress(OSError):
+            proc.kill()
+        with contextlib.suppress(Exception):
+            proc.wait(timeout=1.0)
+
+
 def _run_runtime(
     args: Sequence[str],
     *,
-    timeout: int = 60,
+    timeout: float = 60,
     capture: bool = True,
     check: bool = True,
+    deadline: float | None = None,
+    discard_output: bool = False,
+    cancel_event: threading.Event | None = None,
 ) -> subprocess.CompletedProcess[str]:
     runtime_path = _runtime_path()
-    try:
-        completed = subprocess.run(
-            [runtime_path, *args],
-            capture_output=capture,
-            text=True,
-            timeout=timeout,
-            check=False,
+    command = [runtime_path, *args]
+    now = time.monotonic()
+    effective_deadline: float | None = now + timeout if timeout is not None else None
+    if deadline is not None:
+        effective_deadline = (
+            deadline if effective_deadline is None else min(effective_deadline, deadline)
         )
-    except (OSError, subprocess.TimeoutExpired) as exc:
+    if effective_deadline is not None and effective_deadline <= now:
+        raise FixtureError("RUNTIME_TIMEOUT", "container runtime command exceeded its deadline")
+    tracker = getattr(_runtime_thread_local, "monitor", None)
+    cancel = cancel_event
+    if cancel is None:
+        cancel = getattr(_runtime_thread_local, "cancel_event", None)
+    if cancel is not None and cancel.is_set():
+        raise FixtureError("RUNTIME_CANCELLED", "container runtime command was cancelled")
+    discard = discard_output or (bool(args) and args[0] == "pull")
+    try:
+        if discard:
+            proc = subprocess.Popen(
+                command,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+        elif capture:
+            proc = subprocess.Popen(
+                command,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                start_new_session=True,
+            )
+        else:
+            proc = subprocess.Popen(
+                command,
+                stdin=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+    except OSError as exc:
         raise FixtureError("RUNTIME_UNAVAILABLE", "container runtime command failed") from exc
+    if tracker is not None:
+        tracker._register_runtime_process(proc)
+    selector: selectors.BaseSelector | None = None
+    streams: dict[Any, bytearray] = {}
+    stdout_text = ""
+    stderr_text = ""
+    try:
+        if capture and not discard:
+            selector = selectors.DefaultSelector()
+            assert proc.stdout is not None and proc.stderr is not None
+            for stream in (proc.stdout, proc.stderr):
+                os.set_blocking(stream.fileno(), False)
+                streams[stream] = bytearray()
+                selector.register(stream, selectors.EVENT_READ)
+        outcome: str | None = None
+        while True:
+            now = time.monotonic()
+            if cancel is not None and cancel.is_set():
+                outcome = "cancelled"
+                break
+            if effective_deadline is not None and now >= effective_deadline:
+                outcome = "timeout"
+                break
+            if selector is not None:
+                remaining = (
+                    effective_deadline - now
+                    if effective_deadline is not None
+                    else 0.05
+                )
+                wait_time = max(0.0, min(0.05, remaining))
+                try:
+                    events = selector.select(wait_time)
+                except OSError:
+                    events = []
+                overflow = False
+                for key, _mask in events:
+                    stream = key.fileobj
+                    try:
+                        chunk = os.read(stream.fileno(), RUNTIME_READ_CHUNK)
+                    except BlockingIOError:
+                        continue
+                    except OSError:
+                        chunk = b""
+                    if not chunk:
+                        with contextlib.suppress(Exception):
+                            selector.unregister(stream)
+                        continue
+                    buffer = streams[stream]
+                    if len(buffer) + len(chunk) > RUNTIME_STREAM_LIMIT:
+                        overflow = True
+                        break
+                    buffer.extend(chunk)
+                if overflow:
+                    outcome = "overflow"
+                    break
+                if proc.poll() is not None and not selector.get_map():
+                    break
+            else:
+                if proc.poll() is not None:
+                    break
+                remaining = (
+                    effective_deadline - now
+                    if effective_deadline is not None
+                    else 0.05
+                )
+                time.sleep(max(0.0, min(0.05, remaining)))
+        if outcome == "overflow":
+            _terminate_runtime_process(proc)
+            raise FixtureError(
+                "RUNTIME_OUTPUT_OVERFLOW",
+                "container runtime output exceeded its bounded buffer",
+            )
+        if outcome == "timeout":
+            _terminate_runtime_process(proc)
+            reason = "RUNTIME_TIMEOUT"
+            raise FixtureError(reason, "container runtime command exceeded its deadline")
+        if outcome == "cancelled":
+            _terminate_runtime_process(proc)
+            raise FixtureError(
+                "RUNTIME_CANCELLED", "container runtime command was cancelled"
+            )
+        try:
+            returncode = proc.wait(timeout=1.0)
+        except subprocess.TimeoutExpired:
+            _terminate_runtime_process(proc)
+            raise FixtureError(
+                "RUNTIME_TIMEOUT", "container runtime command exceeded its deadline"
+            ) from None
+        if capture and not discard:
+            try:
+                stdout_text = bytes(streams[proc.stdout]).decode("utf-8")
+                stderr_text = bytes(streams[proc.stderr]).decode("utf-8")
+            except UnicodeDecodeError as exc:
+                raise FixtureError(
+                    "RUNTIME_OUTPUT_INVALID",
+                    "container runtime output is not valid UTF-8",
+                ) from exc
+    finally:
+        if tracker is not None:
+            tracker._unregister_runtime_process(proc)
+        if selector is not None:
+            with contextlib.suppress(Exception):
+                selector.close()
+        for stream in (proc.stdout, proc.stderr):
+            if stream is not None:
+                with contextlib.suppress(Exception):
+                    stream.close()
+        if proc.poll() is None:
+            _terminate_runtime_process(proc)
+    completed = subprocess.CompletedProcess(
+        command,
+        returncode,
+        stdout_text if capture and not discard else "",
+        stderr_text if capture and not discard else "",
+    )
     if check and completed.returncode != 0:
         raise FixtureError(
             "RUNTIME_COMMAND_FAILED",
-            f"container runtime {args[0]} failed with status {completed.returncode}",
+            f"container runtime {args[0] if args else 'command'} failed with status {completed.returncode}",
         )
     return completed
+
+
+def _run_runtime_batch(
+    args_list: Sequence[Sequence[str]],
+    *,
+    timeout: float = 10.0,
+    deadline: float | None = None,
+    cancel_event: threading.Event | None = None,
+) -> list[subprocess.CompletedProcess[str]]:
+    """Run a bounded fixed set of runtime clients concurrently in one thread."""
+    if not args_list:
+        return []
+    runtime_path = _runtime_path()
+    commands = [[runtime_path, *args] for args in args_list]
+    now = time.monotonic()
+    effective_deadline: float | None = now + timeout if timeout is not None else None
+    if deadline is not None:
+        effective_deadline = (
+            deadline if effective_deadline is None else min(effective_deadline, deadline)
+        )
+    if effective_deadline is not None and effective_deadline <= now:
+        raise FixtureError("RUNTIME_TIMEOUT", "container runtime command exceeded its deadline")
+    tracker = getattr(_runtime_thread_local, "monitor", None)
+    cancel = cancel_event
+    if cancel is None:
+        cancel = getattr(_runtime_thread_local, "cancel_event", None)
+    if cancel is not None and cancel.is_set():
+        raise FixtureError("RUNTIME_CANCELLED", "container runtime command was cancelled")
+    procs: list[subprocess.Popen[bytes]] = []
+    selector: selectors.BaseSelector | None = None
+    try:
+        for command in commands:
+            try:
+                proc = subprocess.Popen(
+                    command,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    start_new_session=True,
+                )
+            except OSError as exc:
+                raise FixtureError("RUNTIME_UNAVAILABLE", "container runtime command failed") from exc
+            procs.append(proc)
+            if tracker is not None:
+                tracker._register_runtime_process(proc)
+        selector = selectors.DefaultSelector()
+        streams: dict[Any, bytearray] = {}
+        for proc in procs:
+            assert proc.stdout is not None and proc.stderr is not None
+            for stream in (proc.stdout, proc.stderr):
+                os.set_blocking(stream.fileno(), False)
+                streams[stream] = bytearray()
+                selector.register(stream, selectors.EVENT_READ)
+        outcome: str | None = None
+        while True:
+            now = time.monotonic()
+            if cancel is not None and cancel.is_set():
+                outcome = "cancelled"
+                break
+            if effective_deadline is not None and now >= effective_deadline:
+                outcome = "timeout"
+                break
+            remaining = (
+                effective_deadline - now
+                if effective_deadline is not None
+                else 0.05
+            )
+            events = selector.select(max(0.0, min(0.05, remaining)))
+            overflow = False
+            for key, _mask in events:
+                stream = key.fileobj
+                try:
+                    chunk = os.read(stream.fileno(), RUNTIME_READ_CHUNK)
+                except BlockingIOError:
+                    continue
+                except OSError:
+                    chunk = b""
+                if not chunk:
+                    with contextlib.suppress(Exception):
+                        selector.unregister(stream)
+                    continue
+                buffer = streams[stream]
+                if len(buffer) + len(chunk) > RUNTIME_STREAM_LIMIT:
+                    overflow = True
+                    break
+                buffer.extend(chunk)
+            if overflow:
+                outcome = "overflow"
+                break
+            if (
+                all(proc.poll() is not None for proc in procs)
+                and not selector.get_map()
+            ):
+                break
+        if outcome == "overflow":
+            for proc in procs:
+                _terminate_runtime_process(proc)
+            raise FixtureError(
+                "RUNTIME_OUTPUT_OVERFLOW",
+                "container runtime output exceeded its bounded buffer",
+            )
+        if outcome == "timeout":
+            for proc in procs:
+                _terminate_runtime_process(proc)
+            raise FixtureError(
+                "RUNTIME_TIMEOUT", "container runtime command exceeded its deadline"
+            )
+        if outcome == "cancelled":
+            for proc in procs:
+                _terminate_runtime_process(proc)
+            raise FixtureError(
+                "RUNTIME_CANCELLED", "container runtime command was cancelled"
+            )
+        returncodes: list[int] = []
+        for proc in procs:
+            try:
+                returncodes.append(proc.wait(timeout=1.0))
+            except subprocess.TimeoutExpired:
+                for other in procs:
+                    _terminate_runtime_process(other)
+                raise FixtureError(
+                    "RUNTIME_TIMEOUT", "container runtime command exceeded its deadline"
+                ) from None
+        results: list[subprocess.CompletedProcess[str]] = []
+        for index, proc in enumerate(procs):
+            assert proc.stdout is not None and proc.stderr is not None
+            try:
+                stdout_text = bytes(streams[proc.stdout]).decode("utf-8")
+                stderr_text = bytes(streams[proc.stderr]).decode("utf-8")
+            except UnicodeDecodeError as exc:
+                raise FixtureError(
+                    "RUNTIME_OUTPUT_INVALID",
+                    "container runtime output is not valid UTF-8",
+                ) from exc
+            results.append(
+                subprocess.CompletedProcess(
+                    commands[index],
+                    returncodes[index],
+                    stdout_text,
+                    stderr_text,
+                )
+            )
+        return results
+    finally:
+        for proc in procs:
+            if tracker is not None:
+                tracker._unregister_runtime_process(proc)
+        if selector is not None:
+            with contextlib.suppress(Exception):
+                selector.close()
+        for proc in procs:
+            for stream in (proc.stdout, proc.stderr):
+                if stream is not None:
+                    with contextlib.suppress(Exception):
+                        stream.close()
+            if proc.poll() is None:
+                _terminate_runtime_process(proc)
 
 
 @dataclass
@@ -842,14 +1777,18 @@ def lock_key_for_paths(paths: Sequence[Path]) -> str:
     return hashlib.sha256(payload).hexdigest()[:32]
 
 
-def acquire_host_lock(paths: Sequence[Path]) -> HostLock:
-    root = Path(
+def _lock_root_path() -> Path:
+    return Path(
         os.environ.get("QUERVANT_FIXTURE_LOCK_ROOT")
         or os.path.join(
             os.environ.get("XDG_RUNTIME_DIR", tempfile.gettempdir()),
             f"quervant-fixture-locks-{os.geteuid()}",
         )
     )
+
+
+def acquire_host_lock(paths: Sequence[Path]) -> HostLock:
+    root = _lock_root_path()
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     try:
         root_st = os.lstat(root)
@@ -1381,85 +2320,217 @@ def reject_stale_owned_resources(session_id: str) -> None:
 
 
 class StateMonitor:
-    """Bounded periodic sampler; never claims the sampled value is a hard peak."""
+    """Bounded periodic sampler with fixed absolute deadlines."""
 
     def __init__(
         self,
         budget: Budget,
-        read_usage: Callable[[], tuple[dict[str, int], str]],
+        read_usage: Callable[..., tuple[dict[str, int], str]],
         *,
         interval: float = 1.0,
         on_failure: Callable[[Exception], None] | None = None,
+        clock: Callable[[], float] | None = None,
+        waiter: Callable[[float], bool] | None = None,
     ) -> None:
         self.budget = budget
         self.read_usage = read_usage
         self.interval = interval
         self.on_failure = on_failure
+        self._clock = clock or time.monotonic
+        self._waiter = waiter
+        try:
+            signature = inspect.signature(read_usage)
+            self._reader_deadline = "deadline" in signature.parameters or any(
+                parameter.kind == inspect.Parameter.VAR_KEYWORD
+                for parameter in signature.parameters.values()
+            )
+        except (TypeError, ValueError):
+            self._reader_deadline = False
         self._stop = threading.Event()
+        self._cancel = threading.Event()
         self._thread: threading.Thread | None = None
         self._lock = threading.Lock()
+        self._sample_lock = threading.Lock()
+        self._state_lock = threading.Lock()
+        self._failure_lock = threading.Lock()
+        self._active_processes: set[subprocess.Popen[bytes]] = set()
         self.current = 0
         self.sampled_peak = 0
         self.last_report: UsageReading | None = None
         self.failure: Exception | None = None
         self.samples = 0
+        self.startup_sampled = False
+        self._next_deadline: float | None = None
+        self._sample_in_flight = False
+        self._sample_started_at: float | None = None
+        self._sample_deadline: float | None = None
+        self._sample_label: str | None = None
 
-    def sample(self, label: str) -> UsageReading:
-        try:
-            usage, cause = self.read_usage()
-        except Exception as exc:  # noqa: BLE001 - fail closed on any read failure
-            self.failure = exc
+    def _record_failure(self, exc: Exception) -> None:
+        notify = False
+        with self._failure_lock:
+            if self.failure is None:
+                self.failure = exc
+                notify = True
+        if notify:
+            self._cancel.set()
+            self._cancel_active_runtime()
             if self.on_failure is not None:
-                self.on_failure(exc)
-            raise
-        reading = self.budget.report(
-            usage,
-            sampled_peak_bytes=max(usage.values(), default=0),
-            cause=cause,
-        )
+                with contextlib.suppress(Exception):
+                    self.on_failure(exc)
+
+    def _register_runtime_process(self, proc: subprocess.Popen[bytes]) -> None:
+        with self._state_lock:
+            self._active_processes.add(proc)
+
+    def _unregister_runtime_process(self, proc: subprocess.Popen[bytes]) -> None:
+        with self._state_lock:
+            self._active_processes.discard(proc)
+
+    def _cancel_active_runtime(self) -> None:
+        with self._state_lock:
+            processes = list(self._active_processes)
+        for proc in processes:
+            if proc.poll() is None:
+                with contextlib.suppress(OSError):
+                    os.killpg(proc.pid, signal.SIGTERM)
+
+    def check_deadline(self) -> None:
         with self._lock:
-            self.current = reading.current_bytes
-            self.sampled_peak = max(self.sampled_peak, reading.current_bytes)
-            # The conservative upper bound is the declared checked sum, not a
-            # between-sample measurement.
-            self.last_report = UsageReading(
-                store=reading.store,
-                current_bytes=reading.current_bytes,
-                sampled_peak_bytes=self.sampled_peak,
-                conservative_peak_bytes=self.budget.bound,
-                ceiling_bytes=self.budget.ceiling,
-                residual_bytes=reading.residual_bytes,
-                affected_store=reading.affected_store,
-                cause=f"{cause} label={label}",
-            )
-            self.samples += 1
-        return self.last_report
+            if not self._sample_in_flight or self._sample_deadline is None:
+                return
+            if self.failure is not None:
+                return
+            if self._clock() > self._sample_deadline:
+                self._record_failure(
+                    FixtureError(
+                        "MONITOR_DEADLINE_MISSED",
+                        "fixture monitor missed its sampling deadline",
+                    )
+                )
+
+    def sample(self, label: str, *, deadline: float | None = None) -> UsageReading:
+        with self._sample_lock:
+            started = self._clock()
+            with self._lock:
+                self._sample_in_flight = True
+                self._sample_started_at = started
+                self._sample_deadline = deadline
+                self._sample_label = label
+            _runtime_thread_local.cancel_event = self._cancel
+            _runtime_thread_local.monitor = self
+            try:
+                if self._reader_deadline:
+                    usage, cause = self.read_usage(deadline=deadline)
+                else:
+                    usage, cause = self.read_usage()
+                completed = self._clock()
+                if deadline is not None and completed > deadline:
+                    raise FixtureError(
+                        "MONITOR_DEADLINE_MISSED",
+                        "fixture monitor missed its sampling deadline",
+                    )
+                reading = self.budget.report(
+                    usage,
+                    sampled_peak_bytes=max(usage.values(), default=0),
+                    cause=cause,
+                )
+                with self._lock:
+                    self.current = reading.current_bytes
+                    self.sampled_peak = max(self.sampled_peak, reading.current_bytes)
+                    self.last_report = UsageReading(
+                        store=reading.store,
+                        current_bytes=reading.current_bytes,
+                        sampled_peak_bytes=self.sampled_peak,
+                        conservative_peak_bytes=self.budget.bound,
+                        ceiling_bytes=self.budget.ceiling,
+                        residual_bytes=reading.residual_bytes,
+                        affected_store=reading.affected_store,
+                        cause=f"{cause} label={label}",
+                    )
+                    self.samples += 1
+                    if label == "startup":
+                        self.startup_sampled = True
+                        self._next_deadline = self._clock() + self.interval
+                    result = self.last_report
+                return result
+            except Exception as exc:  # noqa: BLE001 - fail closed on any read failure
+                self._record_failure(exc)
+                raise
+            finally:
+                with self._lock:
+                    self._sample_in_flight = False
+                    self._sample_started_at = None
+                    self._sample_deadline = None
+                    self._sample_label = None
+                _runtime_thread_local.cancel_event = None
+                _runtime_thread_local.monitor = None
 
     def start(self) -> None:
         if self._thread is not None:
             raise FixtureError("MONITOR_DUPLICATE", "monitor already started")
+        with self._lock:
+            if self._next_deadline is None:
+                self._next_deadline = self._clock() + self.interval
 
         def loop() -> None:
+            _runtime_thread_local.cancel_event = self._cancel
+            _runtime_thread_local.monitor = self
             try:
-                while not self._stop.wait(self.interval):
+                while not self._stop.is_set():
+                    with self._lock:
+                        next_deadline = self._next_deadline
+                    if next_deadline is None:
+                        next_deadline = self._clock() + self.interval
+                    delay = next_deadline - self._clock()
+                    if delay > 0:
+                        if self._waiter is not None:
+                            if self._waiter(delay):
+                                return
+                        elif self._stop.wait(delay):
+                            return
+                    if self._stop.is_set():
+                        return
+                    with self._lock:
+                        self._next_deadline = next_deadline + self.interval
+                    started = self._clock()
+                    sample_deadline = started + self.interval
+                    if self._clock() > sample_deadline:
+                        raise FixtureError(
+                            "MONITOR_DEADLINE_MISSED",
+                            "fixture monitor missed its sampling deadline",
+                        )
                     try:
-                        self.sample("periodic")
+                        self.sample("periodic", deadline=sample_deadline)
                     except Exception:  # noqa: BLE001
                         return
-            except BaseException as exc:  # noqa: BLE001
-                self.failure = exc
-                if self.on_failure is not None:
-                    self.on_failure(exc)
+            except Exception as exc:  # noqa: BLE001
+                self._record_failure(exc)
+            finally:
+                _runtime_thread_local.cancel_event = None
+                _runtime_thread_local.monitor = None
 
         self._thread = threading.Thread(target=loop, name="fixture-monitor", daemon=True)
         self._thread.start()
 
-    def stop_and_join(self, timeout: float = 5.0) -> None:
+    def stop_and_join(self, timeout: float | None = None) -> None:
         self._stop.set()
+        self._cancel.set()
+        self._cancel_active_runtime()
         if self._thread is not None:
-            self._thread.join(timeout=timeout)
+            if timeout is None:
+                self._thread.join()
+            else:
+                self._thread.join(timeout=timeout)
             if self._thread.is_alive():
-                self.failure = FixtureError("MONITOR_UNJOINED", "fixture monitor did not stop")
+                self._record_failure(
+                    FixtureError("MONITOR_UNJOINED", "fixture monitor did not stop")
+                )
+        with self._state_lock:
+            leftovers = list(self._active_processes)
+        for proc in leftovers:
+            _terminate_runtime_process(proc)
+            self._unregister_runtime_process(proc)
 
     def report(self) -> UsageReading:
         with self._lock:
@@ -1496,42 +2567,92 @@ def _parse_df_kib(text: str) -> dict[str, int]:
     return result
 
 
-def _container_usage(runtime: str, container_id: str, paths: Sequence[str]) -> dict[str, int]:
-    completed = _run_runtime(
-        ["exec", container_id, "df", "-k", *paths],
-        timeout=10,
-        check=False,
-    )
+def _container_usage(
+    runtime: str,
+    container_id: str,
+    paths: Sequence[str],
+    *,
+    deadline: float | None = None,
+) -> dict[str, int]:
+    timeout = 10.0
+    if deadline is not None:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise FixtureError(
+                "MONITOR_DEADLINE_MISSED",
+                "container filesystem accounting exceeded its deadline",
+            )
+        timeout = min(timeout, remaining)
+    try:
+        completed = _run_runtime(
+            ["exec", container_id, "df", "-k", *paths],
+            timeout=timeout,
+            deadline=deadline,
+            check=False,
+        )
+    except FixtureError as exc:
+        if exc.reason in ("RUNTIME_TIMEOUT", "MONITOR_DEADLINE_MISSED"):
+            raise FixtureError(
+                "MONITOR_DEADLINE_MISSED",
+                "container filesystem accounting exceeded its deadline",
+            ) from exc
+        raise FixtureError(
+            "MONITOR_LOST_ACCOUNTING",
+            "container filesystem accounting is unavailable",
+        ) from exc
     if completed.returncode != 0:
         raise FixtureError(
             "MONITOR_LOST_ACCOUNTING",
-            "container filesystem accounting is unavailable: "
-            + (completed.stderr.strip().splitlines()[-1] if completed.stderr.strip() else "no detail"),
+            "container filesystem accounting is unavailable",
         )
     parsed = _parse_df_kib(completed.stdout)
     if not parsed:
         raise FixtureError("MONITOR_LOST_ACCOUNTING", "container filesystem accounting was empty")
+    for path in paths:
+        if path not in parsed:
+            raise FixtureError(
+                "MONITOR_LOST_ACCOUNTING",
+                f"container filesystem accounting omitted {path}",
+            )
     return parsed
 
 
-def _host_tree_usage(root: Path) -> int:
+def _host_tree_usage(
+    root: Path,
+    *,
+    deadline: float | None = None,
+) -> int:
     total = 0
     seen: set[tuple[int, int]] = set()
     if not root.exists():
         return 0
     stack = [root]
     while stack:
+        if deadline is not None and time.monotonic() > deadline:
+            raise FixtureError(
+                "MONITOR_DEADLINE_MISSED",
+                "host workspace accounting exceeded its deadline",
+            )
         current = stack.pop()
         try:
             entries = list(os.scandir(current))
+        except FileNotFoundError:
+            continue
         except OSError as exc:
             raise FixtureError("MONITOR_LOST_ACCOUNTING", "host workspace accounting is unavailable") from exc
         for entry in entries:
+            if deadline is not None and time.monotonic() > deadline:
+                raise FixtureError(
+                    "MONITOR_DEADLINE_MISSED",
+                    "host workspace accounting exceeded its deadline",
+                )
             try:
                 st = entry.stat(follow_symlinks=False)
+            except FileNotFoundError:
+                continue
             except OSError as exc:
                 raise FixtureError(
-                    "MONITOR_LOST_ACCOUNTING", "host workspace entry disappeared during accounting"
+                    "MONITOR_LOST_ACCOUNTING", "host workspace accounting is unavailable"
                 ) from exc
             if stat.S_ISDIR(st.st_mode):
                 stack.append(Path(entry.path))
@@ -1556,41 +2677,151 @@ def _host_tree_usage(root: Path) -> int:
     return total
 
 
+def _proc_container_usage(
+    record: Mapping[str, Any], paths: Sequence[str]
+) -> dict[str, int] | None:
+    """Measure a real container's fixed tmpfs mounts through its mount root.
+
+    The container PID and process starttime are captured at the lifecycle
+    boundary; a missing, changed or inaccessible process falls back to the
+    bounded runtime ``df`` probe.
+    """
+    pid = record.get("pid")
+    starttime = record.get("pid_starttime")
+    if (
+        not isinstance(pid, int)
+        or isinstance(pid, bool)
+        or pid <= 1
+        or not isinstance(starttime, int)
+        or isinstance(starttime, bool)
+    ):
+        return None
+    if _proc_starttime(pid) != starttime:
+        return None
+    parsed: dict[str, int] = {}
+    for path in paths:
+        if not path.startswith("/"):
+            return None
+        try:
+            vfs = os.statvfs(Path(f"/proc/{pid}/root{path}"))
+        except OSError:
+            return None
+        used_blocks = vfs.f_blocks - vfs.f_bfree
+        if used_blocks < 0:
+            return None
+        try:
+            used = checked_add([used_blocks * vfs.f_frsize])
+        except BudgetError:
+            return None
+        parsed[path] = used
+    return parsed
+
+
+def _role_conservative_reservation(budget: Budget, role: str) -> int:
+    mounts = [mount for mount in budget.mounts if mount.container == role]
+    by_identity: dict[str, int] = {}
+    for mount in mounts:
+        cap = mount.cap_bytes or 0
+        by_identity[mount.mount_identity] = max(by_identity.get(mount.mount_identity, 0), cap)
+    return checked_add(by_identity.values())
+
+
 def _make_usage_reader(
     state_reader: Callable[[], dict[str, Any]],
     budget: Budget,
     session_dir: Path,
     work_root: Path,
-) -> Callable[[], tuple[dict[str, int], str]]:
-    def read_usage() -> tuple[dict[str, int], str]:
+) -> Callable[..., tuple[dict[str, int], str]]:
+    def read_usage(*, deadline: float | None = None) -> tuple[dict[str, int], str]:
         state = state_reader()
+        if state.get("final_proof") is True:
+            return {}, "sampled"
         runtime = state.get("runtime") or _runtime_name()
         usage: dict[str, int] = {}
-        # Count session metadata, credential env files, work and generated
-        # artifacts exactly once by walking the single owned session root.
         _ = work_root
-        usage["host_bootstrap"] = _host_tree_usage(session_dir)
+        if deadline is not None and time.monotonic() > deadline:
+            raise FixtureError(
+                "MONITOR_DEADLINE_MISSED",
+                "host workspace accounting exceeded its deadline",
+            )
+        usage["host_bootstrap"] = _host_tree_usage(session_dir, deadline=deadline)
         containers = state.get("containers", {})
+        if not isinstance(containers, dict):
+            raise FixtureError("MONITOR_LOST_ACCOUNTING", "fixture container state is malformed")
+        def apply_parsed(
+            role: str,
+            mounts: Sequence[MountSpec],
+            paths: Sequence[str],
+            parsed: Mapping[str, int],
+        ) -> None:
+            for path in paths:
+                if path not in parsed:
+                    raise FixtureError(
+                        "MONITOR_LOST_ACCOUNTING",
+                        f"container filesystem accounting omitted {path}",
+                    )
+                used = parsed[path]
+                if not isinstance(used, int) or isinstance(used, bool) or used < 0:
+                    raise FixtureError(
+                        "MONITOR_LOST_ACCOUNTING",
+                        "container filesystem accounting is invalid",
+                    )
+                usage[f"{role}:{path}"] = used
+            dev = next((m for m in mounts if m.path == "/dev"), None)
+            if dev is not None and dev.cap_bytes is not None:
+                usage[f"{role}:/dev"] = min(dev.cap_bytes, 67_108_864)
+
+        probes: list[tuple[str, str, list[str], list[Any]]] = []
         for role, record in containers.items():
-            if not isinstance(record, dict) or record.get("starting") or record.get("cleaning"):
+            if not isinstance(record, dict):
+                raise FixtureError("MONITOR_LOST_ACCOUNTING", "fixture container record is malformed")
+            if record.get("starting") or record.get("cleaning"):
+                usage[f"{role}:reserved"] = _role_conservative_reservation(budget, role)
                 continue
             cid = record.get("id")
             if not isinstance(cid, str) or not cid:
-                continue
+                raise FixtureError("MONITOR_LOST_ACCOUNTING", "fixture container identity is missing")
             mounts = [m for m in budget.mounts if m.container == role]
             paths = [m.path for m in mounts if m.path not in ("/dev",)]
             if not paths:
                 continue
-            parsed = _container_usage(runtime, cid, paths)
-            for path, used in parsed.items():
-                if any(path == m.path for m in mounts):
-                    usage[f"{role}:{path}"] = used
-                elif path == "/":
-                    usage[f"{role}:root"] = used
-            # Charge /dev conservatively at its verified cap (up to 64 MiB).
-            dev = next((m for m in mounts if m.path == "/dev"), None)
-            if dev is not None and dev.cap_bytes is not None:
-                usage[f"{role}:/dev"] = min(dev.cap_bytes, 67_108_864)
+            fast = _proc_container_usage(record, paths)
+            if fast is not None:
+                apply_parsed(role, mounts, paths, fast)
+                continue
+            probes.append((role, cid, paths, mounts))
+        if probes:
+            try:
+                completed_probes = _run_runtime_batch(
+                    [["exec", cid, "df", "-k", *paths] for _role, cid, paths, _mounts in probes],
+                    timeout=10.0,
+                    deadline=deadline,
+                )
+            except FixtureError as exc:
+                if exc.reason in ("RUNTIME_TIMEOUT", "RUNTIME_CANCELLED"):
+                    raise FixtureError(
+                        "MONITOR_DEADLINE_MISSED",
+                        "container filesystem accounting exceeded its deadline",
+                    ) from exc
+                raise
+            for (role, _cid, paths, mounts), completed in zip(probes, completed_probes):
+                if completed.returncode != 0:
+                    raise FixtureError(
+                        "MONITOR_LOST_ACCOUNTING",
+                        "container filesystem accounting is unavailable",
+                    )
+                parsed = _parse_df_kib(completed.stdout)
+                if not parsed:
+                    raise FixtureError(
+                        "MONITOR_LOST_ACCOUNTING",
+                        "container filesystem accounting was empty",
+                    )
+                apply_parsed(role, mounts, paths, parsed)
+        if deadline is not None and time.monotonic() > deadline:
+            raise FixtureError(
+                "MONITOR_DEADLINE_MISSED",
+                "fixture monitor missed its sampling deadline",
+            )
         return usage, "sampled"
 
     return read_usage
@@ -2035,10 +3266,22 @@ def _verify_container_runtime(
             # Docker's rootless check is handled by the caller's uid/runtime
             # verification; an explicit root override is rejected there.
             pass
+    state_data = config.get("State")
+    pid_value = state_data.get("Pid") if isinstance(state_data, dict) else None
+    pid = (
+        pid_value
+        if isinstance(pid_value, int) and not isinstance(pid_value, bool) and pid_value > 0
+        else None
+    )
+    pid_starttime = _proc_starttime(pid) if pid is not None else None
+    if pid_starttime is None:
+        pid = None
     return {
         "image_id": image_id,
         "mounts": sorted(seen_tmpfs),
         "root_read_only": True,
+        "pid": pid,
+        "pid_starttime": pid_starttime,
     }
 
 
@@ -2207,13 +3450,17 @@ def _wait_provider_ready(endpoint: str, access: str, secret: str, region: str) -
         while time.monotonic() < deadline:
             health = subprocess.run(
                 [curl, "-fsS", f"{endpoint}/health"],
-                capture_output=True,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
                 timeout=10,
                 check=False,
             )
             auth = subprocess.run(
                 [curl, "--config", str(config_path)],
-                capture_output=True,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
                 timeout=10,
                 check=False,
             )
@@ -2279,7 +3526,10 @@ def _remove_container(
     )
     if volume_error is not None:
         return [], volume_error
-    stop = _run_runtime(["rm", "-f", "-v", container_id], timeout=30, check=False)
+    try:
+        stop = _run_runtime(["rm", "-f", "-v", container_id], timeout=30, check=False)
+    except FixtureError as exc:
+        return volume_records, f"container removal failed ({exc.reason})"
     if stop.returncode != 0:
         return volume_records, f"container removal failed with status {stop.returncode}"
     # Absence is established later from successful runtime listings; a failed
@@ -2354,7 +3604,7 @@ def _remove_owned_resources(
             "removed": removed,
             "failures": failures,
             "residual": {"containers": [], "volumes": []},
-            "residual_bytes": 0,
+            "residual_bound": 0,
         }
     for cid in found["containers"]:
         if cid in removed_ids or cid in uncertain_ids:
@@ -2408,7 +3658,7 @@ def _remove_owned_resources(
             "removed": removed,
             "failures": failures,
             "residual": {"containers": [], "volumes": []},
-            "residual_bytes": 0,
+            "residual_bound": 0,
         }
 
     # Remove only proven-owned named volumes that survived container teardown.
@@ -2424,9 +3674,15 @@ def _remove_owned_resources(
                 failures.append(f"volume {volume['name']}: anonymous volume remains")
             continue
         if volume["name"] in all_volumes:
-            volume_rm = _run_runtime(
-                ["volume", "rm", "-f", volume["name"]], timeout=30, check=False
-            )
+            try:
+                volume_rm = _run_runtime(
+                    ["volume", "rm", "-f", volume["name"]], timeout=30, check=False
+                )
+            except FixtureError as exc:
+                failures.append(
+                    f"volume {volume['name']}: owned volume removal failed ({exc.reason})"
+                )
+                continue
             if volume_rm.returncode != 0:
                 failures.append(
                     f"volume {volume['name']}: owned volume removal failed with status "
@@ -2445,7 +3701,7 @@ def _remove_owned_resources(
             "removed": removed,
             "failures": failures,
             "residual": {"containers": [], "volumes": []},
-            "residual_bytes": 0,
+            "residual_bound": 0,
         }
 
     residual_containers: list[str] = []
@@ -2482,9 +3738,9 @@ def _remove_owned_resources(
         "volumes": residual_volumes,
     }
     ok = not failures and not residual_containers and not residual_volumes
-    residual_bytes = 0
+    residual_bound = 0
     if not ok:
-        residual_bytes = sum(
+        residual_bound = checked_add(
             (mount.cap_bytes or 0)
             for mount in mount_inventory("publication")
             if mount.writable
@@ -2495,7 +3751,7 @@ def _remove_owned_resources(
         "removed": removed,
         "failures": failures,
         "residual": residual,
-        "residual_bytes": residual_bytes,
+        "residual_bound": residual_bound,
         "recorded_volumes": recorded_volumes,
     }
 
@@ -2529,11 +3785,15 @@ def _stop_owned_containers(
 
     update_state(session_dir, persist)
     if not result["ok"] or result.get("recorded_volumes"):
-        result["residual_bytes"] = sum(
-            (mount.cap_bytes or 0)
-            for mount in mount_inventory(cap["profile"])
-            if mount.writable
-        ) if not result["ok"] else 0
+        result["residual_bound"] = (
+            checked_add(
+                (mount.cap_bytes or 0)
+                for mount in mount_inventory(cap["profile"])
+                if mount.writable
+            )
+            if not result["ok"]
+            else 0
+        )
     return result
 
 
@@ -2585,9 +3845,9 @@ def verify_cleanup(capability: str | Path) -> dict[str, Any]:
         "containers": residual_containers,
         "volumes": residual_volumes,
     }
-    residual_bytes = 0
+    residual_bound = 0
     if residual_containers or residual_volumes or failures:
-        residual_bytes = sum(
+        residual_bound = checked_add(
             (mount.cap_bytes or 0)
             for mount in mount_inventory(cap["profile"])
             if mount.writable
@@ -2596,7 +3856,7 @@ def verify_cleanup(capability: str | Path) -> dict[str, Any]:
     return {
         "ok": ok,
         "residual": residual,
-        "residual_bytes": residual_bytes,
+        "residual_bound": residual_bound,
         "private_env_present": credential_present,
         "failures": failures,
     }
@@ -2620,9 +3880,11 @@ def _start_provider_and_worker(
     existing_worker = state.get("containers", {}).get("worker")
     reused = bool(existing_provider and existing_worker)
 
+    locations, cargo_env = _load_host_locations(state)
+    _verify_cargo_environment(cargo_env)
     if not reused:
         # Recheck capacity immediately before image download/container create.
-        preflight_capacity(cap["profile"], [checkout, work_root, session_dir, Path("/tmp")])
+        _recheck_host_locations(cap["profile"], locations)
         if start_provider:
             provider_image_id = _verify_provider_image()
         else:
@@ -2635,6 +3897,7 @@ def _start_provider_and_worker(
     owner_token = secrets.token_hex(16)
     created_provider = False
     created_worker = False
+    worker_runtime_meta: dict[str, Any] = {}
 
     if start_provider and not existing_provider:
         created_provider = True
@@ -2660,6 +3923,7 @@ def _start_provider_and_worker(
             env_file=env_file,
             expected_caps=PROVIDER_CAPS,
         )
+        _recheck_host_locations(cap["profile"], locations)
         try:
             started = _run_runtime(args, timeout=120, check=False)
         finally:
@@ -2689,10 +3953,11 @@ def _start_provider_and_worker(
             }
 
         update_state(session_dir, record_provider)
+        provider_runtime_meta: dict[str, Any] = {}
         try:
             # Inert startup barrier: RustFS has not started yet.
             time.sleep(0.1)
-            _verify_container_runtime(
+            provider_runtime_meta = _verify_container_runtime(
                 runtime=runtime,
                 container_id=cid,
                 role="provider",
@@ -2740,6 +4005,9 @@ def _start_provider_and_worker(
             provider_record = state_payload.setdefault("containers", {}).get("provider")
             if isinstance(provider_record, dict):
                 provider_record["starting"] = False
+                if provider_runtime_meta.get("pid") is not None:
+                    provider_record["pid"] = provider_runtime_meta["pid"]
+                    provider_record["pid_starttime"] = provider_runtime_meta["pid_starttime"]
             state_payload["provider"] = {
                 "port": port,
                 "endpoint_host": endpoint_host,
@@ -2810,6 +4078,7 @@ def _start_provider_and_worker(
             env_file=env_file,
             expected_caps=WORKER_CAPS,
         )
+        _recheck_host_locations(cap["profile"], locations)
         try:
             started = _run_runtime(args, timeout=120, check=False)
         finally:
@@ -2840,7 +4109,7 @@ def _start_provider_and_worker(
 
         update_state(session_dir, record_worker)
         try:
-            _verify_container_runtime(
+            worker_runtime_meta = _verify_container_runtime(
                 runtime=runtime,
                 container_id=worker_container,
                 role="worker",
@@ -2882,6 +4151,9 @@ def _start_provider_and_worker(
             worker_record = state_payload.setdefault("containers", {}).get("worker")
             if isinstance(worker_record, dict):
                 worker_record["starting"] = False
+                if worker_runtime_meta.get("pid") is not None:
+                    worker_record["pid"] = worker_runtime_meta["pid"]
+                    worker_record["pid_starttime"] = worker_runtime_meta["pid_starttime"]
         update_state(session_dir, clear_worker_starting)
     owns_resources = created_provider or created_worker
     env_values = dict(provider_env)
@@ -2913,35 +4185,64 @@ def _session_root() -> Path:
     return root
 
 
-def _print_budget(reading: UsageReading) -> None:
+def _print_budget(
+    reading: UsageReading,
+    *,
+    current: int | str | None = None,
+    residual: int | str | None = None,
+    residual_bound: int | None = None,
+    cause: str | None = None,
+) -> None:
+    current_value = reading.current_bytes if current is None else current
+    residual_value = reading.residual_bytes if residual is None else residual
+    cause_value = reading.cause if cause is None else cause
+    suffix = (
+        f" residual_bound={residual_bound}" if residual_bound is not None else ""
+    )
     print(
         "FIXTURE_BUDGET "
-        f"current={reading.current_bytes} "
+        f"current={current_value} "
         f"sampled_peak={reading.sampled_peak_bytes} "
         f"conservative_peak={reading.conservative_peak_bytes} "
         f"ceiling={reading.ceiling_bytes} "
-        f"residual={reading.residual_bytes} "
+        f"residual={residual_value} "
         f"store={reading.affected_store} "
-        f"cause={reading.cause}",
+        f"cause={cause_value}{suffix}",
         file=sys.stderr,
         flush=True,
     )
 
 
-def _cleanup_session_containers(session_dir: Path, session_id: str) -> list[str]:
+def _cleanup_session_containers(
+    session_dir: Path, session_id: str
+) -> tuple[list[str], bool]:
     try:
         state = load_state(session_dir)
     except FixtureError:
-        state = {}
+        return ["fixture state container inventory is invalid"], False
     runtime = state.get("runtime") or _runtime_name()
     containers = state.get("containers", {})
     if not isinstance(containers, dict):
-        return ["fixture state container inventory is invalid"]
+        return ["fixture state container inventory is invalid"], False
+    def mark_cleaning(payload: dict[str, Any]) -> None:
+        payload_containers = payload.get("containers", {})
+        if not isinstance(payload_containers, dict):
+            return
+        for record_data in payload_containers.values():
+            if isinstance(record_data, dict):
+                record_data["cleaning"] = True
+
+    try:
+        update_state(session_dir, mark_cleaning)
+        refreshed = load_state(session_dir)
+        containers = refreshed.get("containers", containers)
+    except Exception:
+        pass
     working = json.loads(json.dumps(containers))
     try:
         result = _remove_owned_resources(runtime, session_id, working)
     except FixtureError as exc:
-        return [f"cleanup unavailable: {exc.reason}"]
+        return [f"cleanup unavailable: {exc.reason}"], False
     try:
         update_state(
             session_dir,
@@ -2950,9 +4251,18 @@ def _cleanup_session_containers(session_dir: Path, session_id: str) -> list[str]
     except Exception:
         pass
     failures = list(result["failures"])
-    if result.get("unknown"):
+    unknown = bool(result.get("unknown"))
+    if unknown:
         failures.append("cleanup inventory unknown")
-    return failures
+    residual = result.get("residual") or {}
+    proof_ok = bool(
+        result.get("ok")
+        and not unknown
+        and not failures
+        and not residual.get("containers")
+        and not residual.get("volumes")
+    )
+    return failures, proof_ok
 
 
 def _load_artifact_module():
@@ -3111,6 +4421,13 @@ def _exec_supervisor(profile: str, command: Sequence[str]) -> int:
     session_dir: Path | None = None
     stage_dir: Path | None = None
     work_root: Path | None = None
+    budget: Budget | None = None
+    locations: list[HostLocation] | None = None
+    cargo_env: dict[str, str] | None = None
+    artifact_dir: Path | None = (
+        Path(artifact_raw) if artifact_enabled and artifact_raw else None
+    )
+    final_proof_ready = threading.Event()
     monitor: StateMonitor | None = None
     child: subprocess.Popen[bytes] | None = None
     child_pgid: int | None = None
@@ -3165,8 +4482,14 @@ def _exec_supervisor(profile: str, command: Sequence[str]) -> int:
             )
         token = secrets.token_hex(16)
         reject_stale_owned_resources(session_id)
-        preflight_capacity(
-            profile, [repo_root, work_root, session_dir, Path("/tmp")]
+        locations, cargo_env = resolve_host_locations(
+            profile,
+            checkout=repo_root,
+            session_dir=session_dir,
+            work_root=work_root,
+            stage_dir=stage_dir,
+            artifact_dir=artifact_dir,
+            command=command,
         )
         state = {
             "version": 1,
@@ -3182,6 +4505,8 @@ def _exec_supervisor(profile: str, command: Sequence[str]) -> int:
             "work_root": str(work_root),
             "owner_pid": owner_pid,
             "owner_starttime": owner_start,
+            "host_locations": [asdict(location) for location in locations],
+            "cargo_env": cargo_env,
             "containers": {},
             "budget": {
                 "ceiling": TOTAL_CEILING,
@@ -3204,6 +4529,12 @@ def _exec_supervisor(profile: str, command: Sequence[str]) -> int:
         )
 
         def read_state() -> dict[str, Any]:
+            if final_proof_ready.is_set():
+                return {
+                    "runtime": _runtime_name(),
+                    "containers": {},
+                    "final_proof": True,
+                }
             return load_state(session_dir)
 
         def handle_monitor_failure(exc: Exception) -> None:
@@ -3217,10 +4548,13 @@ def _exec_supervisor(profile: str, command: Sequence[str]) -> int:
         monitor = StateMonitor(
             budget, reader, interval=1.0, on_failure=handle_monitor_failure
         )
-        monitor.start()
         monitor.sample("startup")
+        monitor.start()
 
         child_env = os.environ.copy()
+        child_env.update(cargo_env or {})
+        if cargo_env:
+            child_env["CARGO_BUILD_TARGET_DIR"] = cargo_env["CARGO_TARGET_DIR"]
         child_env.update(
             {
                 "QUERVANT_FIXTURE_ACTIVE": "1",
@@ -3273,9 +4607,15 @@ def _exec_supervisor(profile: str, command: Sequence[str]) -> int:
                 if status is not None:
                     child_status = status if status >= 0 else 128 + (-status)
                     break
+                if monitor is not None:
+                    monitor.check_deadline()
                 if monitor_failure:
                     if child.poll() is None:
-                        time.sleep(2.0)
+                        with contextlib.suppress(OSError):
+                            os.killpg(child.pid, signal.SIGTERM)
+                        stop_deadline = time.monotonic() + 2.0
+                        while child.poll() is None and time.monotonic() < stop_deadline:
+                            time.sleep(0.05)
                         if child.poll() is None:
                             with contextlib.suppress(OSError):
                                 os.killpg(child.pid, signal.SIGKILL)
@@ -3300,18 +4640,6 @@ def _exec_supervisor(profile: str, command: Sequence[str]) -> int:
     finally:
         if child is not None and child_pgid is not None:
             descendant_failure = _terminate_child_group(child, child_pgid)
-        if monitor is not None:
-            monitor.stop_and_join()
-            if monitor._thread is not None and monitor._thread.is_alive():
-                infrastructure_cases.append(
-                    {
-                        "id": "fixture_monitor",
-                        "status": "FAIL",
-                        "error_code": "MONITOR_FAILED",
-                        "source": "tests/fixture/supervisor.py",
-                        "context": "fixture monitor did not stop",
-                    }
-                )
         if stage_dir is not None and artifact_api is not None:
             staged_result, staged_cases, staged_error = _read_staged_evidence(
                 stage_dir, artifact_api
@@ -3320,36 +4648,31 @@ def _exec_supervisor(profile: str, command: Sequence[str]) -> int:
             staged_result, staged_cases, staged_error = _read_staged_evidence(
                 stage_dir, _load_artifact_module()
             )
-        if monitor is not None:
-            reading = monitor.report()
-            cleanup_preview = list(cleanup_failures)
-            reading = UsageReading(
-                store=reading.store,
-                current_bytes=reading.current_bytes,
-                sampled_peak_bytes=reading.sampled_peak_bytes,
-                conservative_peak_bytes=reading.conservative_peak_bytes,
-                ceiling_bytes=reading.ceiling_bytes,
-                residual_bytes=0
-                if not cleanup_preview and not monitor_failure
-                else reading.conservative_peak_bytes,
-                affected_store="all"
-                if not cleanup_preview and not monitor_failure
-                else "owned",
-                cause=(
-                    "cleanup verified"
-                    if not cleanup_preview and not monitor_failure
-                    else "cleanup or monitor failed"
-                ),
-            )
-            _print_budget(reading)
+        teardown_sample_ok = True
+        if monitor is not None and state_written and not monitor_failure:
+            try:
+                monitor.sample(
+                    "teardown",
+                    deadline=time.monotonic() + max(monitor.interval, 2.0),
+                )
+            except Exception as exc:  # noqa: BLE001
+                teardown_sample_ok = False
+                if not monitor_failure:
+                    monitor_failure.append(exc)
+        cleanup_proof_ok = False
+        host_removed_ok = False
+        peak_snapshot = 0
+        last_current_snapshot = 0
         if session_dir is not None:
+            if not state_written:
+                cleanup_proof_ok = True
             if state_written:
                 try:
                     update_state(
                         session_dir,
                         lambda payload: payload.__setitem__("status", "cleaning"),
                     )
-                    cleanup_failures = _cleanup_session_containers(
+                    cleanup_failures, cleanup_proof_ok = _cleanup_session_containers(
                         session_dir, session_id
                     )
                     if cleanup_failures:
@@ -3361,9 +4684,11 @@ def _exec_supervisor(profile: str, command: Sequence[str]) -> int:
                         )
                 except Exception:
                     cleanup_failures.append("cleanup verification unavailable")
+                    cleanup_proof_ok = False
             credential_failures = _scrub_credentials(session_dir)
             if credential_failures:
                 cleanup_failures.extend(credential_failures)
+                cleanup_proof_ok = False
                 infrastructure_cases.append(
                     {
                         "id": "fixture_credentials",
@@ -3373,6 +4698,12 @@ def _exec_supervisor(profile: str, command: Sequence[str]) -> int:
                         "context": "credential state could not be scrubbed",
                     }
                 )
+            if monitor is not None:
+                peak_snapshot = monitor.sampled_peak
+                last_current_snapshot = monitor.current
+            else:
+                peak_snapshot = 0
+                last_current_snapshot = 0
             host_error = _host_directory_error(session_dir, "session")
             if host_error is not None:
                 session_failure = host_error
@@ -3382,20 +4713,24 @@ def _exec_supervisor(profile: str, command: Sequence[str]) -> int:
                     session_failure = work_error
             if (
                 not cleanup_failures
+                and cleanup_proof_ok
                 and not monitor_failure
                 and descendant_failure is None
                 and session_failure is None
                 and not infrastructure_cases
             ):
+                final_proof_ready.set()
                 try:
                     shutil.rmtree(session_dir)
                     try:
                         os.lstat(session_dir)
                         session_failure = "owned session directory remains after removal"
+                        final_proof_ready.clear()
                     except FileNotFoundError:
-                        pass
+                        host_removed_ok = True
                 except OSError:
                     session_failure = "owned session directory removal failed"
+                    final_proof_ready.clear()
             if session_failure is not None:
                 infrastructure_cases.append(
                     {
@@ -3406,6 +4741,31 @@ def _exec_supervisor(profile: str, command: Sequence[str]) -> int:
                         "context": "owned session directory cleanup failed",
                     }
                 )
+        if monitor is not None and not monitor_failure:
+            try:
+                monitor.sample(
+                    "final-teardown",
+                    deadline=time.monotonic() + max(monitor.interval, 2.0),
+                )
+            except Exception as exc:  # noqa: BLE001
+                if not monitor_failure:
+                    monitor_failure.append(exc)
+        if monitor is not None:
+            if monitor.failure is not None and not monitor_failure:
+                monitor_failure.append(monitor.failure)
+            monitor.stop_and_join()
+            if monitor._thread is not None and monitor._thread.is_alive():
+                infrastructure_cases.append(
+                    {
+                        "id": "fixture_monitor",
+                        "status": "FAIL",
+                        "error_code": "MONITOR_FAILED",
+                        "source": "tests/fixture/supervisor.py",
+                        "context": "fixture monitor did not stop",
+                    }
+                )
+            if monitor.failure is not None and not monitor_failure:
+                monitor_failure.append(monitor.failure)
         if monitor_failure:
             first = monitor_failure[0]
             detail = (
@@ -3456,6 +4816,73 @@ def _exec_supervisor(profile: str, command: Sequence[str]) -> int:
                     "context": "owned child process group did not terminate",
                 }
             )
+        valid_final_sample = bool(
+            monitor is not None
+            and monitor.samples > 0
+            and monitor.startup_sampled
+            and teardown_sample_ok
+            and monitor.failure is None
+        )
+        final_budget_proof = bool(
+            valid_final_sample
+            and not monitor_failure
+            and descendant_failure is None
+            and not cleanup_failures
+            and cleanup_proof_ok
+            and session_failure is None
+            and host_removed_ok
+            and not infrastructure_cases
+        )
+        if budget is not None:
+            if final_budget_proof:
+                final_reading = UsageReading(
+                    store="combined",
+                    current_bytes=0,
+                    sampled_peak_bytes=peak_snapshot,
+                    conservative_peak_bytes=budget.bound,
+                    ceiling_bytes=budget.ceiling,
+                    residual_bytes=0,
+                    affected_store="all",
+                    cause="cleanup verified",
+                )
+                _print_budget(
+                    final_reading,
+                    current=0,
+                    residual=0,
+                    residual_bound=0,
+                    cause="cleanup verified",
+                )
+            else:
+                final_cause = (
+                    "monitor failed"
+                    if monitor_failure
+                    else (
+                        "cleanup failed"
+                        if cleanup_failures or not cleanup_proof_ok
+                        else (
+                            "descendant cleanup failed"
+                            if descendant_failure
+                            else ("host cleanup failed" if session_failure else "final proof unavailable")
+                        )
+                    )
+                )
+                final_reading = UsageReading(
+                    store="combined",
+                    current_bytes=last_current_snapshot if valid_final_sample else 0,
+                    sampled_peak_bytes=peak_snapshot,
+                    conservative_peak_bytes=budget.bound,
+                    ceiling_bytes=budget.ceiling,
+                    residual_bytes=budget.bound,
+                    affected_store="owned",
+                    cause=final_cause,
+                )
+                _print_budget(
+                    final_reading,
+                    current=last_current_snapshot if valid_final_sample else "unknown",
+                    residual="unknown",
+                    residual_bound=budget.bound,
+                    cause=final_cause,
+                )
         merged_cases: list[dict[str, str]] = list(staged_cases or [])
         for extra_case in infrastructure_cases:
             if not any(
@@ -3563,10 +4990,19 @@ def _exec_supervisor(profile: str, command: Sequence[str]) -> int:
                 final_exit = normalized_child_exit
                 final_reason = "CHILD_EVIDENCE_MISSING"
         if final_outcome == "PASS":
-            if final_exit != 0 or infrastructure_cases or stage_dir is None:
+            if (
+                final_exit != 0
+                or infrastructure_cases
+                or stage_dir is None
+                or not final_budget_proof
+            ):
                 final_outcome = "ENVIRONMENT_FAILURE"
                 final_exit = 2
-                final_reason = "CLEANUP_FAILED"
+                final_reason = (
+                    "MONITOR_FAILED"
+                    if monitor_failure
+                    else "CLEANUP_FAILED"
+                )
         elif final_exit < 1 or final_exit > 123:
             final_outcome = "UNKNOWN"
             final_exit = 3
@@ -3744,7 +5180,13 @@ def _phase_check(capability: str | Path, label: str) -> int:
     mounts = mount_inventory(cap["profile"])
     budget = Budget(mounts, RESERVES)
     work_root = Path(state["work_root"])
-    preflight_capacity(cap["profile"], [Path(state["checkout"]), work_root, session_dir, Path("/tmp")])
+    try:
+        locations, cargo_env = _load_host_locations(state)
+        _verify_cargo_environment(cargo_env)
+        _recheck_host_locations(cap["profile"], locations)
+    except CapacityError as exc:
+        print(f"fixture-phase: {exc.reason}: {exc.message}", file=sys.stderr)
+        return 2
     reader = _make_usage_reader(lambda: load_state(session_dir), budget, session_dir, work_root)
     try:
         usage, cause = reader()
@@ -3843,7 +5285,7 @@ def _cli(argv: Sequence[str]) -> int:
                 print(
                     "fixture-supervisor: CLEANUP_FAILED: residual resources "
                     f"containers={len(residual['containers'])} volumes={len(residual['volumes'])} "
-                    f"residual_bytes={result['residual_bytes']}"
+                    f"residual=unknown residual_bound={result['residual_bound']}"
                     + (f" failures={detail}" if detail else ""),
                     file=sys.stderr,
                 )

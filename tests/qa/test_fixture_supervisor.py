@@ -118,6 +118,19 @@ def value_after(flag):
             return args[idx + 1]
     return None
 
+if args and args[0] == "info":
+    raw = os.environ.get("FAKE_RUNTIME_INFO_JSON")
+    if raw == "FAIL":
+        raise SystemExit(1)
+    if raw is not None:
+        print(raw)
+        raise SystemExit(0)
+    graph = Path(os.environ.get("FAKE_RUNTIME_GRAPH_ROOT") or (state_path.parent / "runtime-graph"))
+    run_root = Path(os.environ.get("FAKE_RUNTIME_RUN_ROOT") or (state_path.parent / "runtime-run"))
+    graph.mkdir(parents=True, exist_ok=True)
+    run_root.mkdir(parents=True, exist_ok=True)
+    print(json.dumps({{"store": {{"graphRoot": str(graph), "runRoot": str(run_root)}}}}))
+    raise SystemExit(0)
 state = load()
 if args and args[0] == "image":
     print(json.dumps([{{"Id": "fake-image-id"}}]))
