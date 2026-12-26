@@ -935,6 +935,7 @@ class SyntheticRunnerProtocolTests(unittest.TestCase):
         env = base_env.copy()
         env.pop("PROTOC", None)
         env.pop("CODEGRINDER_CHECK_ARTIFACT_DIR", None)
+        env["QUERVANT_FIXTURE_LEGACY_EXTERNAL"] = "1"
         env.update(
             {
                 "PATH": f"{bin_dir}{os.pathsep}{base_env.get('PATH', '')}",
@@ -3777,6 +3778,7 @@ class EtcdRunnerProtocolTests(unittest.TestCase):
         env = base_env.copy()
         env.pop("PROTOC", None)
         env.pop("CODEGRINDER_CHECK_ARTIFACT_DIR", None)
+        env["QUERVANT_FIXTURE_LEGACY_EXTERNAL"] = "1"
         env.update(
             {
                 "PATH": f"{bin_dir}{os.pathsep}{base_env.get('PATH', '')}",

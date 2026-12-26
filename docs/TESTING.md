@@ -1757,3 +1757,58 @@ etcd topology. Active is an admission record, not a cross-store generation
 vector, continuing readiness guarantee, or protection against out-of-band
 metadata deletion/rollback (D14 responsibility). No vector, query fan-out,
 external activation RPC, arbitrary S3 provider or timing claim is included.
+
+## D06-PRE-A0 supervised fixture resource contract
+
+`tests/fixture/supervisor.py` is the shared standard-library test support for
+owned real fixtures.  One outer supervisor admits a checked mount inventory,
+holds a process-safe host lock keyed by the relevant filesystem identities,
+creates a private capability for nested runners, samples owned usage at phase
+boundaries and at most once per second, and verifies exact owned removal before
+release.  The declared hard caps are provider `/data` 805,306,368 bytes, `/tmp`
+33,554,432, `/logs` 16,777,216, `/run` 16,777,216, `/dev/shm` 16,777,216 and
+`/dev` at most 67,108,864 bytes; worker `/tmp` 2,147,483,648, `/run`
+33,554,432, `/dev/shm` 67,108,864 and `/dev` at most 67,108,864 bytes.  Reserves
+of 268,435,456 bytes for bounded host bootstrap/output/result publication,
+536,870,912 for runtime bookkeeping and 536,870,912 for replacement, shutdown
+and rounding are charged with checked arithmetic against the inclusive
+20,000,000,000-byte ceiling.  The conservative between-sample bound is the
+checked sum of distinct enforced caps and reserves; sampled peaks are reported
+separately and never labeled as the true between-sample peak.  Host/build/image
+capacity and host/cgroup memory headroom are checked before expensive phases
+and before each case; an unavailable or insufficient observation fails closed.
+
+The provider is the pinned RustFS `1.0.7` digest
+`sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c` with a
+private capped tmpfs at `/data` (`/data/rustfs0` inside it), read-only root,
+no runtime log capture, no runtime socket, capped `/tmp`, `/logs`, `/run`,
+`/dev/shm` and `/dev`, disposable credentials and loopback-only exposure.  The
+test binaries, three-member etcd fixture and descendants run in a separate
+read-only unprivileged worker container with `TMPDIR`/`RUNNER_TEMP` inside its
+capped `/tmp`; checkout, the prebuilt exact target binaries, read-only runtime
+libraries and the installed pinned etcd v3.6.17 fixture are mounted read-only.
+Cargo uses a test-scoped runner that preserves libtest discovery, names,
+arguments, exit status and child-binary lookup.  Startup inspects the actual
+container configuration, image identity, mounts, limits, ownership and network
+exposure inside the namespace before any test write; implicit volumes, hidden
+tmpfs, writable roots, unbounded logs or unverified caps are rejected.
+
+Nested runners attach through the private capability to the live owner and its
+single reservation, and cannot create a second budget or provider.  A bounded
+run rejects a supplied provider that lacks a verified dedicated enforced
+boundary before mutation as `ENVIRONMENT_FAILURE` (`UNBOUNDED_EXTERNAL_PROVIDER`),
+leaving the external service and its resources untouched.  The legacy external
+contract remains available only when explicitly opted out of the new contract
+with `QUERVANT_FIXTURE_LEGACY_EXTERNAL=1`; it retains the five-variable
+`QUERVANT_RUSTFS_*` all-or-none interface and never tears down an external
+service.  Legacy etcd-only test stubs likewise use that explicit mode; normal
+etcd-only runs use the capped worker without RustFS.  The hosted `rustfs` job
+runs one supervised command (`tests/rustfs/run-ci-supervised.sh`) containing
+the complete ordered target list, including one D04 runner and one combined
+publication runner, with verified teardown.  Provider stop/removal/verification
+failures cannot become PASS: the original failure classification and sanitized
+per-case diagnostics are preserved, a cleanup failure case is appended, and
+stale labeled resources from a hard crash are refused on the next launch.
+`tests/qa/test_fixture_supervisor.py` supplies the T1–T6 deterministic budget,
+tmpfs, inspection, runner lifecycle, real small-fixture and result-protocol
+tests.

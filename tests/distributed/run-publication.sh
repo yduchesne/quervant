@@ -28,6 +28,19 @@
 # the D05-E R1 publication-service case. `--reader-smoke` selects the D05-C R01,
 # R05b and R07-R11 reader cases for incremental feedback.
 set -euo pipefail
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+repo_root_early="$(cd "${script_dir}/../.." && pwd)"
+if [[ "${QUERVANT_FIXTURE_LEGACY_EXTERNAL:-0}" != "1" && -z "${QUERVANT_FIXTURE_ACTIVE:-}" ]]; then
+  supplied_marker=0
+  for supplied_var in QUERVANT_RUSTFS_ENDPOINT QUERVANT_RUSTFS_REGION QUERVANT_RUSTFS_BUCKET QUERVANT_RUSTFS_ACCESS_KEY QUERVANT_RUSTFS_SECRET_KEY RUSTFS_ACCESS_KEY RUSTFS_SECRET_KEY; do
+    if [[ -n "${!supplied_var:-}" ]]; then supplied_marker=1; fi
+  done
+  exec env QUERVANT_FIXTURE_EXTERNAL_SUPPLIED="$supplied_marker" \
+    python3 "${repo_root_early}/tests/fixture/supervisor.py" exec --profile publication -- \
+    bash "${BASH_SOURCE[0]}" "$@"
+fi
+fixture_supervised=0
+fixture_parent_resources=0
 result_outcome="UNSET"
 result_reason="UNSET"
 result_exit=0
@@ -72,6 +85,14 @@ pass_exit() {
   result_exit=0
   exit 0
 }
+fixture_phase() {
+  local label="$1"
+  if [[ "${fixture_supervised:-0}" != "1" ]]; then
+    return 0
+  fi
+  python3 "${repo_root}/tests/fixture/supervisor.py" phase \
+    --capability "${QUERVANT_FIXTURE_CAPABILITY}" --label "$label"
+}
 cleanup_artifact_temp() {
   if [[ -n "$case_log" ]]; then
     rm -f -- "$case_log" || true
@@ -80,13 +101,25 @@ cleanup_artifact_temp() {
     rm -rf -- "$standalone_artifact_dir" || true
   fi
 }
+fixture_cleanup() {
+  local cleanup_status=0
+  if [[ -n "$work" ]]; then
+    rm -rf -- "$work" || cleanup_status=1
+  fi
+  if [[ "${fixture_supervised}" == "1" && "${fixture_parent_resources:-0}" != "1" ]]; then
+    if ! python3 "${repo_root}/tests/fixture/supervisor.py" verify-cleanup \
+      --capability "${QUERVANT_FIXTURE_CAPABILITY}"; then
+      cleanup_status=1
+    fi
+  fi
+  return "$cleanup_status"
+}
 finish_exit() {
   local status=$?
   trap - EXIT
   set +e
-  if [[ -n "$work" ]]; then
-    rm -rf -- "$work" || true
-  fi
+  local cleanup_status=0
+  fixture_cleanup || cleanup_status=$?
   local outcome="${result_outcome:-UNSET}"
   local reason="${result_reason:-UNSET}"
   local exit_code="${result_exit:-$status}"
@@ -115,6 +148,15 @@ finish_exit() {
     outcome="UNKNOWN"
     reason="ABNORMAL_RUNNER_EXIT"
     exit_code=3
+  fi
+  if [[ "$cleanup_status" -ne 0 ]]; then
+    record_case "fixture_cleanup" FAIL "CLEANUP_FAILED" "tests/distributed/run-publication.sh" "owned fixture cleanup or removal verification failed"
+    printf 'run-publication.sh: owned fixture cleanup or removal verification failed\n' >&2
+    if [[ "$outcome" == "PASS" ]]; then
+      outcome="ENVIRONMENT_FAILURE"
+      reason="CLEANUP_FAILED"
+      exit_code=2
+    fi
   fi
   local write_status=0
   if [[ -s "$case_log" ]]; then
@@ -180,6 +222,7 @@ else
   artifact_dir="$standalone_artifact_dir"
 fi
 trap finish_exit EXIT
+trap 'result_outcome="UNKNOWN"; result_reason="INTERRUPTED"; result_exit=3; exit 3' TERM INT
 
 if [ "$#" -gt 1 ]; then
   usage_fail
@@ -223,13 +266,46 @@ esac
   RESULT_REASON=UNSUPPORTED_PLATFORM env_fail "only x86_64 is qualified"
 }
 
+if [[ -n "${QUERVANT_FIXTURE_ACTIVE:-}" && "${QUERVANT_FIXTURE_LEGACY_EXTERNAL:-0}" != "1" ]]; then
+  fixture_supervised=1
+  if python3 "${repo_root}/tests/fixture/supervisor.py" has-provider \
+    --capability "${QUERVANT_FIXTURE_CAPABILITY}"; then
+    fixture_parent_resources=1
+  fi
+fi
+if [[ "$fixture_supervised" == "1" ]]; then
+  supplied_present=0
+  for supplied_var in QUERVANT_RUSTFS_ENDPOINT QUERVANT_RUSTFS_REGION QUERVANT_RUSTFS_BUCKET QUERVANT_RUSTFS_ACCESS_KEY QUERVANT_RUSTFS_SECRET_KEY RUSTFS_ACCESS_KEY RUSTFS_SECRET_KEY; do
+    if [[ -n "${!supplied_var:-}" ]]; then
+      supplied_present=1
+    fi
+  done
+  if [[ "$supplied_present" -eq 1 || "${QUERVANT_FIXTURE_EXTERNAL_SUPPLIED:-0}" == "1" ]]; then
+    if [[ "$fixture_parent_resources" -ne 1 ]] \
+      || ! python3 "${repo_root}/tests/fixture/supervisor.py" attach-provider \
+        --capability "${QUERVANT_FIXTURE_CAPABILITY}" --env-out "${QUERVANT_FIXTURE_SESSION_DIR}/attach.env"; then
+      rm -f "${QUERVANT_FIXTURE_SESSION_DIR}/attach.env"
+      RESULT_REASON=UNBOUNDED_EXTERNAL_PROVIDER env_fail "bounded run refuses a supplied provider without a verified dedicated enforced boundary"
+    fi
+    rm -f "${QUERVANT_FIXTURE_SESSION_DIR}/attach.env"
+  fi
+fi
+fixture_phase "pre-etcd-install" || {
+  RESULT_REASON=CAPACITY_UNAVAILABLE env_fail "fixture capacity check failed before etcd installation"
+}
 tmp_root="${RUNNER_TEMP:-${TMPDIR:-/tmp}}"
 work="$(mktemp -d "$tmp_root/quervant-publication.XXXXXX")"
 # historical cleanup contract: trap 'rm -rf -- "$work"' EXIT (finish_exit removes it too)
 
-mkdir "$work/fixture"
+if [[ "$fixture_supervised" == "1" ]]; then
+  etcd_fixture_dir="${QUERVANT_FIXTURE_WORK_ROOT}/etcd-fixture"
+  mkdir -p "$etcd_fixture_dir"
+else
+  etcd_fixture_dir="$work/fixture"
+  mkdir "$etcd_fixture_dir"
+fi
 echo "== install pinned etcd fixture =="
-if ! install_out="$(bash tests/etcd/install-fixture.sh "$work/fixture" 2>&1)"; then
+if ! install_out="$(bash tests/etcd/install-fixture.sh "$etcd_fixture_dir" 2>&1)"; then
   RESULT_REASON=ETCD_INSTALL_FAILED env_fail "pinned etcd fixture installation failed"
 fi
 printf 'pinned etcd fixture installed\n'
@@ -266,8 +342,13 @@ export PROTOC="$expected_protoc"
   RESULT_REASON=PROTOC_VERSION env_fail "unexpected protoc version"
 }
 
-export QUERVANT_D02_ETCD_BIN="$etcd_bin"
-export QUERVANT_D02_ETCDCTL_BIN="$etcdctl_bin"
+if [[ "$fixture_supervised" == "1" ]]; then
+  export QUERVANT_D02_ETCD_BIN="/opt/quervant-fixture/etcd-fixture/etcd-v3.6.17-linux-amd64/etcd"
+  export QUERVANT_D02_ETCDCTL_BIN="/opt/quervant-fixture/etcd-fixture/etcd-v3.6.17-linux-amd64/etcdctl"
+else
+  export QUERVANT_D02_ETCD_BIN="$etcd_bin"
+  export QUERVANT_D02_ETCDCTL_BIN="$etcdctl_bin"
+fi
 export QUERVANT_D02_REAL_ETCD=1
 export QUERVANT_D03_REAL_ETCD=1
 export CARGO_TERM_COLOR=never
@@ -277,6 +358,9 @@ export RUST_MIN_STACK="${RUST_MIN_STACK:-33554432}"
 echo "== etcd version =="
 run_sanitized "$etcd_bin" --version || {
   RESULT_REASON=ETCD_VERSION_FAILED env_fail "etcd version command failed"
+}
+fixture_phase "pre-child" || {
+  RESULT_REASON=CAPACITY_UNAVAILABLE env_fail "fixture capacity check failed before delegated runner"
 }
 
 echo "== D04-P2/D04-I publication initialization (owned etcd + RustFS) =="

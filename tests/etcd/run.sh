@@ -5,6 +5,13 @@
 # the same owned etcd/protoc setup. Completed invocations write a sanitized
 # private result.json + per-case cases.json through tests/qa/run_artifact.py.
 set -euo pipefail
+script_dir_early="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+repo_root_early="$(cd "${script_dir_early}/../.." && pwd)"
+if [[ "${QUERVANT_FIXTURE_LEGACY_EXTERNAL:-0}" != "1" && -z "${QUERVANT_FIXTURE_ACTIVE:-}" ]]; then
+  exec python3 "${repo_root_early}/tests/fixture/supervisor.py" exec --profile etcd -- \
+    bash "${BASH_SOURCE[0]}" "$@"
+fi
+fixture_supervised=0
 
 result_outcome="UNSET"
 result_reason="UNSET"
@@ -79,6 +86,14 @@ pass_exit() {
   result_exit=0
   exit 0
 }
+fixture_phase() {
+  local label="$1"
+  if [[ "${fixture_supervised:-0}" != "1" ]]; then
+    return 0
+  fi
+  python3 "${repo_root}/tests/fixture/supervisor.py" phase \
+    --capability "${QUERVANT_FIXTURE_CAPABILITY}" --label "$label"
+}
 cleanup_artifact_temp() {
   if [[ -n "$case_log" ]]; then
     rm -f -- "$case_log" || true
@@ -90,13 +105,34 @@ cleanup_artifact_temp() {
     rm -rf -- "$standalone_artifact_dir" || true
   fi
 }
+fixture_cleanup() {
+  local cleanup_status=0
+  if [[ "${fixture_supervised}" == "1" ]]; then
+    if [[ -n "${fixture_owner_token:-}" ]]; then
+      if ! python3 "${repo_root}/tests/fixture/supervisor.py" stop \
+        --capability "${QUERVANT_FIXTURE_CAPABILITY}" --owner-token "$fixture_owner_token"; then
+        cleanup_status=1
+      fi
+    fi
+    if ! python3 "${repo_root}/tests/fixture/supervisor.py" verify-cleanup \
+      --capability "${QUERVANT_FIXTURE_CAPABILITY}"; then
+      cleanup_status=1
+    fi
+    if [[ -n "${fixture_env_file:-}" ]]; then
+      rm -f "${fixture_env_file}" || cleanup_status=1
+    fi
+  fi
+  if [[ -n "$work" ]]; then
+    rm -rf -- "$work" || cleanup_status=1
+  fi
+  return "$cleanup_status"
+}
 finish_exit() {
   local status=$?
   trap - EXIT
   set +e
-  if [[ -n "$work" ]]; then
-    rm -rf -- "$work" || true
-  fi
+  local cleanup_status=0
+  fixture_cleanup || cleanup_status=$?
   local outcome="${result_outcome:-UNSET}"
   local reason="${result_reason:-UNSET}"
   local exit_code="${result_exit:-$status}"
@@ -125,6 +161,15 @@ finish_exit() {
     outcome="UNKNOWN"
     reason="ABNORMAL_RUNNER_EXIT"
     exit_code=3
+  fi
+  if [[ "$cleanup_status" -ne 0 ]]; then
+    record_case "fixture_cleanup" FAIL "CLEANUP_FAILED" "tests/etcd/run.sh" "owned fixture cleanup or removal verification failed"
+    printf 'run.sh: owned fixture cleanup or removal verification failed\n' >&2
+    if [[ "$outcome" == "PASS" ]]; then
+      outcome="ENVIRONMENT_FAILURE"
+      reason="CLEANUP_FAILED"
+      exit_code=2
+    fi
   fi
   local write_status=0
   if [[ -s "$case_log" ]]; then
@@ -255,6 +300,9 @@ classify_failed_target() {
 run_exact_selected() {
   local label="$1" name="$2"
   shift 2
+  fixture_phase "case:${name}" || {
+    RESULT_REASON=CAPACITY_UNAVAILABLE env_fail "fixture capacity check failed before ${name}"
+  }
   local -a cmd=(cargo test --locked -p quervant-distributed "$@" "$name")
   cmd+=(-- --ignored --exact --test-threads=1)
   local output status=0 passed failed ignored
@@ -361,6 +409,9 @@ check_nonempty_unique_cases() {
 run_broad_target() {
   local label="$1" expected="$2"
   shift 2
+  fixture_phase "target:${label}" || {
+    RESULT_REASON=CAPACITY_UNAVAILABLE env_fail "fixture capacity check failed before ${label}"
+  }
   local -a cmd=(cargo test --locked -p quervant-distributed "$@")
   local output status=0
   run_sanitized_capture "${cmd[@]}" || status=$?
@@ -461,6 +512,7 @@ main() {
     artifact_dir="$standalone_artifact_dir"
   fi
   trap finish_exit EXIT
+trap 'result_outcome="UNKNOWN"; result_reason="INTERRUPTED"; result_exit=3; exit 3' TERM INT
 
   local mode="full"
   if [ "$#" -gt 1 ]; then
@@ -484,14 +536,27 @@ main() {
     *) env_fail TOOLCHAIN_MISMATCH "cargo must be 1.98.1" ;;
   esac
 
+  fixture_env_file=""
+  fixture_owner_token=""
+  if [[ -n "${QUERVANT_FIXTURE_ACTIVE:-}" && "${QUERVANT_FIXTURE_LEGACY_EXTERNAL:-0}" != "1" ]]; then
+    fixture_supervised=1
+  fi
+  fixture_phase "pre-etcd-install" || env_fail CAPACITY_UNAVAILABLE "fixture capacity check failed before etcd installation"
   local tmp_root
   tmp_root="${RUNNER_TEMP:-${TMPDIR:-/tmp}}"
   work="$(mktemp -d "$tmp_root/quervant-etcd.XXXXXX")"
 
-  mkdir "$work/fixture"
+  local etcd_fixture_dir
+  if [[ "$fixture_supervised" == "1" ]]; then
+    etcd_fixture_dir="${QUERVANT_FIXTURE_WORK_ROOT}/etcd-fixture"
+    mkdir -p "$etcd_fixture_dir"
+  else
+    etcd_fixture_dir="$work/fixture"
+    mkdir "$etcd_fixture_dir"
+  fi
   echo "== install pinned etcd fixture =="
   local install_out etcd_bin etcdctl_bin
-  if ! install_out="$(bash tests/etcd/install-fixture.sh "$work/fixture" 2>&1)"; then
+  if ! install_out="$(bash tests/etcd/install-fixture.sh "$etcd_fixture_dir" 2>&1)"; then
     env_fail ETCD_INSTALL_FAILED "pinned etcd fixture installation failed"
   fi
   printf '%s\n' "$install_out"
@@ -522,14 +587,37 @@ main() {
   [ "$("$PROTOC" --version)" = "libprotoc 31.1" ] \
     || env_fail PROTOC_VERSION "unexpected protoc version"
 
-  export QUERVANT_D02_ETCD_BIN="$etcd_bin"
-  export QUERVANT_D02_ETCDCTL_BIN="$etcdctl_bin"
   export QUERVANT_D02_REAL_ETCD=1
   export QUERVANT_D03_REAL_ETCD=1
   export CARGO_TERM_COLOR=never
 
   echo "== etcd version =="
   "$etcd_bin" --version
+
+  if [[ "$fixture_supervised" == "1" ]]; then
+    prebuild_status=0
+    run_sanitized cargo test --locked -p quervant-distributed --all-targets --all-features --no-run >/dev/null || prebuild_status=$?
+    if [[ "$prebuild_status" -ne 0 ]]; then
+      unknown_fail BUILD_FAILED "$prebuild_status" "prebuild of etcd target configuration failed with status ${prebuild_status}"
+    fi
+    fixture_phase "post-prebuild" || env_fail CAPACITY_UNAVAILABLE "fixture capacity check failed after prebuild"
+    export QUERVANT_D02_ETCD_BIN="/opt/quervant-fixture/etcd-fixture/etcd-v3.6.17-linux-amd64/etcd"
+    export QUERVANT_D02_ETCDCTL_BIN="/opt/quervant-fixture/etcd-fixture/etcd-v3.6.17-linux-amd64/etcdctl"
+    fixture_env_file="${QUERVANT_FIXTURE_SESSION_DIR}/fixture.env"
+    if ! python3 "${repo_root}/tests/fixture/supervisor.py" start \
+      --capability "${QUERVANT_FIXTURE_CAPABILITY}" --env-out "$fixture_env_file"; then
+      env_fail WORKER_STARTUP_FAILED "owned etcd fixture worker startup failed"
+    fi
+    # shellcheck disable=SC1090
+    set -a
+    . "$fixture_env_file"
+    set +a
+    fixture_owner_token="${QUERVANT_FIXTURE_RESOURCE_OWNER:-}"
+    export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="${repo_root}/tests/fixture/cargo-worker-runner.py"
+  else
+    export QUERVANT_D02_ETCD_BIN="$etcd_bin"
+    export QUERVANT_D02_ETCDCTL_BIN="$etcdctl_bin"
+  fi
 
   if [ "$mode" != active-smoke ]; then
   echo "== Real etcd catalog integration tests =="

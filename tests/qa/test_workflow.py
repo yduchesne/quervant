@@ -75,6 +75,7 @@ def isolated_runner_env(base_env: dict | None = None, **updates: str) -> dict:
     """Construct a synthetic runner child environment without ambient artifacts."""
     env = (os.environ if base_env is None else base_env).copy()
     env.pop("CODEGRINDER_CHECK_ARTIFACT_DIR", None)
+    env["QUERVANT_FIXTURE_LEGACY_EXTERNAL"] = "1"
     env.update(updates)
     return env
 
@@ -290,13 +291,24 @@ class StandardWorkflowContractTests(unittest.TestCase):
 
     def test_rustfs_roster_is_preserved(self) -> None:
         rustfs = job_block(text(), "rustfs")
-        self.assertIn(
-            "rustfs/rustfs@sha256:"
-            "69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c",
-            rustfs,
+        script = (ROOT / "tests" / "rustfs" / "run-ci-supervised.sh").read_text(
+            encoding="utf-8"
         )
-        self.assertIn("--health-cmd \"curl -fsS http://localhost:9000/health || exit 1\"", rustfs)
-        for target in (
+        supervisor = (ROOT / "tests" / "fixture" / "supervisor.py").read_text(
+            encoding="utf-8"
+        )
+        self.assertNotIn("services:", text())
+        self.assertNotIn("services:", rustfs)
+        self.assertNotIn("--health-cmd", rustfs)
+        self.assertEqual(
+            rustfs.count("run: bash tests/rustfs/run-ci-supervised.sh"), 1
+        )
+        self.assertIn("exec --profile rustfs", script)
+        self.assertIn(
+            "69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c",
+            supervisor,
+        )
+        targets = (
             "pr13_s3_rustfs",
             "pr13_proxy_rustfs",
             "pr13_remote",
@@ -315,31 +327,175 @@ class StandardWorkflowContractTests(unittest.TestCase):
             "m5_mutation_qualification",
             "pr13_remote_proxy",
             "pr13_crash_rustfs",
+        )
+        positions = [script.index(target) for target in targets]
+        self.assertEqual(positions, sorted(positions))
+        self.assertEqual(script.count("for i in $(seq 1 3); do"), 2)
+        self.assertEqual(script.count("for i in $(seq 1 10); do"), 1)
+        self.assertIn("k0", script)
+        self.assertIn("k05", script)
+        self.assertGreaterEqual(script.count("--ignored --test-threads=1"), 18)
+
+    def test_t6_supervised_roster_triggers_and_gate_matrix(self) -> None:
+        workflow = text()
+        rustfs = job_block(workflow, "rustfs")
+        script = (ROOT / "tests" / "rustfs" / "run-ci-supervised.sh").read_text(
+            encoding="utf-8"
+        )
+        # One PR update launches exactly one full standard suite: no feature
+        # branch push trigger, one pull_request entry, one supervised rustfs
+        # invocation, and the comparative workflow only selects its own
+        # benchmark paths on pull_request.
+        self.assertIn("  push:\n    branches: [main]\n", workflow)
+        self.assertEqual(workflow.count("  pull_request:\n"), 1)
+        self.assertEqual(workflow.count("  workflow_dispatch:\n"), 1)
+        self.assertEqual(workflow.count("  schedule:\n"), 1)
+        self.assertNotIn("dev/", workflow)
+        self.assertNotIn("continue-on-error", workflow)
+        self.assertNotIn("services:", workflow)
+        self.assertEqual(
+            rustfs.count("run: bash tests/rustfs/run-ci-supervised.sh"), 1
+        )
+        self.assertIn(FULL_GUARD, rustfs)
+        # The complete real-service roster is present once in the original
+        # order inside the single supervised command.
+        ordered = (
+            "pr13_s3_rustfs",
+            "pr13_proxy_rustfs",
+            "bash tests/rustfs/run-d04.sh",
+            "bash tests/distributed/run-publication.sh",
+            "pr13_remote",
+            "pr13_oracle",
+            "pr13_oracle_geo",
+            "pr15g_a_rustfs",
+            "pr15g_b_rustfs",
+            "pr15g_c_rustfs",
+            "pr15g_d_rustfs",
+            "perf06_b1_rustfs",
+            "m1_batches",
+            "pr15i_a_rustfs",
+            "pr15i_b_rustfs",
+            "m2_patches",
+            "m3_delete_by_query",
+            "m5_mutation_qualification",
+            "pr13_remote_proxy",
+            "pr13_crash_rustfs",
+        )
+        positions = [script.index(item) for item in ordered]
+        self.assertEqual(positions, sorted(positions))
+        for item in ordered:
+            if item.startswith("bash "):
+                self.assertEqual(script.count(item), 1, item)
+            else:
+                expected_count = 2 if item == "pr13_crash_rustfs" else 1
+                self.assertEqual(script.count(f"--test {item} "), expected_count, item)
+        self.assertLess(
+            script.index("--test pr13_crash_rustfs k0 "),
+            script.index("--test pr13_crash_rustfs k05 "),
+        )
+        self.assertEqual(script.count("for i in $(seq 1 3); do"), 2)
+        self.assertEqual(script.count("for i in $(seq 1 10); do"), 1)
+        self.assertGreaterEqual(script.count("--ignored --test-threads=1"), 18)
+        # etcd-catalog remains selected as before and the required rust gate
+        # still covers both selected and omitted jobs fail-closed.
+        etcd = job_block(workflow, "etcd-catalog")
+        self.assertIn(ETCD_GUARD, etcd)
+        self.assertEqual(etcd.count("run: bash tests/etcd/run.sh"), 1)
+        rust = job_block(workflow, "rust")
+        self.assertIn(
+            "needs: [scope, workspace, etcd-catalog, rustfs, "
+            "benchmark-adapter-contract, python-benchmark-framework]",
+            rust,
+        )
+        self.assertIn("if: ${{ always() }}", rust)
+        self.assertIn("run: python3 tests/qa/check_gate.py", rust)
+
+        def gate(needs: dict) -> subprocess.CompletedProcess:
+            env = dict(os.environ, NEEDS_JSON=json.dumps(needs))
+            return subprocess.run(
+                ["python3", str(ROOT / "tests" / "qa" / "check_gate.py")],
+                cwd=ROOT,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+
+        def needs(scope: str, overrides: dict | None = None) -> dict:
+            selection = {
+                "DOCS": {},
+                "RPC": {"workspace", "etcd-catalog"},
+                "BENCHMARK": {
+                    "workspace",
+                    "benchmark-adapter-contract",
+                    "python-benchmark-framework",
+                },
+                "FULL": {
+                    "workspace",
+                    "etcd-catalog",
+                    "rustfs",
+                    "benchmark-adapter-contract",
+                    "python-benchmark-framework",
+                },
+            }[scope]
+            payload = {
+                "scope": {"result": "success", "outputs": {"scope": scope}},
+            }
+            for job in (
+                "workspace",
+                "etcd-catalog",
+                "rustfs",
+                "benchmark-adapter-contract",
+                "python-benchmark-framework",
+            ):
+                payload[job] = {
+                    "result": "success" if job in selection else "skipped",
+                    "outputs": {},
+                }
+            for job, result in (overrides or {}).items():
+                payload[job] = {"result": result, "outputs": {}}
+            return payload
+
+        for scope in ("DOCS", "RPC", "BENCHMARK", "FULL"):
+            completed = gate(needs(scope))
+            self.assertEqual(completed.returncode, 0, (scope, completed.stderr))
+            self.assertIn(f"QA_GATE_PASS scope={scope}", completed.stdout)
+        # Unknown or malformed scope falls back to fail-closed.
+        unknown = needs("FULL")
+        unknown["scope"]["outputs"]["scope"] = "UNKNOWN"
+        self.assertNotEqual(gate(unknown).returncode, 0)
+        for job in (
+            "workspace",
+            "etcd-catalog",
+            "rustfs",
+            "benchmark-adapter-contract",
+            "python-benchmark-framework",
         ):
-            self.assertIn(target, rustfs)
-        self.assertEqual(rustfs.count("for i in $(seq 1 3); do"), 2)
-        self.assertEqual(rustfs.count("for i in $(seq 1 10); do"), 1)
-        self.assertIn("k0", rustfs)
-        self.assertIn("k05", rustfs)
-        self.assertGreaterEqual(rustfs.count("--ignored --test-threads=1"), 18)
+            for result in ("failure", "cancelled", "skipped"):
+                bad = needs("FULL", {job: result})
+                self.assertNotEqual(gate(bad).returncode, 0, (job, result))
+        missing = needs("FULL")
+        missing.pop("rustfs")
+        self.assertNotEqual(gate(missing).returncode, 0)
 
     def test_d04_conditional_runner_is_required_once(self) -> None:
         rustfs = job_block(text(), "rustfs")
-        runner_step = "      - name: D04 conditional-update acceptance (real RustFS)\n        run: bash tests/rustfs/run-d04.sh\n"
-        self.assertEqual(rustfs.count(runner_step), 1)
-        self.assertEqual(rustfs.count("run-d04.sh"), 1)
-        # The new step follows the existing S3 adapter step and preserves the
-        # rest of the real-service roster and the required aggregate job.
+        script = (ROOT / "tests" / "rustfs" / "run-ci-supervised.sh").read_text(
+            encoding="utf-8"
+        )
+        self.assertEqual(rustfs.count("run: bash tests/rustfs/run-ci-supervised.sh"), 1)
+        self.assertEqual(script.count("bash tests/rustfs/run-d04.sh"), 1)
+        # The supervised command follows the S3 adapter targets and preserves
+        # the rest of the real-service roster and the required aggregate job.
         self.assertLess(
-            rustfs.index("--test pr13_proxy_rustfs"),
-            rustfs.index("run-d04.sh"),
+            script.index("--test pr13_proxy_rustfs"),
+            script.index("bash tests/rustfs/run-d04.sh"),
         )
         self.assertLess(
-            rustfs.index("run-d04.sh"),
-            rustfs.index("--test pr13_remote"),
+            script.index("bash tests/rustfs/run-d04.sh"),
+            script.index("--test pr13_remote"),
         )
         self.assertIn("run: python3 tests/qa/check_gate.py", job_block(text(), "rust"))
-
         runner = (ROOT / "tests" / "rustfs" / "run-d04.sh").read_text(encoding="utf-8")
         self.assertIn("set -euo pipefail", runner)
         self.assertIn("QUERVANT_RUSTFS_ENDPOINT", runner)
@@ -377,18 +533,22 @@ class StandardWorkflowContractTests(unittest.TestCase):
 
     def test_d04_publication_runner_is_required_once(self) -> None:
         rustfs = job_block(text(), "rustfs")
-        step = (
-            "      - name: D04-P2 publication authority initialization "
-            "(real etcd + RustFS)\n"
-            "        run: bash tests/distributed/run-publication.sh\n"
+        script = (ROOT / "tests" / "rustfs" / "run-ci-supervised.sh").read_text(
+            encoding="utf-8"
         )
-        self.assertEqual(rustfs.count(step), 1)
-        self.assertEqual(rustfs.count("tests/distributed/run-publication.sh"), 1)
+        self.assertEqual(rustfs.count("run: bash tests/rustfs/run-ci-supervised.sh"), 1)
+        self.assertEqual(script.count("bash tests/distributed/run-publication.sh"), 1)
         self.assertIn("python-version: '3.12'", rustfs)
-        # The new real-service step is inserted between the existing D04 and
-        # core remote steps, preserving the rest of the roster.
-        self.assertLess(rustfs.index("run-d04.sh"), rustfs.index("run-publication.sh"))
-        self.assertLess(rustfs.index("run-publication.sh"), rustfs.index("--test pr13_remote"))
+        # The supervised command keeps the publication step between the D04
+        # and core remote targets in the original order.
+        self.assertLess(
+            script.index("bash tests/rustfs/run-d04.sh"),
+            script.index("bash tests/distributed/run-publication.sh"),
+        )
+        self.assertLess(
+            script.index("bash tests/distributed/run-publication.sh"),
+            script.index("--test pr13_remote"),
+        )
 
         runner = (ROOT / "tests" / "distributed" / "run-publication.sh").read_text(
             encoding="utf-8"
@@ -1137,7 +1297,10 @@ class StandardWorkflowContractTests(unittest.TestCase):
         self.assertNotIn("publication_metadata_rustfs", workflow)
         self.assertEqual(workflow.count("workflow_dispatch:"), 1)
         self.assertEqual(workflow.count("pull_request:"), 1)
-        self.assertEqual(workflow.count("run-d04.sh"), 1)
+        script = (ROOT / "tests" / "rustfs" / "run-ci-supervised.sh").read_text(
+            encoding="utf-8"
+        )
+        self.assertEqual(script.count("bash tests/rustfs/run-d04.sh"), 1)
 
         with tempfile.TemporaryDirectory() as raw_scratch:
             scratch = Path(raw_scratch)
@@ -1419,7 +1582,10 @@ class StandardWorkflowContractTests(unittest.TestCase):
         self.assertIn("os.link(", helper)
         self.assertIn("O_NOFOLLOW", helper)
         self.assertIn("MAX_RESULT_BYTES = 16384", helper)
-        self.assertEqual(text().count("tests/distributed/run-publication.sh"), 1)
+        script = (ROOT / "tests" / "rustfs" / "run-ci-supervised.sh").read_text(
+            encoding="utf-8"
+        )
+        self.assertEqual(script.count("bash tests/distributed/run-publication.sh"), 1)
         self.assertEqual(job_names(text()), list(JOB_ORDER))
 
     def test_d05_h2_activation_evidence_runner_contract_and_failures(self) -> None:

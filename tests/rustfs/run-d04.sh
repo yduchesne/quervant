@@ -40,6 +40,15 @@ set -euo pipefail
 readonly SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 readonly REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 readonly COMPOSE_FILE="${SCRIPT_DIR}/compose.yaml"
+if [[ "${QUERVANT_FIXTURE_LEGACY_EXTERNAL:-0}" != "1" && -z "${QUERVANT_FIXTURE_ACTIVE:-}" ]]; then
+  supplied_marker=0
+  for supplied_var in QUERVANT_RUSTFS_ENDPOINT QUERVANT_RUSTFS_REGION QUERVANT_RUSTFS_BUCKET QUERVANT_RUSTFS_ACCESS_KEY QUERVANT_RUSTFS_SECRET_KEY RUSTFS_ACCESS_KEY RUSTFS_SECRET_KEY; do
+    if [[ -n "${!supplied_var:-}" ]]; then supplied_marker=1; fi
+  done
+  exec env QUERVANT_FIXTURE_EXTERNAL_SUPPLIED="$supplied_marker" \
+    python3 "${REPO_ROOT}/tests/fixture/supervisor.py" exec --profile rustfs -- \
+    bash "${BASH_SOURCE[0]}" "$@"
+fi
 readonly CONDITIONAL_TARGET="d04_conditional_rustfs"
 readonly PUBLICATION_TARGET="publication_etcd_rustfs"
 # D04-G2 real cases live inside the crate: the sealed publication caller can only
@@ -300,6 +309,18 @@ readonly IAM_FILTER="r06_iam_administration_denied"
 readonly BYPASS_FILTER="r07_bypass_routes_denied"
 
 log() { printf '[rustfs-d04] %s\n' "$*"; }
+fixture_supervised=0
+fixture_env_file=""
+fixture_owner_token=""
+fixture_provider_reused=0
+fixture_phase() {
+  local label="$1"
+  if [[ "${fixture_supervised:-0}" != "1" ]]; then
+    return 0
+  fi
+  python3 "${REPO_ROOT}/tests/fixture/supervisor.py" phase \
+    --capability "${QUERVANT_FIXTURE_CAPABILITY}" --label "$label"
+}
 result_outcome="UNSET"
 result_reason="UNSET"
 result_exit=0
@@ -403,8 +424,9 @@ finish_exit() {
   local status=$?
   trap - EXIT
   set +e
+  local cleanup_status=0
   if declare -F cleanup >/dev/null 2>&1; then
-    cleanup
+    cleanup || cleanup_status=$?
   fi
   local outcome="${result_outcome:-UNSET}"
   local reason="${result_reason:-UNSET}"
@@ -434,6 +456,15 @@ finish_exit() {
     outcome="UNKNOWN"
     reason="ABNORMAL_RUNNER_EXIT"
     exit_code=3
+  fi
+  if [[ "$cleanup_status" -ne 0 ]]; then
+    record_case "fixture_cleanup" FAIL "CLEANUP_FAILED" "tests/rustfs/run-d04.sh" "owned fixture cleanup or removal verification failed"
+    printf '[rustfs-d04] ERROR: owned fixture cleanup or removal verification failed\n' >&2
+    if [[ "$outcome" == "PASS" ]]; then
+      outcome="ENVIRONMENT_FAILURE"
+      reason="CLEANUP_FAILED"
+      exit_code=2
+    fi
   fi
   local write_status=0
   if [[ -s "$case_log" ]]; then
@@ -797,8 +828,12 @@ else
   artifact_dir="$standalone_artifact_dir"
 fi
 trap finish_exit EXIT
+trap 'result_outcome="UNKNOWN"; result_reason="INTERRUPTED"; result_exit=3; exit 3' TERM INT
 if [[ "$usage_error" -eq 1 ]]; then
   usage_fail "$usage_text"
+fi
+if [[ -n "${QUERVANT_FIXTURE_ACTIVE:-}" && "${QUERVANT_FIXTURE_LEGACY_EXTERNAL:-0}" != "1" ]]; then
+  fixture_supervised=1
 fi
 
 required_env=(
@@ -825,16 +860,90 @@ project=""
 readiness_config=""
 
 cleanup() {
+  local cleanup_status=0
   if [[ -n "$readiness_config" ]]; then
-    rm -f "$readiness_config"
+    rm -f "$readiness_config" || cleanup_status=1
   fi
-  if [[ "$owned_project" == "1" && -n "$runtime" && -n "$project" ]]; then
+  if [[ "$fixture_supervised" == "1" ]]; then
+    if [[ -n "$fixture_owner_token" ]]; then
+      if ! python3 "${REPO_ROOT}/tests/fixture/supervisor.py" stop \
+        --capability "${QUERVANT_FIXTURE_CAPABILITY}" --owner-token "$fixture_owner_token"; then
+        cleanup_status=1
+      fi
+    fi
+    if [[ "${fixture_provider_reused:-0}" != "1" ]]; then
+      if ! python3 "${REPO_ROOT}/tests/fixture/supervisor.py" verify-cleanup \
+        --capability "${QUERVANT_FIXTURE_CAPABILITY}"; then
+        cleanup_status=1
+      fi
+    fi
+    if [[ -n "$fixture_env_file" ]]; then
+      rm -f "${fixture_env_file}" || cleanup_status=1
+    fi
+  elif [[ "$owned_project" == "1" && -n "$runtime" && -n "$project" ]]; then
     log "stopping and removing only the owned RustFS project ${project}"
-    "$runtime" compose -p "$project" -f "$COMPOSE_FILE" down -v --remove-orphans >/dev/null 2>&1 || true
+    if ! "$runtime" compose -p "$project" -f "$COMPOSE_FILE" down -v --remove-orphans >/dev/null 2>&1; then
+      printf '[rustfs-d04] ERROR: owned RustFS fixture teardown failed\n' >&2
+      cleanup_status=1
+    fi
   fi
+  return "$cleanup_status"
 }
 # cleanup is invoked from finish_exit (sanitized result protocol)
 
+if [[ "$fixture_supervised" == "1" ]]; then
+  if [[ "${QUERVANT_FIXTURE_EXTERNAL_SUPPLIED:-0}" == "1" && "$present" -eq 0 ]]; then
+    RESULT_REASON=UNBOUNDED_EXTERNAL_PROVIDER env_fail "bounded run refuses a supplied provider without a verified dedicated enforced boundary"
+  fi
+  if [[ "$present" -gt 0 ]]; then
+    if [[ "$present" -lt 5 ]] || ! python3 "${REPO_ROOT}/tests/fixture/supervisor.py" attach-provider \
+      --capability "${QUERVANT_FIXTURE_CAPABILITY}" --env-out "${QUERVANT_FIXTURE_SESSION_DIR}/attach.env"; then
+      rm -f "${QUERVANT_FIXTURE_SESSION_DIR}/attach.env"
+      RESULT_REASON=UNBOUNDED_EXTERNAL_PROVIDER env_fail "bounded run refuses a supplied provider without a verified dedicated enforced boundary"
+    fi
+    rm -f "${QUERVANT_FIXTURE_SESSION_DIR}/attach.env"
+  fi
+  prebuild_status=0
+  case "$mode" in
+    credential-smoke|credential-boundary-smoke)
+      run_sanitized cargo test --locked -p quervant-objectstore --features s3 --tests --no-run >/dev/null || prebuild_status=$?
+      ;;
+    core-preparation-smoke|standalone-counter-regression)
+      run_sanitized cargo test --locked -p quervant-core --all-features --tests --no-run >/dev/null || prebuild_status=$?
+      ;;
+    full)
+      run_sanitized cargo test --locked -p quervant-objectstore --features s3 --tests --no-run >/dev/null || prebuild_status=$?
+      if [[ "$prebuild_status" -eq 0 ]]; then
+        run_sanitized cargo test --locked -p quervant-core --all-features --tests --no-run >/dev/null || prebuild_status=$?
+      fi
+      if [[ "$prebuild_status" -eq 0 ]]; then
+        run_sanitized cargo test --locked -p quervant-distributed --all-features --all-targets --no-run >/dev/null || prebuild_status=$?
+      fi
+      ;;
+    *)
+      run_sanitized cargo test --locked -p quervant-distributed --all-features --all-targets --no-run >/dev/null || prebuild_status=$?
+      ;;
+  esac
+  if [[ "$prebuild_status" -ne 0 ]]; then
+    unknown_fail BUILD_FAILED "$prebuild_status" "prebuild of exact fixture target configuration failed with status ${prebuild_status}"
+  fi
+  fixture_phase "post-prebuild" || {
+    RESULT_REASON=CAPACITY_UNAVAILABLE env_fail "fixture capacity check failed after prebuild"
+  }
+  fixture_env_file="${QUERVANT_FIXTURE_SESSION_DIR}/fixture.env"
+  if ! python3 "${REPO_ROOT}/tests/fixture/supervisor.py" start \
+    --capability "${QUERVANT_FIXTURE_CAPABILITY}" --env-out "$fixture_env_file" --with-provider; then
+    RESULT_REASON=RUSTFS_FIXTURE_STARTUP_FAILED env_fail "owned RustFS fixture startup failed"
+  fi
+  # shellcheck disable=SC1090
+  set -a
+  . "$fixture_env_file"
+  set +a
+  fixture_owner_token="${QUERVANT_FIXTURE_RESOURCE_OWNER:-}"
+  fixture_provider_reused="${QUERVANT_FIXTURE_PROVIDER_REUSED:-0}"
+  export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="${REPO_ROOT}/tests/fixture/cargo-worker-runner.py"
+  log "using supervised owned RustFS fixture on ${QUERVANT_RUSTFS_ENDPOINT}"
+else
 if [[ "$present" -gt 0 && "$missing" -gt 0 ]]; then
   RESULT_REASON=PARTIAL_RUSTFS_CONFIGURATION env_fail "partial QUERVANT_RUSTFS_* configuration: supply all five variables or none"
 fi
@@ -879,6 +988,7 @@ if [[ "$present" -eq 0 ]]; then
   fi
 else
   log "using the supplied external RustFS service without owning or deleting it"
+fi
 fi
 
 # Credentials must never appear on a command line, so the signed readiness
@@ -927,6 +1037,9 @@ select_listed_substring() {
 
 discover_target_listing() {
   local kind="$1" target="$2"
+  fixture_phase "discover:${kind}:${target}" || {
+    RESULT_REASON=CAPACITY_UNAVAILABLE env_fail "fixture capacity check failed before discovery"
+  }
   local key="${kind}:${target}"
   if [[ "$discovered_target_key" == "$key" && -n "$discovered_target_listing" ]]; then
     captured_listing="$discovered_target_listing"
@@ -994,6 +1107,9 @@ discover_listing_or_fail() {
 run_target() {
   local target="$1"
   shift
+  fixture_phase "target:${target}" || {
+    RESULT_REASON=CAPACITY_UNAVAILABLE env_fail "fixture capacity check failed before ${target}"
+  }
   log "running ${target} serially against ${QUERVANT_RUSTFS_ENDPOINT}"
   local status=0
   run_sanitized_capture cargo test --locked -p quervant-objectstore --features s3 --test "$target" -- \
@@ -1013,6 +1129,9 @@ run_target() {
 run_core_target() {
   local target="$1"
   shift
+  fixture_phase "core:${target}" || {
+    RESULT_REASON=CAPACITY_UNAVAILABLE env_fail "fixture capacity check failed before ${target}"
+  }
   log "running core ${target} serially against ${QUERVANT_RUSTFS_ENDPOINT}"
   local status=0
   run_sanitized_capture cargo test --locked -p quervant-core --all-features --test "$target" -- \
@@ -1043,6 +1162,9 @@ require_core_case() {
 run_distributed_target() {
   local target="$1"
   shift
+  fixture_phase "distributed:${target}" || {
+    RESULT_REASON=CAPACITY_UNAVAILABLE env_fail "fixture capacity check failed before ${target}"
+  }
   # The real-provider metadata future is large; keep an explicit bounded stack
   # instead of relying on the harness default. This is a harness resource bound.
   export RUST_MIN_STACK="${RUST_MIN_STACK:-33554432}"
@@ -1171,6 +1293,9 @@ classify_exact_failed_case() {
 run_distributed_lib_exact() {
   local label="$1"
   local name="$2"
+  fixture_phase "case:${name}" || {
+    RESULT_REASON=CAPACITY_UNAVAILABLE env_fail "fixture capacity check failed before ${name}"
+  }
   local output status=0
   log "running ${label} ${name} serially"
   run_sanitized_capture cargo test --locked -p quervant-distributed --all-features --lib -- \
@@ -1197,6 +1322,9 @@ run_distributed_test_exact() {
   local label="$1"
   local target="$2"
   local name="$3"
+  fixture_phase "case:${name}" || {
+    RESULT_REASON=CAPACITY_UNAVAILABLE env_fail "fixture capacity check failed before ${name}"
+  }
   local output status=0
   log "running ${label} ${name} serially"
   run_sanitized_capture cargo test --locked -p quervant-distributed --all-features --test "$target" -- \
@@ -1225,6 +1353,9 @@ run_distributed_lib_proof() {
   local label="$1"
   local expected="$2"
   shift 2
+  fixture_phase "proof:${label}" || {
+    RESULT_REASON=CAPACITY_UNAVAILABLE env_fail "fixture capacity check failed before ${label}"
+  }
   export RUST_MIN_STACK="${RUST_MIN_STACK:-33554432}"
   log "running ${label} serially against ${QUERVANT_RUSTFS_ENDPOINT}"
   local status=0
@@ -1247,6 +1378,9 @@ run_distributed_target_proof() {
   local target="$2"
   local expected="$3"
   shift 3
+  fixture_phase "proof:${label}" || {
+    RESULT_REASON=CAPACITY_UNAVAILABLE env_fail "fixture capacity check failed before ${label}"
+  }
   export RUST_MIN_STACK="${RUST_MIN_STACK:-33554432}"
   log "running ${label} serially against ${QUERVANT_RUSTFS_ENDPOINT}"
   local status=0

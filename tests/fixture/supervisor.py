@@ -1,0 +1,2536 @@
+#!/usr/bin/env python3
+"""Shared real-fixture supervisor, budget accounting and cleanup verification.
+
+The supervisor is deliberately standard-library only.  It is test
+infrastructure: it never implements a product capability.  The contract it
+enforces is documented in docs/TESTING.md and derived from
+docs/distributed/D06-PRE-CONTROL-PLANE-ARCHITECTURE.md §8.1.
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import errno
+import fcntl
+import hashlib
+import json
+import os
+import re
+import secrets
+import shutil
+import signal
+import socket
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Any, Callable, Iterable, Mapping, Sequence
+
+TOTAL_CEILING = 20_000_000_000
+MAX_CHECKED_BYTES = (1 << 63) - 1
+PAGE_SIZE = 4096
+
+PROVIDER_IMAGE = (
+    "rustfs/rustfs@sha256:"
+    "69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c"
+)
+PROVIDER_DIGEST = (
+    "sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c"
+)
+WORKER_IMAGE = (
+    "ubuntu@sha256:"
+    "2cdbdced2e493da98397988c0b9d4da21e8d4e4294a9bda51ee17d2df95e246a"
+)
+
+# Enforced mount ceilings (bytes), exactly as declared by the fixture plan.
+PROVIDER_CAPS: dict[str, int] = {
+    "/data": 805_306_368,
+    "/tmp": 33_554_432,
+    "/logs": 16_777_216,
+    "/run": 16_777_216,
+    "/dev/shm": 16_777_216,
+    "/dev": 67_108_864,
+}
+WORKER_CAPS: dict[str, int] = {
+    "/tmp": 2_147_483_648,
+    "/run": 33_554_432,
+    "/dev/shm": 67_108_864,
+    "/dev": 67_108_864,
+}
+# A worker has no /data or /logs.  /dev is a runtime-created finite tmpfs.
+
+RESERVES: dict[str, int] = {
+    "host_bootstrap": 268_435_456,
+    "runtime_bookkeeping": 536_870_912,
+    "controlled_writes": 536_870_912,
+}
+PROVIDER_MEMORY = 1_610_612_736
+WORKER_MEMORY = 3_758_096_384
+MEMORY_HEADROOM = 1_073_741_824
+PROCESS_CACHE_ALLOWANCE = 536_870_912
+BUILD_SPACE_ALLOWANCE = 6 * 1024**3
+IMAGE_SPACE_ALLOWANCE = 2 * 1024**3
+MAX_TMPFS_INODES = 16_777_216
+HOST_BOOTSTRAP_FILE_LIMIT = 64 * 1024 * 1024
+HOST_BOOTSTRAP_AGGREGATE_LIMIT = RESERVES["host_bootstrap"]
+RESULT_MAX_BYTES = 16_384
+CASE_FILE_MAX_BYTES = 65_536
+
+PROFILES = ("etcd", "rustfs", "publication")
+
+
+class FixtureError(Exception):
+    """A fail-closed fixture error with a safe reason code."""
+
+    def __init__(self, reason: str, message: str, *, exit_code: int = 2) -> None:
+        super().__init__(message)
+        self.reason = reason
+        self.message = message
+        self.exit_code = exit_code
+
+
+class BudgetError(FixtureError):
+    def __init__(self, message: str) -> None:
+        super().__init__("BUDGET_REJECTED", message, exit_code=2)
+
+
+class CapacityError(FixtureError):
+    def __init__(self, message: str) -> None:
+        super().__init__("CAPACITY_UNAVAILABLE", message, exit_code=2)
+
+
+class CleanupError(FixtureError):
+    def __init__(self, message: str, residual: Mapping[str, Any] | None = None) -> None:
+        super().__init__("CLEANUP_FAILED", message, exit_code=2)
+        self.residual = dict(residual or {})
+
+
+@dataclass(frozen=True)
+class MountSpec:
+    container: str
+    path: str
+    cap_bytes: int | None
+    cap_inodes: int | None
+    mount_identity: str
+    kind: str = "tmpfs"
+    writable: bool = True
+
+
+@dataclass(frozen=True)
+class UsageReading:
+    store: str
+    current_bytes: int
+    sampled_peak_bytes: int
+    conservative_peak_bytes: int
+    ceiling_bytes: int
+    residual_bytes: int
+    affected_store: str
+    cause: str
+
+
+class Budget:
+    """Pure checked-byte budget over a declared mount inventory."""
+
+    def __init__(
+        self,
+        mounts: Sequence[MountSpec],
+        reserves: Mapping[str, int] = RESERVES,
+        ceiling: int = TOTAL_CEILING,
+    ) -> None:
+        self.mounts = tuple(mounts)
+        self.reserves = {key: self._validate_int(value, key) for key, value in reserves.items()}
+        self.ceiling = self._validate_int(ceiling, "ceiling")
+        self._validate_mounts()
+        self.mount_by_key = self._distinct_mounts()
+        self.reserve_total = checked_add(self.reserves.values())
+        self.effective_limit_total = self._sum_distinct_limits()
+        self.bound = checked_add([self.effective_limit_total, self.reserve_total])
+        if self.bound > self.ceiling:
+            raise BudgetError(
+                f"declared fixture bound {self.bound} exceeds ceiling {self.ceiling}"
+            )
+
+    @staticmethod
+    def _validate_int(value: Any, label: str) -> int:
+        if not isinstance(value, int) or isinstance(value, bool):
+            raise BudgetError(f"{label} is not an integer byte count")
+        if value < 0:
+            raise BudgetError(f"{label} is negative")
+        if value > MAX_CHECKED_BYTES:
+            raise BudgetError(f"{label} overflows checked byte arithmetic")
+        return value
+
+    def _validate_mounts(self) -> None:
+        if not self.mounts:
+            raise BudgetError("mount inventory is empty")
+        seen_paths: set[tuple[str, str]] = set()
+        for mount in self.mounts:
+            if not mount.container or not mount.path.startswith("/"):
+                raise BudgetError("mount path is not absolute")
+            if not re.fullmatch(r"[a-z]+", mount.container):
+                raise BudgetError("invalid container identity")
+            key = (mount.container, mount.path)
+            if key in seen_paths:
+                raise BudgetError(f"duplicate mount path {mount.container}:{mount.path}")
+            seen_paths.add(key)
+            if mount.cap_bytes is None:
+                raise BudgetError(f"unbounded mount {mount.path} is rejected")
+            self._validate_int(mount.cap_bytes, f"cap for {mount.path}")
+            if mount.cap_bytes == 0:
+                raise BudgetError(f"zero-sized mount {mount.path} is rejected")
+            if mount.cap_inodes is None or mount.cap_inodes <= 0:
+                raise BudgetError(f"mount {mount.path} lacks a finite inode limit")
+            if not mount.mount_identity:
+                raise BudgetError(f"mount {mount.path} lacks an identity")
+
+    def _distinct_mounts(self) -> dict[tuple[str, str], MountSpec]:
+        """Collapse aliases by mount identity, charging the maximum alias cap."""
+        by_identity: dict[tuple[str, str], MountSpec] = {}
+        for mount in self.mounts:
+            key = (mount.container, mount.mount_identity)
+            previous = by_identity.get(key)
+            if previous is None:
+                by_identity[key] = mount
+            elif previous.cap_bytes != mount.cap_bytes or previous.cap_inodes != mount.cap_inodes:
+                # Same mounted store exposed under multiple names: conservatively
+                # charge the larger declared bound once.
+                larger = MountSpec(
+                    container=mount.container,
+                    path=f"{previous.path}|{mount.path}",
+                    cap_bytes=max(previous.cap_bytes or 0, mount.cap_bytes or 0),
+                    cap_inodes=max(previous.cap_inodes or 0, mount.cap_inodes or 0),
+                    mount_identity=mount.mount_identity,
+                    kind=previous.kind,
+                    writable=previous.writable or mount.writable,
+                )
+                by_identity[key] = larger
+        return by_identity
+
+    def _sum_distinct_limits(self) -> int:
+        total = 0
+        for mount in self.mount_by_key.values():
+            total = checked_add([total, mount.cap_bytes or 0])
+        return total
+
+    def mount(self, container: str, path: str) -> MountSpec:
+        for mount in self.mounts:
+            if mount.container == container and mount.path == path:
+                return mount
+        raise BudgetError(f"unknown mount {container}:{path}")
+
+    def report(
+        self,
+        current_by_mount: Mapping[str, int],
+        *,
+        sampled_peak_bytes: int | None = None,
+        residual_by_mount: Mapping[str, int] | None = None,
+        cause: str = "ok",
+        affected_store: str = "all",
+    ) -> UsageReading:
+        current = checked_add(current_by_mount.values())
+        residual = checked_add((residual_by_mount or {}).values())
+        peak = max(current, sampled_peak_bytes or 0)
+        if residual > self.bound:
+            raise BudgetError("residual usage exceeds declared fixture bound")
+        return UsageReading(
+            store="combined",
+            current_bytes=current,
+            sampled_peak_bytes=peak,
+            conservative_peak_bytes=self.bound,
+            ceiling_bytes=self.ceiling,
+            residual_bytes=residual,
+            affected_store=affected_store,
+            cause=cause,
+        )
+
+
+def checked_add(values: Iterable[int]) -> int:
+    total = 0
+    for value in values:
+        if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+            raise BudgetError("checked byte arithmetic received a non-byte operand")
+        if total > MAX_CHECKED_BYTES - value:
+            raise BudgetError("checked byte arithmetic overflow")
+        total += value
+    return total
+
+
+def mount_inventory(profile: str, *, include_etcd_mount: bool = False) -> list[MountSpec]:
+    if profile not in PROFILES:
+        raise FixtureError("INVALID_PROFILE", f"unknown fixture profile {profile}")
+    mounts: list[MountSpec] = []
+    if profile in ("rustfs", "publication"):
+        for path, size in PROVIDER_CAPS.items():
+            if path == "/dev":
+                mounts.append(
+                    MountSpec("provider", path, size, 4096, f"provider-runtime:{path}", "tmpfs", False)
+                )
+            else:
+                mounts.append(
+                    MountSpec(
+                        "provider",
+                        path,
+                        size,
+                        4096 if path in ("/tmp", "/run", "/dev/shm") else 16384,
+                        f"provider-tmpfs:{path}",
+                        "tmpfs",
+                        True,
+                    )
+                )
+    for path, size in WORKER_CAPS.items():
+        if path == "/dev":
+            mounts.append(
+                MountSpec("worker", path, size, 4096, f"worker-runtime:{path}", "tmpfs", False)
+            )
+        else:
+            mounts.append(
+                MountSpec(
+                    "worker",
+                    path,
+                    size,
+                    8192 if path == "/tmp" else 4096,
+                    f"worker-tmpfs:{path}",
+                    "tmpfs",
+                    True,
+                )
+            )
+    # Read-only bind mounts do not consume the writable fixture ceiling.
+    _ = include_etcd_mount
+    return mounts
+
+
+def capacity_requirements(profile: str) -> dict[str, int]:
+    mounts = mount_inventory(profile)
+    tmpfs_total = checked_add(
+        mount.cap_bytes or 0 for mount in mounts if mount.writable
+    )
+    containers = 0
+    if profile in ("rustfs", "publication"):
+        containers = checked_add([PROVIDER_MEMORY])
+    containers = checked_add([containers, WORKER_MEMORY])
+    memory = checked_add([tmpfs_total, containers, PROCESS_CACHE_ALLOWANCE, MEMORY_HEADROOM])
+    disk = checked_add(
+        [BUILD_SPACE_ALLOWANCE, IMAGE_SPACE_ALLOWANCE, RESERVES["host_bootstrap"]]
+    )
+    return {
+        "disk_bytes": disk,
+        "disk_inodes": 65_536,
+        "memory_bytes": memory,
+        "tmpfs_bytes": tmpfs_total,
+    }
+
+
+def evaluate_capacity(
+    observations: Mapping[str, Any], requirements: Mapping[str, int]
+) -> dict[str, int]:
+    """Validate injected host/cgroup capacity observations with checked math."""
+
+    required_disk = requirements["disk_bytes"]
+    required_inodes = requirements["disk_inodes"]
+    required_memory = requirements["memory_bytes"]
+    probe = {
+        "disk_available_bytes": observations.get("disk_available_bytes"),
+        "disk_available_inodes": observations.get("disk_available_inodes"),
+        "host_memory_available_bytes": observations.get("host_memory_available_bytes"),
+        "cgroup_memory_available_bytes": observations.get("cgroup_memory_available_bytes"),
+    }
+    for key, value in probe.items():
+        if value is None:
+            raise CapacityError(f"capacity observation {key} is unavailable")
+        if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+            raise CapacityError(f"capacity observation {key} is invalid")
+    if observations.get("swap_usable"):
+        # Swap is not relied upon; ignore it conservatively.
+        pass
+    if probe["disk_available_bytes"] < required_disk:
+        raise CapacityError(
+            f"insufficient disk: available={probe['disk_available_bytes']} required={required_disk}"
+        )
+    if probe["disk_available_inodes"] < required_inodes:
+        raise CapacityError(
+            "insufficient inodes: "
+            f"available={probe['disk_available_inodes']} required={required_inodes}"
+        )
+    if probe["host_memory_available_bytes"] < required_memory:
+        raise CapacityError(
+            "insufficient host memory: "
+            f"available={probe['host_memory_available_bytes']} required={required_memory}"
+        )
+    if probe["cgroup_memory_available_bytes"] < required_memory:
+        raise CapacityError(
+            "insufficient cgroup memory: "
+            f"available={probe['cgroup_memory_available_bytes']} required={required_memory}"
+        )
+    return {
+        "disk_margin_bytes": probe["disk_available_bytes"] - required_disk,
+        "memory_margin_bytes": probe["host_memory_available_bytes"] - required_memory,
+    }
+
+
+def _read_int_file(path: str) -> int | None:
+    try:
+        raw = Path(path).read_text(encoding="ascii").strip()
+    except OSError:
+        return None
+    if raw == "max":
+        return None
+    try:
+        value = int(raw)
+    except ValueError:
+        return None
+    return value if value >= 0 else None
+
+
+def _meminfo_available_bytes() -> int:
+    try:
+        text = Path("/proc/meminfo").read_text(encoding="ascii")
+    except OSError as exc:
+        raise CapacityError("host memory observation is unavailable") from exc
+    match = re.search(r"^MemAvailable:\s+([0-9]+)\s+kB$", text, re.MULTILINE)
+    if match is None:
+        raise CapacityError("host memory observation lacks MemAvailable")
+    return int(match.group(1)) * 1024
+
+
+def _cgroup_available_bytes() -> int:
+    cgroup_dir = Path("/sys/fs/cgroup")
+    try:
+        lines = Path("/proc/self/cgroup").read_text(encoding="ascii").splitlines()
+    except OSError as exc:
+        raise CapacityError("cgroup membership is unavailable") from exc
+    for line in lines:
+        parts = line.split(":", 2)
+        if len(parts) == 3 and parts[0] == "0":
+            relative = parts[2].lstrip("/")
+            if relative:
+                candidate = cgroup_dir / relative
+                if (candidate / "memory.max").exists():
+                    cgroup_dir = candidate
+            break
+    max_path = cgroup_dir / "memory.max"
+    current_path = cgroup_dir / "memory.current"
+    try:
+        max_raw = max_path.read_text(encoding="ascii").strip()
+    except OSError as exc:
+        raise CapacityError("cgroup memory limit is unavailable") from exc
+    current = _read_int_file(str(current_path))
+    if current is None:
+        raise CapacityError("cgroup memory usage is unavailable")
+    if max_raw == "max":
+        # No finite cgroup bound applies; the host MemAvailable observation is
+        # the applicable limit and is still checked independently.
+        return _meminfo_available_bytes()
+    try:
+        total = int(max_raw)
+    except ValueError as exc:
+        raise CapacityError("cgroup memory limit is malformed") from exc
+    if total < 0:
+        raise CapacityError("cgroup memory limit is invalid")
+    if current > total:
+        return 0
+    return total - current
+
+
+def observe_capacity(paths: Sequence[Path]) -> dict[str, int]:
+    if not paths:
+        raise CapacityError("no host filesystem paths to observe")
+    min_bytes = None
+    min_inodes = None
+    seen_devices: set[tuple[int, int]] = set()
+    for path in paths:
+        probe = path if path.exists() else path.parent
+        try:
+            st = os.stat(probe)
+        except OSError as exc:
+            raise CapacityError("host filesystem observation is unavailable") from exc
+        key = (st.st_dev, st.st_ino)
+        if key in seen_devices:
+            continue
+        seen_devices.add(key)
+        try:
+            vfs = os.statvfs(probe)
+        except OSError as exc:
+            raise CapacityError("host filesystem capacity is unavailable") from exc
+        avail_bytes = vfs.f_bavail * vfs.f_frsize
+        avail_inodes = vfs.f_favail
+        min_bytes = avail_bytes if min_bytes is None else min(min_bytes, avail_bytes)
+        min_inodes = avail_inodes if min_inodes is None else min(min_inodes, avail_inodes)
+    if min_bytes is None or min_inodes is None:
+        raise CapacityError("no host filesystem observations collected")
+    return {
+        "disk_available_bytes": min_bytes,
+        "disk_available_inodes": min_inodes,
+        "host_memory_available_bytes": _meminfo_available_bytes(),
+        "cgroup_memory_available_bytes": _cgroup_available_bytes(),
+        "swap_usable": False,
+    }
+
+
+def preflight_capacity(profile: str, paths: Sequence[Path]) -> dict[str, int]:
+    requirements = capacity_requirements(profile)
+    observations = observe_capacity(paths)
+    return evaluate_capacity(observations, requirements)
+
+
+def _runtime_name() -> str:
+    override = os.environ.get("QUERVANT_FIXTURE_RUNTIME")
+    if override:
+        name = Path(override).name
+        if name not in ("podman", "docker"):
+            raise FixtureError("INVALID_RUNTIME", "override runtime must be podman or docker")
+        return name
+    for candidate in ("podman", "docker"):
+        if shutil.which(candidate):
+            return candidate
+    raise FixtureError("NO_CONTAINER_RUNTIME", "no container runtime is available")
+
+
+def _runtime_path() -> str:
+    override = os.environ.get("QUERVANT_FIXTURE_RUNTIME")
+    if override:
+        _runtime_name()
+        return override
+    return _runtime_name()
+
+
+def _runtime_is_podman() -> bool:
+    return _runtime_name() == "podman"
+
+
+def _run_runtime(
+    args: Sequence[str],
+    *,
+    timeout: int = 60,
+    capture: bool = True,
+    check: bool = True,
+) -> subprocess.CompletedProcess[str]:
+    runtime_path = _runtime_path()
+    try:
+        completed = subprocess.run(
+            [runtime_path, *args],
+            capture_output=capture,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise FixtureError("RUNTIME_UNAVAILABLE", "container runtime command failed") from exc
+    if check and completed.returncode != 0:
+        raise FixtureError(
+            "RUNTIME_COMMAND_FAILED",
+            f"container runtime {args[0]} failed with status {completed.returncode}",
+        )
+    return completed
+
+
+@dataclass
+class HostLock:
+    fd: int
+    path: Path
+
+    def release(self) -> None:
+        if self.fd >= 0:
+            try:
+                fcntl.flock(self.fd, fcntl.LOCK_UN)
+            finally:
+                os.close(self.fd)
+                self.fd = -1
+
+
+def lock_key_for_paths(paths: Sequence[Path]) -> str:
+    identities: list[str] = []
+    for path in paths:
+        probe = path if path.exists() else path.parent
+        try:
+            st = os.stat(probe)
+        except OSError as exc:
+            raise FixtureError("LOCK_PATH_UNAVAILABLE", "fixture lock path is unavailable") from exc
+        identities.append(f"{st.st_dev}:{st.st_ino}")
+    payload = "\n".join(sorted(set(identities))).encode("ascii")
+    return hashlib.sha256(payload).hexdigest()[:32]
+
+
+def acquire_host_lock(paths: Sequence[Path]) -> HostLock:
+    root = Path(
+        os.environ.get("QUERVANT_FIXTURE_LOCK_ROOT")
+        or os.path.join(
+            os.environ.get("XDG_RUNTIME_DIR", tempfile.gettempdir()),
+            f"quervant-fixture-locks-{os.geteuid()}",
+        )
+    )
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    try:
+        root_st = os.lstat(root)
+    except OSError as exc:
+        raise FixtureError("LOCK_ROOT_UNAVAILABLE", "fixture lock root is unavailable") from exc
+    if not stat.S_ISDIR(root_st.st_mode) or root_st.st_uid != os.geteuid() or root_st.st_mode & 0o077:
+        raise FixtureError("LOCK_ROOT_UNSAFE", "fixture lock root is not private")
+    key = lock_key_for_paths(paths)
+    lock_path = root / f"{key}.lock"
+    try:
+        fd = os.open(
+            lock_path,
+            os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0),
+            0o600,
+        )
+    except OSError as exc:
+        raise FixtureError("LOCK_UNAVAILABLE", "fixture lock cannot be opened") from exc
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as exc:
+        os.close(fd)
+        if exc.errno in (errno.EACCES, errno.EAGAIN):
+            raise FixtureError(
+                "CONCURRENT_FIXTURE_ACTIVE",
+                "another owned fixture holds this filesystem reservation",
+            ) from exc
+        raise FixtureError("LOCK_UNAVAILABLE", "fixture lock failed") from exc
+    return HostLock(fd=fd, path=lock_path)
+
+
+def _proc_starttime(pid: int) -> int | None:
+    try:
+        raw = Path(f"/proc/{pid}/stat").read_text(encoding="ascii")
+    except OSError:
+        return None
+    # /proc/<pid>/stat field 2 may contain spaces/parentheses; split after the
+    # final closing parenthesis. Field 22 is process start time.
+    close = raw.rfind(")")
+    if close < 0:
+        return None
+    fields = raw[close + 2 :].split()
+    if len(fields) < 20:
+        return None
+    try:
+        return int(fields[19])
+    except ValueError:
+        return None
+
+
+def _owner_alive(pid: int, starttime: int, uid: int) -> bool:
+    if pid <= 1:
+        return False
+    try:
+        st = os.stat(f"/proc/{pid}")
+    except OSError:
+        return False
+    if st.st_uid != uid:
+        return False
+    return _proc_starttime(pid) == starttime
+
+
+def _private_regular(path: Path, max_bytes: int | None = None) -> os.stat_result:
+    try:
+        st = os.lstat(path)
+    except OSError as exc:
+        raise FixtureError("CAPABILITY_UNAVAILABLE", "capability file is unavailable") from exc
+    if (
+        stat.S_ISLNK(st.st_mode)
+        or not stat.S_ISREG(st.st_mode)
+        or st.st_nlink != 1
+        or st.st_uid != os.geteuid()
+        or st.st_mode & 0o777 != 0o600
+    ):
+        raise FixtureError("CAPABILITY_UNSAFE", "capability file is not private regular data")
+    if max_bytes is not None and st.st_size > max_bytes:
+        raise FixtureError("CAPABILITY_UNSAFE", "capability file exceeds its size bound")
+    return st
+
+
+def write_private_json(path: Path, payload: Mapping[str, Any], *, replace: bool = True) -> None:
+    data = (json.dumps(payload, separators=(",", ":"), sort_keys=True) + "\n").encode("utf-8")
+    if len(data) > RESULT_MAX_BYTES:
+        raise FixtureError("STATE_TOO_LARGE", "private fixture state exceeds its bound")
+    temp = path.parent / f".{path.name}.tmp-{secrets.token_hex(8)}"
+    fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        view = memoryview(data)
+        while view:
+            written = os.write(fd, view)
+            if written <= 0:
+                raise FixtureError("STATE_WRITE_FAILED", "private fixture state write failed")
+            view = view[written:]
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    try:
+        if replace:
+            os.replace(temp, path)
+        else:
+            try:
+                os.link(temp, path, follow_symlinks=False)
+            except FileExistsError as exc:
+                raise FixtureError("STATE_ALREADY_EXISTS", "fixture state already exists") from exc
+            finally:
+                with contextlib.suppress(OSError):
+                    os.unlink(temp)
+        os.chmod(path, 0o600)
+    finally:
+        with contextlib.suppress(OSError):
+            if temp.exists():
+                os.unlink(temp)
+
+
+def _state_lock(session_dir: Path):
+    lock_path = session_dir / "state.lock"
+    fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    return fd
+
+
+@contextlib.contextmanager
+def session_state_lock(session_dir: Path):
+    fd = _state_lock(session_dir)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+
+
+def load_state(session_dir: Path) -> dict[str, Any]:
+    path = session_dir / "session.json"
+    _private_regular(path, RESULT_MAX_BYTES * 2)
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise FixtureError("STATE_INVALID", "fixture state is unreadable") from exc
+    if not isinstance(payload, dict) or payload.get("version") != 1:
+        raise FixtureError("STATE_INVALID", "fixture state schema is invalid")
+    return payload
+
+
+def update_state(session_dir: Path, mutator: Callable[[dict[str, Any]], None]) -> dict[str, Any]:
+    with session_state_lock(session_dir):
+        state = load_state(session_dir)
+        mutator(state)
+        state["revision"] = int(state.get("revision", 0)) + 1
+        write_private_json(session_dir / "session.json", state)
+        return state
+
+
+def budget_digest(mounts: Sequence[MountSpec], reserves: Mapping[str, int]) -> str:
+    payload = json.dumps(
+        {
+            "mounts": [asdict(mount) for mount in mounts],
+            "reserves": dict(sorted(reserves.items())),
+            "ceiling": TOTAL_CEILING,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
+def create_capability(
+    session_dir: Path,
+    *,
+    session_id: str,
+    token: str,
+    profile: str,
+    mounts: Sequence[MountSpec],
+    reserves: Mapping[str, int],
+    owner_pid: int,
+    owner_starttime: int,
+) -> Path:
+    capability = {
+        "version": 1,
+        "session_id": session_id,
+        "token": token,
+        "owner_pid": owner_pid,
+        "owner_starttime": owner_starttime,
+        "owner_uid": os.geteuid(),
+        "profile": profile,
+        "budget_digest": budget_digest(mounts, reserves),
+        "mount_inventory": [asdict(mount) for mount in mounts],
+        "state_path": str(session_dir / "session.json"),
+    }
+    path = session_dir / "capability.json"
+    write_private_json(path, capability, replace=False)
+    return path
+
+
+def validate_capability(path: str | Path) -> tuple[dict[str, Any], dict[str, Any], Path]:
+    cap_path = Path(path)
+    st = _private_regular(cap_path, RESULT_MAX_BYTES)
+    try:
+        cap = json.loads(cap_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise FixtureError("CAPABILITY_INVALID", "capability file is malformed") from exc
+    if not isinstance(cap, dict) or cap.get("version") != 1:
+        raise FixtureError("CAPABILITY_INVALID", "capability schema is invalid")
+    required = {
+        "version",
+        "session_id",
+        "token",
+        "owner_pid",
+        "owner_starttime",
+        "owner_uid",
+        "profile",
+        "budget_digest",
+        "mount_inventory",
+        "state_path",
+    }
+    if set(cap) != required:
+        raise FixtureError("CAPABILITY_INVALID", "capability fields are invalid")
+    owner_pid = cap["owner_pid"]
+    owner_start = cap["owner_starttime"]
+    owner_uid = cap["owner_uid"]
+    if not all(
+        isinstance(value, int) and not isinstance(value, bool)
+        for value in (owner_pid, owner_start, owner_uid)
+    ):
+        raise FixtureError("CAPABILITY_INVALID", "capability owner identity is invalid")
+    if owner_uid != os.geteuid():
+        raise FixtureError("CAPABILITY_INVALID", "capability owner uid does not match")
+    if not _owner_alive(owner_pid, owner_start, owner_uid):
+        raise FixtureError("CAPABILITY_OWNER_LOST", "fixture supervisor is no longer alive")
+    session_dir = Path(cap["state_path"]).parent
+    try:
+        dir_st = os.lstat(session_dir)
+    except OSError as exc:
+        raise FixtureError("CAPABILITY_UNAVAILABLE", "fixture session directory is unavailable") from exc
+    if (
+        stat.S_ISLNK(dir_st.st_mode)
+        or not stat.S_ISDIR(dir_st.st_mode)
+        or dir_st.st_uid != os.geteuid()
+        or dir_st.st_mode & 0o077
+    ):
+        raise FixtureError("CAPABILITY_UNSAFE", "fixture session directory is not private")
+    state = load_state(session_dir)
+    expected_mounts = [asdict(m) for m in mount_inventory(cap["profile"])]
+    expected_digest = budget_digest(mount_inventory(cap["profile"]), RESERVES)
+    if (
+        state.get("session_id") != cap["session_id"]
+        or state.get("token") != cap["token"]
+        or state.get("profile") != cap["profile"]
+        or state.get("budget_digest") != cap["budget_digest"]
+        or cap.get("mount_inventory") != expected_mounts
+        or cap["budget_digest"] != expected_digest
+        or state.get("status") not in ("active", "cleaning")
+    ):
+        raise FixtureError("CAPABILITY_MISMATCH", "fixture capability does not match live state")
+    if cap_path != session_dir / "capability.json" or st.st_ino == 0:
+        # Allow the canonical capability path in the session directory only.
+        if cap_path.parent.resolve() != session_dir.resolve():
+            raise FixtureError("CAPABILITY_UNSAFE", "capability path is outside its session")
+    return cap, state, session_dir
+
+
+def _label_filter(session_id: str) -> list[str]:
+    return ["--filter", f"label=quervant.fixture.session={session_id}"]
+
+
+def list_labeled_resources(session_id: str) -> dict[str, list[str]]:
+    runtime = _runtime_is_podman()
+    args = ["ps", "-aq", *_label_filter(session_id)]
+    ps = _run_runtime(args, check=False)
+    containers: list[str] = []
+    if ps.returncode == 0:
+        containers = [line.strip() for line in ps.stdout.splitlines() if line.strip()]
+    volumes: list[str] = []
+    if runtime:
+        vol = _run_runtime(["volume", "ls", "-q", *_label_filter(session_id)], check=False)
+        if vol.returncode == 0:
+            volumes = [line.strip() for line in vol.stdout.splitlines() if line.strip()]
+    return {"containers": containers, "volumes": volumes}
+
+
+def list_any_owned_resources() -> dict[str, list[str]]:
+    runtime = _runtime_is_podman()
+    filter_args = ["--filter", "label=quervant.fixture.owner=quervant"]
+    ps = _run_runtime(["ps", "-aq", *filter_args], check=False)
+    containers: list[str] = []
+    if ps.returncode == 0:
+        containers = [line.strip() for line in ps.stdout.splitlines() if line.strip()]
+    volumes: list[str] = []
+    if runtime:
+        vol = _run_runtime(["volume", "ls", "-q", *filter_args], check=False)
+        if vol.returncode == 0:
+            volumes = [line.strip() for line in vol.stdout.splitlines() if line.strip()]
+    return {"containers": containers, "volumes": volumes}
+
+
+def reject_stale_owned_resources(session_id: str) -> None:
+    found = list_any_owned_resources()
+    _ = session_id
+    # The process-safe host lock prevents an active concurrent run on the same
+    # filesystem identities; any remaining owned-labeled resource is crash
+    # residue from a previous run and is refused rather than adopted/deleted.
+    if found["containers"] or found["volumes"]:
+        ids = sorted(found["containers"] + found["volumes"])[:16]
+        raise FixtureError(
+            "STALE_OWNED_RESOURCE",
+            "refusing reuse beside stale or uncertain labeled fixture resources: "
+            + ",".join(ids),
+        )
+
+
+# ---------------------------------------------------------------------------
+# Live monitoring
+# ---------------------------------------------------------------------------
+
+
+class StateMonitor:
+    """Bounded periodic sampler; never claims the sampled value is a hard peak."""
+
+    def __init__(
+        self,
+        budget: Budget,
+        read_usage: Callable[[], tuple[dict[str, int], str]],
+        *,
+        interval: float = 1.0,
+        on_failure: Callable[[Exception], None] | None = None,
+    ) -> None:
+        self.budget = budget
+        self.read_usage = read_usage
+        self.interval = interval
+        self.on_failure = on_failure
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._lock = threading.Lock()
+        self.current = 0
+        self.sampled_peak = 0
+        self.last_report: UsageReading | None = None
+        self.failure: Exception | None = None
+        self.samples = 0
+
+    def sample(self, label: str) -> UsageReading:
+        try:
+            usage, cause = self.read_usage()
+        except Exception as exc:  # noqa: BLE001 - fail closed on any read failure
+            self.failure = exc
+            if self.on_failure is not None:
+                self.on_failure(exc)
+            raise
+        reading = self.budget.report(
+            usage,
+            sampled_peak_bytes=max(usage.values(), default=0),
+            cause=cause,
+        )
+        with self._lock:
+            self.current = reading.current_bytes
+            self.sampled_peak = max(self.sampled_peak, reading.current_bytes)
+            # The conservative upper bound is the declared checked sum, not a
+            # between-sample measurement.
+            self.last_report = UsageReading(
+                store=reading.store,
+                current_bytes=reading.current_bytes,
+                sampled_peak_bytes=self.sampled_peak,
+                conservative_peak_bytes=self.budget.bound,
+                ceiling_bytes=self.budget.ceiling,
+                residual_bytes=reading.residual_bytes,
+                affected_store=reading.affected_store,
+                cause=f"{cause} label={label}",
+            )
+            self.samples += 1
+        return self.last_report
+
+    def start(self) -> None:
+        if self._thread is not None:
+            raise FixtureError("MONITOR_DUPLICATE", "monitor already started")
+
+        def loop() -> None:
+            try:
+                while not self._stop.wait(self.interval):
+                    try:
+                        self.sample("periodic")
+                    except Exception:  # noqa: BLE001
+                        return
+            except BaseException as exc:  # noqa: BLE001
+                self.failure = exc
+                if self.on_failure is not None:
+                    self.on_failure(exc)
+
+        self._thread = threading.Thread(target=loop, name="fixture-monitor", daemon=True)
+        self._thread.start()
+
+    def stop_and_join(self, timeout: float = 5.0) -> None:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=timeout)
+            if self._thread.is_alive():
+                self.failure = FixtureError("MONITOR_UNJOINED", "fixture monitor did not stop")
+
+    def report(self) -> UsageReading:
+        with self._lock:
+            if self.last_report is not None:
+                return self.last_report
+        return UsageReading(
+            store="combined",
+            current_bytes=self.current,
+            sampled_peak_bytes=self.sampled_peak,
+            conservative_peak_bytes=self.budget.bound,
+            ceiling_bytes=self.budget.ceiling,
+            residual_bytes=0,
+            affected_store="all",
+            cause="no samples collected",
+        )
+
+
+def _parse_df_kib(text: str) -> dict[str, int]:
+    result: dict[str, int] = {}
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) < 6:
+            continue
+        if parts[0] in ("Filesystem", "shm"):
+            # Busybox uses "shm" as source for /dev/shm; still parse its row.
+            if parts[0] == "Filesystem":
+                continue
+        mount = parts[-1]
+        try:
+            used = int(parts[2]) * 1024
+        except ValueError:
+            continue
+        result[mount] = used
+    return result
+
+
+def _container_usage(runtime: str, container_id: str, paths: Sequence[str]) -> dict[str, int]:
+    completed = _run_runtime(
+        ["exec", container_id, "df", "-k", *paths],
+        timeout=10,
+        check=False,
+    )
+    if completed.returncode != 0:
+        raise FixtureError(
+            "MONITOR_LOST_ACCOUNTING",
+            "container filesystem accounting is unavailable: "
+            + (completed.stderr.strip().splitlines()[-1] if completed.stderr.strip() else "no detail"),
+        )
+    parsed = _parse_df_kib(completed.stdout)
+    if not parsed:
+        raise FixtureError("MONITOR_LOST_ACCOUNTING", "container filesystem accounting was empty")
+    return parsed
+
+
+def _host_tree_usage(root: Path) -> int:
+    total = 0
+    seen: set[tuple[int, int]] = set()
+    if not root.exists():
+        return 0
+    stack = [root]
+    while stack:
+        current = stack.pop()
+        try:
+            entries = list(os.scandir(current))
+        except OSError as exc:
+            raise FixtureError("MONITOR_LOST_ACCOUNTING", "host workspace accounting is unavailable") from exc
+        for entry in entries:
+            try:
+                st = entry.stat(follow_symlinks=False)
+            except OSError as exc:
+                raise FixtureError(
+                    "MONITOR_LOST_ACCOUNTING", "host workspace entry disappeared during accounting"
+                ) from exc
+            if stat.S_ISDIR(st.st_mode):
+                stack.append(Path(entry.path))
+                continue
+            if stat.S_ISLNK(st.st_mode):
+                continue
+            key = (st.st_dev, st.st_ino)
+            if key in seen:
+                continue
+            seen.add(key)
+            total = checked_add([total, st.st_blocks * 512])
+            if st.st_size > HOST_BOOTSTRAP_FILE_LIMIT:
+                raise FixtureError(
+                    "HOST_OUTPUT_BOUND",
+                    "host-controlled file exceeds its declared bound",
+                )
+    if total > HOST_BOOTSTRAP_AGGREGATE_LIMIT:
+        raise FixtureError(
+            "HOST_OUTPUT_BOUND",
+            "host-controlled aggregate output exceeds its reserve",
+        )
+    return total
+
+
+def _make_usage_reader(
+    state_reader: Callable[[], dict[str, Any]],
+    budget: Budget,
+    session_dir: Path,
+    work_root: Path,
+) -> Callable[[], tuple[dict[str, int], str]]:
+    def read_usage() -> tuple[dict[str, int], str]:
+        state = state_reader()
+        runtime = state.get("runtime") or _runtime_name()
+        usage: dict[str, int] = {}
+        usage["host_bootstrap"] = _host_tree_usage(work_root)
+        containers = state.get("containers", {})
+        for role, record in containers.items():
+            if not isinstance(record, dict) or record.get("starting") or record.get("cleaning"):
+                continue
+            cid = record.get("id")
+            if not isinstance(cid, str) or not cid:
+                continue
+            mounts = [m for m in budget.mounts if m.container == role]
+            paths = [m.path for m in mounts if m.path not in ("/dev",)]
+            if not paths:
+                continue
+            parsed = _container_usage(runtime, cid, paths)
+            for path, used in parsed.items():
+                if any(path == m.path for m in mounts):
+                    usage[f"{role}:{path}"] = used
+                elif path == "/":
+                    usage[f"{role}:root"] = used
+            # Charge /dev conservatively at its verified cap (up to 64 MiB).
+            dev = next((m for m in mounts if m.path == "/dev"), None)
+            if dev is not None and dev.cap_bytes is not None:
+                usage[f"{role}:/dev"] = min(dev.cap_bytes, 67_108_864)
+        return usage, "sampled"
+
+    return read_usage
+
+
+# ---------------------------------------------------------------------------
+# Container startup, barrier inspection and cleanup
+# ---------------------------------------------------------------------------
+
+
+def _image_reference_present(image: str) -> bool:
+    probe = _run_runtime(["image", "inspect", image], check=False)
+    return probe.returncode == 0
+
+
+def _ensure_image(image: str, *, reason: str) -> None:
+    if _image_reference_present(image):
+        return
+    completed = _run_runtime(["pull", image], timeout=300, check=False)
+    if completed.returncode != 0:
+        raise FixtureError(reason, "required fixture image is unavailable")
+
+
+def _verify_provider_image() -> str:
+    _ensure_image(PROVIDER_IMAGE, reason="PROVIDER_IMAGE_UNAVAILABLE")
+    inspect = _run_runtime(["image", "inspect", PROVIDER_IMAGE], check=False)
+    if inspect.returncode != 0:
+        raise FixtureError("PROVIDER_IMAGE_UNAVAILABLE", "provider image cannot be inspected")
+    try:
+        payload = json.loads(inspect.stdout)
+    except json.JSONDecodeError as exc:
+        raise FixtureError("PROVIDER_IMAGE_UNAVAILABLE", "provider image metadata is invalid") from exc
+    if not isinstance(payload, list) or not payload:
+        raise FixtureError("PROVIDER_IMAGE_UNAVAILABLE", "provider image metadata is empty")
+    image_id = payload[0].get("Id")
+    if not isinstance(image_id, str) or not image_id:
+        raise FixtureError("PROVIDER_IMAGE_UNAVAILABLE", "provider image id is missing")
+    return image_id
+
+
+def _verify_worker_image() -> str:
+    _ensure_image(WORKER_IMAGE, reason="WORKER_IMAGE_UNAVAILABLE")
+    inspect = _run_runtime(["image", "inspect", WORKER_IMAGE], check=False)
+    if inspect.returncode != 0:
+        raise FixtureError("WORKER_IMAGE_UNAVAILABLE", "worker image cannot be inspected")
+    try:
+        payload = json.loads(inspect.stdout)
+    except json.JSONDecodeError as exc:
+        raise FixtureError("WORKER_IMAGE_UNAVAILABLE", "worker image metadata is invalid") from exc
+    if not isinstance(payload, list) or not payload:
+        raise FixtureError("WORKER_IMAGE_UNAVAILABLE", "worker image metadata is empty")
+    image_id = payload[0].get("Id")
+    if not isinstance(image_id, str) or not image_id:
+        raise FixtureError("WORKER_IMAGE_UNAVAILABLE", "worker image id is missing")
+    return image_id
+
+
+def _free_loopback_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+def _write_env_file(path: Path, values: Mapping[str, str]) -> None:
+    lines = []
+    for key, value in values.items():
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key):
+            raise FixtureError("ENV_INVALID", "invalid environment key for fixture child")
+        if "\n" in value or "\x00" in value:
+            raise FixtureError("ENV_INVALID", "invalid environment value for fixture child")
+        if "\r" in value or " " in value or value.startswith(("'", '"')):
+            raise FixtureError("ENV_INVALID", "invalid environment value for fixture child")
+        lines.append(f"{key}={value}")
+    data = ("\n".join(lines) + "\n").encode("utf-8")
+    temp = path.parent / f".{path.name}.tmp-{secrets.token_hex(8)}"
+    fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        os.write(fd, data)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.replace(temp, path)
+    os.chmod(path, 0o600)
+
+
+def _parse_mountinfo(text: str) -> list[dict[str, Any]]:
+    mounts: list[dict[str, Any]] = []
+    for line in text.splitlines():
+        if " - " not in line:
+            continue
+        left, right = line.split(" - ", 1)
+        fields = left.split()
+        if len(fields) < 6:
+            continue
+        mount_point = fields[4]
+        options = fields[5].split(",")
+        right_fields = right.split()
+        if len(right_fields) < 3:
+            continue
+        fstype = right_fields[0]
+        source = right_fields[1]
+        super_options = right_fields[2].split(",")
+        size_match = None
+        mode_match = None
+        for option in super_options:
+            if option.startswith("size="):
+                size_match = option.split("=", 1)[1]
+            elif option.startswith("mode="):
+                mode_match = option.split("=", 1)[1]
+        size_bytes = None
+        if size_match:
+            match = re.fullmatch(r"([0-9]+)([kKmMgG]?)", size_match)
+            if match:
+                value = int(match.group(1))
+                unit = match.group(2).lower()
+                multiplier = {"": 1, "k": 1024, "m": 1024**2, "g": 1024**3}[unit]
+                size_bytes = value * multiplier
+        mounts.append(
+            {
+                "mount_point": mount_point,
+                "options": options,
+                "fstype": fstype,
+                "source": source,
+                "size_bytes": size_bytes,
+                "mode": mode_match,
+                "super_options": super_options,
+            }
+        )
+    return mounts
+
+
+def _inspect_container_config(runtime: str, container_id: str) -> dict[str, Any]:
+    completed = _run_runtime(["inspect", container_id], check=False)
+    if completed.returncode != 0:
+        raise FixtureError("CONTAINER_INSPECT_FAILED", "fixture container cannot be inspected")
+    try:
+        payload = json.loads(completed.stdout)
+    except json.JSONDecodeError as exc:
+        raise FixtureError("CONTAINER_INSPECT_FAILED", "fixture container metadata is invalid") from exc
+    if not isinstance(payload, list) or len(payload) != 1 or not isinstance(payload[0], dict):
+        raise FixtureError("CONTAINER_INSPECT_FAILED", "fixture container metadata is malformed")
+    return payload[0]
+
+
+def _inspect_mountinfo(runtime: str, container_id: str) -> str:
+    completed = _run_runtime(["exec", container_id, "cat", "/proc/self/mountinfo"], timeout=20, check=False)
+    if completed.returncode != 0:
+        raise FixtureError("MOUNT_INSPECT_FAILED", "container mount table is unavailable")
+    return completed.stdout
+
+
+def _inspect_inode_totals(runtime: str, container_id: str, paths: Sequence[str]) -> dict[str, int]:
+    completed = _run_runtime(
+        ["exec", container_id, "df", "-i", *paths],
+        timeout=20,
+        check=False,
+    )
+    if completed.returncode != 0:
+        raise FixtureError("RUNTIME_LAYOUT_MISMATCH", "fixture inode limits are unavailable")
+    totals: dict[str, int] = {}
+    for line in completed.stdout.splitlines():
+        parts = line.split()
+        if len(parts) < 6 or parts[0] == "Filesystem":
+            continue
+        mount = parts[-1]
+        try:
+            total = int(parts[1])
+        except ValueError:
+            continue
+        totals[mount] = total
+    for path in paths:
+        total = totals.get(path)
+        if total is None or total <= 0 or total > MAX_TMPFS_INODES:
+            raise FixtureError(
+                "RUNTIME_LAYOUT_MISMATCH",
+                f"tmpfs inode limit for {path} is not finite and verified",
+            )
+    return totals
+
+
+def _verify_container_runtime(
+    *,
+    runtime: str,
+    container_id: str,
+    role: str,
+    expected_image_id: str,
+    expected_caps: Mapping[str, int],
+    expected_memory: int,
+    ro_binds: Sequence[tuple[str, str]],
+    expected_tmpdir: str | None = None,
+) -> dict[str, Any]:
+    config = _inspect_container_config(runtime, container_id)
+    labels = config.get("Config", {}).get("Labels") or {}
+    if labels.get("quervant.fixture.role") != role:
+        raise FixtureError("RUNTIME_LAYOUT_MISMATCH", "fixture container label identity is invalid")
+    image_id = config.get("Image")
+    if not isinstance(image_id, str) or image_id != expected_image_id:
+        raise FixtureError("RUNTIME_LAYOUT_MISMATCH", "fixture container image digest changed")
+    host_config = config.get("HostConfig", {})
+    if host_config.get("ReadonlyRootfs") is not True:
+        raise FixtureError("RUNTIME_LAYOUT_MISMATCH", "fixture root filesystem is not read-only")
+    log_config = host_config.get("LogConfig") or {}
+    if log_config.get("Type") != "none":
+        raise FixtureError("RUNTIME_LAYOUT_MISMATCH", "fixture container uses unbounded log capture")
+    memory = host_config.get("Memory")
+    if memory != expected_memory:
+        raise FixtureError("RUNTIME_LAYOUT_MISMATCH", "fixture container memory limit is unexpected")
+    pids = host_config.get("PidsLimit")
+    if not isinstance(pids, int) or pids <= 0 or pids > 4096:
+        raise FixtureError("RUNTIME_LAYOUT_MISMATCH", "fixture container lacks a finite pid bound")
+    cap_add = host_config.get("CapAdd") or []
+    cap_drop = [str(item).upper() for item in (host_config.get("CapDrop") or [])]
+    if cap_add:
+        raise FixtureError("RUNTIME_LAYOUT_MISMATCH", "fixture container adds capabilities")
+    if "ALL" not in cap_drop and len(cap_drop) < 8:
+        raise FixtureError("RUNTIME_LAYOUT_MISMATCH", "fixture container retains capabilities")
+    if host_config.get("Privileged") is True:
+        raise FixtureError("RUNTIME_LAYOUT_MISMATCH", "fixture container is privileged")
+    security = host_config.get("SecurityOpt") or []
+    if not any("no-new-privileges" in str(option) for option in security):
+        raise FixtureError("RUNTIME_LAYOUT_MISMATCH", "fixture container allows privilege escalation")
+    binds = host_config.get("Binds") or []
+    allowed_bind_destinations = {destination for _source, destination in ro_binds}
+    for binding in binds:
+        if not isinstance(binding, str):
+            raise FixtureError("RUNTIME_LAYOUT_MISMATCH", "fixture bind entry is malformed")
+        parts = binding.split(":")
+        if len(parts) < 3:
+            raise FixtureError("RUNTIME_LAYOUT_MISMATCH", "fixture bind entry is malformed")
+        destination = parts[1]
+        options = parts[-1].split(",")
+        if destination not in allowed_bind_destinations or "ro" not in options:
+            raise FixtureError(
+                "RUNTIME_LAYOUT_MISMATCH",
+                f"fixture container has an unexpected or writable bind at {destination}",
+            )
+    # Docker/Podman expose mounts consistently enough for read-only/layout checks.
+    mounts = config.get("Mounts") or []
+    for mount in mounts:
+        if not isinstance(mount, dict):
+            continue
+        if mount.get("Type") == "bind":
+            if mount.get("Destination") not in allowed_bind_destinations or mount.get("RW") is not False:
+                raise FixtureError("RUNTIME_LAYOUT_MISMATCH", "fixture bind mount is unexpected or writable")
+        if mount.get("Type") == "volume":
+            raise FixtureError("RUNTIME_LAYOUT_MISMATCH", "fixture container has an unexpected volume")
+    # Inspect the actual mount table from inside the namespace.
+    mountinfo = _inspect_mountinfo(runtime, container_id)
+    parsed = _parse_mountinfo(mountinfo)
+    by_dest: dict[str, dict[str, Any]] = {}
+    for entry in parsed:
+        by_dest.setdefault(entry["mount_point"], entry)
+    root = by_dest.get("/")
+    if root is None or root["fstype"] != "overlay" or "ro" not in root["options"]:
+        raise FixtureError("RUNTIME_LAYOUT_MISMATCH", "fixture root mount is not read-only overlay")
+    writable_ok = {"/tmp", "/run", "/dev/shm", "/data", "/logs"}
+    seen_tmpfs: set[str] = set()
+    for entry in parsed:
+        mp = entry["mount_point"]
+        is_rw = "rw" in entry["options"]
+        if not is_rw:
+            continue
+        if entry["fstype"] not in ("tmpfs", "proc", "sysfs", "mqueue", "devpts", "shm"):
+            if mp in ("/dev/null", "/dev/zero", "/dev/full", "/dev/tty", "/dev/random", "/dev/urandom"):
+                continue
+            raise FixtureError("RUNTIME_LAYOUT_MISMATCH", f"unexpected writable mount {mp}")
+        if entry["fstype"] == "shm" or (entry["fstype"] == "tmpfs" and mp == "/dev/shm"):
+            if mp != "/dev/shm":
+                raise FixtureError("RUNTIME_LAYOUT_MISMATCH", "unexpected shared-memory mount")
+            seen_tmpfs.add(mp)
+        elif entry["fstype"] == "tmpfs":
+            if mp == "/":
+                raise FixtureError("RUNTIME_LAYOUT_MISMATCH", "root tmpfs is unbounded")
+            if mp == "/dev":
+                if "/dev" not in expected_caps:
+                    raise FixtureError("RUNTIME_LAYOUT_MISMATCH", "unexpected /dev mount")
+                size = entry["size_bytes"]
+                if size is None or size > 67_108_864 or size <= 0:
+                    raise FixtureError("RUNTIME_LAYOUT_MISMATCH", "unbounded or oversized /dev tmpfs")
+                seen_tmpfs.add(mp)
+                continue
+            if mp not in writable_ok or mp not in expected_caps:
+                raise FixtureError("RUNTIME_LAYOUT_MISMATCH", f"unexpected writable path {mp}")
+            size = entry["size_bytes"]
+            if size is None or size <= 0 or size > expected_caps[mp]:
+                raise FixtureError("RUNTIME_LAYOUT_MISMATCH", f"mount {mp} exceeds its cap")
+            seen_tmpfs.add(mp)
+    # Required writable paths must be present with verified finite caps.
+    for path, cap in expected_caps.items():
+        if path == "/dev":
+            continue
+        entry = next((e for e in parsed if e["mount_point"] == path), None)
+        if entry is None:
+            raise FixtureError("RUNTIME_LAYOUT_MISMATCH", f"required mount {path} is absent")
+        if entry["size_bytes"] is None or entry["size_bytes"] <= 0 or entry["size_bytes"] > cap:
+            raise FixtureError("RUNTIME_LAYOUT_MISMATCH", f"required mount {path} cap is not verified")
+        if path == "/dev/shm":
+            if "rw" not in entry["options"]:
+                raise FixtureError("RUNTIME_LAYOUT_MISMATCH", "/dev/shm is not writable")
+        elif entry["fstype"] != "tmpfs" or "rw" not in entry["options"]:
+            raise FixtureError("RUNTIME_LAYOUT_MISMATCH", f"required mount {path} is not writable tmpfs")
+    dev_entry = next((e for e in parsed if e["mount_point"] == "/dev"), None)
+    if dev_entry is None:
+        raise FixtureError("RUNTIME_LAYOUT_MISMATCH", "/dev mount is absent")
+    if dev_entry["fstype"] not in ("tmpfs", "devtmpfs"):
+        raise FixtureError("RUNTIME_LAYOUT_MISMATCH", "/dev is not a finite tmpfs")
+    if dev_entry["size_bytes"] is None or dev_entry["size_bytes"] <= 0 or dev_entry["size_bytes"] > 67_108_864:
+        raise FixtureError("RUNTIME_LAYOUT_MISMATCH", "/dev lacks a verified finite cap")
+    _inspect_inode_totals(runtime, container_id, list(expected_caps))
+    # Verify read-only bind mounts and reject unexpected writable binds.
+    for source, destination in ro_binds:
+        entry = next((e for e in parsed if e["mount_point"] == destination), None)
+        if entry is None:
+            raise FixtureError("RUNTIME_LAYOUT_MISMATCH", f"required read-only mount {destination} absent")
+        if "ro" not in entry["options"]:
+            raise FixtureError("RUNTIME_LAYOUT_MISMATCH", f"bind mount {destination} is writable")
+    # Verify automatic/implicit mounts do not introduce writable storage.
+    for entry in parsed:
+        if entry["mount_point"] in ("/proc", "/sys", "/dev/pts", "/dev/mqueue"):
+            continue
+        if entry["mount_point"].startswith("/proc/") or entry["mount_point"].startswith("/sys/"):
+            if "rw" in entry["options"] and entry["fstype"] not in ("tmpfs", "proc", "sysfs"):
+                raise FixtureError("RUNTIME_LAYOUT_MISMATCH", "unexpected writable pseudo mount")
+    # Network exposure verification.
+    port_bindings = host_config.get("PortBindings") or {}
+    for container_port, bindings in port_bindings.items():
+        for binding in bindings or []:
+            host_ip = binding.get("HostIp") or ""
+            if host_ip not in ("127.0.0.1", "::1"):
+                raise FixtureError("RUNTIME_LAYOUT_MISMATCH", "fixture port is exposed beyond loopback")
+    if role == "worker":
+        env = config.get("Config", {}).get("Env") or []
+        env_map = {}
+        for item in env:
+            if isinstance(item, str) and "=" in item:
+                key, value = item.split("=", 1)
+                env_map[key] = value
+        if expected_tmpdir is not None:
+            if env_map.get("TMPDIR") != expected_tmpdir or env_map.get("RUNNER_TEMP") != expected_tmpdir:
+                raise FixtureError(
+                    "RUNTIME_LAYOUT_MISMATCH",
+                    "worker TMPDIR/RUNNER_TEMP is not inside its capped /tmp",
+                )
+        if not _runtime_is_podman():
+            # Docker's rootless check is handled by the caller's uid/runtime
+            # verification; an explicit root override is rejected there.
+            pass
+    return {
+        "image_id": image_id,
+        "mounts": sorted(seen_tmpfs),
+        "root_read_only": True,
+    }
+
+
+def _container_env_values(base: Mapping[str, str] | None = None, **updates: str) -> dict[str, str]:
+    values = dict(base or {})
+    values.update(updates)
+    return values
+
+
+def _provider_args(
+    *,
+    session_id: str,
+    port: int,
+    env_file: Path,
+    expected_caps: Mapping[str, int],
+) -> list[str]:
+    runtime = _runtime_is_podman()
+    args = [
+        "run",
+        "-d",
+        "--read-only",
+        "--network",
+        "bridge",
+        "-p",
+        f"127.0.0.1:{port}:9000",
+        "--cap-drop",
+        "all",
+        "--security-opt",
+        "no-new-privileges",
+        "--log-driver",
+        "none",
+        "--memory",
+        str(PROVIDER_MEMORY),
+        "--memory-swap",
+        str(PROVIDER_MEMORY),
+        "--pids-limit",
+        "256",
+        "--env-file",
+        str(env_file),
+        "-l",
+        f"quervant.fixture.session={session_id}",
+        "-l",
+        "quervant.fixture.role=provider",
+        "-l",
+        "quervant.fixture.owner=quervant",
+    ]
+    if runtime:
+        args.append("--read-only-tmpfs=false")
+        args.append("--image-volume=ignore")
+        args.extend(["--mount", f"type=tmpfs,destination=/dev/shm,tmpfs-size={expected_caps['/dev/shm']},tmpfs-mode=1777"])
+    else:
+        args.extend(["--mount", f"type=tmpfs,destination=/dev/shm,tmpfs-size={expected_caps['/dev/shm']},tmpfs-mode=1777"])
+    for path in ("/data", "/logs", "/tmp", "/run"):
+        mode = "0777" if path in ("/data", "/logs") else ("1777" if path == "/tmp" else "0755")
+        extra = ",notmpcopyup" if runtime else ""
+        args.extend(
+            [
+                "--mount",
+                f"type=tmpfs,destination={path},tmpfs-size={expected_caps[path]},tmpfs-mode={mode}{extra}",
+            ]
+        )
+    args.extend(
+        [
+            "--entrypoint",
+            "/bin/sh",
+            PROVIDER_IMAGE,
+            "-c",
+            "mkdir -p /data/rustfs0; while [ ! -f /tmp/start ]; do sleep 0.05; done; exec /etc/rustfs/entrypoint.sh",
+        ]
+    )
+    return args
+
+
+def _worker_args(
+    *,
+    session_id: str,
+    checkout: Path,
+    work_root: Path,
+    provider_container: str | None,
+    env_file: Path,
+    expected_caps: Mapping[str, int],
+) -> list[str]:
+    runtime = _runtime_is_podman()
+    args = [
+        "run",
+        "-d",
+        "--read-only",
+        "--network",
+        f"container:{provider_container}" if provider_container else "none",
+        "--cap-drop",
+        "all",
+        "--security-opt",
+        "no-new-privileges",
+        "--log-driver",
+        "none",
+        "--memory",
+        str(WORKER_MEMORY),
+        "--memory-swap",
+        str(WORKER_MEMORY),
+        "--pids-limit",
+        "1024",
+        "--env-file",
+        str(env_file),
+        "-l",
+        f"quervant.fixture.session={session_id}",
+        "-l",
+        "quervant.fixture.role=worker",
+        "-l",
+        "quervant.fixture.owner=quervant",
+    ]
+    if runtime:
+        args.append("--read-only-tmpfs=false")
+        args.append("--image-volume=ignore")
+    args.extend(
+        [
+            "--mount",
+            f"type=tmpfs,destination=/dev/shm,tmpfs-size={expected_caps['/dev/shm']},tmpfs-mode=1777",
+        ]
+    )
+    for path in ("/tmp", "/run"):
+        mode = "1777" if path == "/tmp" else "0755"
+        extra = ",notmpcopyup" if runtime else ""
+        args.extend(
+            [
+                "--mount",
+                f"type=tmpfs,destination={path},tmpfs-size={expected_caps[path]},tmpfs-mode={mode}{extra}",
+            ]
+        )
+    # Required read-only runtime mounts.
+    for source, destination in (
+        (str(checkout), str(checkout)),
+        ("/usr/lib/x86_64-linux-gnu", "/usr/lib/x86_64-linux-gnu"),
+        ("/usr/bin/curl", "/usr/bin/curl"),
+        (str(work_root), "/opt/quervant-fixture"),
+    ):
+        args.extend(
+            [
+                "--mount",
+                f"type=bind,src={source},dst={destination},ro=true",
+            ]
+        )
+    args.append("--entrypoint")
+    args.append("/bin/sleep")
+    args.append(WORKER_IMAGE)
+    args.append("infinity")
+    return args
+
+
+def _wait_provider_ready(endpoint: str, access: str, secret: str, region: str) -> None:
+    curl = shutil.which("curl")
+    if curl is None:
+        raise FixtureError("CURL_UNAVAILABLE", "curl is required for authenticated readiness")
+    with tempfile.NamedTemporaryFile(mode="w", delete=False) as handle:
+        config_path = Path(handle.name)
+        os.chmod(config_path, 0o600)
+        escaped_user = f"{access}:{secret}".replace("\\", "\\\\").replace('"', '\\"')
+        escaped_endpoint = endpoint.replace("\\", "\\\\").replace('"', '\\"')
+        handle.write(
+            "silent\nshow-error\nmax-time = 5\nretry = 0\n"
+            f'user = "{escaped_user}"\n'
+            f'aws-sigv4 = "aws:amz:{region}:s3"\n'
+            f'url = "{escaped_endpoint}/"\n'
+        )
+    try:
+        deadline = time.monotonic() + 90
+        while time.monotonic() < deadline:
+            health = subprocess.run(
+                [curl, "-fsS", f"{endpoint}/health"],
+                capture_output=True,
+                timeout=10,
+                check=False,
+            )
+            auth = subprocess.run(
+                [curl, "--config", str(config_path)],
+                capture_output=True,
+                timeout=10,
+                check=False,
+            )
+            if health.returncode == 0 and auth.returncode == 0:
+                return
+            time.sleep(1)
+        raise FixtureError("RUSTFS_NOT_READY", "RustFS did not reach authenticated readiness")
+    finally:
+        with contextlib.suppress(OSError):
+            config_path.unlink()
+
+
+def _remove_container(runtime: str, container_id: str) -> str | None:
+    config_probe = _run_runtime(["inspect", container_id], check=False)
+    if config_probe.returncode != 0:
+        return None
+    try:
+        payload = json.loads(config_probe.stdout)
+        labels = payload[0]["Config"]["Labels"]
+    except (json.JSONDecodeError, IndexError, KeyError, TypeError):
+        return "container identity inspection failed"
+    if not isinstance(labels, dict) or not labels.get("quervant.fixture.session"):
+        return "container lacks owned fixture labels"
+    stop = _run_runtime(["rm", "-f", container_id], timeout=30, check=False)
+    if stop.returncode != 0:
+        return f"container removal failed with status {stop.returncode}"
+    verify = _run_runtime(["inspect", container_id], check=False)
+    if verify.returncode == 0:
+        return "container remains after removal"
+    return None
+
+
+def _stop_owned_containers(
+    capability: str | Path,
+    *,
+    owner_token: str | None = None,
+) -> dict[str, Any]:
+    cap, state, session_dir = validate_capability(capability)
+    runtime = state.get("runtime") or _runtime_name()
+    failures: list[str] = []
+    removed: list[str] = []
+
+    def mark_cleaning(state_payload: dict[str, Any]) -> None:
+        containers = state_payload.setdefault("containers", {})
+        for role, record_data in containers.items():
+            if not isinstance(record_data, dict):
+                continue
+            if owner_token is not None and record_data.get("owner_token") != owner_token:
+                continue
+            record_data["cleaning"] = True
+
+    update_state(session_dir, mark_cleaning)
+
+    def record(state_payload: dict[str, Any]) -> None:
+        containers = state_payload.setdefault("containers", {})
+        ordered = sorted(
+            containers.items(),
+            key=lambda item: (0 if item[0] == "worker" else 1, item[0]),
+        )
+        for role, record_data in ordered:
+            if not isinstance(record_data, dict):
+                continue
+            if owner_token is not None and record_data.get("owner_token") != owner_token:
+                continue
+            cid = record_data.get("id")
+            if not isinstance(cid, str):
+                continue
+            error = _remove_container(runtime, cid)
+            if error is not None:
+                failures.append(f"{role}:{error}")
+                record_data["residual"] = True
+                record_data["cleaning"] = False
+            else:
+                removed.append(cid)
+                del containers[role]
+
+    update_state(session_dir, record)
+    # Verify no labeled resources from this session remain (owned by anyone).
+    found = list_labeled_resources(cap["session_id"])
+    residual_containers = found["containers"]
+    residual_volumes = found["volumes"]
+    if residual_containers or residual_volumes or failures:
+        return {
+            "ok": False,
+            "removed": removed,
+            "failures": failures,
+            "residual": found,
+            "residual_bytes": sum(
+                (mount.cap_bytes or 0)
+                for mount in mount_inventory(cap["profile"])
+                if mount.writable
+            ),
+        }
+    return {"ok": True, "removed": removed, "failures": [], "residual": found, "residual_bytes": 0}
+
+
+def verify_cleanup(capability: str | Path) -> dict[str, Any]:
+    cap, state, session_dir = validate_capability(capability)
+    _ = state
+    found = list_labeled_resources(cap["session_id"])
+    private_env = session_dir / "provider.env"
+    has_private_env = private_env.exists()
+    residual_bytes = 0
+    if found["containers"] or found["volumes"]:
+        residual_bytes = sum(
+            (mount.cap_bytes or 0)
+            for mount in mount_inventory(cap["profile"])
+            if mount.writable
+        )
+    ok = not found["containers"] and not found["volumes"]
+    if ok:
+        with contextlib.suppress(OSError):
+            private_env.unlink()
+    return {
+        "ok": ok,
+        "residual": found,
+        "residual_bytes": residual_bytes,
+        "private_env_present": has_private_env,
+    }
+
+
+def _start_provider_and_worker(
+    capability: str | Path,
+    *,
+    env_out: Path,
+    start_provider: bool,
+) -> dict[str, str]:
+    cap, state, session_dir = validate_capability(capability)
+    runtime = _runtime_name()
+    if state.get("runtime") and state["runtime"] != runtime:
+        raise FixtureError("RUNTIME_MISMATCH", "nested fixture runtime does not match supervisor")
+    work_root = Path(state["work_root"])
+    work_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    checkout = Path(state["checkout"])
+
+    existing_provider = state.get("containers", {}).get("provider")
+    existing_worker = state.get("containers", {}).get("worker")
+    reused = bool(existing_provider and existing_worker)
+
+    if not reused:
+        # Recheck capacity immediately before image download/container create.
+        preflight_capacity(cap["profile"], [checkout, work_root, session_dir, Path("/tmp")])
+        if start_provider:
+            provider_image_id = _verify_provider_image()
+        else:
+            provider_image_id = ""
+        worker_image_id = _verify_worker_image()
+
+    provider_env: dict[str, str] = {}
+    provider_container = existing_provider.get("id") if isinstance(existing_provider, dict) else None
+    worker_container = existing_worker.get("id") if isinstance(existing_worker, dict) else None
+    owner_token = secrets.token_hex(16)
+    created_provider = False
+    created_worker = False
+
+    if start_provider and not existing_provider:
+        created_provider = True
+        port = _free_loopback_port()
+        access = f"quervant-{secrets.token_hex(8)}"
+        secret = secrets.token_hex(32)
+        bucket = f"quervant-{secrets.token_hex(8)}"
+        env_values = {
+            "RUSTFS_VOLUMES": "/data/rustfs0",
+            "RUSTFS_ADDRESS": "0.0.0.0:9000",
+            "RUSTFS_CONSOLE_ADDRESS": "127.0.0.1:9001",
+            "RUSTFS_CONSOLE_ENABLE": "false",
+            "RUSTFS_ACCESS_KEY": access,
+            "RUSTFS_SECRET_KEY": secret,
+            "RUSTFS_OBS_LOGGER_LEVEL": "warn",
+            "RUSTFS_OBS_LOG_DIRECTORY": "/logs",
+        }
+        env_file = session_dir / "provider-start.env"
+        _write_env_file(env_file, env_values)
+        args = _provider_args(
+            session_id=cap["session_id"],
+            port=port,
+            env_file=env_file,
+            expected_caps=PROVIDER_CAPS,
+        )
+        try:
+            started = _run_runtime(args, timeout=120, check=False)
+        finally:
+            with contextlib.suppress(OSError):
+                env_file.unlink()
+        if started.returncode != 0:
+            raise FixtureError(
+                "RUSTFS_FIXTURE_STARTUP_FAILED",
+                "owned RustFS fixture startup failed",
+            )
+        cid = started.stdout.strip().splitlines()[-1] if started.stdout.strip() else ""
+        if not cid:
+            raise FixtureError("RUSTFS_FIXTURE_STARTUP_FAILED", "owned RustFS fixture startup failed")
+        provider_container = cid
+
+        def record_provider(state_payload: dict[str, Any]) -> None:
+            state_payload.setdefault("containers", {})["provider"] = {
+                "id": cid,
+                "owner_token": owner_token,
+                "image_id": provider_image_id,
+                "started": True,
+                "starting": True,
+            }
+
+        update_state(session_dir, record_provider)
+        try:
+            # Inert startup barrier: RustFS has not started yet.
+            time.sleep(0.1)
+            _verify_container_runtime(
+                runtime=runtime,
+                container_id=cid,
+                role="provider",
+                expected_image_id=provider_image_id,
+                expected_caps=PROVIDER_CAPS,
+                expected_memory=PROVIDER_MEMORY,
+                ro_binds=(),
+            )
+            _run_runtime(
+                ["exec", cid, "/bin/sh", "-c", ": > /tmp/start"],
+                timeout=20,
+                check=True,
+            )
+            endpoint_host = f"http://127.0.0.1:{port}"
+            endpoint_worker = "http://127.0.0.1:9000"
+            _wait_provider_ready(endpoint_host, access, secret, "us-east-1")
+        except Exception:
+            # Partial-start cleanup, then report the original failure.
+            _stop_owned_containers(capability, owner_token=owner_token)
+            raise
+        provider_env = {
+            "RUSTFS_ACCESS_KEY": access,
+            "RUSTFS_SECRET_KEY": secret,
+            "RUSTFS_PORT": str(port),
+            "QUERVANT_RUSTFS_ENDPOINT": endpoint_host,
+            "QUERVANT_RUSTFS_REGION": "us-east-1",
+            "QUERVANT_RUSTFS_BUCKET": bucket,
+            "QUERVANT_RUSTFS_ACCESS_KEY": access,
+            "QUERVANT_RUSTFS_SECRET_KEY": secret,
+            "QUERVANT_FIXTURE_WORKER_ENDPOINT": endpoint_worker,
+        }
+        def record_provider_env(state_payload: dict[str, Any]) -> None:
+            provider_record = state_payload.setdefault("containers", {}).get("provider")
+            if isinstance(provider_record, dict):
+                provider_record["starting"] = False
+            state_payload["provider"] = {
+                "port": port,
+                "endpoint_host": endpoint_host,
+                "endpoint_worker": endpoint_worker,
+                "region": "us-east-1",
+                "bucket": bucket,
+                "access": access,
+                "secret": secret,
+                "owner_token": owner_token,
+            }
+        update_state(session_dir, record_provider_env)
+    elif start_provider and existing_provider:
+        # Attach to the verified live parent provider; never create a second.
+        provider_info = state.get("provider")
+        if not isinstance(provider_info, dict):
+            raise FixtureError("PROVIDER_STATE_INVALID", "provider attachment state is missing")
+        provider_env = {
+            "RUSTFS_ACCESS_KEY": provider_info["access"],
+            "RUSTFS_SECRET_KEY": provider_info["secret"],
+            "RUSTFS_PORT": str(provider_info["port"]),
+            "QUERVANT_RUSTFS_ENDPOINT": provider_info["endpoint_host"],
+            "QUERVANT_RUSTFS_REGION": provider_info["region"],
+            "QUERVANT_RUSTFS_BUCKET": provider_info["bucket"],
+            "QUERVANT_RUSTFS_ACCESS_KEY": provider_info["access"],
+            "QUERVANT_RUSTFS_SECRET_KEY": provider_info["secret"],
+            "QUERVANT_FIXTURE_WORKER_ENDPOINT": provider_info["endpoint_worker"],
+        }
+        _ = existing_provider
+    elif not start_provider and existing_provider:
+        raise FixtureError("PROVIDER_STATE_INVALID", "etcd profile must not attach a provider")
+
+    if not existing_worker:
+        created_worker = True
+        worker_env_values = {
+            "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+            "HOME": "/tmp",
+            "TMPDIR": "/tmp",
+            "RUNNER_TEMP": "/tmp",
+            "RUST_MIN_STACK": os.environ.get("RUST_MIN_STACK", "33554432"),
+            "CARGO_TERM_COLOR": "never",
+        }
+        if start_provider and provider_env:
+            worker_env_values.update(
+                {
+                    "QUERVANT_RUSTFS_ENDPOINT": provider_env["QUERVANT_FIXTURE_WORKER_ENDPOINT"],
+                    "QUERVANT_RUSTFS_REGION": provider_env["QUERVANT_RUSTFS_REGION"],
+                    "QUERVANT_RUSTFS_BUCKET": provider_env["QUERVANT_RUSTFS_BUCKET"],
+                    "QUERVANT_RUSTFS_ACCESS_KEY": provider_env["QUERVANT_RUSTFS_ACCESS_KEY"],
+                    "QUERVANT_RUSTFS_SECRET_KEY": provider_env["QUERVANT_RUSTFS_SECRET_KEY"],
+                }
+            )
+        for key in (
+            "QUERVANT_D02_ETCD_BIN",
+            "QUERVANT_D02_ETCDCTL_BIN",
+            "QUERVANT_D02_REAL_ETCD",
+            "QUERVANT_D03_REAL_ETCD",
+            "QUERVANT_HOST_COORDINATOR_BIN",
+            "QUERVANT_HOST_SEARCH_NODE_BIN",
+        ):
+            if key in os.environ and os.environ[key]:
+                worker_env_values[key] = os.environ[key]
+        env_file = session_dir / "worker-start.env"
+        _write_env_file(env_file, worker_env_values)
+        args = _worker_args(
+            session_id=cap["session_id"],
+            checkout=checkout,
+            work_root=work_root,
+            provider_container=provider_container,
+            env_file=env_file,
+            expected_caps=WORKER_CAPS,
+        )
+        try:
+            started = _run_runtime(args, timeout=120, check=False)
+        finally:
+            with contextlib.suppress(OSError):
+                env_file.unlink()
+        if started.returncode != 0:
+            if provider_container and owner_token:
+                _stop_owned_containers(capability, owner_token=owner_token)
+            raise FixtureError("WORKER_STARTUP_FAILED", "owned fixture worker startup failed")
+        worker_container = started.stdout.strip().splitlines()[-1] if started.stdout.strip() else ""
+        if not worker_container:
+            if provider_container and owner_token:
+                _stop_owned_containers(capability, owner_token=owner_token)
+            raise FixtureError("WORKER_STARTUP_FAILED", "owned fixture worker startup failed")
+
+        def record_worker(state_payload: dict[str, Any]) -> None:
+            state_payload.setdefault("containers", {})["worker"] = {
+                "id": worker_container,
+                "owner_token": owner_token if created_worker else "",
+                "image_id": worker_image_id,
+                "started": True,
+                "starting": True,
+            }
+
+        update_state(session_dir, record_worker)
+        try:
+            _verify_container_runtime(
+                runtime=runtime,
+                container_id=worker_container,
+                role="worker",
+                expected_image_id=worker_image_id,
+                expected_caps=WORKER_CAPS,
+                expected_memory=WORKER_MEMORY,
+                ro_binds=(
+                    (str(checkout), str(checkout)),
+                    ("/usr/lib/x86_64-linux-gnu", "/usr/lib/x86_64-linux-gnu"),
+                    ("/usr/bin/curl", "/usr/bin/curl"),
+                    (str(work_root), "/opt/quervant-fixture"),
+                ),
+                expected_tmpdir="/tmp",
+            )
+            # ABI/executable path probe before a case can be credited.
+            probe = _run_runtime(
+                [
+                    "exec",
+                    worker_container,
+                    "/bin/sh",
+                    "-c",
+                    "test -r /lib/x86_64-linux-gnu/libc.so.6 && test -d /opt/quervant-fixture "
+                    "&& test -w /tmp && test ! -w / && echo worker-abi-ok",
+                ],
+                timeout=20,
+                check=False,
+            )
+            if probe.returncode != 0 or "worker-abi-ok" not in probe.stdout:
+                raise FixtureError(
+                    "WORKER_ABI_MISMATCH",
+                    "worker runtime ABI, path or writable-root check failed",
+                )
+        except Exception:
+            _stop_owned_containers(capability, owner_token=owner_token)
+            raise
+
+    if not existing_worker or (worker_container and state.get("containers", {}).get("worker", {}).get("starting")):
+        def clear_worker_starting(state_payload: dict[str, Any]) -> None:
+            worker_record = state_payload.setdefault("containers", {}).get("worker")
+            if isinstance(worker_record, dict):
+                worker_record["starting"] = False
+        update_state(session_dir, clear_worker_starting)
+    owns_resources = created_provider or created_worker
+    env_values = dict(provider_env)
+    env_values.update(
+        {
+            "QUERVANT_FIXTURE_RUNTIME": str(Path(_runtime_path()).name),
+            "QUERVANT_FIXTURE_PROVIDER_CONTAINER": provider_container or "",
+            "QUERVANT_FIXTURE_WORKER_CONTAINER": worker_container or "",
+            "QUERVANT_FIXTURE_RESOURCE_OWNER": owner_token if owns_resources else "",
+            "QUERVANT_FIXTURE_PROVIDER_REUSED": "1" if existing_provider else "0",
+        }
+    )
+    _write_env_file(env_out, env_values)
+    return env_values
+
+
+# ---------------------------------------------------------------------------
+# Session lifecycle (outer supervisor)
+# ---------------------------------------------------------------------------
+
+
+def _session_root() -> Path:
+    root = Path(
+        os.environ.get("QUERVANT_FIXTURE_HOST_ROOT")
+        or os.environ.get("RUNNER_TEMP")
+        or tempfile.gettempdir()
+    )
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    return root
+
+
+def _print_budget(reading: UsageReading) -> None:
+    print(
+        "FIXTURE_BUDGET "
+        f"current={reading.current_bytes} "
+        f"sampled_peak={reading.sampled_peak_bytes} "
+        f"conservative_peak={reading.conservative_peak_bytes} "
+        f"ceiling={reading.ceiling_bytes} "
+        f"residual={reading.residual_bytes} "
+        f"store={reading.affected_store} "
+        f"cause={reading.cause}",
+        file=sys.stderr,
+        flush=True,
+    )
+
+
+def _cleanup_session_containers(session_dir: Path, session_id: str) -> list[str]:
+    failures: list[str] = []
+    try:
+        state = load_state(session_dir)
+    except FixtureError:
+        state = {}
+    runtime = state.get("runtime") or _runtime_name()
+    containers = state.get("containers", {})
+    seen_ids: set[str] = set()
+    ordered = sorted(
+        containers.items(),
+        key=lambda item: (0 if item[0] == "worker" else 1, item[0]),
+    )
+    for role, record in ordered:
+        if not isinstance(record, dict) or not isinstance(record.get("id"), str):
+            continue
+        seen_ids.add(record["id"])
+        error = _remove_container(runtime, record["id"])
+        if error is not None:
+            failures.append(f"{role}:{error}")
+    found = list_labeled_resources(session_id)
+    for cid in found["containers"]:
+        if cid in seen_ids:
+            # A failed identity/removal above is still residual.
+            continue
+        # Partial-start fallback: the label binds the exact unique session id.
+        config_probe = _run_runtime(["inspect", cid], check=False)
+        if config_probe.returncode != 0:
+            continue
+        try:
+            payload = json.loads(config_probe.stdout)
+            labels = payload[0]["Config"]["Labels"]
+        except (json.JSONDecodeError, IndexError, KeyError, TypeError):
+            failures.append(f"uninspectable container {cid}")
+            continue
+        if labels.get("quervant.fixture.session") != session_id:
+            failures.append(f"uncertain container ownership {cid}")
+            continue
+        error = _remove_container(runtime, cid)
+        if error is not None:
+            failures.append(f"{cid}:{error}")
+    found = list_labeled_resources(session_id)
+    if found["containers"]:
+        failures.append("residual containers: " + ",".join(found["containers"][:8]))
+    if found["volumes"]:
+        failures.append("residual volumes: " + ",".join(found["volumes"][:8]))
+    return failures
+
+
+def _exec_supervisor(profile: str, command: Sequence[str]) -> int:
+    if not command:
+        raise FixtureError("INVALID_USAGE", "supervisor exec requires a command")
+    _ = _runtime_name()
+    repo_root = Path(
+        os.environ.get("QUERVANT_FIXTURE_CHECKOUT")
+        or Path(__file__).resolve().parents[2]
+    )
+    lock = acquire_host_lock([repo_root, Path("/tmp")])
+    session_id = secrets.token_hex(16)
+    session_root = _session_root()
+    session_dir = Path(tempfile.mkdtemp(prefix="quervant-session-", dir=session_root))
+    os.chmod(session_dir, 0o700)
+    work_root = session_dir / "work"
+    work_root.mkdir(mode=0o700)
+    mounts = mount_inventory(profile)
+    budget = Budget(mounts, RESERVES)
+    owner_pid = os.getpid()
+    owner_start = _proc_starttime(owner_pid)
+    if owner_start is None:
+        raise FixtureError("SUPERVISOR_IDENTITY_FAILED", "supervisor process identity is unavailable")
+    token = secrets.token_hex(16)
+    monitor: StateMonitor | None = None
+    child: subprocess.Popen[bytes] | None = None
+    stop_admission = threading.Event()
+    monitor_failure: list[Exception] = []
+    exit_code = 3
+    cleanup_failures: list[str] = []
+    state_written = False
+    try:
+        reject_stale_owned_resources(session_id)
+        preflight_capacity(profile, [repo_root, work_root, session_dir, Path("/tmp")])
+        state = {
+            "version": 1,
+            "revision": 0,
+            "session_id": session_id,
+            "token": token,
+            "profile": profile,
+            "budget_digest": budget_digest(mounts, RESERVES),
+            "mount_inventory": [asdict(m) for m in mounts],
+            "status": "active",
+            "runtime": _runtime_name(),
+            "checkout": str(repo_root),
+            "work_root": str(work_root),
+            "owner_pid": owner_pid,
+            "owner_starttime": owner_start,
+            "containers": {},
+            "budget": {
+                "ceiling": TOTAL_CEILING,
+                "effective_limit_total": budget.effective_limit_total,
+                "reserve_total": budget.reserve_total,
+                "conservative_peak": budget.bound,
+            },
+        }
+        write_private_json(session_dir / "session.json", state, replace=False)
+        state_written = True
+        capability_path = create_capability(
+            session_dir,
+            session_id=session_id,
+            token=token,
+            profile=profile,
+            mounts=mounts,
+            reserves=RESERVES,
+            owner_pid=owner_pid,
+            owner_starttime=owner_start,
+        )
+
+        def read_state() -> dict[str, Any]:
+            return load_state(session_dir)
+
+        def handle_monitor_failure(exc: Exception) -> None:
+            monitor_failure.append(exc)
+            stop_admission.set()
+            if child is not None and child.poll() is None:
+                with contextlib.suppress(OSError):
+                    os.killpg(child.pid, signal.SIGTERM)
+
+        reader = _make_usage_reader(read_state, budget, session_dir, work_root)
+        monitor = StateMonitor(budget, reader, interval=1.0, on_failure=handle_monitor_failure)
+        monitor.start()
+        monitor.sample("startup")
+
+        child_env = os.environ.copy()
+        child_env.update(
+            {
+                "QUERVANT_FIXTURE_ACTIVE": "1",
+                "QUERVANT_FIXTURE_CAPABILITY": str(capability_path),
+                "QUERVANT_FIXTURE_SESSION_ID": session_id,
+                "QUERVANT_FIXTURE_SESSION_DIR": str(session_dir),
+                "QUERVANT_FIXTURE_WORK_ROOT": str(work_root),
+                "QUERVANT_FIXTURE_PROFILE": profile,
+                "QUERVANT_FIXTURE_CHECKOUT": str(repo_root),
+                "TMPDIR": str(work_root),
+                "RUNNER_TEMP": str(work_root),
+            }
+        )
+        # Child runners never inherit an ambient provider configuration; owned
+        # child setup creates or attaches one through the capability instead.
+        for key in (
+            "QUERVANT_RUSTFS_ENDPOINT",
+            "QUERVANT_RUSTFS_REGION",
+            "QUERVANT_RUSTFS_BUCKET",
+            "QUERVANT_RUSTFS_ACCESS_KEY",
+            "QUERVANT_RUSTFS_SECRET_KEY",
+            "RUSTFS_ACCESS_KEY",
+            "RUSTFS_SECRET_KEY",
+        ):
+            child_env.pop(key, None)
+
+        child = subprocess.Popen(command, env=child_env, start_new_session=True)
+
+        def forward_signal(signum: int, _frame: Any) -> None:
+            stop_admission.set()
+            if child is not None and child.poll() is None:
+                with contextlib.suppress(OSError):
+                    os.killpg(child.pid, signum)
+
+        old_handlers = {
+            signum: signal.getsignal(signum)
+            for signum in (signal.SIGTERM, signal.SIGINT)
+        }
+        for signum in (signal.SIGTERM, signal.SIGINT):
+            signal.signal(signum, forward_signal)
+        try:
+            while True:
+                status = child.poll()
+                if status is not None:
+                    exit_code = status if status >= 0 else 128 + (-status)
+                    break
+                if monitor_failure:
+                    if child.poll() is None:
+                        time.sleep(2.0)
+                        if child.poll() is None:
+                            os.killpg(child.pid, signal.SIGKILL)
+                    with contextlib.suppress(Exception):
+                        child.wait(timeout=5)
+                    exit_code = 3
+                    break
+                time.sleep(0.2)
+        finally:
+            for signum, handler in old_handlers.items():
+                signal.signal(signum, handler)
+            if child.poll() is None:
+                with contextlib.suppress(OSError):
+                    os.killpg(child.pid, signal.SIGKILL)
+                with contextlib.suppress(Exception):
+                    child.wait(timeout=5)
+    except Exception as exc:
+        if isinstance(exc, FixtureError):
+            print(f"fixture-supervisor: {exc.reason}: {exc.message}", file=sys.stderr)
+            exit_code = exc.exit_code
+        elif isinstance(exc, CleanupError):
+            print(f"fixture-supervisor: CLEANUP_FAILED: {exc.message}", file=sys.stderr)
+            exit_code = exc.exit_code
+        else:
+            print("fixture-supervisor: INTERNAL_FAILURE", file=sys.stderr)
+            exit_code = 3
+    finally:
+        if monitor is not None:
+            monitor.stop_and_join()
+        if state_written:
+            try:
+                update_state(session_dir, lambda payload: payload.__setitem__("status", "cleaning"))
+                cleanup_failures = _cleanup_session_containers(session_dir, session_id)
+                if cleanup_failures:
+                    update_state(
+                        session_dir,
+                        lambda payload: payload.__setitem__("cleanup_failures", cleanup_failures),
+                    )
+            except Exception:
+                cleanup_failures.append("cleanup verification unavailable")
+        if monitor is not None:
+            reading = monitor.report()
+            # Replace residual with verified residual after cleanup.
+            reading = UsageReading(
+                store=reading.store,
+                current_bytes=reading.current_bytes,
+                sampled_peak_bytes=reading.sampled_peak_bytes,
+                conservative_peak_bytes=reading.conservative_peak_bytes,
+                ceiling_bytes=reading.ceiling_bytes,
+                residual_bytes=0 if not cleanup_failures else reading.conservative_peak_bytes,
+                affected_store="all" if not cleanup_failures else "owned",
+                cause=(
+                    "cleanup verified"
+                    if not cleanup_failures
+                    else "cleanup failed: " + ",".join(cleanup_failures[:4])
+                ),
+            )
+            _print_budget(reading)
+        if monitor_failure:
+            first = monitor_failure[0]
+            detail = (
+                f"{first.reason}: {first.message}"
+                if isinstance(first, FixtureError)
+                else f"{type(first).__name__}: {first}"
+            )
+            print(
+                f"fixture-supervisor: MONITOR_FAILED: {detail}",
+                file=sys.stderr,
+            )
+            if exit_code == 0:
+                exit_code = 2
+        if cleanup_failures:
+            for failure in cleanup_failures[:8]:
+                print(f"fixture-supervisor: cleanup: {failure}", file=sys.stderr)
+            if exit_code == 0:
+                exit_code = 2
+        if not cleanup_failures and state_written:
+            with contextlib.suppress(OSError):
+                shutil.rmtree(session_dir)
+        lock.release()
+    return exit_code
+
+
+def _run_in_worker(capability: str | Path, binary: str, args: Sequence[str]) -> int:
+    cap, state, session_dir = validate_capability(capability)
+    _ = cap
+    worker = state.get("containers", {}).get("worker")
+    if not isinstance(worker, dict) or not isinstance(worker.get("id"), str):
+        raise FixtureError("WORKER_UNAVAILABLE", "fixture worker container is not running")
+    checkout = Path(state["checkout"]).resolve()
+    binary_path = Path(binary)
+    try:
+        resolved = binary_path.resolve(strict=True)
+    except OSError as exc:
+        raise FixtureError("WORKER_BINARY_UNAVAILABLE", "prebuilt test binary is unavailable") from exc
+    if not resolved.is_relative_to(checkout):
+        raise FixtureError("WORKER_BINARY_UNAVAILABLE", "test binary is outside the mounted checkout")
+    if not resolved.is_file() or not os.access(resolved, os.X_OK):
+        raise FixtureError("WORKER_BINARY_UNAVAILABLE", "prebuilt test binary is not executable")
+    runtime = state.get("runtime") or _runtime_name()
+    cwd = os.getcwd()
+    if not Path(cwd).resolve().is_relative_to(checkout):
+        cwd = str(checkout)
+    exec_env: list[str] = []
+    for key in (
+        "QUERVANT_D02_ETCD_BIN",
+        "QUERVANT_D02_ETCDCTL_BIN",
+        "QUERVANT_D02_REAL_ETCD",
+        "QUERVANT_D03_REAL_ETCD",
+        "QUERVANT_HOST_COORDINATOR_BIN",
+        "QUERVANT_HOST_SEARCH_NODE_BIN",
+        "RUST_MIN_STACK",
+        "CARGO_TERM_COLOR",
+    ):
+        value = os.environ.get(key)
+        if value:
+            exec_env.extend(["-e", f"{key}={value}"])
+    os.execvp(
+        _runtime_path(),
+        [
+            _runtime_path(),
+            "exec",
+            *exec_env,
+            "--workdir",
+            cwd,
+            worker["id"],
+            str(resolved),
+            *args,
+        ],
+    )
+    return 0  # unreachable
+
+
+
+def _has_provider(capability: str | Path) -> int:
+    _cap, state, _session_dir = validate_capability(capability)
+    provider = state.get("containers", {}).get("provider")
+    return 0 if isinstance(provider, dict) and isinstance(provider.get("id"), str) else 1
+
+
+def _attach_provider(capability: str | Path, env_out: Path) -> int:
+    cap, state, session_dir = validate_capability(capability)
+    provider_record = state.get("containers", {}).get("provider")
+    worker_record = state.get("containers", {}).get("worker")
+    provider = state.get("provider")
+    if (
+        not isinstance(provider_record, dict)
+        or not isinstance(worker_record, dict)
+        or not isinstance(provider, dict)
+    ):
+        raise FixtureError("PROVIDER_BOUNDARY_UNVERIFIED", "no verified parent provider is reserved")
+    expected = {
+        "QUERVANT_RUSTFS_ENDPOINT": provider.get("endpoint_host"),
+        "QUERVANT_RUSTFS_REGION": provider.get("region"),
+        "QUERVANT_RUSTFS_BUCKET": provider.get("bucket"),
+        "QUERVANT_RUSTFS_ACCESS_KEY": provider.get("access"),
+        "QUERVANT_RUSTFS_SECRET_KEY": provider.get("secret"),
+    }
+    supplied_present = any(
+        os.environ.get(key) not in (None, "") for key in expected
+    )
+    if supplied_present:
+        for key, value in expected.items():
+            if os.environ.get(key) != value:
+                raise FixtureError(
+                    "PROVIDER_BOUNDARY_UNVERIFIED",
+                    "supplied provider does not match the verified parent reservation",
+                )
+    values = {
+        "RUSTFS_ACCESS_KEY": str(provider.get("access", "")),
+        "RUSTFS_SECRET_KEY": str(provider.get("secret", "")),
+        "RUSTFS_PORT": str(provider.get("port", "")),
+        "QUERVANT_RUSTFS_ENDPOINT": str(provider.get("endpoint_host", "")),
+        "QUERVANT_RUSTFS_REGION": str(provider.get("region", "")),
+        "QUERVANT_RUSTFS_BUCKET": str(provider.get("bucket", "")),
+        "QUERVANT_RUSTFS_ACCESS_KEY": str(provider.get("access", "")),
+        "QUERVANT_RUSTFS_SECRET_KEY": str(provider.get("secret", "")),
+        "QUERVANT_FIXTURE_WORKER_ENDPOINT": str(provider.get("endpoint_worker", "")),
+    }
+    _write_env_file(env_out, values)
+    _ = cap
+    _ = session_dir
+    return 0
+
+
+def _phase_check(capability: str | Path, label: str) -> int:
+    cap, state, session_dir = validate_capability(capability)
+    mounts = mount_inventory(cap["profile"])
+    budget = Budget(mounts, RESERVES)
+    work_root = Path(state["work_root"])
+    preflight_capacity(cap["profile"], [Path(state["checkout"]), work_root, session_dir, Path("/tmp")])
+    reader = _make_usage_reader(lambda: load_state(session_dir), budget, session_dir, work_root)
+    try:
+        usage, cause = reader()
+    except FixtureError as exc:
+        print(f"fixture-phase: {exc.reason}: {exc.message}", file=sys.stderr)
+        return 2
+    try:
+        reading = budget.report(usage, cause=cause)
+    except FixtureError as exc:
+        print(f"fixture-phase: {exc.reason}: {exc.message}", file=sys.stderr)
+        return 2
+    with session_state_lock(session_dir):
+        state = load_state(session_dir)
+        prior_peak = int(state.get("sampled_peak", 0))
+        state["sampled_peak"] = max(prior_peak, reading.current_bytes)
+        state["last_phase"] = label
+        state["last_current"] = reading.current_bytes
+        state["revision"] = int(state.get("revision", 0)) + 1
+        write_private_json(session_dir / "session.json", state)
+        reading = UsageReading(
+            store=reading.store,
+            current_bytes=reading.current_bytes,
+            sampled_peak_bytes=state["sampled_peak"],
+            conservative_peak_bytes=reading.conservative_peak_bytes,
+            ceiling_bytes=reading.ceiling_bytes,
+            residual_bytes=reading.residual_bytes,
+            affected_store=reading.affected_store,
+            cause=f"{cause} label={label}",
+        )
+    _print_budget(reading)
+    return 0
+
+
+def _cli(argv: Sequence[str]) -> int:
+    parser = argparse.ArgumentParser(prog="fixture-supervisor")
+    sub = parser.add_subparsers(dest="command", required=True)
+    exec_parser = sub.add_parser("exec")
+    exec_parser.add_argument("--profile", required=True, choices=PROFILES)
+    exec_parser.add_argument("cmd", nargs=argparse.REMAINDER)
+    start_parser = sub.add_parser("start")
+    start_parser.add_argument("--capability", required=True)
+    start_parser.add_argument("--env-out", required=True)
+    start_parser.add_argument("--with-provider", action="store_true")
+    stop_parser = sub.add_parser("stop")
+    stop_parser.add_argument("--capability", required=True)
+    stop_parser.add_argument("--owner-token", default=None)
+    verify_parser = sub.add_parser("verify-cleanup")
+    verify_parser.add_argument("--capability", required=True)
+    phase_parser = sub.add_parser("phase")
+    phase_parser.add_argument("--capability", required=True)
+    phase_parser.add_argument("--label", required=True)
+    worker_parser = sub.add_parser("run-in-worker")
+    worker_parser.add_argument("--capability", required=True)
+    worker_parser.add_argument("--binary", required=True)
+    worker_parser.add_argument("args", nargs=argparse.REMAINDER)
+    has_provider_parser = sub.add_parser("has-provider")
+    has_provider_parser.add_argument("--capability", required=True)
+    attach_parser = sub.add_parser("attach-provider")
+    attach_parser.add_argument("--capability", required=True)
+    attach_parser.add_argument("--env-out", required=True)
+    args = parser.parse_args(argv)
+    try:
+        if args.command == "exec":
+            if os.environ.get("QUERVANT_FIXTURE_ACTIVE") == "1":
+                raise FixtureError(
+                    "NESTED_ADMISSION_FORBIDDEN",
+                    "a nested fixture child cannot mint a second reservation",
+                )
+            command = list(args.cmd)
+            if command and command[0] == "--":
+                command = command[1:]
+            return _exec_supervisor(args.profile, command)
+        if args.command == "start":
+            values = _start_provider_and_worker(
+                args.capability,
+                env_out=Path(args.env_out),
+                start_provider=args.with_provider,
+            )
+            _ = values
+            return 0
+        if args.command == "stop":
+            result = _stop_owned_containers(args.capability, owner_token=args.owner_token)
+            if not result["ok"]:
+                print(
+                    "fixture-supervisor: CLEANUP_FAILED: "
+                    + "; ".join(result["failures"][:8] or ["residual resources remain"]),
+                    file=sys.stderr,
+                )
+                return 2
+            return 0
+        if args.command == "verify-cleanup":
+            result = verify_cleanup(args.capability)
+            if not result["ok"]:
+                residual = result["residual"]
+                print(
+                    "fixture-supervisor: CLEANUP_FAILED: residual resources "
+                    f"containers={len(residual['containers'])} volumes={len(residual['volumes'])} "
+                    f"residual_bytes={result['residual_bytes']}",
+                    file=sys.stderr,
+                )
+                return 2
+            return 0
+        if args.command == "phase":
+            return _phase_check(args.capability, args.label)
+        if args.command == "run-in-worker":
+            run_args = list(args.args)
+            if run_args and run_args[0] == "--":
+                run_args = run_args[1:]
+            return _run_in_worker(args.capability, args.binary, run_args)
+        if args.command == "has-provider":
+            return _has_provider(args.capability)
+        if args.command == "attach-provider":
+            return _attach_provider(args.capability, Path(args.env_out))
+    except FixtureError as exc:
+        print(f"fixture-supervisor: {exc.reason}: {exc.message}", file=sys.stderr)
+        return exc.exit_code
+    return 0
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    return _cli(sys.argv[1:] if argv is None else argv)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
