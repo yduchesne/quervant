@@ -389,8 +389,8 @@ outer fixture supervisor (`tests/fixture/supervisor.py`).  The supervisor
 enforces the inclusive 20,000,000,000-byte combined fixture ceiling with checked
 arithmetic over declared provider/worker caps and reserves, a private capability
 for nested attachment, a process-safe filesystem-identity lock, host/cgroup
-capacity preflight, at-most-once-per-second plus phase-boundary sampling, and
-verified exact owned teardown.  Owned provider/worker storage uses verified
+capacity preflight, at-least-once-per-second anchor-derived sampling plus
+phase-boundary sampling, and verified exact owned teardown.  Owned provider/worker storage uses verified
 finite tmpfs caps and read-only roots with no runtime log capture or runtime
 socket; the constrained worker executes prebuilt native test binaries and the
 pinned etcd fixture.  Missing or unverifiable containment is an
@@ -403,8 +403,12 @@ legacy-mode test stubs are opted out with `QUERVANT_FIXTURE_LEGACY_EXTERNAL=1`.
 Normal etcd-only cases run without RustFS in the capped worker.  Cleanup failure
 always denies PASS while preserving the original outcome/reason and sanitized
 case diagnostics, stderr reports current, sampled peak, conservative upper
-bound, ceiling, residual bytes, affected store and cause, and stale labeled
-resources are refused rather than reused or globally pruned.  The `rustfs` CI
+bound, ceiling, residual bytes, affected store and cause; the sampled peak is
+one shared monotone high-water value across phase and periodic observations,
+frozen before session removal and finalized from the owner-held maximum after
+sampler and runtime clients join, while missing capacity, accounting,
+persistence or cleanup proof fails closed as a non-PASS `ENVIRONMENT_FAILURE`
+and stale labeled resources are refused rather than reused or globally pruned.  The `rustfs` CI
 job keeps its `FULL` guard and complete ordered target list through the single
 supervised command `tests/rustfs/run-ci-supervised.sh`; no extra push trigger
 or unbounded Actions service remains.

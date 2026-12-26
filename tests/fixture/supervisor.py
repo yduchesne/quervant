@@ -2468,6 +2468,139 @@ def reject_stale_owned_resources(session_id: str) -> None:
 # ---------------------------------------------------------------------------
 
 
+def _validated_sampled_peak(state: Mapping[str, Any], bound: int) -> int | None:
+    if "sampled_peak" not in state:
+        return None
+    raw = state["sampled_peak"]
+    if (
+        not isinstance(raw, int)
+        or isinstance(raw, bool)
+        or raw < 0
+        or raw > bound
+    ):
+        raise FixtureError(
+            "MONITOR_LOST_ACCOUNTING",
+            "fixture sampled peak state is invalid",
+        )
+    return raw
+
+
+def _mark_session_accounting_loss(session_dir: Path, reason: str) -> None:
+    """Best-effort admission closure after an owner or phase accounting loss."""
+    try:
+        def mark_loss(payload: dict[str, Any]) -> None:
+            payload["admission_closed"] = True
+            if not payload.get("admission_reason"):
+                payload["admission_reason"] = reason
+            payload["monitor_failed"] = True
+            payload["accounting_lost"] = True
+
+        update_state(session_dir, mark_loss)
+    except Exception:
+        pass
+
+
+def _apply_shared_peak_transaction(
+    state: dict[str, Any],
+    snapshot: UsageSnapshot,
+    budget: Budget,
+    *,
+    cause: str | None = None,
+) -> tuple[UsageReading, bool]:
+    """Apply one complete measurement to the persistent high-water value.
+
+    The caller holds the session state lock.  Invalid prior state fails
+    closed; incomplete observations read the existing peak without promoting
+    a reservation or partial measurement.
+    """
+    prior = _validated_sampled_peak(state, budget.bound)
+    reading = budget.report(snapshot, sampled_peak_bytes=prior, cause=cause)
+    changed = False
+    if snapshot.complete and reading.sampled_peak_bytes is not None:
+        peak = reading.sampled_peak_bytes
+        if (
+            not isinstance(peak, int)
+            or isinstance(peak, bool)
+            or peak < 0
+            or peak > budget.bound
+        ):
+            raise FixtureError(
+                "MONITOR_LOST_ACCOUNTING",
+                "fixture sampled peak is invalid",
+            )
+        if prior is None or peak > prior:
+            state["sampled_peak"] = peak
+            changed = True
+    return reading, changed
+
+
+class _SessionPeakTracker:
+    """Owner-held monotone high-water reconciler over persistent phase state.
+
+    Reconciliation runs under the private session lock and writes only when
+    the complete measurement raises the shared peak.  After teardown freeze,
+    samples merge into the owner-held maximum without reopening session state.
+    """
+
+    def __init__(self, session_dir: Path, budget: Budget) -> None:
+        self.session_dir = session_dir
+        self.budget = budget
+        self._lock = threading.Lock()
+        self._frozen = False
+        self._peak: int | None = None
+
+    def reconcile(self, snapshot: UsageSnapshot) -> int | None:
+        with self._lock:
+            if self._frozen:
+                reading = self.budget.report(
+                    snapshot, sampled_peak_bytes=self._peak
+                )
+                peak = reading.sampled_peak_bytes
+                if peak is not None and (
+                    self._peak is None or peak > self._peak
+                ):
+                    self._peak = peak
+                return self._peak
+            if not snapshot.complete:
+                with session_state_lock(self.session_dir):
+                    state = load_state(self.session_dir)
+                    prior = _validated_sampled_peak(state, self.budget.bound)
+                    self.budget.report(snapshot, sampled_peak_bytes=prior)
+                if prior is not None and (
+                    self._peak is None or prior > self._peak
+                ):
+                    self._peak = prior
+                return self._peak
+            with session_state_lock(self.session_dir):
+                state = load_state(self.session_dir)
+                reading, changed = _apply_shared_peak_transaction(
+                    state, snapshot, self.budget
+                )
+                if changed:
+                    state["revision"] = int(state.get("revision", 0)) + 1
+                    write_private_json(self.session_dir / "session.json", state)
+                peak = reading.sampled_peak_bytes
+            if peak is not None and (self._peak is None or peak > self._peak):
+                self._peak = peak
+            return self._peak
+
+    def freeze(self) -> int | None:
+        with self._lock:
+            if self._frozen:
+                return self._peak
+            with session_state_lock(self.session_dir):
+                state = load_state(self.session_dir)
+                peak = _validated_sampled_peak(state, self.budget.bound)
+            if peak is not None and (self._peak is None or peak > self._peak):
+                self._peak = peak
+            self._frozen = True
+            return self._peak
+
+    def peak(self) -> int | None:
+        with self._lock:
+            return self._peak
+
+
 class StateMonitor:
     """Bounded single-thread sampler with anchor-derived fixed deadlines."""
 
@@ -2480,11 +2613,13 @@ class StateMonitor:
         on_failure: Callable[[Exception], None] | None = None,
         clock: Callable[[], float] | None = None,
         waiter: Callable[[float], bool] | None = None,
+        peak_tracker: _SessionPeakTracker | None = None,
     ) -> None:
         self.budget = budget
         self.read_usage = read_usage
         self.interval = interval
         self.on_failure = on_failure
+        self._peak_tracker = peak_tracker
         self._clock = clock or time.monotonic
         self._waiter = waiter
         try:
@@ -2723,8 +2858,21 @@ class StateMonitor:
                             "fixture monitor missed its sampling deadline",
                         )
                     snapshot = self._normalize_usage(raw)
+                    shared_peak: int | None = None
+                    if self._peak_tracker is not None:
+                        shared_peak = self._peak_tracker.reconcile(snapshot)
+                        completed = self._clock()
+                        if effective is not None and completed > effective:
+                            raise FixtureError(
+                                "MONITOR_DEADLINE_MISSED",
+                                "fixture monitor missed its sampling deadline",
+                            )
                     with self._lock:
-                        previous_peak = self.sampled_peak
+                        previous_peak = (
+                            shared_peak
+                            if self._peak_tracker is not None
+                            else self.sampled_peak
+                        )
                         reading = self.budget.report(
                             snapshot,
                             sampled_peak_bytes=previous_peak,
@@ -2734,6 +2882,8 @@ class StateMonitor:
                             self.sampled_peak = reading.sampled_peak_bytes
                         else:
                             self.current = None
+                            if self._peak_tracker is not None:
+                                self.sampled_peak = shared_peak
                         self.last_measured_partial = reading.measured_partial_bytes
                         self.last_reserved_bound = reading.reserved_bound_bytes
                         if label == "startup":
@@ -3023,13 +3173,18 @@ def _host_tree_usage(
 
 
 def _proc_container_usage(
-    record: Mapping[str, Any], paths: Sequence[str]
+    record: Mapping[str, Any],
+    paths: Sequence[str],
+    *,
+    caps: Mapping[str, int] | None = None,
 ) -> dict[str, int] | None:
     """Measure a real container's fixed tmpfs mounts through its mount root.
 
     The container PID and process starttime are captured at the lifecycle
     boundary; a missing, changed or inaccessible process falls back to the
-    bounded runtime ``df`` probe.
+    bounded runtime ``df`` probe.  Once the process identity is verified, a
+    malformed, overflowing or over-cap reading fails closed rather than
+    replacing the observation with a declared bound.
     """
     pid = record.get("pid")
     starttime = record.get("pid_starttime")
@@ -3046,18 +3201,33 @@ def _proc_container_usage(
     parsed: dict[str, int] = {}
     for path in paths:
         if not path.startswith("/"):
-            return None
+            raise FixtureError(
+                "MONITOR_LOST_ACCOUNTING",
+                "container filesystem accounting path is invalid",
+            )
         try:
             vfs = os.statvfs(Path(f"/proc/{pid}/root{path}"))
         except OSError:
             return None
         used_blocks = vfs.f_blocks - vfs.f_bfree
         if used_blocks < 0:
-            return None
+            raise FixtureError(
+                "MONITOR_LOST_ACCOUNTING",
+                "container filesystem accounting is invalid",
+            )
         try:
             used = checked_add([used_blocks * vfs.f_frsize])
-        except BudgetError:
-            return None
+        except BudgetError as exc:
+            raise FixtureError(
+                "MONITOR_LOST_ACCOUNTING",
+                "container filesystem accounting overflowed",
+            ) from exc
+        cap = caps.get(path) if caps is not None else None
+        if cap is not None and used > cap:
+            raise FixtureError(
+                "MONITOR_LOST_ACCOUNTING",
+                f"container filesystem accounting for {path} exceeds its verified cap",
+            )
         parsed[path] = used
     return parsed
 
@@ -3100,27 +3270,49 @@ def _make_usage_reader(
         def apply_parsed(
             role: str,
             mounts: Sequence[MountSpec],
-            paths: Sequence[str],
             parsed: Mapping[str, int],
         ) -> None:
-            for path in paths:
-                if path not in parsed:
-                    raise FixtureError(
-                        "MONITOR_LOST_ACCOUNTING",
-                        f"container filesystem accounting omitted {path}",
-                    )
-                used = parsed[path]
-                if not isinstance(used, int) or isinstance(used, bool) or used < 0:
-                    raise FixtureError(
-                        "MONITOR_LOST_ACCOUNTING",
-                        "container filesystem accounting is invalid",
-                    )
-                measured[f"{role}:{path}"] = used
-            dev = next((m for m in mounts if m.path == "/dev"), None)
-            if dev is not None and dev.cap_bytes is not None:
-                measured[f"{role}:/dev"] = min(dev.cap_bytes, 67_108_864)
+            groups: dict[str, list[MountSpec]] = {}
+            for mount in mounts:
+                groups.setdefault(mount.mount_identity, []).append(mount)
+            for group in groups.values():
+                primary = group[0]
+                for alias in group[1:]:
+                    if (
+                        alias.container != primary.container
+                        or alias.cap_bytes != primary.cap_bytes
+                        or alias.cap_inodes != primary.cap_inodes
+                        or alias.kind != primary.kind
+                        or alias.writable != primary.writable
+                    ):
+                        raise FixtureError(
+                            "MONITOR_LOST_ACCOUNTING",
+                            "container mount alias identity or layout is inconsistent",
+                        )
+                observed = 0
+                for mount in group:
+                    path = mount.path
+                    if path not in parsed:
+                        raise FixtureError(
+                            "MONITOR_LOST_ACCOUNTING",
+                            f"container filesystem accounting omitted {path}",
+                        )
+                    used = parsed[path]
+                    if not isinstance(used, int) or isinstance(used, bool) or used < 0:
+                        raise FixtureError(
+                            "MONITOR_LOST_ACCOUNTING",
+                            "container filesystem accounting is invalid",
+                        )
+                    cap = mount.cap_bytes or 0
+                    if used > cap:
+                        raise FixtureError(
+                            "MONITOR_LOST_ACCOUNTING",
+                            f"container filesystem accounting for {path} exceeds its verified cap",
+                        )
+                    observed = max(observed, used)
+                measured[f"{role}:{primary.path}"] = observed
 
-        probes: list[tuple[str, str, list[str], list[Any]]] = []
+        probes: list[tuple[str, str, list[str], list[MountSpec]]] = []
         for role, record in containers.items():
             if not isinstance(record, dict):
                 raise FixtureError("MONITOR_LOST_ACCOUNTING", "fixture container record is malformed")
@@ -3132,12 +3324,13 @@ def _make_usage_reader(
             if not isinstance(cid, str) or not cid:
                 raise FixtureError("MONITOR_LOST_ACCOUNTING", "fixture container identity is missing")
             mounts = [m for m in budget.mounts if m.container == role]
-            paths = [m.path for m in mounts if m.path not in ("/dev",)]
+            paths = [m.path for m in mounts]
             if not paths:
                 continue
-            fast = _proc_container_usage(record, paths)
+            caps = {m.path: m.cap_bytes or 0 for m in mounts}
+            fast = _proc_container_usage(record, paths, caps=caps)
             if fast is not None:
-                apply_parsed(role, mounts, paths, fast)
+                apply_parsed(role, mounts, fast)
                 continue
             probes.append((role, cid, paths, mounts))
         if probes:
@@ -3155,7 +3348,7 @@ def _make_usage_reader(
                         "container filesystem accounting exceeded its deadline",
                     ) from exc
                 raise
-            for (role, _cid, paths, mounts), completed in zip(probes, completed_probes):
+            for (role, _cid, _paths, mounts), completed in zip(probes, completed_probes):
                 if completed.returncode != 0:
                     raise FixtureError(
                         "MONITOR_LOST_ACCOUNTING",
@@ -3167,7 +3360,7 @@ def _make_usage_reader(
                         "MONITOR_LOST_ACCOUNTING",
                         "container filesystem accounting was empty",
                     )
-                apply_parsed(role, mounts, paths, parsed)
+                apply_parsed(role, mounts, parsed)
         if deadline is not None and time.monotonic() > deadline:
             raise FixtureError(
                 "MONITOR_DEADLINE_MISSED",
@@ -4823,6 +5016,7 @@ def _exec_supervisor(profile: str, command: Sequence[str]) -> int:
     )
     final_proof_ready = threading.Event()
     monitor: StateMonitor | None = None
+    peak_tracker: _SessionPeakTracker | None = None
     child: subprocess.Popen[bytes] | None = None
     child_pgid: int | None = None
     stop_admission = threading.Event()
@@ -4958,6 +5152,30 @@ def _exec_supervisor(profile: str, command: Sequence[str]) -> int:
                 admission_closure["closed"] = True
                 return True
 
+        def persist_accounting_loss(exc: Exception) -> None:
+            reason = _safe_failure_reason(exc)
+            closed = close_admission(reason, accounting_lost=True)
+            if not closed:
+                return
+            try:
+                state_now = load_state(session_dir)
+                if (
+                    state_now.get("accounting_lost") is True
+                    and state_now.get("monitor_failed") is True
+                ):
+                    return
+
+                def mark_lost(payload: dict[str, Any]) -> None:
+                    payload["admission_closed"] = True
+                    if not payload.get("admission_reason"):
+                        payload["admission_reason"] = reason
+                    payload["monitor_failed"] = True
+                    payload["accounting_lost"] = True
+
+                update_state(session_dir, mark_lost)
+            except Exception:
+                admission_closure["failed"] = True
+
         def handle_monitor_failure(exc: Exception) -> None:
             monitor_failure.append(exc)
             stop_admission.set()
@@ -4980,6 +5198,7 @@ def _exec_supervisor(profile: str, command: Sequence[str]) -> int:
                     with contextlib.suppress(OSError):
                         child.kill()
 
+        peak_tracker = _SessionPeakTracker(session_dir, budget)
         reader = _make_usage_reader(
             read_state,
             budget,
@@ -4988,7 +5207,11 @@ def _exec_supervisor(profile: str, command: Sequence[str]) -> int:
             capability=capability_path,
         )
         monitor = StateMonitor(
-            budget, reader, interval=1.0, on_failure=handle_monitor_failure
+            budget,
+            reader,
+            interval=1.0,
+            on_failure=handle_monitor_failure,
+            peak_tracker=peak_tracker,
         )
         monitor.sample("startup")
         monitor.start()
@@ -5133,6 +5356,7 @@ def _exec_supervisor(profile: str, command: Sequence[str]) -> int:
         peak_snapshot: int | None = None
         last_current_snapshot: int | None = None
         last_partial_snapshot: int | None = None
+        admission_ready_for_freeze = False
         if session_dir is not None:
             if not state_written:
                 cleanup_proof_ok = True
@@ -5142,6 +5366,7 @@ def _exec_supervisor(profile: str, command: Sequence[str]) -> int:
                         session_dir,
                         lambda payload: payload.__setitem__("status", "cleaning"),
                     )
+                    admission_ready_for_freeze = True
                     cleanup_failures, cleanup_proof_ok = _cleanup_session_containers(
                         session_dir, session_id
                     )
@@ -5155,6 +5380,21 @@ def _exec_supervisor(profile: str, command: Sequence[str]) -> int:
                 except Exception:
                     cleanup_failures.append("cleanup verification unavailable")
                     cleanup_proof_ok = False
+                if not admission_ready_for_freeze and not admission_closure["closed"]:
+                    if not close_admission(
+                        "SUPERVISOR_TEARDOWN_FAILED", accounting_lost=True
+                    ):
+                        if not any(
+                            getattr(item, "reason", "")
+                            == "ADMISSION_CLOSURE_FAILED"
+                            for item in monitor_failure
+                        ):
+                            monitor_failure.append(
+                                FixtureError(
+                                    "ADMISSION_CLOSURE_FAILED",
+                                    "admission closure could not be persisted",
+                                )
+                            )
             credential_failures = _scrub_credentials(session_dir)
             if credential_failures:
                 cleanup_failures.extend(credential_failures)
@@ -5168,14 +5408,22 @@ def _exec_supervisor(profile: str, command: Sequence[str]) -> int:
                         "context": "credential state could not be scrubbed",
                     }
                 )
-            if monitor is not None:
-                peak_snapshot = monitor.sampled_peak
-                last_current_snapshot = monitor.current
-                last_partial_snapshot = monitor.last_measured_partial
-            else:
-                peak_snapshot = None
-                last_current_snapshot = None
-                last_partial_snapshot = None
+            if peak_tracker is not None and state_written:
+                try:
+                    peak_tracker.freeze()
+                except Exception as exc:  # noqa: BLE001
+                    failure = (
+                        exc
+                        if isinstance(exc, FixtureError)
+                        else FixtureError(
+                            "MONITOR_LOST_ACCOUNTING",
+                            "fixture sampled peak freeze failed",
+                        )
+                    )
+                    teardown_sample_ok = False
+                    if not monitor_failure:
+                        monitor_failure.append(failure)
+                    persist_accounting_loss(failure)
             host_error = _host_directory_error(session_dir, "session")
             if host_error is not None:
                 session_failure = host_error
@@ -5238,6 +5486,12 @@ def _exec_supervisor(profile: str, command: Sequence[str]) -> int:
                 )
             if monitor.failure is not None and not monitor_failure:
                 monitor_failure.append(monitor.failure)
+            last_current_snapshot = monitor.current
+            last_partial_snapshot = monitor.last_measured_partial
+        if peak_tracker is not None:
+            peak_snapshot = peak_tracker.peak()
+        elif monitor is not None:
+            peak_snapshot = monitor.sampled_peak
         if monitor_failure:
             first = monitor_failure[0]
             detail = (
@@ -5312,7 +5566,7 @@ def _exec_supervisor(profile: str, command: Sequence[str]) -> int:
             and monitor.startup_sampled
             and teardown_sample_ok
             and monitor.failure is None
-            and monitor.sampled_peak is not None
+            and peak_snapshot is not None
         )
         final_budget_proof = bool(
             valid_final_sample
@@ -5751,53 +6005,69 @@ def _phase_check(capability: str | Path, label: str) -> int:
         raw = reader()
         snapshot = StateMonitor._normalize_usage(raw)
     except FixtureError as exc:
+        _mark_session_accounting_loss(session_dir, _safe_failure_reason(exc))
         print(f"fixture-phase: {exc.reason}: {exc.message}", file=sys.stderr)
         return 2
-    with session_state_lock(session_dir):
-        state = load_state(session_dir)
-        try:
-            _check_producer_admission_state(state)
-        except FixtureError as exc:
-            print(f"fixture-phase: {exc.reason}: {exc.message}", file=sys.stderr)
-            return 2
-        raw_prior = state.get("sampled_peak")
-        prior_peak = (
-            raw_prior
-            if isinstance(raw_prior, int) and not isinstance(raw_prior, bool)
-            else None
-        )
-        try:
-            reading = budget.report(
-                snapshot,
-                sampled_peak_bytes=prior_peak,
-                cause=snapshot.cause,
+    phase_failure: FixtureError | None = None
+    try:
+        with session_state_lock(session_dir):
+            state = load_state(session_dir)
+            try:
+                _check_producer_admission_state(state)
+            except FixtureError as exc:
+                print(f"fixture-phase: {exc.reason}: {exc.message}", file=sys.stderr)
+                return 2
+            try:
+                reading, _peak_changed = _apply_shared_peak_transaction(
+                    state,
+                    snapshot,
+                    budget,
+                    cause=snapshot.cause,
+                )
+            except FixtureError as exc:
+                phase_failure = exc
+                raise
+            if snapshot.complete:
+                state["last_current"] = reading.current_bytes
+            else:
+                state["last_current"] = None
+            state["last_measured_partial"] = reading.measured_partial_bytes
+            state["last_reserved_bound"] = reading.reserved_bound_bytes
+            state["last_phase"] = label
+            state["revision"] = int(state.get("revision", 0)) + 1
+            try:
+                write_private_json(session_dir / "session.json", state)
+            except Exception as exc:
+                phase_failure = FixtureError(
+                    "MONITOR_LOST_ACCOUNTING",
+                    "fixture phase state persistence failed",
+                )
+                raise phase_failure from exc
+            reading = UsageReading(
+                store=reading.store,
+                current_bytes=reading.current_bytes,
+                sampled_peak_bytes=reading.sampled_peak_bytes,
+                conservative_peak_bytes=reading.conservative_peak_bytes,
+                ceiling_bytes=reading.ceiling_bytes,
+                residual_bytes=reading.residual_bytes,
+                affected_store=reading.affected_store,
+                cause=f"{snapshot.cause} label={label}",
+                measured_partial_bytes=reading.measured_partial_bytes,
+                reserved_bound_bytes=reading.reserved_bound_bytes,
             )
-        except FixtureError as exc:
-            print(f"fixture-phase: {exc.reason}: {exc.message}", file=sys.stderr)
-            return 2
-        if snapshot.complete and reading.sampled_peak_bytes is not None:
-            state["sampled_peak"] = reading.sampled_peak_bytes
-        if snapshot.complete:
-            state["last_current"] = reading.current_bytes
-        else:
-            state["last_current"] = None
-        state["last_measured_partial"] = reading.measured_partial_bytes
-        state["last_reserved_bound"] = reading.reserved_bound_bytes
-        state["last_phase"] = label
-        state["revision"] = int(state.get("revision", 0)) + 1
-        write_private_json(session_dir / "session.json", state)
-        reading = UsageReading(
-            store=reading.store,
-            current_bytes=reading.current_bytes,
-            sampled_peak_bytes=reading.sampled_peak_bytes,
-            conservative_peak_bytes=reading.conservative_peak_bytes,
-            ceiling_bytes=reading.ceiling_bytes,
-            residual_bytes=reading.residual_bytes,
-            affected_store=reading.affected_store,
-            cause=f"{snapshot.cause} label={label}",
-            measured_partial_bytes=reading.measured_partial_bytes,
-            reserved_bound_bytes=reading.reserved_bound_bytes,
+    except FixtureError as exc:
+        failure = phase_failure or exc
+        _mark_session_accounting_loss(session_dir, _safe_failure_reason(failure))
+        print(f"fixture-phase: {failure.reason}: {failure.message}", file=sys.stderr)
+        return 2
+    except OSError:
+        _mark_session_accounting_loss(session_dir, "MONITOR_LOST_ACCOUNTING")
+        print(
+            "fixture-phase: MONITOR_LOST_ACCOUNTING: "
+            "fixture phase state persistence failed",
+            file=sys.stderr,
         )
+        return 2
     _print_budget(reading)
     if reading.sampled_peak_bytes is None:
         print(

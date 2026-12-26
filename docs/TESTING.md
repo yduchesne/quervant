@@ -1764,8 +1764,9 @@ external activation RPC, arbitrary S3 provider or timing claim is included.
 owned real fixtures.  One outer supervisor admits a checked mount inventory,
 holds a process-safe host lock keyed by the relevant filesystem identities,
 creates a private capability for nested runners, samples owned usage at phase
-boundaries and on fixed one-second monotonic windows anchored at the completed
-startup sample, and verifies exact owned removal before release.  The single
+boundaries and at least once per second on fixed one-second monotonic windows
+anchored at the completed startup sample, and verifies exact owned removal
+before release.  The single
 sampler arms half an interval before the effective deadline, where the read
 deadline is the earlier of the next anchor-derived scheduled completion and the
 previous valid completion plus one second; it advances the scheduled grid only
@@ -1818,27 +1819,48 @@ container creation and each case without rediscovering runtime storage.
 Runtime commands stream bounded fixed-size chunks in their own process group,
 retain at most 1 MiB per parsed stream, discard pull progress, and kill and reap
 the client on overflow, timeout, cancellation or invalid encoding with only
-fixed safe diagnostics.  Container mounts are measured each sample through the
-PID and process starttime verified at the lifecycle boundary and the process
-mount root when accessible, falling back to bounded concurrent `df` probes
-under the same remaining deadline; an identity mismatch, missing mount root or
-unreadable accounting fails closed.  The usage reader returns distinct measured
-and starting/cleaning role-reservation maps with completeness recorded, so a
-role contributes either its verified measurements or its full conservative
-reservation once, never both.  Deliberate container removal transfers an
-in-flight role to its conservative reservation; cleaning roles and omitted `df`
-paths are never treated as zero.  Safety accounting charges measured bytes plus
-full reservations with checked arithmetic and retains the complete declared
-conservative peak bound, while `current` and `sampled_peak` are updated only
-from complete measured snapshots.  An incomplete snapshot reports
+fixed safe diagnostics.  Container mounts, including `/dev`, are
+measured each sample through the PID and process starttime verified at the
+lifecycle boundary and the process mount root when accessible, falling back to
+bounded concurrent `df` probes under the same remaining deadline.  Every
+declared path must yield a nonnegative checked measured value no greater than
+that mount's verified cap; missing, malformed, overflowing or over-cap readings
+fail closed as accounting loss rather than substituting a cap as measured use,
+and an identity mismatch or unreadable accounting fails closed.  Declared
+aliases collapse by verified mount identity to the conservative maximum
+observed value charged once, with inconsistent identity/layout declarations
+rejected, while provider and worker remain distinct.  The usage reader returns
+distinct measured and starting/cleaning role-reservation maps with completeness
+recorded, so a role contributes either its verified measurements or its full
+conservative reservation once, never both.  Deliberate container removal
+transfers an in-flight role to its conservative reservation; cleaning roles and
+omitted `df` paths are never treated as zero.  Safety accounting charges
+measured bytes plus full reservations with checked arithmetic and retains the
+complete declared conservative peak bound, while `current` and `sampled_peak`
+are updated only from complete measured snapshots.  Complete phase and periodic
+observations share one validated monotone sampled high-water value serialized
+through the private session lock and persisted only on an increase or the first
+complete zero; malformed, negative, boolean or over-bound prior state fails
+closed, and incomplete observations read the peak without writing or promoting
+a reservation.  Teardown freezes that shared peak under the same lock before
+session removal with no new producer admitted, permits an already in-flight
+sample to merge only into the owner-held maximum, and uses the frozen value
+after the final-proof transition without reopening removed state.  After the
+sampler and runtime clients join, the final diagnostic takes its single
+`sampled_peak` from that owner-held maximum.  An incomplete snapshot reports
 `current=unknown`, `measured_partial_current=<bytes>`,
 `reserved_bound=<bytes>` and the conservative bound; with no complete peak it
-reports `sampled_peak=unknown` and fails closed.  The final `FIXTURE_BUDGET` is
-printed exactly once after teardown and exact inventory/host proof:
-`current=0 residual=0` is reported only when absence is proven; otherwise the
-result fails closed with `current=unknown` and `residual=unknown`, keeps the
-last measured partial value labeled as historical, and prints a separately
-labeled conservative residual bound.  Host/build/image capacity and
+reports `sampled_peak=unknown` and fails closed.  Failed state reads or writes,
+missed deadlines and failed freezes are accounting loss: admission closes where
+possible, owned work is canceled and reaped, exact cleanup access remains, the
+original proven test failure is preserved, and the result fails closed with
+safe `ENVIRONMENT_FAILURE` (`MONITOR_FAILED` or the applicable cleanup reason)
+rather than PASS.  The final `FIXTURE_BUDGET` is printed exactly once after
+teardown and exact inventory/host proof: `current=0 residual=0` is reported only
+when absence is proven; otherwise the result fails closed with
+`current=unknown` and `residual=unknown`, keeps the last measured partial value
+labeled as historical, and prints a separately labeled conservative residual
+bound.  Host/build/image capacity and
 host/cgroup memory headroom are checked before expensive phases and before each
 case; an unavailable or insufficient observation fails closed.
 

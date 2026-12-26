@@ -9,6 +9,7 @@ import importlib.util
 import io
 import json
 import os
+import signal
 import stat
 import subprocess
 import sys
@@ -264,9 +265,19 @@ if args and args[0] == "exec":
             if pid_file:
                 Path(pid_file).write_text(str(os.getpid()), encoding="utf-8")
             time.sleep(float(sleep_value))
+        usage_file = os.environ.get("FAKE_RUNTIME_DF_USAGE_FILE")
+        usage = {}
+        if usage_file:
+            usage_path = Path(usage_file)
+            if usage_path.exists():
+                try:
+                    usage = json.loads(usage_path.read_text(encoding="utf-8")).get(cid, {})
+                except Exception:
+                    usage = {}
         print("Filesystem 1K-blocks Used Available Use% Mounted on")
         for path in cmd[2:]:
-            print(f"tmpfs 1048576 0 1048576 0% {path}")
+            used_kib = int(usage.get(path, 0))
+            print(f"tmpfs 1048576 {used_kib} 1048576 0% {path}")
         raise SystemExit(0)
     if len(cmd) >= 2 and cmd[0] == "df" and cmd[1] == "-i":
         print("Filesystem Inodes IUsed IFree IUse% Mounted on")
@@ -2036,8 +2047,11 @@ class B3MonitorDeadlineTests(unittest.TestCase):
         self.assertIsNone(supervisor._proc_container_usage({"id": "owned"}, ["/tmp"]))
         # A verified live PID measures the fixed mount inventory without a
         # runtime client; invalid identity falls back to the bounded probe.
-        mounts = [supervisor.MountSpec("worker", "/tmp", 1024, 16, "tmp")]
-        budget = supervisor.Budget(mounts, {}, ceiling=1024)
+        vfs_tmp = os.statvfs(f"/proc/{pid}/root/tmp")
+        measured_tmp = (vfs_tmp.f_blocks - vfs_tmp.f_bfree) * vfs_tmp.f_frsize
+        cap_tmp = measured_tmp + 1_073_741_824
+        mounts = [supervisor.MountSpec("worker", "/tmp", cap_tmp, 16, "tmp")]
+        budget = supervisor.Budget(mounts, {}, ceiling=cap_tmp)
         with tempfile.TemporaryDirectory() as raw:
             session = private_dir(Path(raw), "session")
             state = {
@@ -2402,6 +2416,54 @@ def seed_capability(
     return capability, session, work
 
 
+def _os_process_alive(pid: int) -> bool:
+    if pid <= 1:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def _guarded_termination_ok(evidence: dict) -> bool:
+    return bool(
+        evidence.get("active") is True
+        and evidence.get("done") is False
+        and evidence.get("group_alive") is False
+        and evidence.get("pid_alive") is False
+    )
+
+
+def _force_cleanup_guarded(active_marker: Path, release_marker: Path) -> None:
+    release_marker.write_text("go", encoding="utf-8")
+    pid = None
+    pgid = None
+    if active_marker.exists():
+        try:
+            info = json.loads(active_marker.read_text(encoding="utf-8"))
+            pid = int(info.get("pid", 0))
+            pgid = int(info.get("pgid", 0))
+        except Exception:
+            pid = None
+            pgid = None
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline:
+        pid_alive = pid is not None and _os_process_alive(pid)
+        group_alive = pgid is not None and supervisor._process_group_alive(pgid)
+        if not pid_alive and not group_alive:
+            return
+        time.sleep(0.02)
+    if pgid is not None and supervisor._process_group_alive(pgid):
+        with contextlib.suppress(OSError):
+            os.killpg(pgid, signal.SIGKILL)
+    if pid is not None and _os_process_alive(pid):
+        with contextlib.suppress(OSError):
+            os.kill(pid, signal.SIGKILL)
+
+
 class B5Fixup3Oracles(unittest.TestCase):
     def test_p1_late_wake_phase_substitution_and_blocked_sample_lock(self) -> None:
         mounts = [supervisor.MountSpec("worker", "/tmp", 1024, 16, "tmp")]
@@ -2762,52 +2824,387 @@ class B5Fixup3Oracles(unittest.TestCase):
         with tempfile.TemporaryDirectory() as raw:
             base = Path(raw)
             os.chmod(base, 0o700)
-            capability, session, _work = seed_capability(
-                base,
-                admission_closed=False,
-                containers={"provider": {"id": "owned-provider", "started": True}},
+            active_marker = base / "guarded-active.json"
+            descendant_done = base / "guarded-done"
+            release = base / "safety-release"
+            child_ready = base / "child-ready"
+            child_after = base / "child-after"
+            second_marker = base / "second-launch"
+            second_error = base / "second-error"
+            df_fail = base / "df-fail"
+            descendant = write_child_script(
+                base / "descendant.py",
+                """import json, os, time
+from pathlib import Path
+Path(os.environ["ACTIVE_MARKER"]).write_text(
+    json.dumps({"pid": os.getpid(), "pgid": os.getpgrp()}),
+    encoding="utf-8",
+)
+release = Path(os.environ["SAFETY_RELEASE"])
+done = Path(os.environ["DESCENDANT_DONE"])
+deadline = time.monotonic() + 30
+while not release.exists() and time.monotonic() < deadline:
+    time.sleep(0.02)
+done.write_text("released", encoding="utf-8")
+""",
             )
-            marker = base / "launched"
-            release = base / "release"
-            command = [
-                sys.executable,
-                "-c",
-                (
-                    "import time\nfrom pathlib import Path\n"
-                    f"Path({str(marker)!r}).write_text('ran')\n"
-                    f"while not Path({str(release)!r}).exists():\n"
-                    "    time.sleep(0.01)\n"
-                ),
-            ]
-            result: list[int] = []
-            thread = threading.Thread(
-                target=lambda: result.append(supervisor._guarded_exec(capability, command))
+            child = write_child_script(
+                base / "child.py",
+                """import json, os, sys
+from pathlib import Path
+sys.path.insert(0, str(Path(os.environ["QUERVANT_FIXTURE_CHECKOUT"]) / "tests" / "fixture"))
+import supervisor
+session = os.environ["QUERVANT_FIXTURE_SESSION_ID"]
+session_dir = Path(os.environ["QUERVANT_FIXTURE_SESSION_DIR"])
+stage = Path(os.environ["QUERVANT_FIXTURE_STAGE_DIR"])
+result = {"version": 1, "outcome": "PASS", "exit_code": 0, "reason_code": "PASSED"}
+result_path = stage / "result.json"
+result_path.write_text(json.dumps(result, separators=(",", ":")) + "\\n", encoding="utf-8")
+os.chmod(result_path, 0o600)
+runtime_state = {"containers": {"owned-worker": {
+    "labels": {"quervant.fixture.session": session, "quervant.fixture.owner": "quervant", "quervant.fixture.role": "worker"},
+    "volume_mounts": [],
+}}, "volumes": {}}
+Path(os.environ["FAKE_RUNTIME_STATE"]).write_text(json.dumps(runtime_state), encoding="utf-8")
+state_path = session_dir / "session.json"
+payload = json.loads(state_path.read_text(encoding="utf-8"))
+payload.setdefault("containers", {})["worker"] = {
+    "id": "owned-worker",
+    "owner_token": "owned",
+    "image_id": "img",
+    "started": True,
+}
+state_path.write_text(json.dumps(payload, separators=(",", ":"), sort_keys=True) + "\\n", encoding="utf-8")
+os.chmod(state_path, 0o600)
+Path(os.environ["CHILD_READY_MARKER"]).write_text("ready", encoding="utf-8")
+rc = supervisor._guarded_exec(
+    os.environ["QUERVANT_FIXTURE_CAPABILITY"],
+    [sys.executable, os.environ["DESCENDANT_SCRIPT"]],
+)
+Path(os.environ["CHILD_AFTER_MARKER"]).write_text(str(rc), encoding="utf-8")
+try:
+    supervisor._guarded_exec(
+        os.environ["QUERVANT_FIXTURE_CAPABILITY"],
+        [sys.executable, "-c", f"open({os.environ['SECOND_MARKER']!r}, 'w').write('2')"],
+    )
+except supervisor.FixtureError as exc:
+    Path(os.environ["SECOND_ERROR_MARKER"]).write_text(exc.reason, encoding="utf-8")
+""",
             )
-            thread.start()
-            deadline = time.monotonic() + 5
-            while not marker.exists() and time.monotonic() < deadline:
-                time.sleep(0.01)
-            self.assertTrue(marker.exists())
-            # The already-created process is in flight; closing admission stops
-            # every later dispatch while the in-flight child is reaped.
-            supervisor.update_state(
-                session,
-                lambda payload: payload.update(
-                    {"admission_closed": True, "admission_reason": "MONITOR_DEADLINE_MISSED"}
-                ),
-            )
-            release.write_text("go", encoding="utf-8")
-            thread.join(timeout=5)
-            self.assertFalse(thread.is_alive())
-            self.assertEqual(result, [0])
-            marker2 = base / "after-closure"
-            with self.assertRaises(supervisor.FixtureError) as caught:
-                supervisor._guarded_exec(
-                    capability,
-                    [sys.executable, "-c", f"open({str(marker2)!r}, 'w').write('x')"],
+            extra_env = {
+                "ROOT_QA": str(ROOT / "tests" / "qa"),
+                "DESCENDANT_SCRIPT": str(descendant),
+                "ACTIVE_MARKER": str(active_marker),
+                "DESCENDANT_DONE": str(descendant_done),
+                "SAFETY_RELEASE": str(release),
+                "CHILD_READY_MARKER": str(child_ready),
+                "CHILD_AFTER_MARKER": str(child_after),
+                "SECOND_MARKER": str(second_marker),
+                "SECOND_ERROR_MARKER": str(second_error),
+                "FAKE_RUNTIME_DF_FAIL_MARKER": str(df_fail),
+            }
+            induce_errors: list[Exception] = []
+
+            def induce_failure() -> None:
+                try:
+                    deadline = time.monotonic() + 15
+                    while not active_marker.exists() and time.monotonic() < deadline:
+                        time.sleep(0.02)
+                    if not active_marker.exists():
+                        return
+                    df_fail.write_text("x", encoding="utf-8")
+                except Exception as exc:  # noqa: BLE001
+                    induce_errors.append(exc)
+
+            inducer = threading.Thread(target=induce_failure)
+            inducer.start()
+            try:
+                rc, art, env, stderr = _run_inprocess_supervisor(
+                    base,
+                    [sys.executable, str(child)],
+                    extra_env=extra_env,
                 )
-            self.assertEqual(caught.exception.reason, "ADMISSION_CLOSED")
-            self.assertFalse(marker2.exists())
+                inducer.join(timeout=5)
+                self.assertFalse(inducer.is_alive())
+                self.assertFalse(induce_errors)
+                self.assertTrue(active_marker.exists())
+                active = json.loads(active_marker.read_text(encoding="utf-8"))
+                evidence = {
+                    "active": True,
+                    "done": descendant_done.exists(),
+                    "group_alive": supervisor._process_group_alive(int(active["pgid"])),
+                    "pid_alive": _os_process_alive(int(active["pid"])),
+                }
+                self.assertTrue(
+                    _guarded_termination_ok(evidence),
+                    f"guarded descendant survived owner cancellation: {evidence}",
+                )
+                self.assertFalse(child_after.exists())
+                self.assertFalse(second_marker.exists())
+                self.assertNotEqual(rc, 0, stderr)
+                result = read_result(art)
+                self.assertNotEqual(result["outcome"], "PASS")
+                self.assertEqual(result["outcome"], "ENVIRONMENT_FAILURE")
+                self.assertEqual(result["reason_code"], "MONITOR_FAILED")
+                self.assertIn("MONITOR_FAILED", stderr)
+                self.assertNotIn("cleanup verified", stderr)
+                self.assertIn("residual=unknown", stderr)
+                sessions = list((base / "host").glob("quervant-session-*"))
+                self.assertTrue(sessions)
+                state = json.loads((sessions[0] / "session.json").read_text(encoding="utf-8"))
+                self.assertTrue(state["admission_closed"])
+                self.assertTrue(state["monitor_failed"])
+                self.assertTrue(state["accounting_lost"])
+                capability_path = sessions[0] / "capability.json"
+                self.assertTrue(capability_path.exists())
+                # Closing admission denies the next dispatch and exact cleanup
+                # remains available through the identity-only capability.
+                with self.assertRaises(supervisor.FixtureError) as caught:
+                    supervisor._guarded_exec(
+                        capability_path,
+                        [sys.executable, "-c", f"open({str(second_marker)!r}, 'w').write('2')"],
+                    )
+                self.assertEqual(caught.exception.reason, "ADMISSION_CLOSED")
+                self.assertFalse(second_marker.exists())
+                with mock.patch.dict(os.environ, env, clear=False):
+                    cleanup = supervisor.verify_cleanup(capability_path)
+                self.assertTrue(cleanup["ok"])
+                self.assertEqual(cleanup["residual"], {"containers": [], "volumes": []})
+                runtime_state = json.loads(
+                    Path(env["FAKE_RUNTIME_STATE"]).read_text(encoding="utf-8")
+                )
+                self.assertEqual(runtime_state["containers"], {})
+            finally:
+                _force_cleanup_guarded(active_marker, release)
+                inducer.join(timeout=1)
+
+            # Disposable negative control: suppress only owner signals to the
+            # owned process group.  The same pre-release termination assertion
+            # must fail, then signaling is restored and the group is released,
+            # killed and reaped without leaving a monkeypatch in this process.
+            neg_base = base / "negative-control"
+            neg_base.mkdir(mode=0o700)
+            os.chmod(neg_base, 0o700)
+            neg_active = neg_base / "active.json"
+            neg_done = neg_base / "done"
+            neg_release = neg_base / "release"
+            neg_ready = neg_base / "ready"
+            neg_after = neg_base / "after"
+            neg_second = neg_base / "second"
+            neg_second_error = neg_base / "second-error"
+            neg_df_fail = neg_base / "df-fail"
+            neg_target = neg_base / "target-pgid"
+            neg_attempt = neg_base / "attempt.json"
+            neg_evidence = neg_base / "evidence.json"
+            neg_descendant = write_child_script(
+                neg_base / "descendant.py",
+                """import json, os, time
+from pathlib import Path
+Path(os.environ["ACTIVE_MARKER"]).write_text(
+    json.dumps({"pid": os.getpid(), "pgid": os.getpgrp()}),
+    encoding="utf-8",
+)
+release = Path(os.environ["SAFETY_RELEASE"])
+done = Path(os.environ["DESCENDANT_DONE"])
+deadline = time.monotonic() + 30
+while not release.exists() and time.monotonic() < deadline:
+    time.sleep(0.02)
+done.write_text("released", encoding="utf-8")
+""",
+            )
+            neg_child = write_child_script(
+                neg_base / "child.py",
+                """import json, os, sys
+from pathlib import Path
+sys.path.insert(0, str(Path(os.environ["QUERVANT_FIXTURE_CHECKOUT"]) / "tests" / "fixture"))
+import supervisor
+session = os.environ["QUERVANT_FIXTURE_SESSION_ID"]
+session_dir = Path(os.environ["QUERVANT_FIXTURE_SESSION_DIR"])
+stage = Path(os.environ["QUERVANT_FIXTURE_STAGE_DIR"])
+result = {"version": 1, "outcome": "PASS", "exit_code": 0, "reason_code": "PASSED"}
+result_path = stage / "result.json"
+result_path.write_text(json.dumps(result, separators=(",", ":")) + "\\n", encoding="utf-8")
+os.chmod(result_path, 0o600)
+runtime_state = {"containers": {"owned-worker": {
+    "labels": {"quervant.fixture.session": session, "quervant.fixture.owner": "quervant", "quervant.fixture.role": "worker"},
+    "volume_mounts": [],
+}}, "volumes": {}}
+Path(os.environ["FAKE_RUNTIME_STATE"]).write_text(json.dumps(runtime_state), encoding="utf-8")
+state_path = session_dir / "session.json"
+payload = json.loads(state_path.read_text(encoding="utf-8"))
+payload.setdefault("containers", {})["worker"] = {
+    "id": "owned-worker",
+    "owner_token": "owned",
+    "image_id": "img",
+    "started": True,
+}
+state_path.write_text(json.dumps(payload, separators=(",", ":"), sort_keys=True) + "\\n", encoding="utf-8")
+os.chmod(state_path, 0o600)
+Path(os.environ["CHILD_READY_MARKER"]).write_text("ready", encoding="utf-8")
+rc = supervisor._guarded_exec(
+    os.environ["QUERVANT_FIXTURE_CAPABILITY"],
+    [sys.executable, os.environ["DESCENDANT_SCRIPT"]],
+)
+Path(os.environ["CHILD_AFTER_MARKER"]).write_text(str(rc), encoding="utf-8")
+try:
+    supervisor._guarded_exec(
+        os.environ["QUERVANT_FIXTURE_CAPABILITY"],
+        [sys.executable, "-c", f"open({os.environ['SECOND_MARKER']!r}, 'w').write('2')"],
+    )
+except supervisor.FixtureError as exc:
+    Path(os.environ["SECOND_ERROR_MARKER"]).write_text(exc.reason, encoding="utf-8")
+""",
+            )
+            harness = write_child_script(
+                neg_base / "harness.py",
+                """import contextlib, io, json, os, signal, sys, threading, time
+from pathlib import Path
+root = Path(os.environ["QUERVANT_FIXTURE_CHECKOUT"])
+sys.path.insert(0, str(root / "tests" / "fixture"))
+import supervisor
+target_file = Path(os.environ["NEG_TARGET_FILE"])
+attempt_file = Path(os.environ["NEG_ATTEMPT_FILE"])
+evidence_file = Path(os.environ["NEG_EVIDENCE_FILE"])
+active = Path(os.environ["ACTIVE_MARKER"])
+done = Path(os.environ["DESCENDANT_DONE"])
+release = Path(os.environ["SAFETY_RELEASE"])
+df_fail = Path(os.environ["FAKE_RUNTIME_DF_FAIL_MARKER"])
+child = Path(os.environ["NEG_CHILD_SCRIPT"])
+real_killpg = os.killpg
+real_popen = supervisor.subprocess.Popen
+marker = {"suppressed": 0, "restored": False}
+def alive(pid):
+    if pid <= 1:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+def guarded_killpg(pgid, sig):
+    if sig != 0 and target_file.exists():
+        try:
+            target = int(target_file.read_text(encoding="utf-8"))
+        except Exception:
+            target = None
+        if target is not None and pgid == target:
+            marker["suppressed"] += 1
+            attempt_file.write_text(
+                json.dumps({"pgid": pgid, "signal": int(sig), "count": marker["suppressed"]}),
+                encoding="utf-8",
+            )
+            return None
+    return real_killpg(pgid, sig)
+os.killpg = guarded_killpg
+def watcher():
+    try:
+        deadline = time.monotonic() + 20
+        while not active.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        if not active.exists():
+            return
+        info = json.loads(active.read_text(encoding="utf-8"))
+        pid = int(info["pid"])
+        pgid = int(info["pgid"])
+        target_file.write_text(str(pgid), encoding="utf-8")
+        df_fail.write_text("x", encoding="utf-8")
+        while not attempt_file.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        if not attempt_file.exists():
+            return
+        evidence = {
+            "active": active.exists(),
+            "done": done.exists(),
+            "group_alive": supervisor._process_group_alive(pgid),
+            "pid_alive": alive(pid),
+            "suppressed_attempts": marker["suppressed"],
+        }
+        evidence_file.write_text(json.dumps(evidence), encoding="utf-8")
+        os.killpg = real_killpg
+        marker["restored"] = True
+        release.write_text("go", encoding="utf-8")
+    except Exception as exc:
+        evidence_file.write_text(json.dumps({"error": type(exc).__name__}), encoding="utf-8")
+thread = threading.Thread(target=watcher)
+thread.start()
+try:
+    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+        supervisor._exec_supervisor("etcd", [sys.executable, str(child)])
+finally:
+    os.killpg = real_killpg
+    release.write_text("go", encoding="utf-8")
+    thread.join(timeout=5)
+if target_file.exists():
+    try:
+        info = json.loads(active.read_text(encoding="utf-8"))
+        pgid = int(info["pgid"])
+        if supervisor._process_group_alive(pgid):
+            with contextlib.suppress(OSError):
+                real_killpg(pgid, signal.SIGKILL)
+    except Exception:
+        pass
+raise SystemExit(0 if evidence_file.exists() else 1)
+""",
+            )
+            neg_runtime, neg_runtime_env = make_fake_runtime(neg_base)
+            neg_host = neg_base / "host"
+            neg_host.mkdir(mode=0o700)
+            neg_art = private_dir(neg_base, "artifact")
+            neg_env = cleanup_env(
+                {
+                    "PATH": os.environ.get("PATH", ""),
+                    "TMPDIR": str(neg_base),
+                    "RUNNER_TEMP": str(neg_base),
+                    "QUERVANT_FIXTURE_LOCK_ROOT": str(neg_base / "locks"),
+                    "QUERVANT_FIXTURE_HOST_ROOT": str(neg_host),
+                    "QUERVANT_FIXTURE_CHECKOUT": str(ROOT),
+                    "CODEGRINDER_CHECK_ARTIFACT_DIR": str(neg_art),
+                    **neg_runtime_env,
+                    "ROOT_QA": str(ROOT / "tests" / "qa"),
+                    "DESCENDANT_SCRIPT": str(neg_descendant),
+                    "ACTIVE_MARKER": str(neg_active),
+                    "DESCENDANT_DONE": str(neg_done),
+                    "SAFETY_RELEASE": str(neg_release),
+                    "CHILD_READY_MARKER": str(neg_ready),
+                    "CHILD_AFTER_MARKER": str(neg_after),
+                    "SECOND_MARKER": str(neg_second),
+                    "SECOND_ERROR_MARKER": str(neg_second_error),
+                    "FAKE_RUNTIME_DF_FAIL_MARKER": str(neg_df_fail),
+                    "NEG_TARGET_FILE": str(neg_target),
+                    "NEG_ATTEMPT_FILE": str(neg_attempt),
+                    "NEG_EVIDENCE_FILE": str(neg_evidence),
+                    "NEG_CHILD_SCRIPT": str(neg_child),
+                }
+            )
+            try:
+                proc_neg = subprocess.run(
+                    [sys.executable, str(harness)],
+                    cwd=ROOT,
+                    env=neg_env,
+                    capture_output=True,
+                    text=True,
+                    timeout=45,
+                )
+                self.assertEqual(proc_neg.returncode, 0, proc_neg.stderr)
+                self.assertTrue(neg_evidence.exists())
+                neg_data = json.loads(neg_evidence.read_text(encoding="utf-8"))
+                self.assertTrue(neg_data.get("active") is True, neg_data)
+                self.assertTrue(neg_data.get("done") is False, neg_data)
+                self.assertTrue(neg_data.get("group_alive") is True, neg_data)
+                self.assertTrue(neg_data.get("pid_alive") is True, neg_data)
+                self.assertGreaterEqual(int(neg_data.get("suppressed_attempts", 0)), 1)
+                self.assertFalse(
+                    _guarded_termination_ok(neg_data),
+                    "cancellation-disabled control unexpectedly passed termination oracle",
+                )
+                self.assertTrue(neg_attempt.exists())
+                attempt = json.loads(neg_attempt.read_text(encoding="utf-8"))
+                self.assertEqual(attempt["signal"], int(signal.SIGTERM))
+                self.assertFalse(neg_second.exists())
+            finally:
+                _force_cleanup_guarded(neg_active, neg_release)
 
     def test_p2_owner_loss_persists_admission_closure_and_publication_failure_forbids_pass(self) -> None:
         with tempfile.TemporaryDirectory() as raw:
@@ -3105,3 +3502,838 @@ Path({str(finished2)!r}).write_text("finished", encoding="utf-8")
             self.assertGreaterEqual(frozen_reading.current_bytes, frozen_usage["host_bootstrap"] + 500)
             self.assertEqual(frozen_reading.sampled_peak_bytes, frozen_reading.current_bytes)
             self.assertFalse(hasattr(frozen, "UsageSnapshot"))
+
+
+class B6Fixup4Oracles(unittest.TestCase):
+    @staticmethod
+    def _budget_line(stderr: str) -> str:
+        lines = [line for line in stderr.splitlines() if line.startswith("FIXTURE_BUDGET ")]
+        if not lines:
+            raise AssertionError(f"missing FIXTURE_BUDGET line: {stderr!r}")
+        return lines[-1]
+
+    @staticmethod
+    def _budget_fields(line: str) -> dict[str, str]:
+        fields: dict[str, str] = {}
+        for token in line.split()[1:]:
+            if "=" in token:
+                key, value = token.split("=", 1)
+                fields[key] = value
+        return fields
+
+    def test_n1_observed_dev_flows_through_reader_budget_monitor_and_phase(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            os.chmod(base, 0o700)
+            session = private_dir(base, "session")
+            (session / "small-file").write_bytes(b"x")
+            mounts = [
+                supervisor.MountSpec("provider", "/data", 100_000, 16, "p-data"),
+                supervisor.MountSpec("provider", "/tmp", 50_000, 16, "p-tmp"),
+                supervisor.MountSpec("provider", "/dev", 67_108_864, 4096, "p-dev", "tmpfs", False),
+                supervisor.MountSpec("worker", "/tmp", 200_000, 16, "w-tmp"),
+                supervisor.MountSpec("worker", "/dev", 67_108_864, 4096, "w-dev", "tmpfs", False),
+            ]
+            reserves = {"host_bootstrap": 8_192}
+            budget = supervisor.Budget(
+                mounts,
+                reserves,
+                ceiling=sum(m.cap_bytes or 0 for m in mounts) + 8_192,
+            )
+            state = {
+                "runtime": "podman",
+                "containers": {
+                    "provider": {"id": "p", "owner_token": "owned"},
+                    "worker": {"id": "w", "owner_token": "owned"},
+                },
+            }
+            seen: list[tuple[str, list[str], dict[str, int]]] = []
+
+            def fake_proc(record, paths, *, caps=None):
+                seen.append((record["id"], list(paths), dict(caps or {})))
+                values = (
+                    {"/data": 111, "/tmp": 222, "/dev": 333}
+                    if record["id"] == "p"
+                    else {"/tmp": 444, "/dev": 555}
+                )
+                return {path: values[path] for path in paths}
+
+            reader = supervisor._make_usage_reader(
+                lambda: state, budget, session, session
+            )
+            host_before = supervisor._host_tree_usage(session)
+            with mock.patch.object(
+                supervisor, "_proc_container_usage", side_effect=fake_proc
+            ), mock.patch.object(
+                supervisor,
+                "_run_runtime_batch",
+                side_effect=AssertionError("active proc measurement must not start a runtime client"),
+            ):
+                snapshot = reader(deadline=None)
+                monitored = supervisor.StateMonitor(budget, reader, interval=1.0)
+                reading = monitored.sample("startup")
+            self.assertEqual({entry[0] for entry in seen}, {"p", "w"})
+            for _role, paths, caps in seen:
+                self.assertIn("/dev", paths)
+                self.assertIn("/dev", caps)
+            expected = host_before + 111 + 222 + 333 + 444 + 555
+            self.assertEqual(snapshot.measured["provider:/dev"], 333)
+            self.assertEqual(snapshot.measured["worker:/dev"], 555)
+            self.assertNotIn("provider:/dev", snapshot.reserved)
+            self.assertEqual(sum(snapshot.measured.values()), expected)
+            self.assertEqual(reading.current_bytes, expected)
+            self.assertEqual(reading.sampled_peak_bytes, expected)
+            self.assertEqual(reading.reserved_bound_bytes, 0)
+            self.assertEqual(reading.conservative_peak_bytes, budget.bound)
+            self.assertGreater(reading.conservative_peak_bytes, reading.current_bytes or 0)
+            self.assertEqual(monitored.sampled_peak, expected)
+
+            # Production phase diagnostics use observed /dev values, not caps.
+            capability, phase_session, _work = seed_capability(
+                base / "phase",
+                admission_closed=False,
+                containers={
+                    "provider": {
+                        "id": "owned-provider",
+                        "owner_token": "owned",
+                        "started": True,
+                    },
+                    "worker": {
+                        "id": "owned-worker",
+                        "owner_token": "owned",
+                        "started": True,
+                    },
+                },
+            )
+            phase_calls: list[list[list[str]]] = []
+
+            def fake_batch(args_list, **kwargs):
+                phase_calls.append([list(command) for command in args_list])
+                results = []
+                for command in args_list:
+                    cid = command[1]
+                    rows = ["Filesystem 1K-blocks Used Available Use% Mounted on"]
+                    for path in command[4:]:
+                        if cid == "owned-provider":
+                            used_kib = 2 if path == "/dev" else (1 if path == "/data" else 0)
+                        else:
+                            used_kib = 1 if path == "/dev" else 0
+                        rows.append(f"tmpfs 1048576 {used_kib} 1048576 0% {path}")
+                    results.append(
+                        subprocess.CompletedProcess(
+                            command, 0, "\n".join(rows) + "\n", ""
+                        )
+                    )
+                return results
+
+            phase_host = supervisor._host_tree_usage(phase_session)
+            phase_budget = supervisor.Budget(
+                supervisor.mount_inventory("rustfs"), supervisor.RESERVES
+            )
+            stderr = io.StringIO()
+            with mock.patch.object(
+                supervisor, "_load_host_locations", return_value=([], {})
+            ), mock.patch.object(supervisor, "_verify_cargo_environment"), mock.patch.object(
+                supervisor, "_recheck_host_locations"
+            ), mock.patch.object(
+                supervisor, "_proc_container_usage", return_value=None
+            ), mock.patch.object(
+                supervisor, "_run_runtime_batch", side_effect=fake_batch
+            ):
+                with contextlib.redirect_stderr(stderr):
+                    rc = supervisor._phase_check(capability, "n1-dev")
+            self.assertEqual(rc, 0, stderr.getvalue())
+            self.assertEqual(len(phase_calls), 1)
+            self.assertEqual(len(phase_calls[0]), 2)
+            for command in phase_calls[0]:
+                self.assertIn("/dev", command[4:])
+            expected_phase = phase_host + 4096
+            line = self._budget_line(stderr.getvalue())
+            fields = self._budget_fields(line)
+            self.assertEqual(fields["current"], str(expected_phase))
+            self.assertEqual(fields["sampled_peak"], str(expected_phase))
+            self.assertEqual(fields["measured_partial_current"], str(expected_phase))
+            self.assertEqual(fields["conservative_peak"], str(phase_budget.bound))
+            self.assertLess(int(fields["current"]), 67_108_864)
+            payload = json.loads(
+                (phase_session / "session.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(payload["sampled_peak"], expected_phase)
+
+    def test_n1_dev_validation_alias_reservations_and_limits(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            os.chmod(base, 0o700)
+            session = private_dir(base, "session")
+            mounts = [
+                supervisor.MountSpec("provider", "/tmp", 10_000, 16, "p-tmp"),
+                supervisor.MountSpec("provider", "/dev", 20_000, 4096, "p-dev", "tmpfs", False),
+                supervisor.MountSpec("worker", "/tmp", 10_000, 16, "w-tmp"),
+                supervisor.MountSpec("worker", "/dev", 20_000, 4096, "w-dev", "tmpfs", False),
+            ]
+            budget = supervisor.Budget(mounts, {"host_bootstrap": 4096}, ceiling=64_096)
+            active_state = {
+                "runtime": "podman",
+                "containers": {
+                    "provider": {"id": "p", "owner_token": "owned"},
+                    "worker": {"id": "w", "owner_token": "owned"},
+                },
+            }
+
+            def df_result(commands, rows_by_cid):
+                results = []
+                for command in commands:
+                    cid = command[1]
+                    rows = ["Filesystem 1K-blocks Used Available Use% Mounted on"]
+                    for path in command[4:]:
+                        row = rows_by_cid(cid, path)
+                        if row is None:
+                            continue
+                        rows.append(row)
+                    results.append(
+                        subprocess.CompletedProcess(
+                            command, 0, "\n".join(rows) + "\n", ""
+                        )
+                    )
+                return results
+
+            # Same-invocation bounded df fallback includes /dev for both roles.
+            calls = [0]
+
+            def batch_ok(commands, **kwargs):
+                calls[0] += 1
+                return df_result(
+                    commands,
+                    lambda cid, path: (
+                        "tmpfs 1048576 1 1048576 0% /dev"
+                        if path == "/dev"
+                        else "tmpfs 1048576 0 1048576 0% /tmp"
+                    ),
+                )
+
+            reader = supervisor._make_usage_reader(
+                lambda: active_state, budget, session, session
+            )
+            with mock.patch.object(
+                supervisor, "_proc_container_usage", return_value=None
+            ), mock.patch.object(
+                supervisor, "_run_runtime_batch", side_effect=batch_ok
+            ):
+                snapshot = reader(deadline=None)
+            self.assertEqual(calls[0], 1)
+            self.assertEqual(snapshot.measured["provider:/dev"], 1024)
+            self.assertEqual(snapshot.measured["worker:/dev"], 1024)
+
+            # Missing, malformed or over-cap rows fail closed at every mount.
+            bad_cases = [
+                ("missing", lambda cid, path: None if path == "/dev" else "tmpfs 1048576 0 1048576 0% /tmp"),
+                ("nonnumeric", lambda cid, path: "tmpfs 1048576 bad 1048576 0% /dev" if path == "/dev" else "tmpfs 1048576 0 1048576 0% /tmp"),
+                ("negative", lambda cid, path: "tmpfs 1048576 -1 1048576 0% /dev" if path == "/dev" else "tmpfs 1048576 0 1048576 0% /tmp"),
+                ("overcap", lambda cid, path: "tmpfs 1048576 30 1048576 0% /dev" if path == "/dev" else "tmpfs 1048576 0 1048576 0% /tmp"),
+                ("overflow", lambda cid, path: "tmpfs 1048576 999999999999999999999 1048576 0% /dev" if path == "/dev" else "tmpfs 1048576 0 1048576 0% /tmp"),
+            ]
+            for label, row_fn in bad_cases:
+                with self.subTest(label=label):
+                    with mock.patch.object(
+                        supervisor, "_proc_container_usage", return_value=None
+                    ), mock.patch.object(
+                        supervisor,
+                        "_run_runtime_batch",
+                        side_effect=lambda commands, _fn=row_fn, **kwargs: df_result(commands, _fn),
+                    ):
+                        with self.assertRaises(supervisor.FixtureError) as caught:
+                            reader(deadline=None)
+                    self.assertEqual(caught.exception.reason, "MONITOR_LOST_ACCOUNTING")
+
+            # Proc-root validation rejects negative, overflowing and over-cap
+            # values once the process identity is verified.
+            pid = os.getpid()
+            starttime = supervisor._proc_starttime(pid)
+            assert starttime is not None
+            record = {"id": "owned", "pid": pid, "pid_starttime": starttime}
+
+            class FakeVfs:
+                def __init__(self, blocks: int, free: int, frsize: int) -> None:
+                    self.f_blocks = blocks
+                    self.f_bfree = free
+                    self.f_frsize = frsize
+
+            for vfs_value, reason in (
+                (FakeVfs(1, 2, 4096), "MONITOR_LOST_ACCOUNTING"),
+                (FakeVfs(2, 0, supervisor.MAX_CHECKED_BYTES), "MONITOR_LOST_ACCOUNTING"),
+                (FakeVfs(3, 0, 4096), "MONITOR_LOST_ACCOUNTING"),
+            ):
+                with mock.patch.object(supervisor.os, "statvfs", return_value=vfs_value):
+                    with self.assertRaises(supervisor.FixtureError) as caught:
+                        supervisor._proc_container_usage(
+                            record, ["/dev"], caps={"/dev": 8192}
+                        )
+                self.assertEqual(caught.exception.reason, reason)
+
+            # Exact cap accepted, one byte over rejected through the reader.
+            exact_mounts = [
+                supervisor.MountSpec("provider", "/dev", 4096, 4096, "p-dev", "tmpfs", False)
+            ]
+            exact_budget = supervisor.Budget(exact_mounts, {}, ceiling=4096)
+            exact_state = {
+                "runtime": "podman",
+                "containers": {"provider": {"id": "p", "owner_token": "owned"}},
+            }
+            for value, ok in ((4096, True), (4097, False)):
+                reader_exact = supervisor._make_usage_reader(
+                    lambda: exact_state, exact_budget, session, session
+                )
+                with mock.patch.object(
+                    supervisor,
+                    "_proc_container_usage",
+                    side_effect=lambda _r, paths, _v=value, **kwargs: {p: _v for p in paths},
+                ):
+                    if ok:
+                        snap = reader_exact(deadline=None)
+                        self.assertEqual(snap.measured["provider:/dev"], 4096)
+                    else:
+                        with self.assertRaises(supervisor.FixtureError) as caught:
+                            reader_exact(deadline=None)
+                        self.assertEqual(caught.exception.reason, "MONITOR_LOST_ACCOUNTING")
+
+            # Aliases collapse to the conservative maximum observed value once.
+            alias_mounts = [
+                supervisor.MountSpec("worker", "/tmp", 10_000, 16, "shared"),
+                supervisor.MountSpec("worker", "/alias", 10_000, 16, "shared"),
+                supervisor.MountSpec("worker", "/dev", 20_000, 4096, "w-dev", "tmpfs", False),
+            ]
+            alias_budget = supervisor.Budget(alias_mounts, {"host_bootstrap": 4096}, ceiling=34_096)
+            alias_state = {
+                "runtime": "podman",
+                "containers": {"worker": {"id": "w", "owner_token": "owned"}},
+            }
+            alias_reader = supervisor._make_usage_reader(
+                lambda: alias_state, alias_budget, session, session
+            )
+            host = supervisor._host_tree_usage(session)
+
+            def alias_batch(commands, **kwargs):
+                return df_result(
+                    commands,
+                    lambda cid, path: {
+                        "/tmp": "tmpfs 1048576 1 1048576 0% /tmp",
+                        "/alias": "tmpfs 1048576 2 1048576 0% /alias",
+                        "/dev": "tmpfs 1048576 1 1048576 0% /dev",
+                    }[path],
+                )
+
+            with mock.patch.object(
+                supervisor, "_proc_container_usage", return_value=None
+            ), mock.patch.object(
+                supervisor, "_run_runtime_batch", side_effect=alias_batch
+            ):
+                alias_snapshot = alias_reader(deadline=None)
+            self.assertEqual(alias_snapshot.measured["worker:/tmp"], 2048)
+            self.assertNotIn("worker:/alias", alias_snapshot.measured)
+            self.assertEqual(alias_snapshot.measured["worker:/dev"], 1024)
+            self.assertEqual(
+                sum(alias_snapshot.measured.values()), host + 2048 + 1024
+            )
+
+            # Alias layout mismatches are rejected.
+            for mismatch in (
+                [
+                    supervisor.MountSpec("worker", "/tmp", 10_000, 16, "shared"),
+                    supervisor.MountSpec("worker", "/alias", 9_000, 16, "shared"),
+                ],
+                [
+                    supervisor.MountSpec("worker", "/tmp", 10_000, 16, "shared", "tmpfs", True),
+                    supervisor.MountSpec("worker", "/alias", 10_000, 16, "shared", "tmpfs", False),
+                ],
+            ):
+                mismatch_budget = supervisor.Budget(
+                    mismatch, {"host_bootstrap": 4096}, ceiling=14_096
+                )
+                mismatch_reader = supervisor._make_usage_reader(
+                    lambda: alias_state, mismatch_budget, session, session
+                )
+                with mock.patch.object(
+                    supervisor, "_proc_container_usage", return_value=None
+                ), mock.patch.object(
+                    supervisor,
+                    "_run_runtime_batch",
+                    side_effect=lambda commands, **kwargs: df_result(
+                        commands,
+                        lambda cid, path: "tmpfs 1048576 0 1048576 0% " + path,
+                    ),
+                ):
+                    with self.assertRaises(supervisor.FixtureError) as caught:
+                        mismatch_reader(deadline=None)
+                self.assertEqual(caught.exception.reason, "MONITOR_LOST_ACCOUNTING")
+
+            # Provider and worker remain distinct even with the same declared
+            # identity string.
+            distinct_mounts = [
+                supervisor.MountSpec("provider", "/tmp", 10_000, 16, "shared-id"),
+                supervisor.MountSpec("worker", "/tmp", 10_000, 16, "shared-id"),
+            ]
+            distinct_budget = supervisor.Budget(
+                distinct_mounts, {"host_bootstrap": 4096}, ceiling=24_096
+            )
+            distinct_state = {
+                "runtime": "podman",
+                "containers": {
+                    "provider": {"id": "p", "owner_token": "owned"},
+                    "worker": {"id": "w", "owner_token": "owned"},
+                },
+            }
+            distinct_reader = supervisor._make_usage_reader(
+                lambda: distinct_state, distinct_budget, session, session
+            )
+            with mock.patch.object(
+                supervisor, "_proc_container_usage", return_value=None
+            ), mock.patch.object(
+                supervisor,
+                "_run_runtime_batch",
+                side_effect=lambda commands, **kwargs: df_result(
+                    commands,
+                    lambda cid, path: (
+                        "tmpfs 1048576 1 1048576 0% /tmp"
+                        if cid == "p"
+                        else "tmpfs 1048576 2 1048576 0% /tmp"
+                    ),
+                ),
+            ):
+                distinct_snapshot = distinct_reader(deadline=None)
+            self.assertEqual(distinct_snapshot.measured["provider:/tmp"], 1024)
+            self.assertEqual(distinct_snapshot.measured["worker:/tmp"], 2048)
+
+            # Starting and cleaning roles still reserve the full cap including /dev.
+            reservation_mounts = [
+                supervisor.MountSpec("provider", "/tmp", 1000, 16, "p-tmp"),
+                supervisor.MountSpec("provider", "/dev", 2000, 4096, "p-dev", "tmpfs", False),
+            ]
+            reservation_budget = supervisor.Budget(
+                reservation_mounts, {"host_bootstrap": 4096}, ceiling=7096
+            )
+            for flag in ("starting", "cleaning"):
+                reserved_state = {
+                    "runtime": "podman",
+                    "containers": {
+                        "provider": {"id": "p", "owner_token": "owned", flag: True}
+                    },
+                }
+                reserved_reader = supervisor._make_usage_reader(
+                    lambda _s=reserved_state: _s,
+                    reservation_budget,
+                    session,
+                    session,
+                )
+                with mock.patch.object(
+                    supervisor,
+                    "_run_runtime_batch",
+                    side_effect=AssertionError("reserved role must not be probed"),
+                ):
+                    reserved_snapshot = reserved_reader(deadline=None)
+                self.assertFalse(reserved_snapshot.complete)
+                self.assertEqual(reserved_snapshot.reserved["provider:reserved"], 3000)
+                self.assertNotIn("provider:/dev", reserved_snapshot.measured)
+                self.assertNotIn("provider:/tmp", reserved_snapshot.measured)
+                reading = reservation_budget.report(reserved_snapshot)
+                self.assertIsNone(reading.current_bytes)
+                self.assertIsNone(reading.sampled_peak_bytes)
+                self.assertEqual(reading.reserved_bound_bytes, 3000)
+                self.assertEqual(reading.measured_partial_bytes, supervisor._host_tree_usage(session))
+
+    def test_n2_shared_peak_first_zero_monotone_validation_and_freeze(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            os.chmod(base, 0o700)
+            session = private_dir(base, "session")
+            mounts = [supervisor.MountSpec("worker", "/tmp", 2000, 16, "tmp")]
+            budget = supervisor.Budget(mounts, {}, ceiling=2000)
+            supervisor.write_private_json(
+                session / "session.json",
+                {"version": 1, "revision": 0, "status": "active", "containers": {}},
+                replace=False,
+            )
+            tracker = supervisor._SessionPeakTracker(session, budget)
+            writes: list[tuple[str, object, object]] = []
+            original_write = supervisor.write_private_json
+
+            def counting_write(path, payload, **kwargs):
+                writes.append((Path(path).name, payload.get("sampled_peak"), payload.get("revision")))
+                return original_write(path, payload, **kwargs)
+
+            with mock.patch.object(supervisor, "write_private_json", side_effect=counting_write):
+                incomplete = supervisor.UsageSnapshot(
+                    {"/tmp": 1500}, {"reserved": 500}, False, "partial"
+                )
+                self.assertIsNone(tracker.reconcile(incomplete))
+                self.assertEqual(writes, [])
+                state = json.loads((session / "session.json").read_text(encoding="utf-8"))
+                self.assertNotIn("sampled_peak", state)
+
+                # First complete zero is persisted once.
+                self.assertEqual(
+                    tracker.reconcile(supervisor.UsageSnapshot({"/tmp": 0}, {}, True, "sampled")),
+                    0,
+                )
+                self.assertEqual(writes, [("session.json", 0, 1)])
+
+                # Incomplete reservation reads the existing peak without writing.
+                self.assertEqual(
+                    tracker.reconcile(
+                        supervisor.UsageSnapshot(
+                            {"/tmp": 1000}, {"reserved": 1000}, False, "partial"
+                        )
+                    ),
+                    0,
+                )
+                self.assertEqual(len(writes), 1)
+
+                # Higher complete raises once; lower complete does not write.
+                self.assertEqual(
+                    tracker.reconcile(supervisor.UsageSnapshot({"/tmp": 900}, {}, True, "sampled")),
+                    900,
+                )
+                self.assertEqual(len(writes), 2)
+                self.assertEqual(writes[-1], ("session.json", 900, 2))
+                self.assertEqual(
+                    tracker.reconcile(supervisor.UsageSnapshot({"/tmp": 100}, {}, True, "sampled")),
+                    900,
+                )
+                self.assertEqual(len(writes), 2)
+                self.assertEqual(
+                    tracker.reconcile(supervisor.UsageSnapshot({"/tmp": 1500}, {}, True, "sampled")),
+                    1500,
+                )
+                self.assertEqual(len(writes), 3)
+                self.assertEqual(writes[-1], ("session.json", 1500, 3))
+
+            # Freeze captures the shared peak; later in-flight samples merge
+            # into the owner-held maximum without reopening session state.
+            self.assertEqual(tracker.freeze(), 1500)
+            self.assertEqual(tracker.freeze(), 1500)
+            state_before = (session / "session.json").read_bytes()
+            with mock.patch.object(
+                supervisor,
+                "load_state",
+                side_effect=AssertionError("frozen sample must not reopen session state"),
+            ):
+                self.assertEqual(
+                    tracker.reconcile(supervisor.UsageSnapshot({"/tmp": 100}, {}, True, "sampled")),
+                    1500,
+                )
+                self.assertEqual(
+                    tracker.reconcile(supervisor.UsageSnapshot({"/tmp": 1800}, {}, True, "sampled")),
+                    1800,
+                )
+                self.assertEqual(tracker.peak(), 1800)
+            self.assertEqual((session / "session.json").read_bytes(), state_before)
+
+            # Malformed prior state is rejected for complete, incomplete and
+            # freeze paths rather than fabricated or reset.
+            for index, bad in enumerate((True, -1, 2001, "10", 1.5, None)):
+                with self.subTest(bad=bad):
+                    bad_dir = private_dir(base, f"bad-{index}")
+                    supervisor.write_private_json(
+                        bad_dir / "session.json",
+                        {
+                            "version": 1,
+                            "revision": 0,
+                            "status": "active",
+                            "containers": {},
+                            "sampled_peak": bad,
+                        },
+                        replace=False,
+                    )
+                    bad_tracker = supervisor._SessionPeakTracker(bad_dir, budget)
+                    for snapshot in (
+                        supervisor.UsageSnapshot({"/tmp": 10}, {}, True, "sampled"),
+                        supervisor.UsageSnapshot({"/tmp": 10}, {"r": 10}, False, "partial"),
+                    ):
+                        with self.assertRaises(supervisor.FixtureError) as caught:
+                            bad_tracker.reconcile(snapshot)
+                        self.assertEqual(caught.exception.reason, "MONITOR_LOST_ACCOUNTING")
+                    with self.assertRaises(supervisor.FixtureError) as caught:
+                        bad_tracker.freeze()
+                    self.assertEqual(caught.exception.reason, "MONITOR_LOST_ACCOUNTING")
+
+            # Reverse order through the production monitor and a concurrent
+            # phase-style transaction at the session lock preserves the max.
+            reverse_dir = private_dir(base, "reverse")
+            reverse_state = {
+                "version": 1,
+                "revision": 0,
+                "status": "active",
+                "containers": {},
+            }
+            supervisor.write_private_json(
+                reverse_dir / "session.json", reverse_state, replace=False
+            )
+            reverse_tracker = supervisor._SessionPeakTracker(reverse_dir, budget)
+            values = iter([100, 200, 500, 50])
+            monitor = supervisor.StateMonitor(
+                budget,
+                lambda **_: supervisor.UsageSnapshot(
+                    {"/tmp": next(values)}, {}, True, "sampled"
+                ),
+                interval=1.0,
+                peak_tracker=reverse_tracker,
+            )
+            first = monitor.sample("startup")
+            self.assertEqual(first.sampled_peak_bytes, 100)
+            second = monitor.sample("periodic")
+            self.assertEqual(second.sampled_peak_bytes, 200)
+
+            barrier = threading.Barrier(2)
+            errors: list[Exception] = []
+
+            def phase_high() -> None:
+                try:
+                    barrier.wait(timeout=5)
+                    with supervisor.session_state_lock(reverse_dir):
+                        state = supervisor.load_state(reverse_dir)
+                        reading, changed = supervisor._apply_shared_peak_transaction(
+                            state,
+                            supervisor.UsageSnapshot({"/tmp": 1500}, {}, True, "sampled"),
+                            budget,
+                        )
+                        self.assertGreaterEqual(reading.sampled_peak_bytes or 0, 1500)
+                        _ = changed
+                        state["revision"] = int(state.get("revision", 0)) + 1
+                        supervisor.write_private_json(reverse_dir / "session.json", state)
+                except Exception as exc:  # noqa: BLE001
+                    errors.append(exc)
+
+            def periodic_low() -> None:
+                try:
+                    barrier.wait(timeout=5)
+                    reading = monitor.sample("periodic")
+                    self.assertGreaterEqual(reading.sampled_peak_bytes or 0, 500)
+                except Exception as exc:  # noqa: BLE001
+                    errors.append(exc)
+
+            threads = [
+                threading.Thread(target=phase_high),
+                threading.Thread(target=periodic_low),
+            ]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(timeout=5)
+                self.assertFalse(thread.is_alive())
+            self.assertEqual(errors, [])
+            final = monitor.sample("teardown")
+            self.assertEqual(final.sampled_peak_bytes, 1500)
+            self.assertEqual(monitor.sampled_peak, 1500)
+            self.assertEqual(reverse_tracker.freeze(), 1500)
+            state = json.loads((reverse_dir / "session.json").read_text(encoding="utf-8"))
+            self.assertEqual(state["sampled_peak"], 1500)
+
+    def test_n2_outer_final_peak_and_accounting_failures(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            os.chmod(base, 0o700)
+
+            # High phase observation followed by lower periodic and teardown
+            # observations keeps the high peak through the final diagnostic.
+            high_base = base / "high"
+            high_base.mkdir(mode=0o700)
+            usage_file = high_base / "usage.json"
+            phase_log = high_base / "phase-high.log"
+            high_child = write_child_script(
+                high_base / "child.py",
+                f"""import contextlib, io, json, os, sys, time
+from pathlib import Path
+from unittest import mock
+sys.path.insert(0, str(Path(os.environ["QUERVANT_FIXTURE_CHECKOUT"]) / "tests" / "fixture"))
+import supervisor
+session = os.environ["QUERVANT_FIXTURE_SESSION_ID"]
+session_dir = Path(os.environ["QUERVANT_FIXTURE_SESSION_DIR"])
+stage = Path(os.environ["QUERVANT_FIXTURE_STAGE_DIR"])
+runtime_state = {{"containers": {{
+    "owned-provider": {{"labels": {{"quervant.fixture.session": session, "quervant.fixture.owner": "quervant", "quervant.fixture.role": "provider"}}, "volume_mounts": []}},
+    "owned-worker": {{"labels": {{"quervant.fixture.session": session, "quervant.fixture.owner": "quervant", "quervant.fixture.role": "worker"}}, "volume_mounts": []}},
+}}, "volumes": {{}}}}
+Path(os.environ["FAKE_RUNTIME_STATE"]).write_text(json.dumps(runtime_state), encoding="utf-8")
+state_path = session_dir / "session.json"
+payload = json.loads(state_path.read_text(encoding="utf-8"))
+payload.setdefault("containers", {{}})["provider"] = {{"id": "owned-provider", "owner_token": "owned", "image_id": "img", "started": True}}
+payload.setdefault("containers", {{}})["worker"] = {{"id": "owned-worker", "owner_token": "owned", "image_id": "img", "started": True}}
+state_path.write_text(json.dumps(payload, separators=(",", ":"), sort_keys=True) + "\\n", encoding="utf-8")
+os.chmod(state_path, 0o600)
+Path(os.environ["FAKE_RUNTIME_DF_USAGE_FILE"]).write_text(
+    json.dumps({{"owned-provider": {{}}, "owned-worker": {{"/dev": 1000}}}}),
+    encoding="utf-8",
+)
+capture = io.StringIO()
+with mock.patch.object(supervisor, "_load_host_locations", return_value=([], {{}})), mock.patch.object(supervisor, "_verify_cargo_environment"), mock.patch.object(supervisor, "_recheck_host_locations"):
+    with contextlib.redirect_stderr(capture):
+        rc = supervisor._phase_check(os.environ["QUERVANT_FIXTURE_CAPABILITY"], "high")
+Path({str(phase_log)!r}).write_text(f"RC={{rc}}\\n" + capture.getvalue(), encoding="utf-8")
+Path(os.environ["FAKE_RUNTIME_DF_USAGE_FILE"]).write_text(
+    json.dumps({{"owned-provider": {{}}, "owned-worker": {{}}}}),
+    encoding="utf-8",
+)
+time.sleep(1.8)
+result = {{"version": 1, "outcome": "PASS", "exit_code": 0, "reason_code": "PASSED"}}
+result_path = stage / "result.json"
+result_path.write_text(json.dumps(result, separators=(",", ":")) + "\\n", encoding="utf-8")
+os.chmod(result_path, 0o600)
+""",
+            )
+            rc, art, _env, stderr = _run_inprocess_supervisor(
+                high_base,
+                [sys.executable, str(high_child)],
+                extra_env={
+                    "ROOT_QA": str(ROOT / "tests" / "qa"),
+                    "FAKE_RUNTIME_DF_USAGE_FILE": str(usage_file),
+                },
+            )
+            self.assertEqual(rc, 0, stderr)
+            self.assertEqual(read_result(art)["outcome"], "PASS")
+            high_text = phase_log.read_text(encoding="utf-8")
+            self.assertIn("RC=0", high_text)
+            high_line = self._budget_line(high_text)
+            high_fields = self._budget_fields(high_line)
+            high_peak = int(high_fields["sampled_peak"])
+            self.assertGreaterEqual(high_peak, 1_024_000, high_text)
+            final_line = self._budget_line(stderr)
+            final_fields = self._budget_fields(final_line)
+            self.assertEqual(final_fields["current"], "0")
+            self.assertEqual(final_fields["residual"], "0")
+            self.assertEqual(final_fields["sampled_peak"], str(high_peak))
+            self.assertNotIn("sampled_peak=unknown", final_line)
+
+            # Malformed prior state and phase persistence failure deny phase
+            # accounting without overwriting valid state.
+            for index, bad in enumerate((True, -1, 999_999_999_999, "bad", None)):
+                malformed_cap, malformed_session, _work = seed_capability(
+                    base / f"malformed-{index}",
+                    admission_closed=False,
+                    containers={},
+                )
+                payload = json.loads(
+                    (malformed_session / "session.json").read_text(encoding="utf-8")
+                )
+                payload["sampled_peak"] = bad
+                payload["revision"] = 7
+                supervisor.write_private_json(malformed_session / "session.json", payload)
+                stderr_bad = io.StringIO()
+                with mock.patch.object(
+                    supervisor, "_load_host_locations", return_value=([], {})
+                ), mock.patch.object(supervisor, "_verify_cargo_environment"), mock.patch.object(
+                    supervisor, "_recheck_host_locations"
+                ):
+                    with contextlib.redirect_stderr(stderr_bad):
+                        rc_bad = supervisor._phase_check(malformed_cap, "bad-peak")
+                self.assertEqual(rc_bad, 2)
+                self.assertIn("MONITOR_LOST_ACCOUNTING", stderr_bad.getvalue())
+                after = json.loads(
+                    (malformed_session / "session.json").read_text(encoding="utf-8")
+                )
+                self.assertEqual(after["sampled_peak"], bad)
+                self.assertTrue(after["admission_closed"])
+                self.assertTrue(after["monitor_failed"])
+                self.assertTrue(after["accounting_lost"])
+
+            write_cap, write_session, _work = seed_capability(
+                base / "write-fail", admission_closed=False, containers={}
+            )
+            before_write = (write_session / "session.json").read_bytes()
+            stderr_write = io.StringIO()
+            with mock.patch.object(
+                supervisor, "_load_host_locations", return_value=([], {})
+            ), mock.patch.object(supervisor, "_verify_cargo_environment"), mock.patch.object(
+                supervisor, "_recheck_host_locations"
+            ), mock.patch.object(
+                supervisor,
+                "write_private_json",
+                side_effect=OSError("injected phase persistence failure"),
+            ):
+                with contextlib.redirect_stderr(stderr_write):
+                    rc_write = supervisor._phase_check(write_cap, "write-fail")
+            self.assertEqual(rc_write, 2)
+            self.assertIn("MONITOR_LOST_ACCOUNTING", stderr_write.getvalue())
+            self.assertEqual((write_session / "session.json").read_bytes(), before_write)
+
+            # Failed freeze is accounting loss: cleanup still removes owned
+            # containers, session is retained with accounting loss persisted,
+            # and the final result is non-PASS with unknown residual.
+            freeze_base = base / "freeze-fail"
+            freeze_base.mkdir(mode=0o700)
+            freeze_child = write_child_script(
+                freeze_base / "child.py",
+                """import json, os, sys
+from pathlib import Path
+session = os.environ["QUERVANT_FIXTURE_SESSION_ID"]
+runtime_state = {"containers": {"owned-prop": {
+    "labels": {"quervant.fixture.session": session, "quervant.fixture.owner": "quervant", "quervant.fixture.role": "provider"},
+    "volume_mounts": [],
+}}, "volumes": {}}
+Path(os.environ["FAKE_RUNTIME_STATE"]).write_text(json.dumps(runtime_state), encoding="utf-8")
+stage = Path(os.environ["QUERVANT_FIXTURE_STAGE_DIR"])
+result = {"version": 1, "outcome": "PASS", "exit_code": 0, "reason_code": "PASSED"}
+path = stage / "result.json"
+path.write_text(json.dumps(result, separators=(",", ":")) + "\\n", encoding="utf-8")
+os.chmod(path, 0o600)
+""",
+            )
+
+            def fail_freeze(_self):
+                raise supervisor.FixtureError(
+                    "MONITOR_LOST_ACCOUNTING", "injected peak freeze failure"
+                )
+
+            with mock.patch.object(
+                supervisor._SessionPeakTracker, "freeze", fail_freeze
+            ):
+                rc_freeze, art_freeze, env_freeze, stderr_freeze = (
+                    _run_inprocess_supervisor(
+                        freeze_base,
+                        [sys.executable, str(freeze_child)],
+                    )
+                )
+            self.assertNotEqual(rc_freeze, 0)
+            result_freeze = read_result(art_freeze)
+            self.assertEqual(result_freeze["outcome"], "ENVIRONMENT_FAILURE")
+            self.assertEqual(result_freeze["reason_code"], "MONITOR_FAILED")
+            self.assertIn("MONITOR_FAILED", stderr_freeze)
+            self.assertNotIn("cleanup verified", stderr_freeze)
+            self.assertIn("residual=unknown", stderr_freeze)
+            runtime_after = json.loads(
+                Path(env_freeze["FAKE_RUNTIME_STATE"]).read_text(encoding="utf-8")
+            )
+            self.assertEqual(runtime_after["containers"], {})
+            sessions = list((freeze_base / "host").glob("quervant-session-*"))
+            self.assertTrue(sessions)
+            state_freeze = json.loads(
+                (sessions[0] / "session.json").read_text(encoding="utf-8")
+            )
+            self.assertTrue(state_freeze["admission_closed"])
+            self.assertTrue(state_freeze["monitor_failed"])
+            self.assertTrue(state_freeze["accounting_lost"])
+
+            # Removal failure denies PASS while retaining the frozen peak in a
+            # truthful unknown-residual final diagnostic.
+            removal_base = base / "removal-fail"
+            removal_base.mkdir(mode=0o700)
+            removal_child = _write_marker_child(
+                removal_base, removal_base / "marker"
+            )
+
+            def fail_rmtree(*_args, **_kwargs):
+                raise OSError("injected removal failure")
+
+            with mock.patch.object(supervisor.shutil, "rmtree", side_effect=fail_rmtree):
+                rc_remove, art_remove, _env_remove, stderr_remove = (
+                    _run_inprocess_supervisor(
+                        removal_base,
+                        [sys.executable, str(removal_child)],
+                        extra_env={"ROOT_QA": str(ROOT / "tests" / "qa")},
+                    )
+                )
+            self.assertNotEqual(rc_remove, 0)
+            self.assertNotEqual(read_result(art_remove)["outcome"], "PASS")
+            self.assertNotIn("cleanup verified", stderr_remove)
+            remove_fields = self._budget_fields(self._budget_line(stderr_remove))
+            self.assertEqual(remove_fields["current"], "unknown")
+            self.assertEqual(remove_fields["residual"], "unknown")
+            self.assertNotEqual(remove_fields["sampled_peak"], "unknown")
