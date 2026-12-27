@@ -2013,6 +2013,127 @@ def session_state_lock(session_dir: Path):
         os.close(fd)
 
 
+OBSERVATION_FENCE_NAME = "observation.lock"
+OBSERVATION_FENCE_DEFAULT_TIMEOUT = 10.0
+
+
+def _open_observation_fence(session_dir: Path) -> int:
+    path = session_dir / OBSERVATION_FENCE_NAME
+    try:
+        fd = os.open(
+            path,
+            os.O_RDWR
+            | os.O_CREAT
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_CLOEXEC", 0),
+            0o600,
+        )
+    except OSError as exc:
+        raise FixtureError(
+            "OBSERVATION_FENCE_UNAVAILABLE",
+            "fixture observation fence is unavailable",
+        ) from exc
+    try:
+        info = os.fstat(fd)
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_nlink != 1
+            or info.st_uid != os.geteuid()
+            or info.st_mode & 0o777 != 0o600
+        ):
+            raise FixtureError(
+                "OBSERVATION_FENCE_UNSAFE",
+                "fixture observation fence is not private regular data",
+            )
+    except Exception:
+        os.close(fd)
+        raise
+    return fd
+
+
+@contextlib.contextmanager
+def observation_fence(
+    session_dir: Path,
+    *,
+    shared: bool,
+    deadline: float | None = None,
+):
+    """Fence live observers against the active-to-cleaning removal transition.
+
+    Readers take a shared lock before reading session state and keep it until
+    their host and container probes finish.  Cleaning transitions take an
+    exclusive lock before persisting the conservative cleaning state.  The
+    caller-side order is always observation fence, then the short session-state
+    transaction; producer admission uses only the session-state lock.
+    """
+    now = time.monotonic()
+    if deadline is not None and now > deadline:
+        raise FixtureError(
+            "MONITOR_DEADLINE_MISSED",
+            "fixture observation fence acquisition exceeded its deadline",
+        )
+    wait_until = (
+        deadline if deadline is not None else now + OBSERVATION_FENCE_DEFAULT_TIMEOUT
+    )
+    fd = _open_observation_fence(session_dir)
+    mode = fcntl.LOCK_SH if shared else fcntl.LOCK_EX
+    try:
+        while True:
+            try:
+                fcntl.flock(fd, mode | fcntl.LOCK_NB)
+                break
+            except OSError as exc:
+                if exc.errno not in (errno.EACCES, errno.EAGAIN):
+                    raise FixtureError(
+                        "OBSERVATION_FENCE_UNAVAILABLE",
+                        "fixture observation fence acquisition failed",
+                    ) from exc
+                current = time.monotonic()
+                if deadline is not None and current >= deadline:
+                    raise FixtureError(
+                        "MONITOR_DEADLINE_MISSED",
+                        "fixture observation fence acquisition exceeded its deadline",
+                    ) from exc
+                if current >= wait_until:
+                    raise FixtureError(
+                        "OBSERVATION_FENCE_TIMEOUT",
+                        "fixture observation fence acquisition timed out",
+                    ) from exc
+                time.sleep(min(0.01, max(0.0, wait_until - current)))
+        if deadline is not None and time.monotonic() > deadline:
+            raise FixtureError(
+                "MONITOR_DEADLINE_MISSED",
+                "fixture observation fence acquisition exceeded its deadline",
+            )
+        yield
+    finally:
+        with contextlib.suppress(OSError):
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+
+
+def _mark_owner_cleaning(
+    session_dir: Path,
+    *,
+    deadline: float | None = None,
+) -> dict[str, Any]:
+    """Persist owner-wide cleaning state under the exclusive fence."""
+    with observation_fence(session_dir, shared=False, deadline=deadline):
+
+        def mark_cleaning(payload: dict[str, Any]) -> None:
+            containers = payload.get("containers", {})
+            if not isinstance(containers, dict):
+                raise FixtureError(
+                    "STATE_INVALID", "fixture container inventory is malformed"
+                )
+            payload["status"] = "cleaning"
+            for record_data in containers.values():
+                if isinstance(record_data, dict):
+                    record_data["cleaning"] = True
+
+        return update_state(session_dir, mark_cleaning)
+
+
 def load_state(session_dir: Path) -> dict[str, Any]:
     path = session_dir / "session.json"
     _private_regular(path, RESULT_MAX_BYTES * 2)
@@ -2485,19 +2606,88 @@ def _validated_sampled_peak(state: Mapping[str, Any], bound: int) -> int | None:
     return raw
 
 
-def _mark_session_accounting_loss(session_dir: Path, reason: str) -> None:
-    """Best-effort admission closure after an owner or phase accounting loss."""
+def _owner_catches_stop_signal(pid: int) -> bool:
+    """Return whether the verified owner process installed a stop handler."""
     try:
-        def mark_loss(payload: dict[str, Any]) -> None:
-            payload["admission_closed"] = True
-            if not payload.get("admission_reason"):
-                payload["admission_reason"] = reason
-            payload["monitor_failed"] = True
-            payload["accounting_lost"] = True
+        status_text = Path(f"/proc/{pid}/status").read_text(encoding="ascii")
+    except OSError:
+        return False
+    for line in status_text.splitlines():
+        if line.startswith("SigCgt:"):
+            try:
+                mask = int(line.split()[1], 16)
+            except (IndexError, ValueError):
+                return False
+            term_bit = 1 << (int(signal.SIGTERM) - 1)
+            int_bit = 1 << (int(signal.SIGINT) - 1)
+            return bool(mask & (term_bit | int_bit))
+    return False
 
-        update_state(session_dir, mark_loss)
+
+def _notify_verified_owner_stop(cap: Mapping[str, Any]) -> bool:
+    """Notify only a live, identity-verified owner with a handled stop path."""
+    owner_pid = cap.get("owner_pid")
+    owner_start = cap.get("owner_starttime")
+    owner_uid = cap.get("owner_uid")
+    if not all(
+        isinstance(value, int) and not isinstance(value, bool)
+        for value in (owner_pid, owner_start, owner_uid)
+    ):
+        return False
+    if owner_uid != os.geteuid() or owner_pid <= 1 or owner_pid == os.getpid():
+        return False
+    if not _owner_alive(owner_pid, owner_start, owner_uid):
+        return False
+    if not _owner_catches_stop_signal(owner_pid):
+        return False
+    try:
+        os.kill(owner_pid, signal.SIGTERM)
+    except OSError:
+        return False
+    return True
+
+
+def _apply_phase_admission_closure(
+    payload: dict[str, Any],
+    reason: str,
+    *,
+    accounting_lost: bool,
+) -> None:
+    """Persist one fail-closed phase refusal without weakening prior closure."""
+    safe_reason = (
+        reason
+        if isinstance(reason, str) and re.fullmatch(r"[A-Z][A-Z0-9_]{0,79}", reason)
+        else ("MONITOR_LOST_ACCOUNTING" if accounting_lost else "CAPACITY_UNAVAILABLE")
+    )
+    existing_closed = payload.get("admission_closed") is True
+    existing_reason = payload.get("admission_reason")
+    payload["admission_closed"] = True
+    if not existing_closed or not existing_reason:
+        payload["admission_reason"] = safe_reason
+    if accounting_lost or payload.get("accounting_lost") is True:
+        payload["monitor_failed"] = True
+        payload["accounting_lost"] = True
+
+
+def _close_phase_admission(
+    cap: Mapping[str, Any],
+    session_dir: Path,
+    reason: str,
+    *,
+    accounting_lost: bool,
+) -> bool:
+    """Close producer admission for a phase refusal and notify a live owner on failure."""
+    try:
+        def mark_closed(payload: dict[str, Any]) -> None:
+            _apply_phase_admission_closure(
+                payload, reason, accounting_lost=accounting_lost
+            )
+
+        update_state(session_dir, mark_closed)
+        return True
     except Exception:
-        pass
+        _notify_verified_owner_stop(cap)
+        return False
 
 
 def _apply_shared_peak_transaction(
@@ -3250,123 +3440,165 @@ def _make_usage_reader(
     capability: str | Path | None = None,
 ) -> Callable[..., UsageSnapshot]:
     def read_usage(*, deadline: float | None = None) -> UsageSnapshot:
-        state = state_reader()
-        if state.get("final_proof") is True:
-            return UsageSnapshot({}, {}, True, "sampled")
-        runtime = state.get("runtime") or _runtime_name()
-        measured: dict[str, int] = {}
-        reserved: dict[str, int] = {}
-        complete = True
-        _ = work_root
         if deadline is not None and time.monotonic() > deadline:
             raise FixtureError(
                 "MONITOR_DEADLINE_MISSED",
                 "host workspace accounting exceeded its deadline",
             )
-        measured["host_bootstrap"] = _host_tree_usage(session_dir, deadline=deadline)
-        containers = state.get("containers", {})
-        if not isinstance(containers, dict):
-            raise FixtureError("MONITOR_LOST_ACCOUNTING", "fixture container state is malformed")
-        def apply_parsed(
-            role: str,
-            mounts: Sequence[MountSpec],
-            parsed: Mapping[str, int],
-        ) -> None:
-            groups: dict[str, list[MountSpec]] = {}
-            for mount in mounts:
-                groups.setdefault(mount.mount_identity, []).append(mount)
-            for group in groups.values():
-                primary = group[0]
-                for alias in group[1:]:
-                    if (
-                        alias.container != primary.container
-                        or alias.cap_bytes != primary.cap_bytes
-                        or alias.cap_inodes != primary.cap_inodes
-                        or alias.kind != primary.kind
-                        or alias.writable != primary.writable
-                    ):
-                        raise FixtureError(
-                            "MONITOR_LOST_ACCOUNTING",
-                            "container mount alias identity or layout is inconsistent",
-                        )
-                observed = 0
-                for mount in group:
-                    path = mount.path
-                    if path not in parsed:
-                        raise FixtureError(
-                            "MONITOR_LOST_ACCOUNTING",
-                            f"container filesystem accounting omitted {path}",
-                        )
-                    used = parsed[path]
-                    if not isinstance(used, int) or isinstance(used, bool) or used < 0:
-                        raise FixtureError(
-                            "MONITOR_LOST_ACCOUNTING",
-                            "container filesystem accounting is invalid",
-                        )
-                    cap = mount.cap_bytes or 0
-                    if used > cap:
-                        raise FixtureError(
-                            "MONITOR_LOST_ACCOUNTING",
-                            f"container filesystem accounting for {path} exceeds its verified cap",
-                        )
-                    observed = max(observed, used)
-                measured[f"{role}:{primary.path}"] = observed
-
-        probes: list[tuple[str, str, list[str], list[MountSpec]]] = []
-        for role, record in containers.items():
-            if not isinstance(record, dict):
-                raise FixtureError("MONITOR_LOST_ACCOUNTING", "fixture container record is malformed")
-            if record.get("starting") or record.get("cleaning"):
-                reserved[f"{role}:reserved"] = _role_conservative_reservation(budget, role)
-                complete = False
-                continue
-            cid = record.get("id")
-            if not isinstance(cid, str) or not cid:
-                raise FixtureError("MONITOR_LOST_ACCOUNTING", "fixture container identity is missing")
-            mounts = [m for m in budget.mounts if m.container == role]
-            paths = [m.path for m in mounts]
-            if not paths:
-                continue
-            caps = {m.path: m.cap_bytes or 0 for m in mounts}
-            fast = _proc_container_usage(record, paths, caps=caps)
-            if fast is not None:
-                apply_parsed(role, mounts, fast)
-                continue
-            probes.append((role, cid, paths, mounts))
-        if probes:
-            try:
-                completed_probes = _run_runtime_batch(
-                    [["exec", cid, "df", "-k", *paths] for _role, cid, paths, _mounts in probes],
-                    timeout=10.0,
-                    deadline=deadline,
-                    admission_capability=capability,
+        with observation_fence(session_dir, shared=True, deadline=deadline):
+            state = state_reader()
+            if state.get("final_proof") is True:
+                return UsageSnapshot({}, {}, True, "sampled")
+            runtime = state.get("runtime") or _runtime_name()
+            measured: dict[str, int] = {}
+            reserved: dict[str, int] = {}
+            complete = True
+            _ = work_root
+            if deadline is not None and time.monotonic() > deadline:
+                raise FixtureError(
+                    "MONITOR_DEADLINE_MISSED",
+                    "host workspace accounting exceeded its deadline",
                 )
-            except FixtureError as exc:
-                if exc.reason in ("RUNTIME_TIMEOUT", "RUNTIME_CANCELLED"):
+            measured["host_bootstrap"] = _host_tree_usage(session_dir, deadline=deadline)
+            containers = state.get("containers", {})
+            if not isinstance(containers, dict):
+                raise FixtureError(
+                    "MONITOR_LOST_ACCOUNTING", "fixture container state is malformed"
+                )
+            for record in containers.values():
+                if not isinstance(record, dict):
+                    raise FixtureError(
+                        "MONITOR_LOST_ACCOUNTING",
+                        "fixture container record is malformed",
+                    )
+
+            def apply_parsed(
+                role: str,
+                mounts: Sequence[MountSpec],
+                parsed: Mapping[str, int],
+            ) -> None:
+                groups: dict[str, list[MountSpec]] = {}
+                for mount in mounts:
+                    groups.setdefault(mount.mount_identity, []).append(mount)
+                for group in groups.values():
+                    primary = group[0]
+                    for alias in group[1:]:
+                        if (
+                            alias.container != primary.container
+                            or alias.cap_bytes != primary.cap_bytes
+                            or alias.cap_inodes != primary.cap_inodes
+                            or alias.kind != primary.kind
+                            or alias.writable != primary.writable
+                        ):
+                            raise FixtureError(
+                                "MONITOR_LOST_ACCOUNTING",
+                                "container mount alias identity or layout is inconsistent",
+                            )
+                    observed = 0
+                    for mount in group:
+                        path = mount.path
+                        if path not in parsed:
+                            raise FixtureError(
+                                "MONITOR_LOST_ACCOUNTING",
+                                f"container filesystem accounting omitted {path}",
+                            )
+                        used = parsed[path]
+                        if not isinstance(used, int) or isinstance(used, bool) or used < 0:
+                            raise FixtureError(
+                                "MONITOR_LOST_ACCOUNTING",
+                                "container filesystem accounting is invalid",
+                            )
+                        cap = mount.cap_bytes or 0
+                        if used > cap:
+                            raise FixtureError(
+                                "MONITOR_LOST_ACCOUNTING",
+                                f"container filesystem accounting for {path} exceeds its verified cap",
+                            )
+                        observed = max(observed, used)
+                    measured[f"{role}:{primary.path}"] = observed
+
+            # Owner-wide cleaning state is conservative even when a cleaned
+            # role has already been removed from the working inventory.
+            if state.get("status") == "cleaning":
+                declared_roles: list[str] = []
+                for mount in budget.mounts:
+                    if mount.container not in declared_roles:
+                        declared_roles.append(mount.container)
+                for role in declared_roles:
+                    reserved[f"{role}:reserved"] = _role_conservative_reservation(
+                        budget, role
+                    )
+                complete = False
+                if deadline is not None and time.monotonic() > deadline:
                     raise FixtureError(
                         "MONITOR_DEADLINE_MISSED",
-                        "container filesystem accounting exceeded its deadline",
-                    ) from exc
-                raise
-            for (role, _cid, _paths, mounts), completed in zip(probes, completed_probes):
-                if completed.returncode != 0:
+                        "fixture monitor missed its sampling deadline",
+                    )
+                return UsageSnapshot(measured, reserved, complete, "sampled")
+
+            probes: list[tuple[str, str, list[str], list[MountSpec]]] = []
+            for role, record in containers.items():
+                if record.get("starting") or record.get("cleaning"):
+                    reserved[f"{role}:reserved"] = _role_conservative_reservation(
+                        budget, role
+                    )
+                    complete = False
+                    continue
+                cid = record.get("id")
+                if not isinstance(cid, str) or not cid:
                     raise FixtureError(
                         "MONITOR_LOST_ACCOUNTING",
-                        "container filesystem accounting is unavailable",
+                        "fixture container identity is missing",
                     )
-                parsed = _parse_df_kib(completed.stdout)
-                if not parsed:
-                    raise FixtureError(
-                        "MONITOR_LOST_ACCOUNTING",
-                        "container filesystem accounting was empty",
+                mounts = [m for m in budget.mounts if m.container == role]
+                paths = [m.path for m in mounts]
+                if not paths:
+                    continue
+                caps = {m.path: m.cap_bytes or 0 for m in mounts}
+                fast = _proc_container_usage(record, paths, caps=caps)
+                if fast is not None:
+                    apply_parsed(role, mounts, fast)
+                    continue
+                probes.append((role, cid, paths, mounts))
+            if probes:
+                try:
+                    completed_probes = _run_runtime_batch(
+                        [
+                            ["exec", cid, "df", "-k", *paths]
+                            for _role, cid, paths, _mounts in probes
+                        ],
+                        timeout=10.0,
+                        deadline=deadline,
+                        admission_capability=capability,
                     )
-                apply_parsed(role, mounts, parsed)
-        if deadline is not None and time.monotonic() > deadline:
-            raise FixtureError(
-                "MONITOR_DEADLINE_MISSED",
-                "fixture monitor missed its sampling deadline",
-            )
-        return UsageSnapshot(measured, reserved, complete, "sampled")
+                except FixtureError as exc:
+                    if exc.reason in ("RUNTIME_TIMEOUT", "RUNTIME_CANCELLED"):
+                        raise FixtureError(
+                            "MONITOR_DEADLINE_MISSED",
+                            "container filesystem accounting exceeded its deadline",
+                        ) from exc
+                    raise
+                for (role, _cid, _paths, mounts), completed in zip(
+                    probes, completed_probes
+                ):
+                    if completed.returncode != 0:
+                        raise FixtureError(
+                            "MONITOR_LOST_ACCOUNTING",
+                            "container filesystem accounting is unavailable",
+                        )
+                    parsed = _parse_df_kib(completed.stdout)
+                    if not parsed:
+                        raise FixtureError(
+                            "MONITOR_LOST_ACCOUNTING",
+                            "container filesystem accounting was empty",
+                        )
+                    apply_parsed(role, mounts, parsed)
+            if deadline is not None and time.monotonic() > deadline:
+                raise FixtureError(
+                    "MONITOR_DEADLINE_MISSED",
+                    "fixture monitor missed its sampling deadline",
+                )
+            return UsageSnapshot(measured, reserved, complete, "sampled")
 
     return read_usage
 
@@ -4094,6 +4326,9 @@ def _remove_owned_resources(
     uncertain_ids: set[str] = set()
     recorded_containers: list[str] = []
     recorded_volumes: list[dict[str, Any]] = []
+    removed_roles: dict[str, str] = {}
+    role_volumes: dict[str, set[str]] = {}
+    role_failed: set[str] = set()
 
     def eligible(record_data: Any) -> bool:
         if not isinstance(record_data, dict):
@@ -4125,17 +4360,20 @@ def _remove_owned_resources(
             expected_image_id=expected_image,
         )
         record_data["volumes"] = volumes
-        record_data["cleaning"] = False
         if error is not None:
             failures.append(f"{role}:{error}")
             record_data["residual"] = True
+            role_failed.add(role)
             uncertain_ids.add(cid)
             continue
         removed.append(cid)
         removed_ids.add(cid)
+        removed_roles[role] = cid
+        role_volumes[role] = {
+            volume["name"] for volume in volumes if volume.get("owned")
+        }
         for volume in volumes:
             recorded_volumes.append({"container": cid, "role": role, **volume})
-        del container_records[role]
 
     # Partial-start fallback: enumerate labeled resources once successfully.
     try:
@@ -4207,15 +4445,20 @@ def _remove_owned_resources(
 
     # Remove only proven-owned named volumes that survived container teardown.
     for volume in recorded_volumes:
+        role = volume.get("role")
         if not volume["owned"]:
             if volume["name"] not in all_volumes:
                 failures.append(
                     f"volume {volume['name']}: unowned volume disappeared during teardown"
                 )
+                if isinstance(role, str):
+                    role_failed.add(role)
             continue
         if volume["anonymous"]:
             if volume["name"] in all_volumes:
                 failures.append(f"volume {volume['name']}: anonymous volume remains")
+                if isinstance(role, str):
+                    role_failed.add(role)
             continue
         if volume["name"] in all_volumes:
             try:
@@ -4226,12 +4469,16 @@ def _remove_owned_resources(
                 failures.append(
                     f"volume {volume['name']}: owned volume removal failed ({exc.reason})"
                 )
+                if isinstance(role, str):
+                    role_failed.add(role)
                 continue
             if volume_rm.returncode != 0:
                 failures.append(
                     f"volume {volume['name']}: owned volume removal failed with status "
                     f"{volume_rm.returncode}"
                 )
+                if isinstance(role, str):
+                    role_failed.add(role)
 
     try:
         final_containers = _list_all_containers()
@@ -4271,6 +4518,9 @@ def _remove_owned_resources(
                 failures.append(
                     f"volume {volume['name']}: unowned volume disappeared during teardown"
                 )
+                role = volume.get("role")
+                if isinstance(role, str):
+                    role_failed.add(role)
     if residual_containers:
         failures.append(
             "residual containers: " + ",".join(residual_containers[:8])
@@ -4281,6 +4531,22 @@ def _remove_owned_resources(
         "containers": residual_containers,
         "volumes": residual_volumes,
     }
+    final_container_ids = set(final_containers) | set(final_session["containers"])
+    final_volume_ids = set(final_volumes) | set(final_session["volumes"])
+    for role, cid in removed_roles.items():
+        if role in role_failed:
+            continue
+        if cid in final_container_ids:
+            continue
+        owned_names = role_volumes.get(role, set())
+        if any(
+            name in final_volume_ids or name in residual_volumes
+            for name in owned_names
+        ):
+            continue
+        # Exact absence of this role and its owned volumes is proven only after
+        # successful final listings; only then may its reservation clear.
+        container_records.pop(role, None)
     ok = not failures and not residual_containers and not residual_volumes
     residual_bound = 0
     if not ok:
@@ -4316,27 +4582,55 @@ def _stop_owned_containers_inner(
 ) -> dict[str, Any]:
     cap, state, session_dir = validate_capability(capability)
     runtime = state.get("runtime") or _runtime_name()
+    try:
+        with observation_fence(session_dir, shared=False):
 
-    def mark_cleaning(state_payload: dict[str, Any]) -> None:
-        containers = state_payload.setdefault("containers", {})
-        for role, record_data in containers.items():
-            if not isinstance(record_data, dict):
-                continue
-            if owner_token is not None and record_data.get("owner_token") != owner_token:
-                continue
-            record_data["cleaning"] = True
+            def mark_cleaning(state_payload: dict[str, Any]) -> None:
+                containers = state_payload.setdefault("containers", {})
+                if not isinstance(containers, dict):
+                    raise FixtureError(
+                        "STATE_INVALID", "fixture container inventory is malformed"
+                    )
+                for record_data in containers.values():
+                    if not isinstance(record_data, dict):
+                        continue
+                    if (
+                        owner_token is not None
+                        and record_data.get("owner_token") != owner_token
+                    ):
+                        continue
+                    record_data["cleaning"] = True
 
-    update_state(session_dir, mark_cleaning)
-    working = json.loads(json.dumps(state))
+            update_state(session_dir, mark_cleaning)
+            committed = load_state(session_dir)
+    except FixtureError:
+        raise
+    except Exception as exc:
+        raise FixtureError(
+            "STATE_WRITE_FAILED",
+            "fixture cleaning state could not be persisted",
+        ) from exc
+    containers = committed.get("containers", {})
+    if not isinstance(containers, dict):
+        raise FixtureError("STATE_INVALID", "fixture container inventory is malformed")
+    working = json.loads(json.dumps(containers))
     result = _remove_owned_resources(
-        runtime, cap["session_id"], working.setdefault("containers", {}),
+        runtime,
+        cap["session_id"],
+        working,
         owner_token=owner_token,
     )
 
     def persist(state_payload: dict[str, Any]) -> None:
-        state_payload["containers"] = working.get("containers", {})
+        state_payload["containers"] = working
 
-    update_state(session_dir, persist)
+    try:
+        update_state(session_dir, persist)
+    except Exception as exc:
+        raise FixtureError(
+            "STATE_WRITE_FAILED",
+            "fixture cleanup state could not be persisted",
+        ) from exc
     if not result["ok"] or result.get("recorded_volumes"):
         result["residual_bound"] = (
             checked_add(
@@ -4794,50 +5088,50 @@ def _print_budget(
 
 
 def _cleanup_session_containers(
-    session_dir: Path, session_id: str
+    session_dir: Path,
+    session_id: str,
+    *,
+    established_state: Mapping[str, Any] | None = None,
 ) -> tuple[list[str], bool]:
     with _without_producer_admission():
-        return _cleanup_session_containers_inner(session_dir, session_id)
+        return _cleanup_session_containers_inner(
+            session_dir, session_id, established_state=established_state
+        )
 
 
 def _cleanup_session_containers_inner(
-    session_dir: Path, session_id: str
+    session_dir: Path,
+    session_id: str,
+    *,
+    established_state: Mapping[str, Any] | None = None,
 ) -> tuple[list[str], bool]:
     try:
-        state = load_state(session_dir)
+        state = (
+            dict(established_state)
+            if established_state is not None
+            else load_state(session_dir)
+        )
     except FixtureError:
         return ["fixture state container inventory is invalid"], False
     runtime = state.get("runtime") or _runtime_name()
     containers = state.get("containers", {})
     if not isinstance(containers, dict):
         return ["fixture state container inventory is invalid"], False
-    def mark_cleaning(payload: dict[str, Any]) -> None:
-        payload_containers = payload.get("containers", {})
-        if not isinstance(payload_containers, dict):
-            return
-        for record_data in payload_containers.values():
-            if isinstance(record_data, dict):
-                record_data["cleaning"] = True
-
-    try:
-        update_state(session_dir, mark_cleaning)
-        refreshed = load_state(session_dir)
-        containers = refreshed.get("containers", containers)
-    except Exception:
-        pass
     working = json.loads(json.dumps(containers))
     try:
         result = _remove_owned_resources(runtime, session_id, working)
     except FixtureError as exc:
         return [f"cleanup unavailable: {exc.reason}"], False
+    failures = list(result["failures"])
+    persist_failed = False
     try:
         update_state(
             session_dir,
             lambda payload: payload.__setitem__("containers", working),
         )
     except Exception:
-        pass
-    failures = list(result["failures"])
+        persist_failed = True
+        failures.append("fixture container inventory could not be persisted")
     unknown = bool(result.get("unknown"))
     if unknown:
         failures.append("cleanup inventory unknown")
@@ -4845,6 +5139,7 @@ def _cleanup_session_containers_inner(
     proof_ok = bool(
         result.get("ok")
         and not unknown
+        and not persist_failed
         and not failures
         and not residual.get("containers")
         and not residual.get("volumes")
@@ -5014,7 +5309,6 @@ def _exec_supervisor(profile: str, command: Sequence[str]) -> int:
     artifact_dir: Path | None = (
         Path(artifact_raw) if artifact_enabled and artifact_raw else None
     )
-    final_proof_ready = threading.Event()
     monitor: StateMonitor | None = None
     peak_tracker: _SessionPeakTracker | None = None
     child: subprocess.Popen[bytes] | None = None
@@ -5123,12 +5417,6 @@ def _exec_supervisor(profile: str, command: Sequence[str]) -> int:
         )
 
         def read_state() -> dict[str, Any]:
-            if final_proof_ready.is_set():
-                return {
-                    "runtime": _runtime_name(),
-                    "containers": {},
-                    "final_proof": True,
-                }
             return load_state(session_dir)
 
         def close_admission(reason: str, *, accounting_lost: bool) -> bool:
@@ -5251,9 +5539,6 @@ def _exec_supervisor(profile: str, command: Sequence[str]) -> int:
         ):
             child_env.pop(key, None)
 
-        child = subprocess.Popen(command, env=child_env, start_new_session=True)
-        child_pgid = child.pid
-
         def forward_signal(signum: int, _frame: Any) -> None:
             stop_admission.set()
             if child is not None and child.poll() is None:
@@ -5267,6 +5552,8 @@ def _exec_supervisor(profile: str, command: Sequence[str]) -> int:
         for signum in (signal.SIGTERM, signal.SIGINT):
             signal.signal(signum, forward_signal)
         try:
+            child = subprocess.Popen(command, env=child_env, start_new_session=True)
+            child_pgid = child.pid
             while True:
                 if monitor is not None:
                     monitor.check_deadline()
@@ -5341,6 +5628,20 @@ def _exec_supervisor(profile: str, command: Sequence[str]) -> int:
                 stage_dir, _load_artifact_module()
             )
         teardown_sample_ok = True
+        cleanup_proof_ok = False
+        host_removed_ok = False
+        peak_snapshot: int | None = None
+        last_current_snapshot: int | None = None
+        last_partial_snapshot: int | None = None
+        admission_ready_for_freeze = False
+        monitor_joined = False
+
+        def note_teardown_failure(exc: Exception) -> None:
+            nonlocal teardown_sample_ok
+            teardown_sample_ok = False
+            if not monitor_failure:
+                monitor_failure.append(exc)
+
         if monitor is not None and state_written and not monitor_failure:
             try:
                 monitor.check_deadline()
@@ -5348,38 +5649,86 @@ def _exec_supervisor(profile: str, command: Sequence[str]) -> int:
                     raise monitor.failure
                 monitor.sample("teardown")
             except Exception as exc:  # noqa: BLE001
-                teardown_sample_ok = False
-                if not monitor_failure:
-                    monitor_failure.append(exc)
-        cleanup_proof_ok = False
-        host_removed_ok = False
-        peak_snapshot: int | None = None
-        last_current_snapshot: int | None = None
-        last_partial_snapshot: int | None = None
-        admission_ready_for_freeze = False
+                note_teardown_failure(exc)
         if session_dir is not None:
             if not state_written:
                 cleanup_proof_ok = True
             if state_written:
+                cleaning_state: dict[str, Any] | None = None
+                transition_ok = True
                 try:
-                    update_state(
-                        session_dir,
-                        lambda payload: payload.__setitem__("status", "cleaning"),
-                    )
+                    cleaning_state = _mark_owner_cleaning(session_dir)
                     admission_ready_for_freeze = True
-                    cleanup_failures, cleanup_proof_ok = _cleanup_session_containers(
-                        session_dir, session_id
-                    )
-                    if cleanup_failures:
-                        update_state(
-                            session_dir,
-                            lambda payload: payload.__setitem__(
-                                "cleanup_failures", cleanup_failures
-                            ),
+                except Exception as exc:  # noqa: BLE001
+                    transition_ok = False
+                    failure = (
+                        exc
+                        if isinstance(exc, FixtureError)
+                        else FixtureError(
+                            "MONITOR_LOST_ACCOUNTING",
+                            "fixture cleaning transition failed",
                         )
-                except Exception:
-                    cleanup_failures.append("cleanup verification unavailable")
+                    )
+                    if not monitor_failure:
+                        monitor_failure.append(failure)
+                    if not close_admission(
+                        _safe_failure_reason(failure), accounting_lost=True
+                    ):
+                        if not any(
+                            getattr(item, "reason", "")
+                            == "ADMISSION_CLOSURE_FAILED"
+                            for item in monitor_failure
+                        ):
+                            monitor_failure.append(
+                                FixtureError(
+                                    "ADMISSION_CLOSURE_FAILED",
+                                    "admission closure could not be persisted",
+                                )
+                            )
+                    cleanup_failures.append("cleaning transition failed")
                     cleanup_proof_ok = False
+                    # A failed transition is accounting loss: stop and join the
+                    # monitor before attempting exact owned cleanup.
+                    if monitor is not None and not monitor_joined:
+                        monitor.stop_and_join()
+                        monitor_joined = True
+                if transition_ok:
+                    try:
+                        current_failures, cleanup_proof_ok = (
+                            _cleanup_session_containers(
+                                session_dir,
+                                session_id,
+                                established_state=cleaning_state,
+                            )
+                        )
+                        cleanup_failures.extend(current_failures)
+                        if cleanup_failures:
+                            update_state(
+                                session_dir,
+                                lambda payload: payload.__setitem__(
+                                    "cleanup_failures", cleanup_failures
+                                ),
+                            )
+                    except Exception:  # noqa: BLE001
+                        cleanup_failures.append("cleanup verification unavailable")
+                        cleanup_proof_ok = False
+                else:
+                    try:
+                        current_failures, cleanup_proof_ok = (
+                            _cleanup_session_containers(session_dir, session_id)
+                        )
+                        cleanup_failures.extend(current_failures)
+                        if cleanup_failures:
+                            with contextlib.suppress(Exception):
+                                update_state(
+                                    session_dir,
+                                    lambda payload: payload.__setitem__(
+                                        "cleanup_failures", cleanup_failures
+                                    ),
+                                )
+                    except Exception:  # noqa: BLE001
+                        cleanup_failures.append("cleanup verification unavailable")
+                        cleanup_proof_ok = False
                 if not admission_ready_for_freeze and not admission_closure["closed"]:
                     if not close_admission(
                         "SUPERVISOR_TEARDOWN_FAILED", accounting_lost=True
@@ -5395,6 +5744,45 @@ def _exec_supervisor(profile: str, command: Sequence[str]) -> int:
                                     "admission closure could not be persisted",
                                 )
                             )
+                # Bounded post-removal observation while session state still
+                # exists and the monitor remains active.
+                if (
+                    transition_ok
+                    and monitor is not None
+                    and not monitor_joined
+                    and not monitor_failure
+                ):
+                    try:
+                        monitor.check_deadline()
+                        if monitor.failure is not None:
+                            raise monitor.failure
+                        monitor.sample("post-cleanup")
+                    except Exception as exc:  # noqa: BLE001
+                        note_teardown_failure(exc)
+            if monitor is not None and not monitor_joined:
+                try:
+                    monitor.check_deadline()
+                    if monitor.failure is not None and not monitor_failure:
+                        monitor_failure.append(monitor.failure)
+                except Exception as exc:  # noqa: BLE001
+                    if not monitor_failure:
+                        monitor_failure.append(exc)
+                monitor.stop_and_join()
+                monitor_joined = True
+            if peak_tracker is not None and state_written:
+                try:
+                    peak_tracker.freeze()
+                except Exception as exc:  # noqa: BLE001
+                    failure = (
+                        exc
+                        if isinstance(exc, FixtureError)
+                        else FixtureError(
+                            "MONITOR_LOST_ACCOUNTING",
+                            "fixture sampled peak freeze failed",
+                        )
+                    )
+                    note_teardown_failure(failure)
+                    persist_accounting_loss(failure)
             credential_failures = _scrub_credentials(session_dir)
             if credential_failures:
                 cleanup_failures.extend(credential_failures)
@@ -5408,22 +5796,6 @@ def _exec_supervisor(profile: str, command: Sequence[str]) -> int:
                         "context": "credential state could not be scrubbed",
                     }
                 )
-            if peak_tracker is not None and state_written:
-                try:
-                    peak_tracker.freeze()
-                except Exception as exc:  # noqa: BLE001
-                    failure = (
-                        exc
-                        if isinstance(exc, FixtureError)
-                        else FixtureError(
-                            "MONITOR_LOST_ACCOUNTING",
-                            "fixture sampled peak freeze failed",
-                        )
-                    )
-                    teardown_sample_ok = False
-                    if not monitor_failure:
-                        monitor_failure.append(failure)
-                    persist_accounting_loss(failure)
             host_error = _host_directory_error(session_dir, "session")
             if host_error is not None:
                 session_failure = host_error
@@ -5439,18 +5811,15 @@ def _exec_supervisor(profile: str, command: Sequence[str]) -> int:
                 and session_failure is None
                 and not infrastructure_cases
             ):
-                final_proof_ready.set()
                 try:
                     shutil.rmtree(session_dir)
                     try:
                         os.lstat(session_dir)
                         session_failure = "owned session directory remains after removal"
-                        final_proof_ready.clear()
                     except FileNotFoundError:
                         host_removed_ok = True
                 except OSError:
                     session_failure = "owned session directory removal failed"
-                    final_proof_ready.clear()
             if session_failure is not None:
                 infrastructure_cases.append(
                     {
@@ -5461,19 +5830,12 @@ def _exec_supervisor(profile: str, command: Sequence[str]) -> int:
                         "context": "owned session directory cleanup failed",
                     }
                 )
-        if monitor is not None and not monitor_failure:
-            try:
-                monitor.check_deadline()
-                if monitor.failure is not None:
-                    raise monitor.failure
-                monitor.sample("final-teardown")
-            except Exception as exc:  # noqa: BLE001
-                if not monitor_failure:
-                    monitor_failure.append(exc)
         if monitor is not None:
             if monitor.failure is not None and not monitor_failure:
                 monitor_failure.append(monitor.failure)
-            monitor.stop_and_join()
+            if not monitor_joined:
+                monitor.stop_and_join()
+                monitor_joined = True
             if monitor._thread is not None and monitor._thread.is_alive():
                 infrastructure_cases.append(
                     {
@@ -5987,13 +6349,31 @@ def _phase_check(capability: str | Path, label: str) -> int:
     mounts = mount_inventory(cap["profile"])
     budget = Budget(mounts, RESERVES)
     work_root = Path(state["work_root"])
+
+    def refuse(
+        reason: str,
+        message: str,
+        *,
+        accounting_lost: bool,
+    ) -> int:
+        if not _close_phase_admission(
+            cap, session_dir, reason, accounting_lost=accounting_lost
+        ):
+            print(
+                "fixture-phase: ADMISSION_CLOSURE_FAILED: "
+                "fixture admission closure could not be persisted",
+                file=sys.stderr,
+            )
+        print(f"fixture-phase: {reason}: {message}", file=sys.stderr)
+        return 2
+
     try:
         locations, cargo_env = _load_host_locations(state)
         _verify_cargo_environment(cargo_env)
         _recheck_host_locations(cap["profile"], locations)
-    except CapacityError as exc:
-        print(f"fixture-phase: {exc.reason}: {exc.message}", file=sys.stderr)
-        return 2
+    except FixtureError as exc:
+        reason = _safe_failure_reason(exc, "CAPACITY_UNAVAILABLE")
+        return refuse(reason, exc.message, accounting_lost=False)
     reader = _make_usage_reader(
         lambda: load_state(session_dir),
         budget,
@@ -6005,10 +6385,17 @@ def _phase_check(capability: str | Path, label: str) -> int:
         raw = reader()
         snapshot = StateMonitor._normalize_usage(raw)
     except FixtureError as exc:
-        _mark_session_accounting_loss(session_dir, _safe_failure_reason(exc))
-        print(f"fixture-phase: {exc.reason}: {exc.message}", file=sys.stderr)
-        return 2
-    phase_failure: FixtureError | None = None
+        reason = _safe_failure_reason(exc, "MONITOR_LOST_ACCOUNTING")
+        return refuse(reason, exc.message, accounting_lost=True)
+    except Exception:  # noqa: BLE001 - any observation failure closes admission
+        return refuse(
+            "MONITOR_LOST_ACCOUNTING",
+            "fixture usage observation failed",
+            accounting_lost=True,
+        )
+    reading: UsageReading | None = None
+    closure_reason: str | None = None
+    closure_message = ""
     try:
         with session_state_lock(session_dir):
             state = load_state(session_dir)
@@ -6024,57 +6411,66 @@ def _phase_check(capability: str | Path, label: str) -> int:
                     budget,
                     cause=snapshot.cause,
                 )
+                if snapshot.complete:
+                    state["last_current"] = reading.current_bytes
+                else:
+                    state["last_current"] = None
+                state["last_measured_partial"] = reading.measured_partial_bytes
+                state["last_reserved_bound"] = reading.reserved_bound_bytes
+                if reading.sampled_peak_bytes is None:
+                    closure_reason = "MONITOR_LOST_ACCOUNTING"
+                    closure_message = "no complete measured peak exists"
+                    _apply_phase_admission_closure(
+                        state, closure_reason, accounting_lost=True
+                    )
             except FixtureError as exc:
-                phase_failure = exc
-                raise
-            if snapshot.complete:
-                state["last_current"] = reading.current_bytes
-            else:
-                state["last_current"] = None
-            state["last_measured_partial"] = reading.measured_partial_bytes
-            state["last_reserved_bound"] = reading.reserved_bound_bytes
+                closure_reason = _safe_failure_reason(
+                    exc, "MONITOR_LOST_ACCOUNTING"
+                )
+                closure_message = exc.message
+                _apply_phase_admission_closure(
+                    state, closure_reason, accounting_lost=True
+                )
             state["last_phase"] = label
             state["revision"] = int(state.get("revision", 0)) + 1
             try:
                 write_private_json(session_dir / "session.json", state)
             except Exception as exc:
-                phase_failure = FixtureError(
+                raise FixtureError(
                     "MONITOR_LOST_ACCOUNTING",
                     "fixture phase state persistence failed",
+                ) from exc
+            if reading is not None:
+                reading = UsageReading(
+                    store=reading.store,
+                    current_bytes=reading.current_bytes,
+                    sampled_peak_bytes=reading.sampled_peak_bytes,
+                    conservative_peak_bytes=reading.conservative_peak_bytes,
+                    ceiling_bytes=reading.ceiling_bytes,
+                    residual_bytes=reading.residual_bytes,
+                    affected_store=reading.affected_store,
+                    cause=f"{snapshot.cause} label={label}",
+                    measured_partial_bytes=reading.measured_partial_bytes,
+                    reserved_bound_bytes=reading.reserved_bound_bytes,
                 )
-                raise phase_failure from exc
-            reading = UsageReading(
-                store=reading.store,
-                current_bytes=reading.current_bytes,
-                sampled_peak_bytes=reading.sampled_peak_bytes,
-                conservative_peak_bytes=reading.conservative_peak_bytes,
-                ceiling_bytes=reading.ceiling_bytes,
-                residual_bytes=reading.residual_bytes,
-                affected_store=reading.affected_store,
-                cause=f"{snapshot.cause} label={label}",
-                measured_partial_bytes=reading.measured_partial_bytes,
-                reserved_bound_bytes=reading.reserved_bound_bytes,
-            )
     except FixtureError as exc:
-        failure = phase_failure or exc
-        _mark_session_accounting_loss(session_dir, _safe_failure_reason(failure))
-        print(f"fixture-phase: {failure.reason}: {failure.message}", file=sys.stderr)
-        return 2
+        reason = _safe_failure_reason(exc, "MONITOR_LOST_ACCOUNTING")
+        return refuse(reason, exc.message, accounting_lost=True)
     except OSError:
-        _mark_session_accounting_loss(session_dir, "MONITOR_LOST_ACCOUNTING")
-        print(
-            "fixture-phase: MONITOR_LOST_ACCOUNTING: "
+        return refuse(
+            "MONITOR_LOST_ACCOUNTING",
             "fixture phase state persistence failed",
-            file=sys.stderr,
+            accounting_lost=True,
         )
-        return 2
-    _print_budget(reading)
-    if reading.sampled_peak_bytes is None:
+    if reading is not None:
+        _print_budget(reading)
+    if closure_reason is not None:
         print(
-            "fixture-phase: MONITOR_LOST_ACCOUNTING: no complete measured peak exists",
+            f"fixture-phase: {closure_reason}: {closure_message}",
             file=sys.stderr,
         )
         return 2
+    assert reading is not None
     return 0
 
 

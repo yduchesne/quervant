@@ -1832,7 +1832,27 @@ observed value charged once, with inconsistent identity/layout declarations
 rejected, while provider and worker remain distinct.  The usage reader returns
 distinct measured and starting/cleaning role-reservation maps with completeness
 recorded, so a role contributes either its verified measurements or its full
-conservative reservation once, never both.  Deliberate container removal
+conservative reservation once, never both.  A private session-local
+observation lock fences live observations against removal: every live usage
+reader takes a shared lock before reading session state and holds it through
+the host and container probes, while every transition from active measurement
+to cleaning takes an exclusive lock and atomically persists the conservative
+cleaning state before any owned removal.  The fence acquisition is bounded by
+the sample/phase deadline and fails closed when unavailable or overdue;
+concurrent readers remain shared, and the lock order is always observation
+fence then short session-state transaction.  Owner teardown marks
+`status=cleaning` and every owned provider/worker record cleaning before
+removal; an owner-wide cleaning reader charges full declared role reservations
+even for a role already removed from the working inventory, is incomplete, and
+never probes cleaning roles or raises the measured peak.  Token-scoped `stop`
+and partial-start cleanup apply the same exclusive transition to only the
+selected owner records, reload the committed snapshot before removal, preserve
+other roles and external resources, and retain a cleaning reservation until
+exact absence of that role and its owned volumes is proven.  Cleanup uses the
+established cleaning snapshot without a duplicate swallowed marker write, and
+any failed transition or cleanup state persistence is accounting loss: the
+owner stops and joins the monitor before attempting exact cleanup, preserves
+safe failure details, and forbids PASS.  Deliberate container removal
 transfers an in-flight role to its conservative reservation; cleaning roles and
 omitted `df` paths are never treated as zero.  Safety accounting charges
 measured bytes plus full reservations with checked arithmetic and retains the
@@ -1842,12 +1862,26 @@ observations share one validated monotone sampled high-water value serialized
 through the private session lock and persisted only on an increase or the first
 complete zero; malformed, negative, boolean or over-bound prior state fails
 closed, and incomplete observations read the peak without writing or promoting
-a reservation.  Teardown freezes that shared peak under the same lock before
-session removal with no new producer admitted, permits an already in-flight
-sample to merge only into the owner-held maximum, and uses the frozen value
-after the final-proof transition without reopening removed state.  After the
-sampler and runtime clients join, the final diagnostic takes its single
-`sampled_peak` from that owner-held maximum.  An incomplete snapshot reports
+a reservation.  Teardown takes its bounded pre-cleanup sample, fences the
+cleaning transition, keeps periodic monitoring active against conservative
+cleaning state during exact owned removal, takes a bounded post-removal
+observation while session state still exists, checks deadlines and joins the
+sampler and runtime clients, then freezes the validated shared peak under the
+session lock before credential scrubbing, final absence proof, and only then
+session-directory removal.  No sample reopens removed state; a final synthetic
+proof read is permitted only after the monitor has joined and performs no live
+resource probe.  After the sampler and runtime clients join, the final
+diagnostic takes its single `sampled_peak` from that owner-held maximum.  Phase
+refusals share one fail-closed closure operation: a failed host-location or
+capacity recheck persists `admission_closed` with a safe capacity reason
+without labeling sound accounting failed or fabricating a peak; a missing
+complete peak, reader failure or persistence failure persists
+`admission_closed`, `monitor_failed` and `accounting_lost` (within the existing
+phase transaction for a missing peak), so no producer admission gap remains and
+a prior closure is never reopened.  If closure persistence itself fails, the
+phase emits only a safe code, notifies the identity-verified live owner through
+its handled stop path, cancels and reaps the owned child, and forbids PASS;
+identity-only cleanup access remains available.  An incomplete snapshot reports
 `current=unknown`, `measured_partial_current=<bytes>`,
 `reserved_bound=<bytes>` and the conservative bound; with no complete peak it
 reports `sampled_peak=unknown` and fails closed.  Failed state reads or writes,

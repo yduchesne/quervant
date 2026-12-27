@@ -210,6 +210,9 @@ if args and args[0] == "volume":
         raise SystemExit(0)
     if sub == "rm":
         name = args[-1]
+        if marker("FAKE_RUNTIME_FAIL_VOLUME_RM_MARKER"):
+            print("volume removal failed", file=sys.stderr)
+            raise SystemExit(1)
         state["volumes"].pop(name, None)
         save(state)
         raise SystemExit(0)
@@ -4337,3 +4340,1088 @@ os.chmod(path, 0o600)
             self.assertEqual(remove_fields["current"], "unknown")
             self.assertEqual(remove_fields["residual"], "unknown")
             self.assertNotEqual(remove_fields["sampled_peak"], "unknown")
+
+
+FIXUP5_REVIEW_HEAD = "8addf3545a1e00bffc0a77b59892b3f7e29bf300"
+
+
+def load_reviewed_supervisor(base: Path):
+    text = subprocess.run(
+        [
+            "git",
+            "-C",
+            str(ROOT),
+            "show",
+            f"{FIXUP5_REVIEW_HEAD}:tests/fixture/supervisor.py",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    base.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(base, 0o700)
+    directory = private_dir(base, "reviewed-supervisor")
+    path = directory / "supervisor.py"
+    path.write_text(text, encoding="utf-8")
+    path.chmod(0o755)
+    return load_module("reviewed_fixup5_supervisor", path), path
+
+
+def load_unfenced_supervisor(base: Path):
+    """Disposable current-source copy with only the new observation fence disabled."""
+    source = SUPERVISOR_PATH.read_text(encoding="utf-8")
+    start = source.index("@contextlib.contextmanager\ndef observation_fence(")
+    end = source.index("\ndef _mark_owner_cleaning(", start)
+    replacement = '''@contextlib.contextmanager
+def observation_fence(
+    session_dir: Path,
+    *,
+    shared: bool,
+    deadline: float | None = None,
+):
+    _ = (session_dir, shared, deadline)
+    yield
+'''
+    directory = private_dir(base, "unfenced-supervisor")
+    path = directory / "supervisor.py"
+    path.write_text(source[:start] + replacement + source[end:], encoding="utf-8")
+    path.chmod(0o755)
+    return load_module("unfenced_fixup5_supervisor", path)
+
+
+class B7Fixup5Oracles(unittest.TestCase):
+    @staticmethod
+    def _budget_line(stderr: str) -> str:
+        lines = [line for line in stderr.splitlines() if line.startswith("FIXTURE_BUDGET ")]
+        if not lines:
+            raise AssertionError(f"missing FIXTURE_BUDGET line: {stderr!r}")
+        return lines[-1]
+
+    @staticmethod
+    def _budget_fields(line: str) -> dict[str, str]:
+        fields: dict[str, str] = {}
+        for token in line.split()[1:]:
+            if "=" in token:
+                key, value = token.split("=", 1)
+                fields[key] = value
+        return fields
+
+    def _seed_runtime_container(
+        self,
+        base: Path,
+        session_id: str,
+        *,
+        roles: dict[str, str],
+        volumes: dict[str, dict] | None = None,
+        mounts: dict[str, list[str]] | None = None,
+    ) -> tuple[Path, dict]:
+        runtime, runtime_env = make_fake_runtime(base)
+        containers = {}
+        for cid, role in roles.items():
+            containers[cid] = {
+                "labels": {
+                    "quervant.fixture.session": session_id,
+                    "quervant.fixture.owner": "quervant",
+                    "quervant.fixture.role": role,
+                },
+                "volume_mounts": list((mounts or {}).get(cid, [])),
+            }
+        state = {"containers": containers, "volumes": volumes or {}}
+        Path(runtime_env["FAKE_RUNTIME_STATE"]).write_text(
+            json.dumps(state), encoding="utf-8"
+        )
+        return runtime, runtime_env
+
+    def test_f1_fence_orders_live_reader_before_cleaning_and_removal(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            os.chmod(base, 0o700)
+            cap, session, work = seed_capability(
+                base,
+                admission_closed=False,
+                containers={
+                    "provider": {
+                        "id": "owned-provider",
+                        "owner_token": "owned",
+                        "image_id": "img",
+                        "started": True,
+                    },
+                    "worker": {
+                        "id": "owned-worker",
+                        "owner_token": "owned",
+                        "image_id": "img",
+                        "started": True,
+                    },
+                },
+            )
+            _runtime, runtime_env = self._seed_runtime_container(
+                base,
+                "seed-session",
+                roles={"owned-provider": "provider", "owned-worker": "worker"},
+            )
+            usage_file = base / "usage.json"
+            usage_file.write_text(
+                json.dumps(
+                    {
+                        "owned-provider": {"/data": 1000},
+                        "owned-worker": {"/tmp": 0},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            mounts = supervisor.mount_inventory("rustfs")
+            budget = supervisor.Budget(mounts, supervisor.RESERVES)
+            tracker = supervisor._SessionPeakTracker(session, budget)
+            reader = supervisor._make_usage_reader(
+                lambda: supervisor.load_state(session),
+                budget,
+                session,
+                work,
+            )
+            env = {
+                **runtime_env,
+                "FAKE_RUNTIME_DF_USAGE_FILE": str(usage_file),
+            }
+            cleaning_writes: list[int] = []
+            real_update = supervisor.update_state
+
+            def counting_update(session_dir, mutator):
+                def wrapped(payload):
+                    before = payload.get("status")
+                    mutator(payload)
+                    if payload.get("status") == "cleaning" and before != "cleaning":
+                        cleaning_writes.append(1)
+
+                return real_update(session_dir, wrapped)
+
+            with mock.patch.dict(os.environ, env, clear=False), mock.patch.object(
+                supervisor, "update_state", side_effect=counting_update
+            ):
+                monitor = supervisor.StateMonitor(
+                    budget, reader, interval=5.0, peak_tracker=tracker
+                )
+                startup = monitor.sample("startup")
+                high_peak = startup.sampled_peak_bytes
+                self.assertIsNotNone(high_peak)
+                self.assertGreaterEqual(high_peak or 0, 1_024_000)
+
+                probe_entered = threading.Event()
+                release_probe = threading.Event()
+                batch_calls: list[list[list[str]]] = []
+                real_batch = supervisor._run_runtime_batch
+
+                def gated_batch(commands, **kwargs):
+                    batch_calls.append([list(command) for command in commands])
+                    probe_entered.set()
+                    if not release_probe.wait(timeout=10):
+                        raise AssertionError("probe barrier was not released")
+                    return real_batch(commands, **kwargs)
+
+                sample_errors: list[Exception] = []
+                sample_reading: list[object] = []
+
+                def held_sample() -> None:
+                    try:
+                        sample_reading.append(monitor.sample("held"))
+                    except Exception as exc:  # noqa: BLE001
+                        sample_errors.append(exc)
+
+                try:
+                    with mock.patch.object(
+                        supervisor, "_proc_container_usage", return_value=None
+                    ), mock.patch.object(
+                        supervisor, "_run_runtime_batch", side_effect=gated_batch
+                    ):
+                        sample_thread = threading.Thread(target=held_sample)
+                        sample_thread.start()
+                        self.assertTrue(probe_entered.wait(timeout=5))
+
+                        transition_done = threading.Event()
+                        transition_result: list[dict] = []
+                        transition_errors: list[Exception] = []
+
+                        def do_transition() -> None:
+                            try:
+                                transition_result.append(
+                                    supervisor._mark_owner_cleaning(session)
+                                )
+                            except Exception as exc:  # noqa: BLE001
+                                transition_errors.append(exc)
+                            finally:
+                                transition_done.set()
+
+                        transition_thread = threading.Thread(target=do_transition)
+                        transition_thread.start()
+                        # The exclusive cleaning transition must wait for the
+                        # held shared reader and cannot remove anything yet.
+                        self.assertFalse(transition_done.wait(0.3))
+                        before_transition = json.loads(
+                            (session / "session.json").read_text(encoding="utf-8")
+                        )
+                        self.assertEqual(before_transition["status"], "active")
+                        self.assertFalse(
+                            before_transition["containers"]["provider"].get("cleaning")
+                        )
+                        release_probe.set()
+                        sample_thread.join(timeout=5)
+                        self.assertFalse(sample_thread.is_alive())
+                        self.assertTrue(transition_done.wait(timeout=5))
+                        transition_thread.join(timeout=5)
+                        self.assertEqual(sample_errors, [])
+                        self.assertEqual(transition_errors, [])
+                finally:
+                    release_probe.set()
+                    if "sample_thread" in locals():
+                        sample_thread.join(timeout=5)
+
+                self.assertEqual(len(cleaning_writes), 1)
+                self.assertEqual(len(batch_calls), 1)
+                held = sample_reading[0]
+                assert isinstance(held, supervisor.UsageReading)
+                self.assertEqual(held.current_bytes, high_peak)
+                cleaning_state = transition_result[0]
+                self.assertEqual(cleaning_state["status"], "cleaning")
+                for record in cleaning_state["containers"].values():
+                    self.assertTrue(record["cleaning"])
+
+                cleanup_failures, cleanup_ok = supervisor._cleanup_session_containers(
+                    session,
+                    "seed-session",
+                    established_state=cleaning_state,
+                )
+                self.assertEqual(cleanup_failures, [])
+                self.assertTrue(cleanup_ok)
+                runtime_state = json.loads(
+                    Path(runtime_env["FAKE_RUNTIME_STATE"]).read_text(encoding="utf-8")
+                )
+                self.assertEqual(runtime_state["containers"], {})
+                runtime_log = Path(runtime_env["FAKE_RUNTIME_LOG"]).read_text(
+                    encoding="utf-8"
+                )
+                self.assertLess(
+                    runtime_log.index("exec owned-provider df -k"),
+                    runtime_log.index("rm -f -v owned-worker"),
+                )
+                expected_reserved = (
+                    supervisor._role_conservative_reservation(budget, "provider")
+                    + supervisor._role_conservative_reservation(budget, "worker")
+                )
+                with mock.patch.object(
+                    supervisor,
+                    "_proc_container_usage",
+                    side_effect=AssertionError("cleaning role must not probe proc"),
+                ), mock.patch.object(
+                    supervisor,
+                    "_run_runtime_batch",
+                    side_effect=AssertionError("cleaning role must not spawn runtime"),
+                ):
+                    post = monitor.sample("post")
+                    snapshot = reader(deadline=None)
+                self.assertIsNone(post.current_bytes)
+                self.assertEqual(post.sampled_peak_bytes, high_peak)
+                self.assertEqual(post.reserved_bound_bytes, expected_reserved)
+                self.assertFalse(snapshot.complete)
+                self.assertEqual(snapshot.reserved["provider:reserved"], supervisor._role_conservative_reservation(budget, "provider"))
+                self.assertEqual(snapshot.reserved["worker:reserved"], supervisor._role_conservative_reservation(budget, "worker"))
+                self.assertEqual(set(snapshot.measured), {"host_bootstrap"})
+                self.assertEqual(tracker.peak(), high_peak)
+
+    def test_f1_fence_negative_control_without_fence_reaches_monitor_loss(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            os.chmod(base, 0o700)
+            unfenced = load_unfenced_supervisor(base)
+            cap, session, work = seed_capability(
+                base / "seed",
+                admission_closed=False,
+                containers={
+                    "provider": {
+                        "id": "owned-provider",
+                        "owner_token": "owned",
+                        "image_id": "img",
+                        "started": True,
+                    }
+                },
+            )
+            _runtime, runtime_env = self._seed_runtime_container(
+                base / "seed",
+                "seed-session",
+                roles={"owned-provider": "provider"},
+            )
+            usage_file = base / "usage.json"
+            usage_file.write_text(
+                json.dumps({"owned-provider": {"/data": 0}}), encoding="utf-8"
+            )
+            mounts = unfenced.mount_inventory("rustfs")
+            budget = unfenced.Budget(mounts, unfenced.RESERVES)
+            reader = unfenced._make_usage_reader(
+                lambda: unfenced.load_state(session), budget, session, work
+            )
+            failure_marker = base / "df-fail"
+            env = {
+                **runtime_env,
+                "FAKE_RUNTIME_DF_USAGE_FILE": str(usage_file),
+                "FAKE_RUNTIME_DF_FAIL_MARKER": str(failure_marker),
+            }
+            probe_entered = threading.Event()
+            release_probe = threading.Event()
+            real_batch = unfenced._run_runtime_batch
+
+            def gated_batch(commands, **kwargs):
+                probe_entered.set()
+                if not release_probe.wait(timeout=10):
+                    raise AssertionError("probe barrier was not released")
+                return real_batch(commands, **kwargs)
+
+            errors: list[Exception] = []
+
+            def held_sample() -> None:
+                try:
+                    reader(deadline=None)
+                except Exception as exc:  # noqa: BLE001
+                    errors.append(exc)
+
+            try:
+                with mock.patch.dict(os.environ, env, clear=False), mock.patch.object(
+                    unfenced, "_proc_container_usage", return_value=None
+                ), mock.patch.object(
+                    unfenced, "_run_runtime_batch", side_effect=gated_batch
+                ):
+                    thread = threading.Thread(target=held_sample)
+                    thread.start()
+                    self.assertTrue(probe_entered.wait(timeout=5))
+                    cleaning_state = unfenced._mark_owner_cleaning(session)
+                    self.assertEqual(cleaning_state["status"], "cleaning")
+                    cleanup_failures, cleanup_ok = unfenced._cleanup_session_containers(
+                        session,
+                        "seed-session",
+                        established_state=cleaning_state,
+                    )
+                    self.assertEqual(cleanup_failures, [])
+                    self.assertTrue(cleanup_ok)
+                    failure_marker.write_text("x", encoding="utf-8")
+                    release_probe.set()
+                    thread.join(timeout=5)
+                    self.assertFalse(thread.is_alive())
+            finally:
+                release_probe.set()
+                if "thread" in locals():
+                    thread.join(timeout=5)
+            self.assertEqual(len(errors), 1)
+            self.assertIsInstance(errors[0], unfenced.FixtureError)
+            self.assertEqual(errors[0].reason, "MONITOR_LOST_ACCOUNTING")
+            runtime_log = Path(runtime_env["FAKE_RUNTIME_LOG"]).read_text(
+                encoding="utf-8"
+            )
+            self.assertLess(
+                runtime_log.index("rm -f -v owned-provider"),
+                runtime_log.index("exec owned-provider df -k"),
+            )
+
+    def test_f1_outer_owner_pass_high_peak_and_established_cleaning_snapshot(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            os.chmod(base, 0o700)
+            usage_file = base / "usage.json"
+            child = write_child_script(
+                base / "child.py",
+                f"""import json, os, sys, time
+from pathlib import Path
+sys.path.insert(0, os.environ["ROOT_QA"])
+from test_fixup_oracles import write_staged_pass
+session = os.environ["QUERVANT_FIXTURE_SESSION_ID"]
+session_dir = Path(os.environ["QUERVANT_FIXTURE_SESSION_DIR"])
+state = {{"containers": {{"owned-provider": {{
+    "labels": {{"quervant.fixture.session": session, "quervant.fixture.owner": "quervant", "quervant.fixture.role": "provider"}},
+    "volume_mounts": [],
+}}}}, "volumes": {{}}}}
+Path(os.environ["FAKE_RUNTIME_STATE"]).write_text(json.dumps(state), encoding="utf-8")
+Path(os.environ["FAKE_RUNTIME_DF_USAGE_FILE"]).write_text(json.dumps({{"owned-provider": {{"/data": 1000}}}}), encoding="utf-8")
+state_path = session_dir / "session.json"
+payload = json.loads(state_path.read_text(encoding="utf-8"))
+payload.setdefault("containers", {{}})["provider"] = {{
+    "id": "owned-provider",
+    "owner_token": "owned",
+    "image_id": "img",
+    "started": True,
+}}
+state_path.write_text(json.dumps(payload, separators=(",", ":"), sort_keys=True) + "\\n", encoding="utf-8")
+os.chmod(state_path, 0o600)
+write_staged_pass(os.environ["QUERVANT_FIXTURE_STAGE_DIR"], [("case_one", "PASS"), ("case_two", "PASS")])
+time.sleep(1.3)
+""",
+            )
+            observed_cleaning: list[tuple[str, bool]] = []
+            order: list[str] = []
+            real_cleanup = supervisor._cleanup_session_containers
+            real_stop_join = supervisor.StateMonitor.stop_and_join
+            real_sample = supervisor.StateMonitor.sample
+            real_rmtree = supervisor.shutil.rmtree
+
+            def checking_cleanup(session_dir, session_id, **kwargs):
+                state = supervisor.load_state(Path(session_dir))
+                observed_cleaning.append(
+                    (
+                        str(state.get("status")),
+                        all(
+                            isinstance(record, dict) and record.get("cleaning") is True
+                            for record in state.get("containers", {}).values()
+                        ),
+                    )
+                )
+                return real_cleanup(session_dir, session_id, **kwargs)
+
+            def recording_join(self, *args, **kwargs):
+                order.append("join")
+                return real_stop_join(self, *args, **kwargs)
+
+            def recording_sample(self, label, **kwargs):
+                order.append(f"sample:{label}")
+                return real_sample(self, label, **kwargs)
+
+            def recording_rmtree(*args, **kwargs):
+                order.append("rmtree")
+                return real_rmtree(*args, **kwargs)
+
+            with mock.patch.object(
+                supervisor, "_cleanup_session_containers", side_effect=checking_cleanup
+            ), mock.patch.object(
+                supervisor.StateMonitor, "stop_and_join", recording_join
+            ), mock.patch.object(
+                supervisor.StateMonitor, "sample", recording_sample
+            ), mock.patch.object(
+                supervisor.shutil, "rmtree", side_effect=recording_rmtree
+            ):
+                rc, art, env, stderr = _run_inprocess_supervisor(
+                    base,
+                    [sys.executable, str(child)],
+                    profile="rustfs",
+                    extra_env={
+                        "ROOT_QA": str(ROOT / "tests" / "qa"),
+                        "FAKE_RUNTIME_DF_USAGE_FILE": str(usage_file),
+                    },
+                )
+            self.assertEqual(rc, 0, stderr)
+            result = read_result(art)
+            self.assertEqual(result["outcome"], "PASS")
+            cases = json.loads((art / "cases.json").read_text(encoding="utf-8"))["cases"]
+            self.assertEqual(
+                [(case["id"], case["status"]) for case in cases],
+                [("case_one", "PASS"), ("case_two", "PASS")],
+            )
+            self.assertEqual(observed_cleaning, [("cleaning", True)])
+            self.assertIn("sample:post-cleanup", order)
+            self.assertNotIn("sample:final-teardown", order)
+            self.assertLess(order.index("sample:post-cleanup"), order.index("join"))
+            self.assertLess(order.index("join"), order.index("rmtree"))
+            fields = self._budget_fields(self._budget_line(stderr))
+            self.assertEqual(fields["current"], "0")
+            self.assertEqual(fields["residual"], "0")
+            self.assertGreaterEqual(int(fields["sampled_peak"]), 1_024_000)
+            runtime_state = json.loads(
+                Path(env["FAKE_RUNTIME_STATE"]).read_text(encoding="utf-8")
+            )
+            self.assertEqual(runtime_state["containers"], {})
+            self.assertFalse(list((base / "host").glob("quervant-session-*")))
+
+    def test_f1_transition_write_failure_stops_monitor_before_cleanup(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            os.chmod(base, 0o700)
+            child = write_child_script(
+                base / "child.py",
+                """import json, os, sys
+from pathlib import Path
+sys.path.insert(0, os.environ["ROOT_QA"])
+from test_fixup_oracles import write_staged_pass
+session = os.environ["QUERVANT_FIXTURE_SESSION_ID"]
+session_dir = Path(os.environ["QUERVANT_FIXTURE_SESSION_DIR"])
+state = {"containers": {"owned-provider": {
+    "labels": {"quervant.fixture.session": session, "quervant.fixture.owner": "quervant", "quervant.fixture.role": "provider"},
+    "volume_mounts": [],
+}}, "volumes": {}}
+Path(os.environ["FAKE_RUNTIME_STATE"]).write_text(json.dumps(state), encoding="utf-8")
+state_path = session_dir / "session.json"
+payload = json.loads(state_path.read_text(encoding="utf-8"))
+payload.setdefault("containers", {})["provider"] = {
+    "id": "owned-provider",
+    "owner_token": "owned",
+    "image_id": "img",
+    "started": True,
+}
+state_path.write_text(json.dumps(payload, separators=(",", ":"), sort_keys=True) + "\\n", encoding="utf-8")
+os.chmod(state_path, 0o600)
+write_staged_pass(os.environ["QUERVANT_FIXTURE_STAGE_DIR"], [("case_one", "PASS")])
+""",
+            )
+            order: list[str] = []
+            real_update = supervisor.update_state
+            real_cleanup = supervisor._cleanup_session_containers
+            real_stop_join = supervisor.StateMonitor.stop_and_join
+
+            def failing_transition_update(session_dir, mutator):
+                def wrapped(payload):
+                    before = payload.get("status")
+                    mutator(payload)
+                    if payload.get("status") == "cleaning" and before != "cleaning":
+                        order.append("transition")
+                        raise OSError("injected cleaning transition write failure")
+
+                return real_update(session_dir, wrapped)
+
+            def recording_cleanup(*args, **kwargs):
+                order.append("cleanup")
+                return real_cleanup(*args, **kwargs)
+
+            def recording_join(self, *args, **kwargs):
+                order.append("join")
+                return real_stop_join(self, *args, **kwargs)
+
+            with mock.patch.object(
+                supervisor, "update_state", side_effect=failing_transition_update
+            ), mock.patch.object(
+                supervisor, "_cleanup_session_containers", side_effect=recording_cleanup
+            ), mock.patch.object(
+                supervisor.StateMonitor, "stop_and_join", recording_join
+            ):
+                rc, art, env, stderr = _run_inprocess_supervisor(
+                    base,
+                    [sys.executable, str(child)],
+                    profile="rustfs",
+                    extra_env={"ROOT_QA": str(ROOT / "tests" / "qa")},
+                )
+            self.assertNotEqual(rc, 0, stderr)
+            result = read_result(art)
+            self.assertEqual(result["outcome"], "ENVIRONMENT_FAILURE")
+            self.assertIn("transition", order)
+            self.assertIn("join", order)
+            self.assertIn("cleanup", order)
+            self.assertLess(order.index("join"), order.index("cleanup"))
+            self.assertIn("MONITOR_FAILED", stderr)
+            self.assertNotIn("cleanup verified", stderr)
+            fields = self._budget_fields(self._budget_line(stderr))
+            self.assertEqual(fields["current"], "unknown")
+            self.assertEqual(fields["residual"], "unknown")
+            runtime_state = json.loads(
+                Path(env["FAKE_RUNTIME_STATE"]).read_text(encoding="utf-8")
+            )
+            self.assertEqual(runtime_state["containers"], {})
+            sessions = list((base / "host").glob("quervant-session-*"))
+            self.assertTrue(sessions)
+            state = json.loads((sessions[0] / "session.json").read_text(encoding="utf-8"))
+            self.assertTrue(state["admission_closed"])
+            self.assertTrue(state["monitor_failed"])
+            self.assertTrue(state["accounting_lost"])
+            self.assertIn(
+                "cleaning transition failed", state.get("cleanup_failures", [])
+            )
+
+    def test_f1_stop_residual_volume_keeps_cleaning_reservation_and_preserves_other_role(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            os.chmod(base, 0o700)
+            cap, session, work = seed_capability(
+                base,
+                admission_closed=False,
+                containers={
+                    "provider": {
+                        "id": "owned-provider",
+                        "owner_token": "owned-token",
+                        "image_id": "img",
+                        "started": True,
+                    },
+                    "worker": {
+                        "id": "other-worker",
+                        "owner_token": "other-token",
+                        "image_id": "img",
+                        "started": True,
+                    },
+                },
+            )
+            _runtime, runtime_env = self._seed_runtime_container(
+                base,
+                "seed-session",
+                roles={"owned-provider": "provider", "other-worker": "worker"},
+                volumes={
+                    "owned-vol": {
+                        "labels": {
+                            "quervant.fixture.session": "seed-session",
+                            "quervant.fixture.owner": "quervant",
+                        }
+                    },
+                    "external-vol": {"labels": {"external": "keep"}},
+                },
+                mounts={"owned-provider": ["owned-vol"]},
+            )
+            failure_marker = base / "fail-volume-rm"
+            failure_marker.write_text("x", encoding="utf-8")
+            with mock.patch.dict(
+                os.environ,
+                {
+                    **runtime_env,
+                    "FAKE_RUNTIME_FAIL_VOLUME_RM_MARKER": str(failure_marker),
+                },
+                clear=False,
+            ):
+                result = supervisor._stop_owned_containers_inner(
+                    cap, owner_token="owned-token"
+                )
+            self.assertFalse(result["ok"])
+            self.assertIn("owned-vol", result["residual"]["volumes"])
+            runtime_state = json.loads(
+                Path(runtime_env["FAKE_RUNTIME_STATE"]).read_text(encoding="utf-8")
+            )
+            self.assertNotIn("owned-provider", runtime_state["containers"])
+            self.assertIn("other-worker", runtime_state["containers"])
+            self.assertIn("external-vol", runtime_state["volumes"])
+            self.assertIn("owned-vol", runtime_state["volumes"])
+            state = json.loads((session / "session.json").read_text(encoding="utf-8"))
+            provider = state["containers"]["provider"]
+            worker = state["containers"]["worker"]
+            self.assertTrue(provider["cleaning"])
+            self.assertNotIn("cleaning", worker)
+            budget = supervisor.Budget(
+                [supervisor.MountSpec("provider", "/data", 10_000, 16, "p-data")],
+                {},
+                ceiling=10_000,
+            )
+            reader = supervisor._make_usage_reader(
+                lambda: state, budget, session, work
+            )
+            with mock.patch.object(
+                supervisor,
+                "_proc_container_usage",
+                side_effect=AssertionError("cleaning residual role must not probe proc"),
+            ), mock.patch.object(
+                supervisor,
+                "_run_runtime_batch",
+                side_effect=AssertionError("cleaning residual role must not spawn runtime"),
+            ):
+                snapshot = reader(deadline=None)
+            self.assertFalse(snapshot.complete)
+            self.assertEqual(snapshot.reserved["provider:reserved"], 10_000)
+            self.assertNotIn("provider:/data", snapshot.measured)
+            self.assertNotIn("worker:reserved", snapshot.reserved)
+
+    def test_f1_partial_start_cleanup_uses_fenced_cleaning_transition(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            os.chmod(base, 0o700)
+            cap, session, work = seed_capability(
+                base, admission_closed=False, containers={}
+            )
+            _runtime, runtime_env = make_fake_runtime(base)
+            graph = private_dir(base, "graph")
+            run_root = private_dir(base, "run")
+            events: list[str] = []
+            real_update = supervisor.update_state
+            real_remove = supervisor._remove_owned_resources
+
+            def observing_update(session_dir, mutator):
+                def wrapped(payload):
+                    mutator(payload)
+                    containers = payload.get("containers", {})
+                    if any(
+                        isinstance(record, dict) and record.get("cleaning") is True
+                        for record in containers.values()
+                    ):
+                        events.append("cleaning")
+
+                return real_update(session_dir, wrapped)
+
+            def observing_remove(*args, **kwargs):
+                events.append("remove")
+                return real_remove(*args, **kwargs)
+
+            with mock.patch.dict(
+                os.environ,
+                {
+                    **runtime_env,
+                    "FAKE_RUNTIME_GRAPH_ROOT": str(graph),
+                    "FAKE_RUNTIME_RUN_ROOT": str(run_root),
+                },
+                clear=False,
+            ), mock.patch.object(
+                supervisor, "_load_host_locations", return_value=([], {})
+            ), mock.patch.object(
+                supervisor, "_verify_cargo_environment"
+            ), mock.patch.object(
+                supervisor, "_recheck_host_locations"
+            ), mock.patch.object(
+                supervisor, "update_state", side_effect=observing_update
+            ), mock.patch.object(
+                supervisor, "_remove_owned_resources", side_effect=observing_remove
+            ):
+                with self.assertRaises(supervisor.FixtureError):
+                    supervisor._start_provider_and_worker(
+                        cap,
+                        env_out=work / "fixture.env",
+                        start_provider=True,
+                    )
+            self.assertIn("cleaning", events)
+            self.assertIn("remove", events)
+            self.assertLess(events.index("cleaning"), events.index("remove"))
+            runtime_state = json.loads(
+                Path(runtime_env["FAKE_RUNTIME_STATE"]).read_text(encoding="utf-8")
+            )
+            self.assertEqual(runtime_state["containers"], {})
+            state = json.loads((session / "session.json").read_text(encoding="utf-8"))
+            self.assertEqual(state["containers"], {})
+
+    def test_f1_failed_read_releases_fence_and_deadline_bounds_fence_wait(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            os.chmod(base, 0o700)
+            cap, session, work = seed_capability(
+                base,
+                admission_closed=False,
+                containers={
+                    "provider": {
+                        "id": "owned-provider",
+                        "owner_token": "owned",
+                        "image_id": "img",
+                        "started": True,
+                    }
+                },
+            )
+            _runtime, runtime_env = self._seed_runtime_container(
+                base,
+                "seed-session",
+                roles={"owned-provider": "provider"},
+            )
+            budget = supervisor.Budget(
+                [supervisor.MountSpec("provider", "/tmp", 100_000, 16, "p-tmp")],
+                {},
+                ceiling=100_000,
+            )
+            reader = supervisor._make_usage_reader(
+                lambda: supervisor.load_state(session), budget, session, work
+            )
+            failure_marker = base / "df-fail"
+            env = {
+                **runtime_env,
+                "FAKE_RUNTIME_DF_USAGE_FILE": str(base / "usage.json"),
+                "FAKE_RUNTIME_DF_FAIL_MARKER": str(failure_marker),
+            }
+            (base / "usage.json").write_text(
+                json.dumps({"owned-provider": {"/tmp": 0}}), encoding="utf-8"
+            )
+            with mock.patch.dict(os.environ, env, clear=False):
+                failure_marker.write_text("x", encoding="utf-8")
+                with mock.patch.object(
+                    supervisor, "_proc_container_usage", return_value=None
+                ):
+                    with self.assertRaises(supervisor.FixtureError) as caught:
+                        reader(deadline=None)
+                self.assertEqual(caught.exception.reason, "MONITOR_LOST_ACCOUNTING")
+                failure_marker.unlink()
+                with mock.patch.object(
+                    supervisor, "_proc_container_usage", return_value=None
+                ):
+                    recovered = reader(deadline=None)
+                self.assertTrue(recovered.complete)
+
+                errors: list[Exception] = []
+                with supervisor.observation_fence(session, shared=False):
+                    def timed_reader() -> None:
+                        try:
+                            reader(deadline=time.monotonic() + 0.15)
+                        except Exception as exc:  # noqa: BLE001
+                            errors.append(exc)
+
+                    thread = threading.Thread(target=timed_reader)
+                    thread.start()
+                    thread.join(timeout=3)
+                    self.assertFalse(thread.is_alive())
+                self.assertEqual(len(errors), 1)
+                self.assertIsInstance(errors[0], supervisor.FixtureError)
+                self.assertEqual(errors[0].reason, "MONITOR_DEADLINE_MISSED")
+                with mock.patch.object(
+                    supervisor, "_proc_container_usage", return_value=None
+                ):
+                    after_release = reader(deadline=time.monotonic() + 2.0)
+                self.assertTrue(after_release.complete)
+
+    def test_f2_phase_refusals_close_admission_and_positive_control(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            os.chmod(base, 0o700)
+            # Healthy positive control: complete observation admits the next launch.
+            healthy_cap, healthy_session, _work = seed_capability(
+                base / "healthy", admission_closed=False, containers={}
+            )
+            with mock.patch.object(
+                supervisor, "_load_host_locations", return_value=([], {})
+            ), mock.patch.object(
+                supervisor, "_verify_cargo_environment"
+            ), mock.patch.object(supervisor, "_recheck_host_locations"):
+                self.assertEqual(supervisor._phase_check(healthy_cap, "healthy"), 0)
+            healthy_state = json.loads(
+                (healthy_session / "session.json").read_text(encoding="utf-8")
+            )
+            self.assertFalse(healthy_state.get("admission_closed"))
+            self.assertIn("sampled_peak", healthy_state)
+            marker = base / "healthy-marker"
+            self.assertEqual(
+                supervisor._guarded_exec(
+                    healthy_cap,
+                    [
+                        sys.executable,
+                        "-c",
+                        f"open({str(marker)!r}, 'w').write('ran')",
+                    ],
+                ),
+                0,
+            )
+            self.assertTrue(marker.exists())
+
+            # No-peak refusal closes admission, records accounting loss, and
+            # denies a second producer without losing cleanup access.
+            no_peak_cap, no_peak_session, _ = seed_capability(
+                base / "no-peak",
+                admission_closed=False,
+                containers={
+                    "provider": {
+                        "id": "owned-provider",
+                        "owner_token": "owned",
+                        "cleaning": True,
+                    }
+                },
+            )
+            with mock.patch.object(
+                supervisor, "_load_host_locations", return_value=([], {})
+            ), mock.patch.object(
+                supervisor, "_verify_cargo_environment"
+            ), mock.patch.object(supervisor, "_recheck_host_locations"):
+                stderr_no_peak = io.StringIO()
+                with contextlib.redirect_stderr(stderr_no_peak):
+                    rc_no_peak = supervisor._phase_check(no_peak_cap, "no-peak")
+            self.assertEqual(rc_no_peak, 2)
+            self.assertIn("MONITOR_LOST_ACCOUNTING", stderr_no_peak.getvalue())
+            no_peak_state = json.loads(
+                (no_peak_session / "session.json").read_text(encoding="utf-8")
+            )
+            self.assertTrue(no_peak_state["admission_closed"])
+            self.assertTrue(no_peak_state["monitor_failed"])
+            self.assertTrue(no_peak_state["accounting_lost"])
+            self.assertEqual(
+                no_peak_state["admission_reason"], "MONITOR_LOST_ACCOUNTING"
+            )
+            denied_marker = base / "denied-no-peak"
+            with self.assertRaises(supervisor.FixtureError) as denied:
+                supervisor._guarded_exec(
+                    no_peak_cap,
+                    [
+                        sys.executable,
+                        "-c",
+                        f"open({str(denied_marker)!r}, 'w').write('ran')",
+                    ],
+                )
+            self.assertEqual(denied.exception.reason, "ADMISSION_CLOSED")
+            self.assertFalse(denied_marker.exists())
+            runtime, rt_env = make_fake_runtime(private_dir(base, "no-peak-clean"))
+            with mock.patch.dict(os.environ, rt_env, clear=False):
+                cleanup = supervisor.verify_cleanup(no_peak_cap)
+            self.assertTrue(cleanup["ok"])
+            self.assertEqual(cleanup["residual"], {"containers": [], "volumes": []})
+
+            # Capacity recheck refusal closes admission with a capacity reason
+            # but does not fabricate a peak or label sound accounting failed.
+            capacity_cap, capacity_session, _ = seed_capability(
+                base / "capacity", admission_closed=False, containers={}
+            )
+            with mock.patch.object(
+                supervisor, "_load_host_locations", return_value=([], {})
+            ), mock.patch.object(
+                supervisor, "_verify_cargo_environment"
+            ), mock.patch.object(
+                supervisor,
+                "_recheck_host_locations",
+                side_effect=supervisor.CapacityError("injected capacity refusal"),
+            ):
+                stderr_capacity = io.StringIO()
+                with contextlib.redirect_stderr(stderr_capacity):
+                    rc_capacity = supervisor._phase_check(capacity_cap, "capacity")
+            self.assertEqual(rc_capacity, 2)
+            self.assertIn("CAPACITY_UNAVAILABLE", stderr_capacity.getvalue())
+            capacity_state = json.loads(
+                (capacity_session / "session.json").read_text(encoding="utf-8")
+            )
+            self.assertTrue(capacity_state["admission_closed"])
+            self.assertEqual(
+                capacity_state["admission_reason"], "CAPACITY_UNAVAILABLE"
+            )
+            self.assertFalse(capacity_state["monitor_failed"])
+            self.assertFalse(capacity_state["accounting_lost"])
+            self.assertNotIn("sampled_peak", capacity_state)
+            capacity_marker = base / "denied-capacity"
+            with self.assertRaises(supervisor.FixtureError) as denied_capacity:
+                supervisor._guarded_exec(
+                    capacity_cap,
+                    [
+                        sys.executable,
+                        "-c",
+                        f"open({str(capacity_marker)!r}, 'w').write('ran')",
+                    ],
+                )
+            self.assertEqual(denied_capacity.exception.reason, "ADMISSION_CLOSED")
+            self.assertFalse(capacity_marker.exists())
+            runtime_c, rt_env_c = make_fake_runtime(private_dir(base, "capacity-clean"))
+            with mock.patch.dict(os.environ, rt_env_c, clear=False):
+                cleanup_capacity = supervisor.verify_cleanup(capacity_cap)
+            self.assertTrue(cleanup_capacity["ok"])
+
+            # Prior closure remains closed and is not downgraded.
+            supervisor._apply_phase_admission_closure(
+                capacity_state, "MONITOR_LOST_ACCOUNTING", accounting_lost=True
+            )
+            self.assertTrue(capacity_state["admission_closed"])
+            self.assertEqual(capacity_state["admission_reason"], "CAPACITY_UNAVAILABLE")
+            self.assertTrue(capacity_state["monitor_failed"])
+            self.assertTrue(capacity_state["accounting_lost"])
+
+            # Disposable pre-fix control: the reviewed source returns the same
+            # phase failures without closing admission, so the next launch runs.
+            reviewed, _reviewed_path = load_reviewed_supervisor(base / "reviewed")
+            for label, inject_capacity in (("no-peak", False), ("capacity", True)):
+                pre_cap, pre_session, _pre_work = seed_capability(
+                    base / f"pre-{label}",
+                    admission_closed=False,
+                    containers=(
+                        {}
+                        if inject_capacity
+                        else {
+                            "provider": {
+                                "id": "owned-provider",
+                                "owner_token": "owned",
+                                "cleaning": True,
+                            }
+                        }
+                    ),
+                )
+                with mock.patch.object(
+                    reviewed, "_load_host_locations", return_value=([], {})
+                ), mock.patch.object(
+                    reviewed, "_verify_cargo_environment"
+                ), mock.patch.object(
+                    reviewed,
+                    "_recheck_host_locations",
+                    side_effect=(
+                        reviewed.CapacityError("injected capacity refusal")
+                        if inject_capacity
+                        else None
+                    ),
+                ):
+                    stderr_pre = io.StringIO()
+                    with contextlib.redirect_stderr(stderr_pre):
+                        rc_pre = reviewed._phase_check(pre_cap, f"pre-{label}")
+                self.assertEqual(rc_pre, 2, stderr_pre.getvalue())
+                pre_state = json.loads(
+                    (pre_session / "session.json").read_text(encoding="utf-8")
+                )
+                self.assertFalse(pre_state.get("admission_closed"))
+                pre_marker = base / f"pre-marker-{label}"
+                self.assertEqual(
+                    reviewed._guarded_exec(
+                        pre_cap,
+                        [
+                            sys.executable,
+                            "-c",
+                            f"open({str(pre_marker)!r}, 'w').write('ran')",
+                        ],
+                    ),
+                    0,
+                )
+                self.assertTrue(pre_marker.exists())
+
+    def test_f2_phase_closure_persistence_failure_forces_owner_stop_and_reap(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            os.chmod(base, 0o700)
+            child_pid_file = base / "child.pid"
+            after_phase = base / "after-phase"
+            ready = base / "ready"
+            child = write_child_script(
+                base / "child.py",
+                f"""import json, os, sys, time
+from pathlib import Path
+from unittest import mock
+sys.path.insert(0, str(Path(os.environ["QUERVANT_FIXTURE_CHECKOUT"]) / "tests" / "fixture"))
+import supervisor
+Path({str(child_pid_file)!r}).write_text(str(os.getpid()), encoding="utf-8")
+session = os.environ["QUERVANT_FIXTURE_SESSION_ID"]
+session_dir = Path(os.environ["QUERVANT_FIXTURE_SESSION_DIR"])
+runtime_state = {{"containers": {{"owned-provider": {{
+    "labels": {{"quervant.fixture.session": session, "quervant.fixture.owner": "quervant", "quervant.fixture.role": "provider"}},
+    "volume_mounts": [],
+}}}}, "volumes": {{}}}}
+Path(os.environ["FAKE_RUNTIME_STATE"]).write_text(json.dumps(runtime_state), encoding="utf-8")
+state_path = session_dir / "session.json"
+payload = json.loads(state_path.read_text(encoding="utf-8"))
+payload.setdefault("containers", {{}})["provider"] = {{
+    "id": "owned-provider",
+    "owner_token": "owned",
+    "image_id": "img",
+    "started": True,
+    "cleaning": True,
+}}
+state_path.write_text(json.dumps(payload, separators=(",", ":"), sort_keys=True) + "\\n", encoding="utf-8")
+os.chmod(state_path, 0o600)
+stage = Path(os.environ["QUERVANT_FIXTURE_STAGE_DIR"])
+result_path = stage / "result.json"
+result_path.write_text(json.dumps({{"version": 1, "outcome": "PASS", "exit_code": 0, "reason_code": "PASSED"}}, separators=(",", ":")) + "\\n", encoding="utf-8")
+os.chmod(result_path, 0o600)
+Path({str(ready)!r}).write_text("ready", encoding="utf-8")
+real_update = supervisor.update_state
+real_write = supervisor.write_private_json
+def fail_closure_write(path, payload, **kwargs):
+    if payload.get("admission_closed"):
+        raise OSError("injected phase closure write failure")
+    return real_write(path, payload, **kwargs)
+def fail_closure_update(session_dir, mutator):
+    def wrapped(payload):
+        was_closed = bool(payload.get("admission_closed"))
+        mutator(payload)
+        if payload.get("admission_closed") and not was_closed:
+            raise OSError("injected phase closure write failure")
+    return real_update(session_dir, wrapped)
+with mock.patch.object(supervisor, "update_state", side_effect=fail_closure_update), mock.patch.object(supervisor, "write_private_json", side_effect=fail_closure_write), mock.patch.object(supervisor, "_load_host_locations", return_value=([], {{}})), mock.patch.object(supervisor, "_verify_cargo_environment"), mock.patch.object(supervisor, "_recheck_host_locations", side_effect=supervisor.CapacityError("injected closure failure")):
+    try:
+        supervisor._phase_check(os.environ["QUERVANT_FIXTURE_CAPABILITY"], "closure-fail")
+    except Exception:
+        pass
+time.sleep(20)
+Path({str(after_phase)!r}).write_text("ran", encoding="utf-8")
+""",
+            )
+            fail_rm = base / "fail-rm"
+            fail_rm.write_text("x", encoding="utf-8")
+            proc, art, env = run_supervisor(
+                base,
+                [sys.executable, str(child)],
+                extra_env={
+                    "FAKE_RUNTIME_FAIL_RM_MARKER": str(fail_rm),
+                },
+                timeout=40,
+            )
+            rc, stderr = proc.returncode, proc.stderr
+            self.assertNotEqual(rc, 0, stderr)
+            self.assertTrue(ready.exists())
+            self.assertEqual(child_pid_file.read_text(encoding="utf-8").strip().isdigit(), True)
+            child_pid = int(child_pid_file.read_text(encoding="utf-8"))
+            with self.assertRaises(ProcessLookupError):
+                os.kill(child_pid, 0)
+            self.assertFalse(after_phase.exists())
+            self.assertIn("ADMISSION_CLOSURE_FAILED", stderr)
+            result = read_result(art)
+            self.assertNotEqual(result["outcome"], "PASS")
+            self.assertNotIn("cleanup verified", stderr)
+            fields = self._budget_fields(self._budget_line(stderr))
+            self.assertEqual(fields["current"], "unknown")
+            self.assertEqual(fields["residual"], "unknown")
+            runtime_state = json.loads(
+                Path(env["FAKE_RUNTIME_STATE"]).read_text(encoding="utf-8")
+            )
+            self.assertIn("owned-provider", runtime_state["containers"])
