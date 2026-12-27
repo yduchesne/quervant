@@ -2318,6 +2318,30 @@ def _without_producer_admission():
         _runtime_thread_local.admission_capability = previous
 
 
+OWNER_TOKEN_LABEL = "quervant.fixture.owner-token"
+_OWNER_TOKEN_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}")
+
+
+def _valid_owner_token(value: Any) -> bool:
+    return isinstance(value, str) and bool(_OWNER_TOKEN_RE.fullmatch(value))
+
+
+def _require_owner_token(owner_token: Any) -> str:
+    if not _valid_owner_token(owner_token):
+        raise FixtureError(
+            "OWNER_TOKEN_INVALID",
+            "token-scoped cleanup requires a valid owner token",
+        )
+    return str(owner_token)
+
+
+def _classify_owner_token_labels(labels: Mapping[str, Any], requested: str) -> str:
+    raw = labels.get(OWNER_TOKEN_LABEL)
+    if not _valid_owner_token(raw):
+        return "unknown"
+    return "match" if raw == requested else "different"
+
+
 def _label_filter(session_id: str) -> list[str]:
     return ["--filter", f"label=quervant.fixture.session={session_id}"]
 
@@ -2447,7 +2471,8 @@ def _inspect_container_identity(
     *,
     expected_role: str | None = None,
     expected_image_id: str | None = None,
-) -> tuple[dict[str, Any], list[str]]:
+    requested_owner_token: str | None = None,
+) -> tuple[dict[str, Any], list[str], str | None]:
     completed = _run_runtime(["inspect", container_id], check=False)
     if completed.returncode != 0:
         raise FixtureError(
@@ -2495,7 +2520,11 @@ def _inspect_container_identity(
             "container image identity does not match the recorded owner",
         )
     volumes = _container_volume_names(config)
-    return config, volumes
+    token_class = None
+    if requested_owner_token is not None:
+        requested_owner_token = _require_owner_token(requested_owner_token)
+        token_class = _classify_owner_token_labels(labels, requested_owner_token)
+    return config, volumes, token_class
 
 
 def _stale_session_root() -> Path:
@@ -3885,11 +3914,31 @@ def _verify_container_runtime(
     expected_memory: int,
     ro_binds: Sequence[tuple[str, str]],
     expected_tmpdir: str | None = None,
+    expected_session_id: str | None = None,
+    expected_owner_token: str | None = None,
 ) -> dict[str, Any]:
     config = _inspect_container_config(runtime, container_id)
     labels = config.get("Config", {}).get("Labels") or {}
     if labels.get("quervant.fixture.role") != role:
         raise FixtureError("RUNTIME_LAYOUT_MISMATCH", "fixture container label identity is invalid")
+    if expected_session_id is not None:
+        if (
+            labels.get("quervant.fixture.session") != expected_session_id
+            or labels.get("quervant.fixture.owner") != "quervant"
+        ):
+            raise FixtureError(
+                "RUNTIME_LAYOUT_MISMATCH",
+                "fixture container session or owner label identity is invalid",
+            )
+    if expected_owner_token is not None:
+        if (
+            not _valid_owner_token(expected_owner_token)
+            or labels.get(OWNER_TOKEN_LABEL) != expected_owner_token
+        ):
+            raise FixtureError(
+                "RUNTIME_LAYOUT_MISMATCH",
+                "fixture container owner token label identity is invalid",
+            )
     image_id = config.get("Image")
     if not isinstance(image_id, str) or image_id != expected_image_id:
         raise FixtureError("RUNTIME_LAYOUT_MISMATCH", "fixture container image digest changed")
@@ -4073,6 +4122,7 @@ def _provider_args(
     port: int,
     env_file: Path,
     expected_caps: Mapping[str, int],
+    owner_token: str,
 ) -> list[str]:
     runtime = _runtime_is_podman()
     args = [
@@ -4103,6 +4153,8 @@ def _provider_args(
         "quervant.fixture.role=provider",
         "-l",
         "quervant.fixture.owner=quervant",
+        "-l",
+        f"{OWNER_TOKEN_LABEL}={_require_owner_token(owner_token)}",
     ]
     if runtime:
         args.append("--read-only-tmpfs=false")
@@ -4139,6 +4191,7 @@ def _worker_args(
     provider_container: str | None,
     env_file: Path,
     expected_caps: Mapping[str, int],
+    owner_token: str,
 ) -> list[str]:
     runtime = _runtime_is_podman()
     args = [
@@ -4167,6 +4220,8 @@ def _worker_args(
         "quervant.fixture.role=worker",
         "-l",
         "quervant.fixture.owner=quervant",
+        "-l",
+        f"{OWNER_TOKEN_LABEL}={_require_owner_token(owner_token)}",
     ]
     if runtime:
         args.append("--read-only-tmpfs=false")
@@ -4257,8 +4312,12 @@ def _inspect_volume_records(
     runtime: str,
     volume_names: Sequence[str],
     session_id: str,
+    *,
+    requested_owner_token: str | None = None,
 ) -> tuple[list[dict[str, Any]], str | None]:
     records: list[dict[str, Any]] = []
+    if requested_owner_token is not None:
+        requested_owner_token = _require_owner_token(requested_owner_token)
     for name in volume_names:
         try:
             labels = _inspect_volume_labels(runtime, name)
@@ -4268,14 +4327,52 @@ def _inspect_volume_records(
             labels.get("quervant.fixture.session") == session_id
             and labels.get("quervant.fixture.owner") == "quervant"
         ):
-            records.append({"name": name, "owned": True, "anonymous": False})
+            if requested_owner_token is None:
+                records.append(
+                    {
+                        "name": name,
+                        "owned": True,
+                        "anonymous": False,
+                        "session_owned": True,
+                        "token_class": "owner_wide",
+                    }
+                )
+            else:
+                token_class = _classify_owner_token_labels(
+                    labels, requested_owner_token
+                )
+                records.append(
+                    {
+                        "name": name,
+                        "owned": token_class == "match",
+                        "anonymous": False,
+                        "session_owned": True,
+                        "token_class": token_class,
+                    }
+                )
         elif not labels:
             # An unlabeled volume attached to an owned container is treated as
             # that container's anonymous volume; container removal with -v must
             # reclaim it and successful listings must prove absence.
-            records.append({"name": name, "owned": True, "anonymous": True})
+            records.append(
+                {
+                    "name": name,
+                    "owned": True,
+                    "anonymous": True,
+                    "session_owned": False,
+                    "token_class": "anonymous",
+                }
+            )
         else:
-            records.append({"name": name, "owned": False, "anonymous": False})
+            records.append(
+                {
+                    "name": name,
+                    "owned": False,
+                    "anonymous": False,
+                    "session_owned": False,
+                    "token_class": "external",
+                }
+            )
     return records, None
 
 
@@ -4286,19 +4383,31 @@ def _remove_container(
     session_id: str,
     expected_role: str | None = None,
     expected_image_id: str | None = None,
+    expected_owner_token: str | None = None,
 ) -> tuple[list[dict[str, Any]], str | None]:
     try:
-        _config, volume_names = _inspect_container_identity(
+        _config, volume_names, token_class = _inspect_container_identity(
             runtime,
             container_id,
             session_id,
             expected_role=expected_role,
             expected_image_id=expected_image_id,
+            requested_owner_token=expected_owner_token,
         )
     except FixtureError as exc:
         return [], f"container identity inspection failed ({exc.reason})"
+    if expected_owner_token is not None and token_class != "match":
+        code = (
+            "RESOURCE_OWNERSHIP_CONFLICT"
+            if token_class == "different"
+            else "RESOURCE_OWNERSHIP_UNCERTAIN"
+        )
+        return [], f"container identity inspection failed ({code})"
     volume_records, volume_error = _inspect_volume_records(
-        runtime, volume_names, session_id
+        runtime,
+        volume_names,
+        session_id,
+        requested_owner_token=expected_owner_token,
     )
     if volume_error is not None:
         return [], volume_error
@@ -4320,6 +4429,9 @@ def _remove_owned_resources(
     *,
     owner_token: str | None = None,
 ) -> dict[str, Any]:
+    if owner_token is not None:
+        owner_token = _require_owner_token(owner_token)
+    token_scoped = owner_token is not None
     failures: list[str] = []
     removed: list[str] = []
     removed_ids: set[str] = set()
@@ -4330,23 +4442,45 @@ def _remove_owned_resources(
     role_volumes: dict[str, set[str]] = {}
     role_failed: set[str] = set()
 
-    def eligible(record_data: Any) -> bool:
-        if not isinstance(record_data, dict):
-            return False
-        if owner_token is not None and record_data.get("owner_token") != owner_token:
-            return False
-        return isinstance(record_data.get("id"), str)
-
     ordered = sorted(
         container_records.items(),
         key=lambda item: (0 if item[0] == "worker" else 1, item[0]),
     )
     for role, record_data in ordered:
-        if not eligible(record_data):
+        if not isinstance(record_data, dict):
+            if token_scoped:
+                failures.append(f"{role}:fixture container record is malformed")
             continue
-        cid = record_data["id"]
+        if token_scoped:
+            state_token = record_data.get("owner_token")
+            if not _valid_owner_token(state_token):
+                cid = record_data.get("id")
+                if isinstance(cid, str) and cid:
+                    uncertain_ids.add(cid)
+                failures.append(f"{role}:state owner token is missing or invalid")
+                continue
+            if state_token != owner_token:
+                # A role recorded under another owner token is preserved and
+                # excluded from this token's selection.
+                continue
+            if role not in ("provider", "worker"):
+                cid = record_data.get("id")
+                if isinstance(cid, str) and cid:
+                    uncertain_ids.add(cid)
+                failures.append(f"{role}:recorded role identity is invalid")
+                continue
+            cid = record_data.get("id")
+            if not isinstance(cid, str) or not cid:
+                failures.append(f"{role}:recorded container identity is invalid")
+                continue
+        else:
+            if not isinstance(record_data.get("id"), str):
+                continue
+            cid = record_data["id"]
         recorded_containers.append(cid)
-        expected_role = role if role in ("provider", "worker") else None
+        expected_role = (
+            role if token_scoped or role in ("provider", "worker") else None
+        )
         expected_image = (
             record_data.get("image_id")
             if isinstance(record_data.get("image_id"), str)
@@ -4358,6 +4492,7 @@ def _remove_owned_resources(
             session_id=session_id,
             expected_role=expected_role,
             expected_image_id=expected_image,
+            expected_owner_token=owner_token,
         )
         record_data["volumes"] = volumes
         if error is not None:
@@ -4391,8 +4526,9 @@ def _remove_owned_resources(
     for cid in found["containers"]:
         if cid in removed_ids or cid in uncertain_ids:
             continue
-        # If this ID belongs to a state record filtered out by owner token it
-        # must not be adopted or removed.
+        # If this ID belongs to any state record it is not an unrecorded
+        # partial start; other-token records are handled by final proof and
+        # owner-wide cleanup.
         existing_role = None
         for role, record_data in container_records.items():
             if isinstance(record_data, dict) and record_data.get("id") == cid:
@@ -4402,8 +4538,11 @@ def _remove_owned_resources(
             continue
         recorded_containers.append(cid)
         try:
-            config, volume_names = _inspect_container_identity(
-                runtime, cid, session_id
+            config, volume_names, token_class = _inspect_container_identity(
+                runtime,
+                cid,
+                session_id,
+                requested_owner_token=owner_token,
             )
             labels = config.get("Config", {}).get("Labels", {})
             role = labels.get("quervant.fixture.role")
@@ -4416,8 +4555,23 @@ def _remove_owned_resources(
             failures.append(f"partial-start:{cid}:{exc.reason}")
             uncertain_ids.add(cid)
             continue
+        if token_scoped:
+            if token_class == "different":
+                # An unrecorded container proven to belong to another token is
+                # preserved untouched.
+                continue
+            if token_class != "match":
+                failures.append(
+                    f"partial-start:{cid}:RESOURCE_OWNERSHIP_UNCERTAIN"
+                )
+                uncertain_ids.add(cid)
+                continue
         volumes, error = _remove_container(
-            runtime, cid, session_id=session_id, expected_role=role
+            runtime,
+            cid,
+            session_id=session_id,
+            expected_role=role,
+            expected_owner_token=owner_token,
         )
         if error is not None:
             failures.append(f"partial-start:{cid}:{error}")
@@ -4429,7 +4583,6 @@ def _remove_owned_resources(
             recorded_volumes.append({"container": cid, "role": role, **volume})
 
     try:
-        all_containers = _list_all_containers()
         all_volumes = _list_all_volumes()
         session_found = list_labeled_resources(session_id)
     except FixtureError as exc:
@@ -4443,38 +4596,137 @@ def _remove_owned_resources(
             "residual_bound": 0,
         }
 
+    # A token-scoped stop must not explicitly delete a named volume that is
+    # also mounted by a preserved session container.
+    protected_volumes: set[str] = set()
+    attribution_unknown = False
+    if token_scoped:
+        candidate_names = {volume["name"] for volume in recorded_volumes}
+        if candidate_names:
+            for cid in session_found["containers"]:
+                try:
+                    _config, mounted, _token_class = _inspect_container_identity(
+                        runtime,
+                        cid,
+                        session_id,
+                        requested_owner_token=owner_token,
+                    )
+                except FixtureError as exc:
+                    failures.append(f"volume attribution:{cid}:{exc.reason}")
+                    attribution_unknown = True
+                    continue
+                protected_volumes.update(mounted)
+
     # Remove only proven-owned named volumes that survived container teardown.
     for volume in recorded_volumes:
         role = volume.get("role")
-        if not volume["owned"]:
-            if volume["name"] not in all_volumes:
+        name = volume["name"]
+        token_class = volume.get("token_class")
+        if token_scoped:
+            if token_class in ("different", "external"):
+                if name not in all_volumes:
+                    label = (
+                        "other-token" if token_class == "different" else "unowned"
+                    )
+                    failures.append(
+                        f"volume {name}: {label} volume disappeared during teardown"
+                    )
+                    if isinstance(role, str):
+                        role_failed.add(role)
+                elif attribution_unknown or name in protected_volumes:
+                    failures.append(
+                        f"volume {name}: volume shared with or unattributable to "
+                        "a preserved container"
+                    )
+                    if isinstance(role, str):
+                        role_failed.add(role)
+                continue
+            if token_class == "unknown":
                 failures.append(
-                    f"volume {volume['name']}: unowned volume disappeared during teardown"
+                    f"volume {name}: ownership identity uncertain "
+                    "(RESOURCE_OWNERSHIP_UNCERTAIN)"
                 )
                 if isinstance(role, str):
                     role_failed.add(role)
-            continue
-        if volume["anonymous"]:
-            if volume["name"] in all_volumes:
-                failures.append(f"volume {volume['name']}: anonymous volume remains")
+                continue
+            if not volume["owned"]:
+                failures.append(
+                    f"volume {name}: volume ownership could not be proven"
+                )
                 if isinstance(role, str):
                     role_failed.add(role)
-            continue
-        if volume["name"] in all_volumes:
+                continue
+            if volume["anonymous"]:
+                if name in all_volumes:
+                    failures.append(f"volume {name}: anonymous volume remains")
+                    if isinstance(role, str):
+                        role_failed.add(role)
+                elif attribution_unknown or name in protected_volumes:
+                    failures.append(
+                        f"volume {name}: volume shared with or unattributable to "
+                        "a preserved container"
+                    )
+                    if isinstance(role, str):
+                        role_failed.add(role)
+                continue
+            if name not in all_volumes:
+                continue
+            if attribution_unknown or name in protected_volumes:
+                failures.append(
+                    f"volume {name}: volume shared with or unattributable to "
+                    "a preserved container"
+                )
+                if isinstance(role, str):
+                    role_failed.add(role)
+                continue
             try:
                 volume_rm = _run_runtime(
-                    ["volume", "rm", "-f", volume["name"]], timeout=30, check=False
+                    ["volume", "rm", "-f", name], timeout=30, check=False
                 )
             except FixtureError as exc:
                 failures.append(
-                    f"volume {volume['name']}: owned volume removal failed ({exc.reason})"
+                    f"volume {name}: owned volume removal failed ({exc.reason})"
                 )
                 if isinstance(role, str):
                     role_failed.add(role)
                 continue
             if volume_rm.returncode != 0:
                 failures.append(
-                    f"volume {volume['name']}: owned volume removal failed with status "
+                    f"volume {name}: owned volume removal failed with status "
+                    f"{volume_rm.returncode}"
+                )
+                if isinstance(role, str):
+                    role_failed.add(role)
+            continue
+        if not volume["owned"]:
+            if name not in all_volumes:
+                failures.append(
+                    f"volume {name}: unowned volume disappeared during teardown"
+                )
+                if isinstance(role, str):
+                    role_failed.add(role)
+            continue
+        if volume["anonymous"]:
+            if name in all_volumes:
+                failures.append(f"volume {name}: anonymous volume remains")
+                if isinstance(role, str):
+                    role_failed.add(role)
+            continue
+        if name in all_volumes:
+            try:
+                volume_rm = _run_runtime(
+                    ["volume", "rm", "-f", name], timeout=30, check=False
+                )
+            except FixtureError as exc:
+                failures.append(
+                    f"volume {name}: owned volume removal failed ({exc.reason})"
+                )
+                if isinstance(role, str):
+                    role_failed.add(role)
+                continue
+            if volume_rm.returncode != 0:
+                failures.append(
+                    f"volume {name}: owned volume removal failed with status "
                     f"{volume_rm.returncode}"
                 )
                 if isinstance(role, str):
@@ -4496,31 +4748,107 @@ def _remove_owned_resources(
         }
 
     residual_containers: list[str] = []
-    for cid in dict.fromkeys(recorded_containers + final_session["containers"]):
-        if cid in final_containers or cid in final_session["containers"]:
-            residual_containers.append(cid)
     residual_volumes: list[str] = []
-    for name in final_session["volumes"]:
-        if name not in residual_volumes:
-            residual_volumes.append(name)
-    for volume in recorded_volumes:
-        if volume["owned"]:
-            if volume["name"] in final_volumes:
-                if volume["name"] not in residual_volumes:
-                    residual_volumes.append(volume["name"])
-            elif volume["anonymous"]:
-                # Absence from successful all-volume listing is required.
-                pass
-            else:
-                pass
-        else:
-            if volume["name"] not in final_volumes:
-                failures.append(
-                    f"volume {volume['name']}: unowned volume disappeared during teardown"
+    if token_scoped:
+        for cid in dict.fromkeys(recorded_containers + final_session["containers"]):
+            if cid not in final_containers and cid not in final_session["containers"]:
+                continue
+            try:
+                _config, _mounted, token_class = _inspect_container_identity(
+                    runtime,
+                    cid,
+                    session_id,
+                    requested_owner_token=owner_token,
                 )
-                role = volume.get("role")
-                if isinstance(role, str):
-                    role_failed.add(role)
+            except FixtureError as exc:
+                failures.append(
+                    f"residual container {cid}: identity inspection failed "
+                    f"({exc.reason})"
+                )
+                residual_containers.append(cid)
+                continue
+            if token_class == "match":
+                residual_containers.append(cid)
+            elif token_class == "different":
+                continue
+            else:
+                failures.append(
+                    f"residual container {cid}: RESOURCE_OWNERSHIP_UNCERTAIN"
+                )
+                residual_containers.append(cid)
+        for name in final_session["volumes"]:
+            try:
+                labels = _inspect_volume_labels(runtime, name)
+            except FixtureError as exc:
+                failures.append(
+                    f"residual volume {name}: identity inspection failed "
+                    f"({exc.reason})"
+                )
+                if name not in residual_volumes:
+                    residual_volumes.append(name)
+                continue
+            if (
+                labels.get("quervant.fixture.session") != session_id
+                or labels.get("quervant.fixture.owner") != "quervant"
+            ):
+                failures.append(
+                    f"residual volume {name}: RESOURCE_OWNERSHIP_UNCERTAIN"
+                )
+                if name not in residual_volumes:
+                    residual_volumes.append(name)
+                continue
+            token_class = _classify_owner_token_labels(labels, owner_token)
+            if token_class == "different":
+                continue
+            if token_class == "match":
+                if name not in residual_volumes:
+                    residual_volumes.append(name)
+            else:
+                failures.append(
+                    f"residual volume {name}: RESOURCE_OWNERSHIP_UNCERTAIN"
+                )
+                if name not in residual_volumes:
+                    residual_volumes.append(name)
+        for volume in recorded_volumes:
+            if volume["owned"]:
+                if volume["name"] in final_volumes:
+                    if volume["name"] not in residual_volumes:
+                        residual_volumes.append(volume["name"])
+                continue
+            if volume.get("token_class") in ("different", "external"):
+                if volume["name"] not in final_volumes:
+                    failures.append(
+                        f"volume {volume['name']}: preserved volume disappeared "
+                        "during teardown"
+                    )
+                    role = volume.get("role")
+                    if isinstance(role, str):
+                        role_failed.add(role)
+    else:
+        for cid in dict.fromkeys(recorded_containers + final_session["containers"]):
+            if cid in final_containers or cid in final_session["containers"]:
+                residual_containers.append(cid)
+        for name in final_session["volumes"]:
+            if name not in residual_volumes:
+                residual_volumes.append(name)
+        for volume in recorded_volumes:
+            if volume["owned"]:
+                if volume["name"] in final_volumes:
+                    if volume["name"] not in residual_volumes:
+                        residual_volumes.append(volume["name"])
+                elif volume["anonymous"]:
+                    # Absence from successful all-volume listing is required.
+                    pass
+                else:
+                    pass
+            else:
+                if volume["name"] not in final_volumes:
+                    failures.append(
+                        f"volume {volume['name']}: unowned volume disappeared during teardown"
+                    )
+                    role = volume.get("role")
+                    if isinstance(role, str):
+                        role_failed.add(role)
     if residual_containers:
         failures.append(
             "residual containers: " + ",".join(residual_containers[:8])
@@ -4533,6 +4861,12 @@ def _remove_owned_resources(
     }
     final_container_ids = set(final_containers) | set(final_session["containers"])
     final_volume_ids = set(final_volumes) | set(final_session["volumes"])
+    if token_scoped:
+        known_role_volumes: set[str] = set()
+        for names in role_volumes.values():
+            known_role_volumes.update(names)
+        if any(name not in known_role_volumes for name in residual_volumes):
+            role_failed.update(removed_roles)
     for role, cid in removed_roles.items():
         if role in role_failed:
             continue
@@ -4565,7 +4899,6 @@ def _remove_owned_resources(
         "recorded_volumes": recorded_volumes,
     }
 
-
 def _stop_owned_containers(
     capability: str | Path,
     *,
@@ -4580,6 +4913,7 @@ def _stop_owned_containers_inner(
     *,
     owner_token: str | None = None,
 ) -> dict[str, Any]:
+    owner_token = _require_owner_token(owner_token)
     cap, state, session_dir = validate_capability(capability)
     runtime = state.get("runtime") or _runtime_name()
     try:
@@ -4594,10 +4928,7 @@ def _stop_owned_containers_inner(
                 for record_data in containers.values():
                     if not isinstance(record_data, dict):
                         continue
-                    if (
-                        owner_token is not None
-                        and record_data.get("owner_token") != owner_token
-                    ):
+                    if record_data.get("owner_token") != owner_token:
                         continue
                     record_data["cleaning"] = True
 
@@ -4613,6 +4944,15 @@ def _stop_owned_containers_inner(
     containers = committed.get("containers", {})
     if not isinstance(containers, dict):
         raise FixtureError("STATE_INVALID", "fixture container inventory is malformed")
+    selected_snapshot = {
+        role: {
+            "id": record_data.get("id"),
+            "owner_token": record_data.get("owner_token"),
+        }
+        for role, record_data in containers.items()
+        if isinstance(record_data, dict)
+        and record_data.get("owner_token") == owner_token
+    }
     working = json.loads(json.dumps(containers))
     result = _remove_owned_resources(
         runtime,
@@ -4621,16 +4961,48 @@ def _stop_owned_containers_inner(
         owner_token=owner_token,
     )
 
-    def persist(state_payload: dict[str, Any]) -> None:
-        state_payload["containers"] = working
+    merge_conflicts: list[str] = []
 
+    def persist(state_payload: dict[str, Any]) -> None:
+        latest_containers = state_payload.get("containers", {})
+        if not isinstance(latest_containers, dict):
+            raise FixtureError(
+                "STATE_INVALID", "fixture container inventory is malformed"
+            )
+        for role, snapshot in selected_snapshot.items():
+            latest = latest_containers.get(role)
+            if (
+                not isinstance(latest, dict)
+                or latest.get("id") != snapshot["id"]
+                or latest.get("owner_token") != owner_token
+            ):
+                merge_conflicts.append(
+                    f"{role}: concurrent state identity change"
+                )
+                continue
+            working_record = working.get(role)
+            if working_record is None:
+                del latest_containers[role]
+                continue
+            for field in ("cleaning", "residual", "volumes"):
+                if field in working_record:
+                    latest[field] = json.loads(json.dumps(working_record[field]))
+
+    persist_failed = False
     try:
         update_state(session_dir, persist)
-    except Exception as exc:
-        raise FixtureError(
-            "STATE_WRITE_FAILED",
-            "fixture cleanup state could not be persisted",
-        ) from exc
+    except FixtureError as exc:
+        persist_failed = True
+        result["failures"].append(
+            f"cleanup state persistence failed ({exc.reason})"
+        )
+    except Exception:
+        persist_failed = True
+        result["failures"].append("cleanup state persistence failed")
+    if merge_conflicts:
+        result["failures"].extend(merge_conflicts)
+    if persist_failed or merge_conflicts:
+        result["ok"] = False
     if not result["ok"] or result.get("recorded_volumes"):
         result["residual_bound"] = (
             checked_add(
@@ -4791,6 +5163,7 @@ def _start_provider_and_worker_body(
             port=port,
             env_file=env_file,
             expected_caps=PROVIDER_CAPS,
+            owner_token=owner_token,
         )
         _recheck_host_locations(cap["profile"], locations)
         try:
@@ -4834,6 +5207,8 @@ def _start_provider_and_worker_body(
                 expected_caps=PROVIDER_CAPS,
                 expected_memory=PROVIDER_MEMORY,
                 ro_binds=(),
+                expected_session_id=cap["session_id"],
+                expected_owner_token=owner_token,
             )
             _run_runtime(
                 ["exec", cid, "/bin/sh", "-c", ": > /tmp/start"],
@@ -4946,6 +5321,7 @@ def _start_provider_and_worker_body(
             provider_container=provider_container,
             env_file=env_file,
             expected_caps=WORKER_CAPS,
+            owner_token=owner_token,
         )
         _recheck_host_locations(cap["profile"], locations)
         try:
@@ -4992,6 +5368,8 @@ def _start_provider_and_worker_body(
                     (str(work_root), "/opt/quervant-fixture"),
                 ),
                 expected_tmpdir="/tmp",
+                expected_session_id=cap["session_id"],
+                expected_owner_token=owner_token,
             )
             # ABI/executable path probe before a case can be credited.
             probe = _run_runtime(
@@ -5111,12 +5489,22 @@ def _cleanup_session_containers_inner(
             if established_state is not None
             else load_state(session_dir)
         )
+        if established_state is not None:
+            latest = load_state(session_dir)
+            if (
+                latest.get("status") != "cleaning"
+                or latest.get("containers") != state.get("containers")
+            ):
+                return [
+                    "fixture container inventory changed after owner cleaning transition"
+                ], False
     except FixtureError:
         return ["fixture state container inventory is invalid"], False
     runtime = state.get("runtime") or _runtime_name()
     containers = state.get("containers", {})
     if not isinstance(containers, dict):
         return ["fixture state container inventory is invalid"], False
+    expected_containers = json.loads(json.dumps(containers))
     working = json.loads(json.dumps(containers))
     try:
         result = _remove_owned_resources(runtime, session_id, working)
@@ -5124,10 +5512,22 @@ def _cleanup_session_containers_inner(
         return [f"cleanup unavailable: {exc.reason}"], False
     failures = list(result["failures"])
     persist_failed = False
+
+    def persist(payload: dict[str, Any]) -> None:
+        if payload.get("containers") != expected_containers:
+            raise FixtureError(
+                "STATE_CONFLICT",
+                "fixture container inventory changed during owner cleanup",
+            )
+        payload["containers"] = working
+
     try:
-        update_state(
-            session_dir,
-            lambda payload: payload.__setitem__("containers", working),
+        update_state(session_dir, persist)
+    except FixtureError as exc:
+        persist_failed = True
+        failures.append(
+            "fixture container inventory could not be persisted "
+            f"({exc.reason})"
         )
     except Exception:
         persist_failed = True
@@ -5145,6 +5545,7 @@ def _cleanup_session_containers_inner(
         and not residual.get("volumes")
     )
     return failures, proof_ok
+
 
 
 def _load_artifact_module():

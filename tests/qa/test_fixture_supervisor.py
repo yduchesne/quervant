@@ -582,10 +582,16 @@ class T2TmpfsAndInspectionTests(unittest.TestCase):
         self.assertIsNotNone(monitor.failure)
 
     def test_t2_inspection_rejects_hidden_volumes_and_unbounded_layouts(self) -> None:
+        base_labels = {
+            "quervant.fixture.role": "provider",
+            "quervant.fixture.session": "session-a",
+            "quervant.fixture.owner": "quervant",
+            "quervant.fixture.owner-token": "token-a",
+        }
         base_config = {
             "Image": "img",
             "Config": {
-                "Labels": {"quervant.fixture.role": "provider"},
+                "Labels": dict(base_labels),
                 "Env": [],
             },
             "HostConfig": {
@@ -620,6 +626,11 @@ class T2TmpfsAndInspectionTests(unittest.TestCase):
             "implicit_tmpfs": (base_config, {}, good_mountinfo + "\n107 100 0:8 / /var/tmp rw,relatime - tmpfs tmpfs rw,size=1048576,mode=1777"),
             "unbounded_data": (base_config, {}, good_mountinfo.replace("size=805306368", "size=999999999999")),
             "bad_owner": (base_config, {"Config": {**base_config["Config"], "Labels": {"quervant.fixture.role": "other"}}}, good_mountinfo),
+            "missing_token": (base_config, {"Config": {**base_config["Config"], "Labels": {k: v for k, v in base_labels.items() if k != "quervant.fixture.owner-token"}}}, good_mountinfo),
+            "wrong_token": (base_config, {"Config": {**base_config["Config"], "Labels": {**base_labels, "quervant.fixture.owner-token": "token-b"}}}, good_mountinfo),
+            "malformed_token": (base_config, {"Config": {**base_config["Config"], "Labels": {**base_labels, "quervant.fixture.owner-token": "bad token!"}}}, good_mountinfo),
+            "wrong_session": (base_config, {"Config": {**base_config["Config"], "Labels": {**base_labels, "quervant.fixture.session": "other-session"}}}, good_mountinfo),
+            "missing_owner": (base_config, {"Config": {**base_config["Config"], "Labels": {k: v for k, v in base_labels.items() if k != "quervant.fixture.owner"}}}, good_mountinfo),
             "network_exposure": (base_config, {"HostConfig": {**base_config["HostConfig"], "PortBindings": {"9000/tcp": [{"HostIp": "0.0.0.0", "HostPort": "9000"}]}}}, good_mountinfo),
         }
         original_config = supervisor._inspect_container_config
@@ -650,6 +661,8 @@ class T2TmpfsAndInspectionTests(unittest.TestCase):
                             expected_caps=supervisor.PROVIDER_CAPS,
                             expected_memory=supervisor.PROVIDER_MEMORY,
                             ro_binds=(),
+                            expected_session_id="session-a",
+                            expected_owner_token="token-a",
                         )
             # Positive control passes with the unmodified verified layout.
             supervisor._inspect_container_config = lambda *a, **k: base_config
@@ -662,6 +675,8 @@ class T2TmpfsAndInspectionTests(unittest.TestCase):
                 expected_caps=supervisor.PROVIDER_CAPS,
                 expected_memory=supervisor.PROVIDER_MEMORY,
                 ro_binds=(),
+                expected_session_id="session-a",
+                expected_owner_token="token-a",
             )
             self.assertTrue(result["root_read_only"])
         finally:

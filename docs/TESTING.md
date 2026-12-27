@@ -1844,13 +1844,39 @@ fence then short session-state transaction.  Owner teardown marks
 `status=cleaning` and every owned provider/worker record cleaning before
 removal; an owner-wide cleaning reader charges full declared role reservations
 even for a role already removed from the working inventory, is incomplete, and
-never probes cleaning roles or raises the measured peak.  Token-scoped `stop`
-and partial-start cleanup apply the same exclusive transition to only the
-selected owner records, reload the committed snapshot before removal, preserve
-other roles and external resources, and retain a cleaning reservation until
-exact absence of that role and its owned volumes is proven.  Cleanup uses the
-established cleaning snapshot without a duplicate swallowed marker write, and
-any failed transition or cleanup state persistence is accounting loss: the
+never probes cleaning roles or raises the measured peak.  Every newly launched provider and worker carries a private,
+non-credential `quervant.fixture.owner-token` label matching its generated
+owner token; inert startup verifies effective session, owner, role, image and
+that exact token before producer release.  Token-scoped `stop` and
+partial-start cleanup apply the same exclusive transition to only the selected
+owner records and use one three-way ownership classification (requested token,
+proven different token, or unverifiable) for selection and final proof.
+Recorded resources are removed only when state role, ID, token and freshly
+inspected runtime labels agree; unrecorded session-labeled partial starts are
+inspected for role and token before adoption, adopting only an exact match.
+Resources proven to belong to another token are preserved and excluded from
+that token's residual proof; missing, conflicting, mismatched or failed
+identity inspection or listing is uncertainty that preserves the resource and
+returns a safe non-PASS code without claiming zero residual.  The same rule
+applies to volume attribution and fresh final listings: selected named volumes
+are deleted only after proven session/owner/token identity and confirmation
+that no preserved container mounts them, anonymous attached volumes require
+successful `rm -v` and final absence, and other-token, external, shared or
+unclassified volumes prevent token-stop success and reservation release while
+owner-wide cleanup remains responsible for session-owned residue.  Detached
+session-labeled volumes are classified by the same rule in final proof.  A
+token stop merges only the selected roles' cleanup-owned fields or removes the
+same committed role/ID/token record under a short state transaction after
+runtime I/O, preserving other role records and concurrent state updates; an
+identity conflict or persistence failure keeps conservative accounting and
+returns non-PASS.  Token-scoped completion does not require the whole session
+to be empty, while outer owner-wide `verify_cleanup` and finalization retain
+their session-wide proof and may reclaim partial starts without token labels.
+Owner-wide cleanup rechecks that no concurrent container-state change occurred
+after its established cleaning snapshot and fails closed rather than
+overwriting it.  Cleanup uses the established cleaning snapshot without a
+duplicate swallowed marker write, and any failed transition or cleanup state
+persistence is accounting loss: the
 owner stops and joins the monitor before attempting exact cleanup, preserves
 safe failure details, and forbids PASS.  Deliberate container removal
 transfers an in-flight role to its conservative reservation; cleaning roles and
@@ -1909,9 +1935,10 @@ capped `/tmp`; checkout, the prebuilt exact target binaries, read-only runtime
 libraries and the installed pinned etcd v3.6.17 fixture are mounted read-only.
 Cargo uses a test-scoped runner that preserves libtest discovery, names,
 arguments, exit status and child-binary lookup.  Startup inspects the actual
-container configuration, image identity, mounts, limits, ownership and network
-exposure inside the namespace before any test write; implicit volumes, hidden
-tmpfs, writable roots, unbounded logs or unverified caps are rejected.
+container configuration, image identity, mounts, limits, session/owner/role and
+owner-token label identity and network exposure inside the namespace before
+any test write and before producer release; implicit volumes, hidden tmpfs,
+writable roots, unbounded logs or unverified caps are rejected.
 
 Nested runners attach through the private capability to the live owner and its
 single reservation, and cannot create a second budget or provider.  A bounded
