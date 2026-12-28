@@ -1857,22 +1857,61 @@ inspected for role and token before adoption, adopting only an exact match.
 Resources proven to belong to another token are preserved and excluded from
 that token's residual proof; missing, conflicting, mismatched or failed
 identity inspection or listing is uncertainty that preserves the resource and
-returns a safe non-PASS code without claiming zero residual.  The same rule
-applies to volume attribution and fresh final listings: selected named volumes
-are deleted only after proven session/owner/token identity and confirmation
-that no preserved container mounts them, anonymous attached volumes require
-successful `rm -v` and final absence, and other-token, external, shared or
-unclassified volumes prevent token-stop success and reservation release while
-owner-wide cleanup remains responsible for session-owned residue.  Detached
-session-labeled volumes are classified by the same rule in final proof.  A
-token stop merges only the selected roles' cleanup-owned fields or removes the
-same committed role/ID/token record under a short state transaction after
-runtime I/O, preserving other role records and concurrent state updates; an
-identity conflict or persistence failure keeps conservative accounting and
-returns non-PASS.  Token-scoped completion does not require the whole session
-to be empty, while outer owner-wide `verify_cleanup` and finalization retain
-their session-wide proof and may reclaim partial starts without token labels.
-Owner-wide cleanup rechecks that no concurrent container-state change occurred
+returns a safe non-PASS code without claiming zero residual.  Listing failures
+identify their fixed operation class (all-container, session-container,
+session-volume, all-volume, owned-container or owned-volume inventory) and a
+safe exit or status code without raw child output, credentials or environment
+values, and are recorded as sanitized cleanup failures beside the child's own
+case outcomes.  Cleanup reconciles one bounded, name-deduplicated
+volume-candidate map from selected-role saved attribution, persisted
+`cleanup_volume_debt`, fresh mounted records and current session-labeled
+detached volumes.  Saved attribution survives a missing container on retry and
+is never replaced by an empty current observation; conflicting names, kinds,
+tokens, malformed records, state-size limits or candidate overflow fail closed
+without truncating the inventory.  Both recorded containers and unrecorded
+partial starts persist exact-name, source-container, role, proven-token and
+anonymous/named debt for owned or anonymous mounts before container removal and
+refuse removal if that persistence fails; a normal no-volume removal makes no
+debt write.  Debt provenance is treated as expected identity, not deletion
+authority: a present same-name volume with a different token, external labels,
+different kind, unknown required identity or conflicting source marks the
+candidate uncertain, preserves the volume and retains the debt instead of
+deleting or clearing it.  For each present named candidate, labels are freshly
+inspected immediately before deletion; token-scoped cleanup requires exact
+session, owner and requested token, owner-wide cleanup requires exact session
+and owner, remaining session containers are inspected once for mounts of
+deletion candidates, and unknown mount attribution prevents deletion.  Named
+volumes are removed only with non-force `volume rm NAME`, so any runtime
+attachment refuses instead of forcing container removal; a nonzero removal is
+non-PASS and retains debt.  Anonymous or stale-associated detached volumes
+permit residual detection only, never explicit deletion, and require successful
+container `rm -v` plus final absence.  Other-token, external or shared volumes
+are preserved and never clear selected debt; successful fresh all-volume and
+session listings prove final absence, and a changed volume identity under the
+same name is a conflict rather than a successful retry.  Both scoped and
+owner-wide cleanup recover proven detached named debt, while a selected role
+and exact debt entry clear only after exact container and attributable-volume
+absence independent of whether its container was removed in this invocation;
+`verify_cleanup` includes unresolved saved and debt entries and never reports
+zero residual on unknown inventory.  A token stop merges only the selected
+roles' cleanup-owned fields, removes resolved `cleanup_volume_debt` entries by
+exact identity without overwriting another token's changes, and preserves other
+role records and concurrent state updates under short state transactions
+without holding locks across runtime I/O; an identity conflict or persistence
+failure keeps conservative accounting and returns non-PASS.  An active session
+with unresolved debt closes producer admission and fails accounting: the usage
+reader validates debt, marks admission/accounting loss, keeps conservative
+cleaning-role reservations while cleanup roles remain marked cleaning, and
+raises `MONITOR_LOST_ACCOUNTING` if debt remains without any cleaning role
+rather than reporting a healthy measured footprint.  A runtime probe refused
+only because a handled stop or non-accounting refusal closed admission returns
+conservative declared-role reservations with an incomplete snapshot instead of
+being relabeled monitor accounting loss; an accounting-loss closure still
+fails closed.
+Token-scoped completion does not require the whole session to be empty, while
+outer owner-wide `verify_cleanup` and finalization retain their session-wide
+proof and may reclaim partial starts without token labels.  Owner-wide cleanup
+rechecks that no concurrent container-state or consumed-debt change occurred
 after its established cleaning snapshot and fails closed rather than
 overwriting it.  Cleanup uses the established cleaning snapshot without a
 duplicate swallowed marker write, and any failed transition or cleanup state

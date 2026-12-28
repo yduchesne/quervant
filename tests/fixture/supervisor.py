@@ -2283,6 +2283,10 @@ def _check_producer_admission_state(state: Mapping[str, Any]) -> None:
         raise FixtureError(
             "ADMISSION_CLOSED", "fixture owner accounting is no longer healthy"
         )
+    if state.get("cleanup_volume_debt") not in (None, []):
+        raise FixtureError(
+            "ADMISSION_CLOSED", "fixture has unresolved cleanup volume debt"
+        )
 
 
 def require_producer_admission(
@@ -2346,7 +2350,29 @@ def _label_filter(session_id: str) -> list[str]:
     return ["--filter", f"label=quervant.fixture.session={session_id}"]
 
 
+_INVENTORY_OPERATIONS = {
+    "all container": "all-container",
+    "session container": "session-container",
+    "session volume": "session-volume",
+    "all volume": "all-volume",
+    "owned container": "owned-container",
+    "owned volume": "owned-volume",
+}
+
+
+def _inventory_operation(label: str) -> str:
+    return _INVENTORY_OPERATIONS.get(label, label.replace(" ", "-"))
+
+
+def _inventory_unavailable_message(exc: FixtureError) -> str:
+    detail = getattr(exc, "message", "")
+    if isinstance(detail, str) and detail:
+        return f"resource inventory unavailable ({exc.reason}: {detail})"
+    return f"resource inventory unavailable ({exc.reason})"
+
+
 def _parse_runtime_ids(stdout: str, label: str) -> list[str]:
+    operation = _inventory_operation(label)
     ids: list[str] = []
     seen: set[str] = set()
     for raw in stdout.splitlines():
@@ -2356,12 +2382,12 @@ def _parse_runtime_ids(stdout: str, label: str) -> list[str]:
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}", line):
             raise FixtureError(
                 "RESOURCE_INVENTORY_FAILED",
-                f"{label} listing returned malformed identity output",
+                f"{operation} inventory returned malformed identity output",
             )
         if line in seen:
             raise FixtureError(
                 "RESOURCE_INVENTORY_FAILED",
-                f"{label} listing returned a duplicate identity",
+                f"{operation} inventory returned a duplicate identity",
             )
         seen.add(line)
         ids.append(line)
@@ -2369,11 +2395,19 @@ def _parse_runtime_ids(stdout: str, label: str) -> list[str]:
 
 
 def _list_runtime_ids(args: Sequence[str], label: str) -> list[str]:
-    completed = _run_runtime(args, check=False)
+    operation = _inventory_operation(label)
+    try:
+        completed = _run_runtime(args, check=False)
+    except FixtureError as exc:
+        raise FixtureError(
+            exc.reason,
+            f"{operation} inventory failed ({exc.reason})",
+            exit_code=exc.exit_code,
+        ) from None
     if completed.returncode != 0:
         raise FixtureError(
             "RESOURCE_INVENTORY_FAILED",
-            f"{label} listing failed with status {completed.returncode}",
+            f"{operation} inventory failed with status {completed.returncode}",
         )
     return _parse_runtime_ids(completed.stdout, label)
 
@@ -3476,6 +3510,15 @@ def _make_usage_reader(
             )
         with observation_fence(session_dir, shared=True, deadline=deadline):
             state = state_reader()
+            try:
+                debt_entries = _validate_debt_list(
+                    state.get("cleanup_volume_debt", [])
+                )
+            except FixtureError as exc:
+                raise FixtureError(
+                    "MONITOR_LOST_ACCOUNTING",
+                    f"fixture cleanup volume debt is invalid ({exc.reason})",
+                ) from None
             if state.get("final_proof") is True:
                 return UsageSnapshot({}, {}, True, "sampled")
             runtime = state.get("runtime") or _runtime_name()
@@ -3546,6 +3589,32 @@ def _make_usage_reader(
                         observed = max(observed, used)
                     measured[f"{role}:{primary.path}"] = observed
 
+            if state.get("status") == "active" and debt_entries:
+                cleaning_roles = [
+                    role
+                    for role, record in containers.items()
+                    if isinstance(record, dict) and record.get("cleaning")
+                ]
+
+                def mark_debt_closed(payload: dict[str, Any]) -> None:
+                    payload["admission_closed"] = True
+                    payload["admission_reason"] = "MONITOR_LOST_ACCOUNTING"
+                    payload["monitor_failed"] = True
+                    payload["accounting_lost"] = True
+
+                try:
+                    update_state(session_dir, mark_debt_closed)
+                except Exception as exc:
+                    raise FixtureError(
+                        "MONITOR_LOST_ACCOUNTING",
+                        "fixture unresolved cleanup volume debt closure failed",
+                    ) from exc
+                if not cleaning_roles:
+                    raise FixtureError(
+                        "MONITOR_LOST_ACCOUNTING",
+                        "fixture has unresolved cleanup volume debt",
+                    )
+
             # Owner-wide cleaning state is conservative even when a cleaned
             # role has already been removed from the working inventory.
             if state.get("status") == "cleaning":
@@ -3601,6 +3670,32 @@ def _make_usage_reader(
                         admission_capability=capability,
                     )
                 except FixtureError as exc:
+                    if exc.reason == "ADMISSION_CLOSED":
+                        try:
+                            latest = state_reader()
+                        except Exception:
+                            latest = {}
+                        if (
+                            isinstance(latest, Mapping)
+                            and latest.get("admission_closed") is True
+                            and latest.get("accounting_lost") is not True
+                        ):
+                            declared_roles: list[str] = []
+                            for mount in budget.mounts:
+                                if mount.container not in declared_roles:
+                                    declared_roles.append(mount.container)
+                            stopped_reserved = {
+                                f"{role}:reserved": _role_conservative_reservation(
+                                    budget, role
+                                )
+                                for role in declared_roles
+                            }
+                            return UsageSnapshot(
+                                {"host_bootstrap": measured["host_bootstrap"]},
+                                stopped_reserved,
+                                False,
+                                "admission closed",
+                            )
                     if exc.reason in ("RUNTIME_TIMEOUT", "RUNTIME_CANCELLED"):
                         raise FixtureError(
                             "MONITOR_DEADLINE_MISSED",
@@ -4308,6 +4403,58 @@ def _list_all_containers() -> list[str]:
     return _list_runtime_ids(["ps", "-aq"], "all container")
 
 
+def _volume_record_from_labels(
+    name: str,
+    labels: Mapping[str, str],
+    session_id: str,
+    requested_owner_token: str | None,
+) -> dict[str, Any]:
+    if (
+        labels.get("quervant.fixture.session") == session_id
+        and labels.get("quervant.fixture.owner") == "quervant"
+    ):
+        raw_token = labels.get(OWNER_TOKEN_LABEL)
+        proven_token = raw_token if _valid_owner_token(raw_token) else None
+        if requested_owner_token is None:
+            return {
+                "name": name,
+                "owned": True,
+                "anonymous": False,
+                "session_owned": True,
+                "token_class": "owner_wide",
+                "proven_token": proven_token,
+            }
+        token_class = _classify_owner_token_labels(labels, requested_owner_token)
+        return {
+            "name": name,
+            "owned": token_class == "match",
+            "anonymous": False,
+            "session_owned": True,
+            "token_class": token_class,
+            "proven_token": proven_token,
+        }
+    if not labels:
+        # An unlabeled volume attached to an owned container is treated as
+        # that container's anonymous volume; container removal with -v must
+        # reclaim it and successful listings must prove absence.
+        return {
+            "name": name,
+            "owned": True,
+            "anonymous": True,
+            "session_owned": False,
+            "token_class": "anonymous",
+            "proven_token": None,
+        }
+    return {
+        "name": name,
+        "owned": False,
+        "anonymous": False,
+        "session_owned": False,
+        "token_class": "external",
+        "proven_token": None,
+    }
+
+
 def _inspect_volume_records(
     runtime: str,
     volume_names: Sequence[str],
@@ -4323,56 +4470,11 @@ def _inspect_volume_records(
             labels = _inspect_volume_labels(runtime, name)
         except FixtureError as exc:
             return [], f"volume {name}: identity inspection failed ({exc.reason})"
-        if (
-            labels.get("quervant.fixture.session") == session_id
-            and labels.get("quervant.fixture.owner") == "quervant"
-        ):
-            if requested_owner_token is None:
-                records.append(
-                    {
-                        "name": name,
-                        "owned": True,
-                        "anonymous": False,
-                        "session_owned": True,
-                        "token_class": "owner_wide",
-                    }
-                )
-            else:
-                token_class = _classify_owner_token_labels(
-                    labels, requested_owner_token
-                )
-                records.append(
-                    {
-                        "name": name,
-                        "owned": token_class == "match",
-                        "anonymous": False,
-                        "session_owned": True,
-                        "token_class": token_class,
-                    }
-                )
-        elif not labels:
-            # An unlabeled volume attached to an owned container is treated as
-            # that container's anonymous volume; container removal with -v must
-            # reclaim it and successful listings must prove absence.
-            records.append(
-                {
-                    "name": name,
-                    "owned": True,
-                    "anonymous": True,
-                    "session_owned": False,
-                    "token_class": "anonymous",
-                }
+        records.append(
+            _volume_record_from_labels(
+                name, labels, session_id, requested_owner_token
             )
-        else:
-            records.append(
-                {
-                    "name": name,
-                    "owned": False,
-                    "anonymous": False,
-                    "session_owned": False,
-                    "token_class": "external",
-                }
-            )
+        )
     return records, None
 
 
@@ -4384,9 +4486,13 @@ def _remove_container(
     expected_role: str | None = None,
     expected_image_id: str | None = None,
     expected_owner_token: str | None = None,
+    before_remove: Callable[
+        [list[dict[str, Any]], Mapping[str, Any], str | None], str | None
+    ]
+    | None = None,
 ) -> tuple[list[dict[str, Any]], str | None]:
     try:
-        _config, volume_names, token_class = _inspect_container_identity(
+        config, volume_names, token_class = _inspect_container_identity(
             runtime,
             container_id,
             session_id,
@@ -4411,6 +4517,16 @@ def _remove_container(
     )
     if volume_error is not None:
         return [], volume_error
+    if before_remove is not None:
+        try:
+            preparation_error = before_remove(volume_records, config, token_class)
+        except FixtureError as exc:
+            return (
+                volume_records,
+                f"pre-removal preparation failed ({exc.reason})",
+            )
+        if preparation_error is not None:
+            return volume_records, preparation_error
     try:
         stop = _run_runtime(["rm", "-f", "-v", container_id], timeout=30, check=False)
     except FixtureError as exc:
@@ -4421,6 +4537,440 @@ def _remove_container(
     # inspect after removal is not proof of absence.
     return volume_records, None
 
+MAX_CLEANUP_VOLUME_DEBT = 16
+MAX_CLEANUP_VOLUME_CANDIDATES = 32
+_VOLUME_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}")
+_VOLUME_RECORD_CORE_KEYS = frozenset(
+    {"name", "owned", "anonymous", "session_owned", "token_class"}
+)
+_VOLUME_RECORD_KEYS = _VOLUME_RECORD_CORE_KEYS | {"proven_token"}
+_DEBT_ENTRY_KEYS = frozenset(
+    {"name", "container", "role", "kind", "owner_token"}
+)
+
+
+def _valid_resource_name(value: Any) -> bool:
+    return isinstance(value, str) and bool(_VOLUME_NAME_RE.fullmatch(value))
+
+
+def _container_id_matches(left: Any, right: Any) -> bool:
+    if not isinstance(left, str) or not isinstance(right, str):
+        return False
+    if left == right:
+        return True
+    if len(left) >= 12 and right.startswith(left):
+        return True
+    if len(right) >= 12 and left.startswith(right):
+        return True
+    return False
+
+
+def _container_id_in(container_id: str, candidates: Iterable[str]) -> bool:
+    return any(_container_id_matches(container_id, item) for item in candidates)
+
+
+def _validate_saved_volume_record(record: Any) -> dict[str, Any]:
+    if not isinstance(record, dict):
+        raise FixtureError("STATE_INVALID", "saved volume record is malformed")
+    keys = frozenset(record)
+    if not (_VOLUME_RECORD_CORE_KEYS <= keys <= _VOLUME_RECORD_KEYS):
+        raise FixtureError("STATE_INVALID", "saved volume record fields are invalid")
+    name = record.get("name")
+    if not _valid_resource_name(name):
+        raise FixtureError("STATE_INVALID", "saved volume name is malformed")
+    for field in ("owned", "anonymous", "session_owned"):
+        if not isinstance(record.get(field), bool):
+            raise FixtureError(
+                "STATE_INVALID", "saved volume ownership field is malformed"
+            )
+    owned = bool(record["owned"])
+    anonymous = bool(record["anonymous"])
+    session_owned = bool(record["session_owned"])
+    token_class = record.get("token_class")
+    if token_class not in (
+        "match",
+        "different",
+        "unknown",
+        "owner_wide",
+        "anonymous",
+        "external",
+    ):
+        raise FixtureError("STATE_INVALID", "saved volume token class is malformed")
+    proven = record.get("proven_token")
+    if proven is not None and not _valid_owner_token(proven):
+        raise FixtureError("STATE_INVALID", "saved volume token is malformed")
+    if anonymous:
+        if session_owned or not owned or token_class != "anonymous" or proven is not None:
+            raise FixtureError(
+                "STATE_INVALID", "saved anonymous volume record is inconsistent"
+            )
+    elif not session_owned:
+        if owned or token_class != "external" or proven is not None:
+            raise FixtureError(
+                "STATE_INVALID", "saved external volume record is inconsistent"
+            )
+    else:
+        if token_class not in ("match", "different", "unknown", "owner_wide"):
+            raise FixtureError(
+                "STATE_INVALID", "saved session volume token class is inconsistent"
+            )
+        expected_owned = token_class in ("match", "owner_wide")
+        if owned != expected_owned:
+            raise FixtureError(
+                "STATE_INVALID", "saved session volume ownership is inconsistent"
+            )
+        if token_class == "unknown" and proven is not None:
+            raise FixtureError(
+                "STATE_INVALID", "saved unknown-token volume cannot claim a token"
+            )
+    return {
+        "name": str(name),
+        "owned": owned,
+        "anonymous": anonymous,
+        "session_owned": session_owned,
+        "token_class": str(token_class),
+        "proven_token": proven,
+    }
+
+
+def _validate_debt_entry(entry: Any) -> dict[str, Any]:
+    if not isinstance(entry, dict) or frozenset(entry) != _DEBT_ENTRY_KEYS:
+        raise FixtureError("STATE_INVALID", "cleanup volume debt entry is malformed")
+    name = entry.get("name")
+    container = entry.get("container")
+    role = entry.get("role")
+    kind = entry.get("kind")
+    owner_token = entry.get("owner_token")
+    if not _valid_resource_name(name) or not _valid_resource_name(container):
+        raise FixtureError(
+            "STATE_INVALID", "cleanup volume debt identity is malformed"
+        )
+    if role not in ("provider", "worker"):
+        raise FixtureError("STATE_INVALID", "cleanup volume debt role is malformed")
+    if kind not in ("anonymous", "named"):
+        raise FixtureError("STATE_INVALID", "cleanup volume debt kind is malformed")
+    if owner_token is not None and not _valid_owner_token(owner_token):
+        raise FixtureError("STATE_INVALID", "cleanup volume debt token is malformed")
+    return {
+        "name": str(name),
+        "container": str(container),
+        "role": str(role),
+        "kind": str(kind),
+        "owner_token": owner_token,
+    }
+
+
+def _validate_debt_list(raw: Any) -> list[dict[str, Any]]:
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        raise FixtureError("STATE_INVALID", "cleanup volume debt is malformed")
+    if len(raw) > MAX_CLEANUP_VOLUME_DEBT:
+        raise FixtureError(
+            "STATE_TOO_LARGE", "cleanup volume debt exceeds its bound"
+        )
+    normalized: list[dict[str, Any]] = []
+    by_key: dict[tuple[str, str, str], dict[str, Any]] = {}
+    for item in raw:
+        entry = _validate_debt_entry(item)
+        key = (entry["name"], entry["container"], entry["role"])
+        previous = by_key.get(key)
+        if previous is not None and previous != entry:
+            raise FixtureError(
+                "STATE_INVALID", "cleanup volume debt has conflicting entries"
+            )
+        by_key[key] = entry
+        normalized.append(entry)
+    return normalized
+
+
+def _volume_signature(
+    record: Mapping[str, Any], owner_token: str | None
+) -> tuple[str, str]:
+    if record["anonymous"]:
+        return ("anonymous", "anonymous")
+    if not record["session_owned"]:
+        return ("named", "external")
+    if owner_token is None:
+        return ("named", "session")
+    token_class = record["token_class"]
+    if token_class in ("match", "owner_wide"):
+        return ("named", "owned")
+    if token_class == "different":
+        return ("named", "different")
+    return ("named", "unknown")
+
+
+def _add_candidate_observation(
+    candidates: dict[str, dict[str, Any]],
+    name: str,
+    *,
+    kind: str | None = None,
+    signature: tuple[str, str] | None = None,
+    proven_token: str | None = None,
+    role: str | None = None,
+    container: str | None = None,
+    source: str = "",
+    observed_now: bool = False,
+    debt_entry: dict[str, Any] | None = None,
+    session_detected: bool = False,
+) -> str | None:
+    candidate = candidates.get(name)
+    if candidate is None:
+        if len(candidates) >= MAX_CLEANUP_VOLUME_CANDIDATES:
+            return "volume candidate inventory exceeds its bound"
+        candidate = {
+            "name": name,
+            "kinds": set(),
+            "signatures": set(),
+            "tokens": set(),
+            "roles": set(),
+            "containers": set(),
+            "sources": set(),
+            "debt_entries": [],
+            "observed_now": False,
+            "session_detected": False,
+            "conflict": False,
+            "conflict_message": "",
+            "fresh_record": None,
+            "inspection_failed": False,
+            "identity_unknown": False,
+            "protected": False,
+            "removal_failed": False,
+            "deletion_attempted": False,
+            "deletion_succeeded": False,
+            "external_observed": False,
+            "unknown_identity": False,
+        }
+        candidates[name] = candidate
+    error: str | None = None
+    if kind is not None:
+        if candidate["kinds"] and kind not in candidate["kinds"]:
+            error = (
+                f"volume {name}: conflicting volume kind "
+                "(RESOURCE_OWNERSHIP_UNCERTAIN)"
+            )
+        candidate["kinds"].add(kind)
+    if signature is not None:
+        if candidate["signatures"] and signature not in candidate["signatures"]:
+            error = (
+                f"volume {name}: conflicting volume identity "
+                "(RESOURCE_OWNERSHIP_UNCERTAIN)"
+            )
+        candidate["signatures"].add(signature)
+    if proven_token is not None:
+        if candidate["tokens"] and proven_token not in candidate["tokens"]:
+            error = (
+                f"volume {name}: conflicting volume token "
+                "(RESOURCE_OWNERSHIP_UNCERTAIN)"
+            )
+        candidate["tokens"].add(proven_token)
+    if role is not None:
+        candidate["roles"].add(role)
+    if container is not None:
+        candidate["containers"].add(container)
+    if source:
+        candidate["sources"].add(source)
+    if observed_now:
+        candidate["observed_now"] = True
+    if session_detected:
+        candidate["session_detected"] = True
+    if debt_entry is not None:
+        candidate["debt_entries"].append(debt_entry)
+    if error is not None:
+        if not candidate["conflict"]:
+            candidate["conflict"] = True
+            candidate["conflict_message"] = error
+    return error
+
+
+def _mark_candidate_conflict(
+    candidate: dict[str, Any], message: str
+) -> str:
+    if not candidate["conflict"]:
+        candidate["conflict"] = True
+        candidate["conflict_message"] = message
+    return str(candidate["conflict_message"] or message)
+
+
+def _validate_candidate_debt(candidate: dict[str, Any]) -> str | None:
+    debt_entries = candidate["debt_entries"]
+    if not debt_entries:
+        return None
+    name = candidate["name"]
+    entry_tokens = {entry["owner_token"] for entry in debt_entries}
+    if len(entry_tokens) > 1:
+        return _mark_candidate_conflict(
+            candidate,
+            f"volume {name}: conflicting volume token "
+            "(RESOURCE_OWNERSHIP_UNCERTAIN)",
+        )
+    named = [entry for entry in debt_entries if entry["kind"] == "named"]
+    if not named:
+        return None
+    if candidate["kinds"] and any(kind != "named" for kind in candidate["kinds"]):
+        return _mark_candidate_conflict(
+            candidate,
+            f"volume {name}: conflicting volume kind "
+            "(RESOURCE_OWNERSHIP_UNCERTAIN)",
+        )
+    if candidate["external_observed"]:
+        return _mark_candidate_conflict(
+            candidate,
+            f"volume {name}: conflicting external volume provenance "
+            "(RESOURCE_OWNERSHIP_UNCERTAIN)",
+        )
+    expected_tokens = {
+        entry["owner_token"]
+        for entry in named
+        if entry["owner_token"] is not None
+    }
+    if candidate["unknown_identity"] and expected_tokens:
+        return _mark_candidate_conflict(
+            candidate,
+            f"volume {name}: unknown required volume identity "
+            "(RESOURCE_OWNERSHIP_UNCERTAIN)",
+        )
+    if any(entry["owner_token"] is None for entry in named):
+        if candidate["tokens"]:
+            return _mark_candidate_conflict(
+                candidate,
+                f"volume {name}: conflicting volume token "
+                "(RESOURCE_OWNERSHIP_UNCERTAIN)",
+            )
+    elif expected_tokens:
+        expected = next(iter(expected_tokens))
+        if candidate["tokens"] != {expected}:
+            return _mark_candidate_conflict(
+                candidate,
+                f"volume {name}: conflicting volume token "
+                "(RESOURCE_OWNERSHIP_UNCERTAIN)",
+            )
+    return None
+
+
+def _merge_volume_record_candidate(
+    candidates: dict[str, dict[str, Any]],
+    record: dict[str, Any],
+    *,
+    owner_token: str | None,
+    role: str | None = None,
+    container: str | None = None,
+    source: str,
+    observed_now: bool = False,
+) -> str | None:
+    name = record["name"]
+    kind = "anonymous" if record["anonymous"] else "named"
+    signature = _volume_signature(record, owner_token)
+    proven = record.get("proven_token")
+    error = _add_candidate_observation(
+        candidates,
+        name,
+        kind=kind,
+        signature=signature,
+        proven_token=proven if record["session_owned"] else None,
+        role=role,
+        container=container,
+        source=source,
+        observed_now=observed_now,
+    )
+    if error is not None:
+        return error
+    candidate = candidates[name]
+    if not record["anonymous"]:
+        if not record["session_owned"]:
+            candidate["external_observed"] = True
+        elif record["token_class"] == "unknown" or proven is None:
+            candidate["unknown_identity"] = True
+    consistency_error: str | None = None
+    if record["session_owned"]:
+        token_class = record["token_class"]
+        if owner_token is not None:
+            if proven is not None:
+                expected = "match" if proven == owner_token else "different"
+                if token_class not in (expected, "owner_wide"):
+                    consistency_error = (
+                        f"volume {name}: conflicting volume token "
+                        "(RESOURCE_OWNERSHIP_UNCERTAIN)"
+                    )
+            if token_class == "unknown" and proven is not None:
+                consistency_error = (
+                    f"volume {name}: conflicting volume token "
+                    "(RESOURCE_OWNERSHIP_UNCERTAIN)"
+                )
+    if consistency_error is not None:
+        return _mark_candidate_conflict(candidate, consistency_error)
+    return _validate_candidate_debt(candidate)
+
+
+def _merge_debt_candidate(
+    candidates: dict[str, dict[str, Any]], entry: dict[str, Any]
+) -> str | None:
+    kind = "anonymous" if entry["kind"] == "anonymous" else "named"
+    error = _add_candidate_observation(
+        candidates,
+        entry["name"],
+        kind=kind,
+        proven_token=entry["owner_token"],
+        role=entry["role"],
+        container=entry["container"],
+        source="debt",
+        debt_entry=entry,
+    )
+    if error is not None:
+        return error
+    return _validate_candidate_debt(candidates[entry["name"]])
+
+
+def _persist_volume_debt(
+    session_dir: Path | None, entries: Sequence[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    if session_dir is None:
+        raise FixtureError(
+            "STATE_WRITE_FAILED", "fixture session state is unavailable"
+        )
+    validated_entries = [_validate_debt_entry(item) for item in entries]
+    if len(validated_entries) > MAX_CLEANUP_VOLUME_DEBT:
+        raise FixtureError(
+            "STATE_TOO_LARGE", "cleanup volume debt exceeds its bound"
+        )
+    added: list[dict[str, Any]] = []
+
+    def mutate(payload: dict[str, Any]) -> None:
+        existing = payload.get("cleanup_volume_debt", [])
+        validated_existing = _validate_debt_list(existing)
+        updated = list(validated_existing)
+        added.clear()
+        if len(updated) + len(validated_entries) > MAX_CLEANUP_VOLUME_DEBT:
+            raise FixtureError(
+                "STATE_TOO_LARGE", "cleanup volume debt exceeds its bound"
+            )
+        for entry in validated_entries:
+            key = (entry["name"], entry["container"], entry["role"])
+            match: dict[str, Any] | None = None
+            for current in updated:
+                current_key = (
+                    current["name"],
+                    current["container"],
+                    current["role"],
+                )
+                if current_key == key:
+                    if current != entry:
+                        raise FixtureError(
+                            "STATE_INVALID",
+                            "cleanup volume debt has conflicting identity",
+                        )
+                    match = current
+                    break
+            if match is None:
+                updated.append(entry)
+                added.append(entry)
+        if updated != existing:
+            payload["cleanup_volume_debt"] = updated
+
+    update_state(session_dir, mutate)
+    return added
+
 
 def _remove_owned_resources(
     runtime: str,
@@ -4428,6 +4978,8 @@ def _remove_owned_resources(
     container_records: dict[str, Any],
     *,
     owner_token: str | None = None,
+    session_dir: Path | None = None,
+    volume_debt: Any = None,
 ) -> dict[str, Any]:
     if owner_token is not None:
         owner_token = _require_owner_token(owner_token)
@@ -4437,10 +4989,130 @@ def _remove_owned_resources(
     removed_ids: set[str] = set()
     uncertain_ids: set[str] = set()
     recorded_containers: list[str] = []
-    recorded_volumes: list[dict[str, Any]] = []
-    removed_roles: dict[str, str] = {}
-    role_volumes: dict[str, set[str]] = {}
     role_failed: set[str] = set()
+    role_clearable: dict[str, str] = {}
+    role_saved_records: dict[str, dict[str, dict[str, Any]]] = {}
+    role_owned_names: dict[str, set[str]] = {}
+    candidates: dict[str, dict[str, Any]] = {}
+    selected_roles: set[str] = set()
+    added_debt: list[dict[str, Any]] = []
+    resolved_debt: list[dict[str, Any]] = []
+    selected_debt: list[dict[str, Any]] = []
+
+    def early_result(*, unknown: bool) -> dict[str, Any]:
+        return {
+            "ok": False,
+            "unknown": unknown,
+            "removed": list(removed),
+            "failures": list(failures),
+            "residual": {"containers": [], "volumes": []},
+            "residual_bound": 0,
+            "recorded_volumes": [],
+            "resolved_volume_debt": list(resolved_debt),
+            "added_volume_debt": list(added_debt),
+        }
+
+    try:
+        all_debt = _validate_debt_list(volume_debt)
+    except FixtureError as exc:
+        failures.append(f"cleanup volume debt is invalid ({exc.reason})")
+        return early_result(unknown=True)
+    if token_scoped:
+        selected_debt = [
+            entry
+            for entry in all_debt
+            if entry["owner_token"] == owner_token
+        ]
+    else:
+        selected_debt = list(all_debt)
+    for entry in selected_debt:
+        err = _merge_debt_candidate(candidates, entry)
+        if err is not None:
+            failures.append(err)
+            if "bound" in err:
+                return early_result(unknown=True)
+
+    try:
+        initial_containers = set(_list_all_containers())
+    except FixtureError as exc:
+        failures.append(_inventory_unavailable_message(exc))
+        return early_result(unknown=True)
+
+    def prepare_container_removal(
+        role: str,
+        cid: str,
+        volume_records: list[dict[str, Any]],
+        fresh_config: Mapping[str, Any],
+        *,
+        record_saved: bool,
+    ) -> str | None:
+        fallback_token: str | None = owner_token if token_scoped else None
+        if fallback_token is None and isinstance(fresh_config, Mapping):
+            labels = fresh_config.get("Config", {}).get("Labels", {})
+            if isinstance(labels, Mapping):
+                raw_token = labels.get(OWNER_TOKEN_LABEL)
+                if _valid_owner_token(raw_token):
+                    fallback_token = str(raw_token)
+        for volume_record in volume_records:
+            err = _merge_volume_record_candidate(
+                candidates,
+                volume_record,
+                owner_token=owner_token,
+                role=role,
+                container=cid,
+                source="fresh_removal",
+                observed_now=True,
+            )
+            if err is not None:
+                return err
+        if record_saved:
+            for volume_record in volume_records:
+                role_saved_records[role][volume_record["name"]] = volume_record
+                if volume_record["owned"]:
+                    role_owned_names[role].add(volume_record["name"])
+        entries: list[dict[str, Any]] = []
+        seen_names: set[str] = set()
+        for volume_record in volume_records:
+            if not volume_record["owned"]:
+                continue
+            name = volume_record["name"]
+            if name in seen_names:
+                continue
+            seen_names.add(name)
+            token = (
+                volume_record.get("proven_token")
+                if volume_record.get("session_owned")
+                else None
+            )
+            if token is None:
+                token = fallback_token
+            entries.append(
+                {
+                    "name": name,
+                    "container": cid,
+                    "role": role,
+                    "kind": (
+                        "anonymous"
+                        if volume_record["anonymous"]
+                        else "named"
+                    ),
+                    "owner_token": token,
+                }
+            )
+        if entries:
+            try:
+                newly_added = _persist_volume_debt(session_dir, entries)
+            except FixtureError as exc:
+                return f"volume debt persistence failed ({exc.reason})"
+            except Exception:
+                return "volume debt persistence failed"
+            added_debt.extend(newly_added)
+            for entry in newly_added:
+                selected_debt.append(entry)
+                err = _merge_debt_candidate(candidates, entry)
+                if err is not None:
+                    return err
+        return None
 
     ordered = sorted(
         container_records.items(),
@@ -4460,8 +5132,6 @@ def _remove_owned_resources(
                 failures.append(f"{role}:state owner token is missing or invalid")
                 continue
             if state_token != owner_token:
-                # A role recorded under another owner token is preserved and
-                # excluded from this token's selection.
                 continue
             if role not in ("provider", "worker"):
                 cid = record_data.get("id")
@@ -4477,6 +5147,54 @@ def _remove_owned_resources(
             if not isinstance(record_data.get("id"), str):
                 continue
             cid = record_data["id"]
+        selected_roles.add(role)
+        role_saved_records[role] = {}
+        role_owned_names[role] = set()
+        try:
+            raw_saved = record_data.get("volumes", [])
+            if raw_saved is None:
+                raw_saved = []
+            if not isinstance(raw_saved, list):
+                raise FixtureError(
+                    "STATE_INVALID", "saved volume inventory is malformed"
+                )
+            saved_records = [
+                _validate_saved_volume_record(item) for item in raw_saved
+            ]
+        except FixtureError as exc:
+            failures.append(
+                f"{role}:saved volume attribution is invalid ({exc.reason})"
+            )
+            if isinstance(cid, str) and cid:
+                uncertain_ids.add(cid)
+            recorded_containers.append(cid)
+            role_failed.add(role)
+            continue
+        saved_ok = True
+        for volume_record in saved_records:
+            err = _merge_volume_record_candidate(
+                candidates,
+                volume_record,
+                owner_token=owner_token,
+                role=role,
+                source="saved",
+                observed_now=False,
+            )
+            if err is not None:
+                failures.append(f"{role}:{err}")
+                role_failed.add(role)
+                saved_ok = False
+                if "bound" in err:
+                    return early_result(unknown=True)
+                continue
+            role_saved_records[role][volume_record["name"]] = volume_record
+            if volume_record["owned"]:
+                role_owned_names[role].add(volume_record["name"])
+        if not saved_ok:
+            if isinstance(cid, str) and cid:
+                uncertain_ids.add(cid)
+            recorded_containers.append(cid)
+            continue
         recorded_containers.append(cid)
         expected_role = (
             role if token_scoped or role in ("provider", "worker") else None
@@ -4486,6 +5204,28 @@ def _remove_owned_resources(
             if isinstance(record_data.get("image_id"), str)
             else None
         )
+        if not _container_id_in(cid, initial_containers):
+            # The container is already absent. Retain saved volume attribution
+            # and allow role clearance only after attributable debt is absent.
+            role_clearable[role] = cid
+            continue
+
+        def recorded_before_remove(
+            volume_records: list[dict[str, Any]],
+            config: Mapping[str, Any],
+            _token_class: str | None,
+            *,
+            _role: str = role,
+            _cid: str = cid,
+        ) -> str | None:
+            return prepare_container_removal(
+                _role,
+                _cid,
+                volume_records,
+                config,
+                record_saved=True,
+            )
+
         volumes, error = _remove_container(
             runtime,
             cid,
@@ -4493,8 +5233,9 @@ def _remove_owned_resources(
             expected_role=expected_role,
             expected_image_id=expected_image,
             expected_owner_token=owner_token,
+            before_remove=recorded_before_remove,
         )
-        record_data["volumes"] = volumes
+        _ = volumes
         if error is not None:
             failures.append(f"{role}:{error}")
             record_data["residual"] = True
@@ -4503,42 +5244,27 @@ def _remove_owned_resources(
             continue
         removed.append(cid)
         removed_ids.add(cid)
-        removed_roles[role] = cid
-        role_volumes[role] = {
-            volume["name"] for volume in volumes if volume.get("owned")
-        }
-        for volume in volumes:
-            recorded_volumes.append({"container": cid, "role": role, **volume})
+        role_clearable[role] = cid
 
     # Partial-start fallback: enumerate labeled resources once successfully.
     try:
         found = list_labeled_resources(session_id)
     except FixtureError as exc:
-        failures.append(f"resource inventory unavailable ({exc.reason})")
-        return {
-            "ok": False,
-            "unknown": True,
-            "removed": removed,
-            "failures": failures,
-            "residual": {"containers": [], "volumes": []},
-            "residual_bound": 0,
-        }
+        failures.append(_inventory_unavailable_message(exc))
+        return early_result(unknown=True)
+    existing_record_ids = {
+        record_data.get("id")
+        for record_data in container_records.values()
+        if isinstance(record_data, dict)
+    }
     for cid in found["containers"]:
-        if cid in removed_ids or cid in uncertain_ids:
+        if _container_id_in(cid, removed_ids) or _container_id_in(cid, uncertain_ids):
             continue
-        # If this ID belongs to any state record it is not an unrecorded
-        # partial start; other-token records are handled by final proof and
-        # owner-wide cleanup.
-        existing_role = None
-        for role, record_data in container_records.items():
-            if isinstance(record_data, dict) and record_data.get("id") == cid:
-                existing_role = role
-                break
-        if existing_role is not None:
+        if any(_container_id_matches(cid, record_id) for record_id in existing_record_ids if isinstance(record_id, str)):
             continue
         recorded_containers.append(cid)
         try:
-            config, volume_names, token_class = _inspect_container_identity(
+            config, _volume_names, token_class = _inspect_container_identity(
                 runtime,
                 cid,
                 session_id,
@@ -4557,8 +5283,6 @@ def _remove_owned_resources(
             continue
         if token_scoped:
             if token_class == "different":
-                # An unrecorded container proven to belong to another token is
-                # preserved untouched.
                 continue
             if token_class != "match":
                 failures.append(
@@ -4566,192 +5290,211 @@ def _remove_owned_resources(
                 )
                 uncertain_ids.add(cid)
                 continue
+
+        def partial_before_remove(
+            volume_records: list[dict[str, Any]],
+            fresh_config: Mapping[str, Any],
+            _token_class: str | None,
+            *,
+            _cid: str = cid,
+            _role: str = role,
+        ) -> str | None:
+            return prepare_container_removal(
+                _role,
+                _cid,
+                volume_records,
+                fresh_config,
+                record_saved=False,
+            )
+
         volumes, error = _remove_container(
             runtime,
             cid,
             session_id=session_id,
             expected_role=role,
             expected_owner_token=owner_token,
+            before_remove=partial_before_remove,
         )
+        _ = volumes
         if error is not None:
             failures.append(f"partial-start:{cid}:{error}")
             uncertain_ids.add(cid)
             continue
         removed.append(cid)
         removed_ids.add(cid)
-        for volume in volumes:
-            recorded_volumes.append({"container": cid, "role": role, **volume})
 
     try:
         all_volumes = _list_all_volumes()
         session_found = list_labeled_resources(session_id)
     except FixtureError as exc:
-        failures.append(f"resource inventory unavailable ({exc.reason})")
-        return {
-            "ok": False,
-            "unknown": True,
-            "removed": removed,
-            "failures": failures,
-            "residual": {"containers": [], "volumes": []},
-            "residual_bound": 0,
-        }
+        failures.append(_inventory_unavailable_message(exc))
+        return early_result(unknown=True)
 
-    # A token-scoped stop must not explicitly delete a named volume that is
-    # also mounted by a preserved session container.
-    protected_volumes: set[str] = set()
-    attribution_unknown = False
+    for name in session_found["volumes"]:
+        err = _add_candidate_observation(
+            candidates,
+            name,
+            source="session_detached",
+            session_detected=True,
+        )
+        if err is not None:
+            failures.append(err)
+            if "bound" in err:
+                return early_result(unknown=True)
+
+    present_volumes = set(all_volumes)
+    for name in sorted(candidates):
+        candidate = candidates[name]
+        if candidate["conflict"]:
+            continue
+        if name not in present_volumes:
+            continue
+        try:
+            labels = _inspect_volume_labels(runtime, name)
+        except FixtureError as exc:
+            failures.append(
+                f"volume {name}: identity inspection failed ({exc.reason})"
+            )
+            candidate["inspection_failed"] = True
+            for role in candidate["roles"]:
+                if role in selected_roles:
+                    role_failed.add(role)
+            continue
+        volume_record = _volume_record_from_labels(
+            name, labels, session_id, owner_token
+        )
+        err = _merge_volume_record_candidate(
+            candidates,
+            volume_record,
+            owner_token=owner_token,
+            source="fresh_inspect",
+            observed_now=False,
+        )
+        if err is not None:
+            failures.append(err)
+            for role in candidate["roles"]:
+                if role in selected_roles:
+                    role_failed.add(role)
+            continue
+        candidate["fresh_record"] = volume_record
+
     if token_scoped:
-        candidate_names = {volume["name"] for volume in recorded_volumes}
-        if candidate_names:
-            for cid in session_found["containers"]:
-                try:
-                    _config, mounted, _token_class = _inspect_container_identity(
-                        runtime,
-                        cid,
-                        session_id,
-                        requested_owner_token=owner_token,
-                    )
-                except FixtureError as exc:
-                    failures.append(f"volume attribution:{cid}:{exc.reason}")
-                    attribution_unknown = True
-                    continue
-                protected_volumes.update(mounted)
-
-    # Remove only proven-owned named volumes that survived container teardown.
-    for volume in recorded_volumes:
-        role = volume.get("role")
-        name = volume["name"]
-        token_class = volume.get("token_class")
-        if token_scoped:
-            if token_class in ("different", "external"):
-                if name not in all_volumes:
-                    label = (
-                        "other-token" if token_class == "different" else "unowned"
-                    )
-                    failures.append(
-                        f"volume {name}: {label} volume disappeared during teardown"
-                    )
-                    if isinstance(role, str):
-                        role_failed.add(role)
-                elif attribution_unknown or name in protected_volumes:
-                    failures.append(
-                        f"volume {name}: volume shared with or unattributable to "
-                        "a preserved container"
-                    )
-                    if isinstance(role, str):
-                        role_failed.add(role)
+        for name in sorted(candidates):
+            candidate = candidates[name]
+            volume_record = candidate.get("fresh_record")
+            if (
+                volume_record is None
+                or candidate["conflict"]
+                or candidate["inspection_failed"]
+            ):
                 continue
-            if token_class == "unknown":
+            if (
+                not volume_record["anonymous"]
+                and volume_record["session_owned"]
+                and volume_record["token_class"] == "unknown"
+            ):
                 failures.append(
                     f"volume {name}: ownership identity uncertain "
                     "(RESOURCE_OWNERSHIP_UNCERTAIN)"
                 )
-                if isinstance(role, str):
-                    role_failed.add(role)
-                continue
-            if not volume["owned"]:
-                failures.append(
-                    f"volume {name}: volume ownership could not be proven"
-                )
-                if isinstance(role, str):
-                    role_failed.add(role)
-                continue
-            if volume["anonymous"]:
-                if name in all_volumes:
-                    failures.append(f"volume {name}: anonymous volume remains")
-                    if isinstance(role, str):
+                candidate["identity_unknown"] = True
+                for role in candidate["roles"]:
+                    if role in selected_roles:
                         role_failed.add(role)
-                elif attribution_unknown or name in protected_volumes:
-                    failures.append(
-                        f"volume {name}: volume shared with or unattributable to "
-                        "a preserved container"
-                    )
-                    if isinstance(role, str):
-                        role_failed.add(role)
-                continue
-            if name not in all_volumes:
-                continue
-            if attribution_unknown or name in protected_volumes:
-                failures.append(
-                    f"volume {name}: volume shared with or unattributable to "
-                    "a preserved container"
-                )
-                if isinstance(role, str):
-                    role_failed.add(role)
-                continue
+    deletion_candidates: list[str] = []
+    for name in sorted(candidates):
+        candidate = candidates[name]
+        volume_record = candidate.get("fresh_record")
+        if candidate["conflict"] or candidate["inspection_failed"]:
+            continue
+        if volume_record is None:
+            continue
+        if volume_record["anonymous"] or not volume_record["session_owned"]:
+            continue
+        if any(
+            role in selected_roles and role in role_failed
+            for role in candidate["roles"]
+        ):
+            continue
+        if token_scoped:
+            if volume_record["token_class"] == "match":
+                deletion_candidates.append(name)
+        else:
+            deletion_candidates.append(name)
+
+    protected_volumes: set[str] = set()
+    attribution_unknown = False
+    if deletion_candidates:
+        for cid in session_found["containers"]:
             try:
-                volume_rm = _run_runtime(
-                    ["volume", "rm", "-f", name], timeout=30, check=False
+                _config, mounted, _token_class = _inspect_container_identity(
+                    runtime,
+                    cid,
+                    session_id,
+                    requested_owner_token=owner_token,
                 )
             except FixtureError as exc:
-                failures.append(
-                    f"volume {name}: owned volume removal failed ({exc.reason})"
-                )
-                if isinstance(role, str):
-                    role_failed.add(role)
+                failures.append(f"volume attribution:{cid}:{exc.reason}")
+                attribution_unknown = True
                 continue
-            if volume_rm.returncode != 0:
-                failures.append(
-                    f"volume {name}: owned volume removal failed with status "
-                    f"{volume_rm.returncode}"
-                )
-                if isinstance(role, str):
+            protected_volumes.update(mounted)
+
+    for name in deletion_candidates:
+        candidate = candidates[name]
+        if attribution_unknown or name in protected_volumes:
+            failures.append(
+                f"volume {name}: volume shared with or unattributable to "
+                "a preserved container"
+            )
+            candidate["protected"] = True
+            for role in candidate["roles"]:
+                if role in selected_roles:
                     role_failed.add(role)
             continue
-        if not volume["owned"]:
-            if name not in all_volumes:
-                failures.append(
-                    f"volume {name}: unowned volume disappeared during teardown"
-                )
-                if isinstance(role, str):
+        candidate["deletion_attempted"] = True
+        try:
+            volume_rm = _run_runtime(
+                ["volume", "rm", name], timeout=30, check=False
+            )
+        except FixtureError as exc:
+            failures.append(
+                f"volume {name}: owned volume removal failed ({exc.reason})"
+            )
+            candidate["removal_failed"] = True
+            for role in candidate["roles"]:
+                if role in selected_roles:
                     role_failed.add(role)
             continue
-        if volume["anonymous"]:
-            if name in all_volumes:
-                failures.append(f"volume {name}: anonymous volume remains")
-                if isinstance(role, str):
+        if volume_rm.returncode != 0:
+            failures.append(
+                f"volume {name}: owned volume removal failed with status "
+                f"{volume_rm.returncode}"
+            )
+            candidate["removal_failed"] = True
+            for role in candidate["roles"]:
+                if role in selected_roles:
                     role_failed.add(role)
             continue
-        if name in all_volumes:
-            try:
-                volume_rm = _run_runtime(
-                    ["volume", "rm", "-f", name], timeout=30, check=False
-                )
-            except FixtureError as exc:
-                failures.append(
-                    f"volume {name}: owned volume removal failed ({exc.reason})"
-                )
-                if isinstance(role, str):
-                    role_failed.add(role)
-                continue
-            if volume_rm.returncode != 0:
-                failures.append(
-                    f"volume {name}: owned volume removal failed with status "
-                    f"{volume_rm.returncode}"
-                )
-                if isinstance(role, str):
-                    role_failed.add(role)
+        candidate["deletion_succeeded"] = True
 
     try:
         final_containers = _list_all_containers()
         final_volumes = _list_all_volumes()
         final_session = list_labeled_resources(session_id)
     except FixtureError as exc:
-        failures.append(f"resource inventory unavailable ({exc.reason})")
-        return {
-            "ok": False,
-            "unknown": True,
-            "removed": removed,
-            "failures": failures,
-            "residual": {"containers": [], "volumes": []},
-            "residual_bound": 0,
-        }
+        failures.append(_inventory_unavailable_message(exc))
+        return early_result(unknown=True)
 
     residual_containers: list[str] = []
     residual_volumes: list[str] = []
     if token_scoped:
-        for cid in dict.fromkeys(recorded_containers + final_session["containers"]):
-            if cid not in final_containers and cid not in final_session["containers"]:
+        for cid in dict.fromkeys(
+            recorded_containers + final_session["containers"]
+        ):
+            if (
+                not _container_id_in(cid, final_containers)
+                and not _container_id_in(cid, final_session["containers"])
+            ):
                 continue
             try:
                 _config, _mounted, token_class = _inspect_container_identity(
@@ -4776,7 +5519,174 @@ def _remove_owned_resources(
                     f"residual container {cid}: RESOURCE_OWNERSHIP_UNCERTAIN"
                 )
                 residual_containers.append(cid)
-        for name in final_session["volumes"]:
+    else:
+        for cid in dict.fromkeys(
+            recorded_containers + final_session["containers"]
+        ):
+            if _container_id_in(cid, final_containers) or _container_id_in(
+                cid, final_session["containers"]
+            ):
+                residual_containers.append(cid)
+
+    final_volume_set = set(final_volumes)
+    final_session_set = set(final_session["volumes"])
+    candidate_resolution: dict[str, str] = {}
+    for name in sorted(candidates):
+        candidate = candidates[name]
+        volume_record = candidate.get("fresh_record")
+        present = name in final_volume_set or name in final_session_set
+        candidate_roles = [
+            role for role in candidate["roles"] if role in selected_roles
+        ]
+        if candidate["conflict"] or candidate["inspection_failed"]:
+            if candidate["conflict"] and not any(
+                name in failure
+                and (
+                    "conflicting" in failure
+                    or "RESOURCE_OWNERSHIP_UNCERTAIN" in failure
+                    or "conflicting" in failure
+                )
+                for failure in failures
+            ):
+                failures.append(
+                    candidate["conflict_message"]
+                    or f"volume {name}: conflicting volume identity"
+                )
+            if present:
+                residual_volumes.append(name)
+            for role in candidate_roles:
+                role_failed.add(role)
+            candidate_resolution[name] = "conflict"
+            continue
+        if candidate.get("deletion_succeeded"):
+            if present:
+                failures.append(
+                    f"volume {name}: changed volume identity or removal not proven"
+                )
+                residual_volumes.append(name)
+                for role in candidate_roles:
+                    role_failed.add(role)
+                candidate_resolution[name] = "conflict"
+            else:
+                candidate_resolution[name] = "absent"
+            continue
+        if candidate.get("protected") or candidate.get("removal_failed"):
+            if present:
+                residual_volumes.append(name)
+            for role in candidate_roles:
+                role_failed.add(role)
+            candidate_resolution[name] = "failed"
+            continue
+        if volume_record is None:
+            if present:
+                failures.append(
+                    f"volume {name}: volume appeared during cleanup "
+                    "(RESOURCE_OWNERSHIP_UNCERTAIN)"
+                )
+                residual_volumes.append(name)
+                for role in candidate_roles:
+                    role_failed.add(role)
+                candidate_resolution[name] = "conflict"
+            else:
+                expected_categories = {
+                    signature[1] for signature in candidate["signatures"]
+                }
+                if candidate["observed_now"] and (
+                    "external" in expected_categories
+                    or "different" in expected_categories
+                ):
+                    failures.append(
+                        f"volume {name}: preserved volume disappeared during teardown"
+                    )
+                    for role in candidate_roles:
+                        role_failed.add(role)
+                    candidate_resolution[name] = "failed"
+                else:
+                    candidate_resolution[name] = "absent"
+            continue
+        if not present:
+            if not volume_record["anonymous"] and (
+                not volume_record["session_owned"]
+                or (
+                    token_scoped
+                    and volume_record["token_class"] == "different"
+                )
+            ):
+                if candidate["observed_now"]:
+                    failures.append(
+                        f"volume {name}: preserved volume disappeared during teardown"
+                    )
+                    for role in candidate_roles:
+                        role_failed.add(role)
+                    candidate_resolution[name] = "failed"
+                else:
+                    candidate_resolution[name] = "absent"
+            else:
+                candidate_resolution[name] = "absent"
+            continue
+        if volume_record["anonymous"]:
+            failures.append(f"volume {name}: anonymous volume remains")
+            residual_volumes.append(name)
+            for role in candidate_roles:
+                role_failed.add(role)
+            candidate_resolution[name] = "residual"
+            continue
+        if not volume_record["session_owned"]:
+            candidate_resolution[name] = "preserved_external"
+            continue
+        if token_scoped:
+            if volume_record["token_class"] == "different":
+                candidate_resolution[name] = "preserved_other"
+                continue
+            if volume_record["token_class"] == "unknown":
+                if not candidate.get("identity_unknown") and not any(
+                    name in failure
+                    and "RESOURCE_OWNERSHIP_UNCERTAIN" in failure
+                    for failure in failures
+                ):
+                    failures.append(
+                        f"volume {name}: ownership identity uncertain "
+                        "(RESOURCE_OWNERSHIP_UNCERTAIN)"
+                    )
+                residual_volumes.append(name)
+                for role in candidate_roles:
+                    role_failed.add(role)
+                candidate_resolution[name] = "residual"
+                continue
+            if not any(name in failure for failure in failures):
+                failures.append(f"volume {name}: owned volume remains")
+            residual_volumes.append(name)
+            for role in candidate_roles:
+                role_failed.add(role)
+            candidate_resolution[name] = "residual"
+        else:
+            if not any(name in failure for failure in failures):
+                failures.append(f"volume {name}: owned volume remains")
+            residual_volumes.append(name)
+            for role in candidate_roles:
+                role_failed.add(role)
+            candidate_resolution[name] = "residual"
+
+    for name in final_session["volumes"]:
+        if name in candidates:
+            candidate = candidates[name]
+            if (
+                candidate.get("fresh_record") is not None
+                and not candidate["fresh_record"]["session_owned"]
+                and not candidate["conflict"]
+                and name not in residual_volumes
+            ):
+                failures.append(
+                    f"volume {name}: volume identity changed during cleanup "
+                    "(RESOURCE_OWNERSHIP_UNCERTAIN)"
+                )
+                residual_volumes.append(name)
+                for role in candidate["roles"]:
+                    if role in selected_roles:
+                        role_failed.add(role)
+                candidate_resolution[name] = "conflict"
+            continue
+        if token_scoped:
             try:
                 labels = _inspect_volume_labels(runtime, name)
             except FixtureError as exc:
@@ -4784,8 +5694,7 @@ def _remove_owned_resources(
                     f"residual volume {name}: identity inspection failed "
                     f"({exc.reason})"
                 )
-                if name not in residual_volumes:
-                    residual_volumes.append(name)
+                residual_volumes.append(name)
                 continue
             if (
                 labels.get("quervant.fixture.session") != session_id
@@ -4794,61 +5703,23 @@ def _remove_owned_resources(
                 failures.append(
                     f"residual volume {name}: RESOURCE_OWNERSHIP_UNCERTAIN"
                 )
-                if name not in residual_volumes:
-                    residual_volumes.append(name)
+                residual_volumes.append(name)
                 continue
             token_class = _classify_owner_token_labels(labels, owner_token)
             if token_class == "different":
                 continue
             if token_class == "match":
-                if name not in residual_volumes:
-                    residual_volumes.append(name)
+                residual_volumes.append(name)
             else:
                 failures.append(
                     f"residual volume {name}: RESOURCE_OWNERSHIP_UNCERTAIN"
                 )
-                if name not in residual_volumes:
-                    residual_volumes.append(name)
-        for volume in recorded_volumes:
-            if volume["owned"]:
-                if volume["name"] in final_volumes:
-                    if volume["name"] not in residual_volumes:
-                        residual_volumes.append(volume["name"])
-                continue
-            if volume.get("token_class") in ("different", "external"):
-                if volume["name"] not in final_volumes:
-                    failures.append(
-                        f"volume {volume['name']}: preserved volume disappeared "
-                        "during teardown"
-                    )
-                    role = volume.get("role")
-                    if isinstance(role, str):
-                        role_failed.add(role)
-    else:
-        for cid in dict.fromkeys(recorded_containers + final_session["containers"]):
-            if cid in final_containers or cid in final_session["containers"]:
-                residual_containers.append(cid)
-        for name in final_session["volumes"]:
-            if name not in residual_volumes:
                 residual_volumes.append(name)
-        for volume in recorded_volumes:
-            if volume["owned"]:
-                if volume["name"] in final_volumes:
-                    if volume["name"] not in residual_volumes:
-                        residual_volumes.append(volume["name"])
-                elif volume["anonymous"]:
-                    # Absence from successful all-volume listing is required.
-                    pass
-                else:
-                    pass
-            else:
-                if volume["name"] not in final_volumes:
-                    failures.append(
-                        f"volume {volume['name']}: unowned volume disappeared during teardown"
-                    )
-                    role = volume.get("role")
-                    if isinstance(role, str):
-                        role_failed.add(role)
+        else:
+            residual_volumes.append(name)
+
+    residual_volumes = list(dict.fromkeys(residual_volumes))
+    residual_containers = list(dict.fromkeys(residual_containers))
     if residual_containers:
         failures.append(
             "residual containers: " + ",".join(residual_containers[:8])
@@ -4859,28 +5730,82 @@ def _remove_owned_resources(
         "containers": residual_containers,
         "volumes": residual_volumes,
     }
-    final_container_ids = set(final_containers) | set(final_session["containers"])
+    final_container_ids = set(final_containers) | set(
+        final_session["containers"]
+    )
     final_volume_ids = set(final_volumes) | set(final_session["volumes"])
-    if token_scoped:
-        known_role_volumes: set[str] = set()
-        for names in role_volumes.values():
-            known_role_volumes.update(names)
-        if any(name not in known_role_volumes for name in residual_volumes):
-            role_failed.update(removed_roles)
-    for role, cid in removed_roles.items():
+    attributed_residual_roles: set[str] = set()
+    for name in residual_volumes:
+        candidate = candidates.get(name)
+        if candidate is None:
+            for role in list(role_clearable):
+                role_failed.add(role)
+            continue
+        roles = {
+            role for role in candidate["roles"] if role in selected_roles
+        }
+        if not roles:
+            for role in list(role_clearable):
+                role_failed.add(role)
+        attributed_residual_roles.update(roles)
+    _ = attributed_residual_roles
+
+    for entry in selected_debt:
+        candidate = candidates.get(entry["name"])
+        resolution = candidate_resolution.get(entry["name"])
+        if (
+            candidate is not None
+            and not candidate["conflict"]
+            and not candidate["inspection_failed"]
+            and not candidate.get("removal_failed")
+            and not candidate.get("protected")
+            and resolution == "absent"
+            and not _container_id_in(entry["container"], final_container_ids)
+        ):
+            resolved_debt.append(entry)
+    unresolved_debt = [
+        entry for entry in selected_debt if entry not in resolved_debt
+    ]
+
+    for role, cid in list(role_clearable.items()):
         if role in role_failed:
             continue
-        if cid in final_container_ids:
+        if _container_id_in(cid, final_container_ids):
             continue
-        owned_names = role_volumes.get(role, set())
+        if any(
+            entry["role"] == role
+            and _container_id_matches(entry["container"], cid)
+            for entry in unresolved_debt
+        ):
+            continue
+        owned_names = role_owned_names.get(role, set())
         if any(
             name in final_volume_ids or name in residual_volumes
             for name in owned_names
         ):
             continue
-        # Exact absence of this role and its owned volumes is proven only after
-        # successful final listings; only then may its reservation clear.
         container_records.pop(role, None)
+
+    for role in selected_roles:
+        record_data = container_records.get(role)
+        if not isinstance(record_data, dict):
+            continue
+        saved_for_role = role_saved_records.get(role)
+        if saved_for_role is not None:
+            remaining: list[dict[str, Any]] = []
+            for name, volume_record in saved_for_role.items():
+                if (
+                    name in final_volume_ids
+                    or name in residual_volumes
+                    or (
+                        name in candidates
+                        and candidates[name]["conflict"]
+                    )
+                ):
+                    remaining.append(volume_record)
+            record_data["volumes"] = remaining
+        record_data["residual"] = True
+
     ok = not failures and not residual_containers and not residual_volumes
     residual_bound = 0
     if not ok:
@@ -4889,6 +5814,45 @@ def _remove_owned_resources(
             for mount in mount_inventory("publication")
             if mount.writable
         )
+    recorded_volumes = []
+    for name in sorted(candidates):
+        candidate = candidates[name]
+        volume_record = candidate.get("fresh_record")
+        if volume_record is not None:
+            recorded_volumes.append(
+                {
+                    "name": name,
+                    "owned": volume_record["owned"],
+                    "anonymous": volume_record["anonymous"],
+                    "session_owned": volume_record["session_owned"],
+                    "token_class": volume_record["token_class"],
+                    "proven_token": volume_record.get("proven_token"),
+                    "roles": sorted(candidate["roles"]),
+                }
+            )
+        else:
+            owned = any(
+                signature[1] in ("owned", "session", "anonymous")
+                for signature in candidate["signatures"]
+            )
+            recorded_volumes.append(
+                {
+                    "name": name,
+                    "owned": owned,
+                    "anonymous": "anonymous" in candidate["kinds"]
+                    and "named" not in candidate["kinds"],
+                    "session_owned": any(
+                        signature[1] in ("owned", "session")
+                        for signature in candidate["signatures"]
+                    ),
+                    "token_class": (
+                        "anonymous"
+                        if "anonymous" in candidate["kinds"]
+                        else "unknown"
+                    ),
+                    "roles": sorted(candidate["roles"]),
+                }
+            )
     return {
         "ok": ok,
         "unknown": False,
@@ -4897,6 +5861,8 @@ def _remove_owned_resources(
         "residual": residual,
         "residual_bound": residual_bound,
         "recorded_volumes": recorded_volumes,
+        "resolved_volume_debt": resolved_debt,
+        "added_volume_debt": added_debt,
     }
 
 def _stop_owned_containers(
@@ -4959,9 +5925,12 @@ def _stop_owned_containers_inner(
         cap["session_id"],
         working,
         owner_token=owner_token,
+        session_dir=session_dir,
+        volume_debt=committed.get("cleanup_volume_debt", []),
     )
 
     merge_conflicts: list[str] = []
+    resolved_debt = result.get("resolved_volume_debt", []) or []
 
     def persist(state_payload: dict[str, Any]) -> None:
         latest_containers = state_payload.get("containers", {})
@@ -4987,6 +5956,37 @@ def _stop_owned_containers_inner(
             for field in ("cleaning", "residual", "volumes"):
                 if field in working_record:
                     latest[field] = json.loads(json.dumps(working_record[field]))
+        if resolved_debt:
+            latest_debt = state_payload.get("cleanup_volume_debt", [])
+            if not isinstance(latest_debt, list):
+                raise FixtureError(
+                    "STATE_INVALID", "cleanup volume debt is malformed"
+                )
+            remaining = []
+            for entry in latest_debt:
+                if entry in resolved_debt:
+                    continue
+                if any(
+                    isinstance(entry, dict)
+                    and isinstance(resolved, dict)
+                    and (
+                        entry.get("name"),
+                        entry.get("container"),
+                        entry.get("role"),
+                    )
+                    == (
+                        resolved.get("name"),
+                        resolved.get("container"),
+                        resolved.get("role"),
+                    )
+                    for resolved in resolved_debt
+                ):
+                    merge_conflicts.append(
+                        "cleanup volume debt: concurrent state identity change"
+                    )
+                remaining.append(entry)
+            if remaining != latest_debt:
+                state_payload["cleanup_volume_debt"] = remaining
 
     persist_failed = False
     try:
@@ -5023,26 +6023,92 @@ def verify_cleanup(capability: str | Path) -> dict[str, Any]:
 
 def verify_cleanup_inner(capability: str | Path) -> dict[str, Any]:
     cap, state, session_dir = validate_capability(capability)
-    found = list_labeled_resources(cap["session_id"])
-    all_containers = _list_all_containers()
-    all_volumes = _list_all_volumes()
     failures: list[str] = []
+    residual_containers: list[str] = []
+    residual_volumes: list[str] = []
+    try:
+        found = list_labeled_resources(cap["session_id"])
+        all_containers = _list_all_containers()
+        all_volumes = _list_all_volumes()
+    except FixtureError as exc:
+        failures.append(_inventory_unavailable_message(exc))
+        found = {"containers": [], "volumes": []}
+        all_containers = []
+        all_volumes = []
+        inventory_unknown = True
+    else:
+        inventory_unknown = False
     residual_containers = list(found["containers"])
     residual_volumes = list(found["volumes"])
-    for role, record in state.get("containers", {}).items():
+    containers_state = state.get("containers", {})
+    if not isinstance(containers_state, dict):
+        failures.append("fixture container inventory is malformed")
+        containers_state = {}
+    for role, record in containers_state.items():
         if not isinstance(record, dict):
+            failures.append(f"{role}:fixture container record is malformed")
             continue
         cid = record.get("id")
-        if isinstance(cid, str) and cid in all_containers and cid not in residual_containers:
+        if (
+            isinstance(cid, str)
+            and _container_id_in(cid, all_containers)
+            and not any(_container_id_matches(cid, item) for item in residual_containers)
+        ):
             residual_containers.append(cid)
-        for volume in record.get("volumes", []) or []:
-            if not isinstance(volume, dict):
+        raw_volumes = record.get("volumes", [])
+        if raw_volumes is None:
+            raw_volumes = []
+        if not isinstance(raw_volumes, list):
+            failures.append(f"{role}:saved volume attribution is malformed")
+            continue
+        for item in raw_volumes:
+            try:
+                volume = _validate_saved_volume_record(item)
+            except FixtureError as exc:
+                failures.append(
+                    f"{role}:saved volume attribution is invalid ({exc.reason})"
+                )
                 continue
-            name = volume.get("name")
-            if not isinstance(name, str):
-                continue
-            if volume.get("owned") and name in all_volumes and name not in residual_volumes:
+            name = volume["name"]
+            if volume["owned"] and name in all_volumes and name not in residual_volumes:
                 residual_volumes.append(name)
+    try:
+        debt_entries = _validate_debt_list(state.get("cleanup_volume_debt", []))
+    except FixtureError as exc:
+        failures.append(f"cleanup volume debt is invalid ({exc.reason})")
+        debt_entries = []
+    for entry in debt_entries:
+        name = entry["name"]
+        if name not in residual_volumes:
+            residual_volumes.append(name)
+        failures.append(
+            f"volume {name}: unresolved cleanup volume debt remains"
+        )
+    if inventory_unknown:
+        for record in containers_state.values():
+            if not isinstance(record, dict):
+                continue
+            cid = record.get("id")
+            if (
+                isinstance(cid, str)
+                and not any(_container_id_matches(cid, item) for item in residual_containers)
+            ):
+                residual_containers.append(cid)
+            for item in record.get("volumes", []) or []:
+                try:
+                    volume = _validate_saved_volume_record(item)
+                except FixtureError:
+                    continue
+                if (
+                    volume["owned"]
+                    and volume["name"] not in residual_volumes
+                ):
+                    residual_volumes.append(volume["name"])
+        for entry in debt_entries:
+            if entry["name"] not in residual_volumes:
+                residual_volumes.append(entry["name"])
+        if not failures:
+            failures.append("cleanup inventory unknown")
     credential_present = any(
         (session_dir / name).exists() for name in CREDENTIAL_FILE_NAMES
     )
@@ -5494,6 +6560,8 @@ def _cleanup_session_containers_inner(
             if (
                 latest.get("status") != "cleaning"
                 or latest.get("containers") != state.get("containers")
+                or latest.get("cleanup_volume_debt", [])
+                != state.get("cleanup_volume_debt", [])
             ):
                 return [
                     "fixture container inventory changed after owner cleaning transition"
@@ -5505,13 +6573,29 @@ def _cleanup_session_containers_inner(
     if not isinstance(containers, dict):
         return ["fixture state container inventory is invalid"], False
     expected_containers = json.loads(json.dumps(containers))
+    expected_debt = json.loads(
+        json.dumps(state.get("cleanup_volume_debt", []))
+    )
     working = json.loads(json.dumps(containers))
     try:
-        result = _remove_owned_resources(runtime, session_id, working)
+        result = _remove_owned_resources(
+            runtime,
+            session_id,
+            working,
+            session_dir=session_dir,
+            volume_debt=state.get("cleanup_volume_debt", []),
+        )
     except FixtureError as exc:
         return [f"cleanup unavailable: {exc.reason}"], False
     failures = list(result["failures"])
     persist_failed = False
+    added_debt = result.get("added_volume_debt", []) or []
+    resolved_debt = result.get("resolved_volume_debt", []) or []
+    expected_debt_after_add = (
+        list(expected_debt) + list(added_debt)
+        if isinstance(expected_debt, list)
+        else expected_debt
+    )
 
     def persist(payload: dict[str, Any]) -> None:
         if payload.get("containers") != expected_containers:
@@ -5519,7 +6603,24 @@ def _cleanup_session_containers_inner(
                 "STATE_CONFLICT",
                 "fixture container inventory changed during owner cleanup",
             )
+        if payload.get("cleanup_volume_debt", []) != expected_debt_after_add:
+            raise FixtureError(
+                "STATE_CONFLICT",
+                "fixture cleanup volume debt changed during owner cleanup",
+            )
         payload["containers"] = working
+        if isinstance(expected_debt_after_add, list):
+            remaining = [
+                entry
+                for entry in expected_debt_after_add
+                if entry not in resolved_debt
+            ]
+            if (
+                remaining
+                or "cleanup_volume_debt" in payload
+                or expected_debt_after_add
+            ):
+                payload["cleanup_volume_debt"] = remaining
 
     try:
         update_state(session_dir, persist)
