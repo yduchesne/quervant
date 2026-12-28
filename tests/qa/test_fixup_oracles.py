@@ -1172,7 +1172,9 @@ def _run_inprocess_supervisor(
     *,
     profile: str = "etcd",
     extra_env: dict | None = None,
+    module=None,
 ) -> tuple[int, Path, dict, str]:
+    active_supervisor = supervisor if module is None else module
     runtime, runtime_env = make_fake_runtime(base)
     host = private_dir(base, "host")
     art = private_dir(base, "artifact")
@@ -1192,7 +1194,7 @@ def _run_inprocess_supervisor(
     stderr = io.StringIO()
     with mock.patch.dict(os.environ, env, clear=True):
         with contextlib.redirect_stderr(stderr):
-            rc = supervisor._exec_supervisor(profile, command)
+            rc = active_supervisor._exec_supervisor(profile, command)
     return rc, art, env, stderr.getvalue()
 
 
@@ -8436,3 +8438,456 @@ write_staged_pass(os.environ["QUERVANT_FIXTURE_STAGE_DIR"], [("case_one", "PASS"
                     with self.assertRaises(supervisor.FixtureError) as caught:
                         reader2(deadline=None)
                 self.assertEqual(caught.exception.reason, "ADMISSION_CLOSED")
+
+
+REVIEW9_CAP_TOTALS = {
+    "etcd": {
+        "tmpfs_bytes": 2_315_255_808,
+        "memory_bytes": 7_683_964_928,
+        "old_memory_bytes": 7_616_856_064,
+    },
+    "rustfs": {
+        "tmpfs_bytes": 3_271_557_120,
+        "memory_bytes": 10_250_878_976,
+        "old_memory_bytes": 10_116_661_248,
+    },
+    "publication": {
+        "tmpfs_bytes": 3_271_557_120,
+        "memory_bytes": 10_250_878_976,
+        "old_memory_bytes": 10_116_661_248,
+    },
+}
+
+
+def load_writable_only_supervisor(base: Path):
+    """Disposable negative control restoring the writable-only memory filter."""
+    source = SUPERVISOR_PATH.read_text(encoding="utf-8")
+    needle = '        if mount.kind != "tmpfs":\n            continue\n'
+    replacement = '        if mount.kind != "tmpfs" or not mount.writable:\n            continue\n'
+    if source.count(needle) != 1:
+        raise AssertionError("capacity_requirements tmpfs selection changed")
+    layout = private_dir(base, "writable-only")
+    fixture_dir = layout / "tests" / "fixture"
+    fixture_dir.mkdir(parents=True, mode=0o700)
+    (layout / "tests" / "qa").symlink_to(ROOT / "tests" / "qa")
+    path = fixture_dir / "supervisor.py"
+    path.write_text(source.replace(needle, replacement), encoding="utf-8")
+    path.chmod(0o755)
+    return load_module("writable_only_review9_supervisor", path), path
+
+
+class B10Review9TmpfsMemoryAdmissionTests(unittest.TestCase):
+    PROFILES = ("etcd", "rustfs", "publication")
+
+    @staticmethod
+    def _independent_expected_tmpfs(profile: str) -> int:
+        # Independent literal sums over the declared cap tables, including /dev.
+        assert "/dev" in supervisor.WORKER_CAPS
+        worker = sum(
+            supervisor.WORKER_CAPS[path]
+            for path in ("/tmp", "/run", "/dev/shm", "/dev")
+        )
+        if profile == "etcd":
+            return worker
+        assert profile in ("rustfs", "publication")
+        assert "/dev" in supervisor.PROVIDER_CAPS
+        provider = sum(
+            supervisor.PROVIDER_CAPS[path]
+            for path in ("/data", "/tmp", "/logs", "/run", "/dev/shm", "/dev")
+        )
+        return worker + provider
+
+    @staticmethod
+    def _runtime_command_counts(lines: list[str]) -> dict[str, int]:
+        counts: dict[str, int] = {}
+        for line in lines:
+            tokens = line.split()
+            if not tokens:
+                continue
+            if tokens[0] == "volume" and len(tokens) > 1:
+                key = f"volume {tokens[1]}"
+            else:
+                key = tokens[0]
+            counts[key] = counts.get(key, 0) + 1
+        return counts
+
+    def _assert_result(
+        self, art: Path, outcome: str, exit_code: int, reason: str
+    ) -> dict:
+        result_path = art / "result.json"
+        raw = result_path.read_bytes()
+        self.assertLessEqual(len(raw), 16384)
+        info = os.lstat(result_path)
+        self.assertTrue(stat.S_ISREG(info.st_mode))
+        self.assertEqual(info.st_nlink, 1)
+        self.assertEqual(info.st_mode & 0o777, 0o600)
+        result = json.loads(raw)
+        self.assertEqual(
+            set(result), {"version", "outcome", "exit_code", "reason_code"}
+        )
+        self.assertEqual(result["version"], 1)
+        self.assertEqual(result["outcome"], outcome)
+        self.assertEqual(result["exit_code"], exit_code)
+        self.assertEqual(result["reason_code"], reason)
+        return result
+
+    def test_r9_capacity_requirements_oracle(self) -> None:
+        for profile in self.PROFILES:
+            with self.subTest(profile=profile):
+                expected = REVIEW9_CAP_TOTALS[profile]
+                independent_tmpfs = self._independent_expected_tmpfs(profile)
+                self.assertEqual(independent_tmpfs, expected["tmpfs_bytes"])
+                container_memory = (
+                    supervisor.WORKER_MEMORY
+                    if profile == "etcd"
+                    else supervisor.PROVIDER_MEMORY + supervisor.WORKER_MEMORY
+                )
+                expected_memory = (
+                    independent_tmpfs
+                    + container_memory
+                    + supervisor.PROCESS_CACHE_ALLOWANCE
+                    + supervisor.MEMORY_HEADROOM
+                )
+                self.assertEqual(expected_memory, expected["memory_bytes"])
+                requirements = supervisor.capacity_requirements(profile)
+                self.assertEqual(
+                    requirements["tmpfs_bytes"], expected["tmpfs_bytes"]
+                )
+                self.assertEqual(
+                    requirements["memory_bytes"], expected["memory_bytes"]
+                )
+                self.assertEqual(
+                    requirements["disk_bytes"],
+                    supervisor.BUILD_SPACE_ALLOWANCE
+                    + supervisor.IMAGE_SPACE_ALLOWANCE
+                    + supervisor.RESERVES["host_bootstrap"],
+                )
+                self.assertEqual(requirements["disk_inodes"], 65_536)
+
+        # Same-identity aliases collapse once (maximum cap) within a container;
+        # provider and worker remain distinct even with the same identity text.
+        alias_mounts = [
+            supervisor.MountSpec(
+                "provider", "/dev", 80_000_000, 4096, "provider-dev", "tmpfs", False
+            ),
+            supervisor.MountSpec(
+                "provider", "/dev-alias", 67_108_864, 4096, "provider-dev", "tmpfs", False
+            ),
+            supervisor.MountSpec(
+                "worker", "/tmp", 1_000, 16, "worker-tmp", "tmpfs", True
+            ),
+            supervisor.MountSpec(
+                "worker", "/tmp-alias", 1_000, 16, "worker-tmp", "tmpfs", False
+            ),
+            supervisor.MountSpec(
+                "worker", "/dev", 2_000, 4096, "worker-dev", "tmpfs", False
+            ),
+            supervisor.MountSpec(
+                "provider", "/tmp", 3_000, 16, "worker-tmp", "tmpfs", True
+            ),
+        ]
+        with mock.patch.object(
+            supervisor, "mount_inventory", return_value=alias_mounts
+        ):
+            alias_requirements = supervisor.capacity_requirements("etcd")
+        self.assertEqual(alias_requirements["tmpfs_bytes"], 80_006_000)
+        self.assertEqual(
+            alias_requirements["memory_bytes"],
+            80_006_000
+            + supervisor.WORKER_MEMORY
+            + supervisor.PROCESS_CACHE_ALLOWANCE
+            + supervisor.MEMORY_HEADROOM,
+        )
+
+        # Unknown, malformed, unbounded and overflowing requirements reject.
+        with self.assertRaises(supervisor.FixtureError) as unknown:
+            supervisor.capacity_requirements("unknown-profile")
+        self.assertEqual(unknown.exception.reason, "INVALID_PROFILE")
+        invalid_inventories = [
+            [],
+            [
+                supervisor.MountSpec(
+                    "worker", "/tmp", None, 16, "worker-tmp", "tmpfs", False
+                )
+            ],
+            [
+                supervisor.MountSpec(
+                    "worker", "/tmp", True, 16, "worker-tmp", "tmpfs", False
+                )
+            ],
+            [
+                supervisor.MountSpec(
+                    "worker", "/tmp", -1, 16, "worker-tmp", "tmpfs", False
+                )
+            ],
+            [
+                supervisor.MountSpec(
+                    "worker",
+                    "/tmp",
+                    supervisor.MAX_CHECKED_BYTES + 1,
+                    16,
+                    "worker-tmp",
+                    "tmpfs",
+                    False,
+                )
+            ],
+            [
+                supervisor.MountSpec(
+                    "worker", "/tmp", 0, 16, "worker-tmp", "tmpfs", False
+                )
+            ],
+            [
+                supervisor.MountSpec(
+                    "worker", "/tmp", 1000, 16, "worker-tmp", "", False
+                )
+            ],
+            [
+                supervisor.MountSpec(
+                    "worker", "/tmp", 1000, 16, "worker-tmp", 123, False  # type: ignore[arg-type]
+                )
+            ],
+        ]
+        for index, mounts in enumerate(invalid_inventories):
+            with self.subTest(invalid_inventory=index):
+                with mock.patch.object(
+                    supervisor, "mount_inventory", return_value=mounts
+                ):
+                    with self.assertRaises(supervisor.BudgetError):
+                        supervisor.capacity_requirements("etcd")
+
+        # Checked overflow in the memory sum rejects without touching the host.
+        overflow_mounts = [
+            supervisor.MountSpec(
+                "worker",
+                "/tmp",
+                supervisor.MAX_CHECKED_BYTES,
+                16,
+                "worker-tmp",
+                "tmpfs",
+                False,
+            )
+        ]
+        with mock.patch.object(
+            supervisor, "mount_inventory", return_value=overflow_mounts
+        ), mock.patch.object(supervisor, "RESERVES", {}), mock.patch.object(
+            supervisor, "TOTAL_CEILING", supervisor.MAX_CHECKED_BYTES
+        ), mock.patch.object(
+            supervisor, "MEMORY_HEADROOM", supervisor.MAX_CHECKED_BYTES
+        ):
+            with self.assertRaises(supervisor.BudgetError):
+                supervisor.capacity_requirements("etcd")
+
+        # Missing host/cgroup observations reject directly.
+        base_requirements = {
+            "disk_bytes": 1_000,
+            "disk_inodes": 10,
+            "memory_bytes": 1_000,
+        }
+        exact_observations = {
+            "disk_available_bytes": 1_000,
+            "disk_available_inodes": 10,
+            "host_memory_available_bytes": 1_000,
+            "cgroup_memory_available_bytes": 1_000,
+        }
+        for key in ("host_memory_available_bytes", "cgroup_memory_available_bytes"):
+            with self.subTest(missing_observation=key):
+                missing = dict(exact_observations)
+                missing[key] = None
+                with self.assertRaises(supervisor.CapacityError):
+                    supervisor.evaluate_capacity(missing, base_requirements)
+
+    def _run_case(
+        self,
+        module,
+        base: Path,
+        label: str,
+        profile: str,
+        *,
+        host_memory: int,
+        cgroup_memory: int,
+        missing_reading: str | None = None,
+    ) -> dict:
+        case_base = private_dir(base, label)
+        external_state = {
+            "containers": {
+                "external-container": {
+                    "labels": {"external.owner": "another"},
+                    "volume_mounts": [],
+                    "image": "external-image",
+                    "env": {},
+                }
+            },
+            "volumes": {
+                "external-volume": {"labels": {"external.owner": "another"}}
+            },
+        }
+        state_path = case_base / "runtime-state.json"
+        state_path.write_text(
+            json.dumps(external_state, sort_keys=True), encoding="utf-8"
+        )
+        marker = case_base / "child-ran"
+        child = _write_marker_child(case_base, marker)
+        host_patch = mock.patch.object(
+            module,
+            "_meminfo_available_bytes",
+            side_effect=module.CapacityError("host memory observation is unavailable")
+            if missing_reading == "host"
+            else None,
+            return_value=host_memory if missing_reading != "host" else None,
+        )
+        cgroup_patch = mock.patch.object(
+            module,
+            "_cgroup_available_bytes",
+            side_effect=module.CapacityError("cgroup v2 mount is unavailable")
+            if missing_reading == "cgroup"
+            else None,
+            return_value=cgroup_memory if missing_reading != "cgroup" else None,
+        )
+        with mock.patch.object(
+            module, "_filesystem_capacity", return_value=(1 << 45, 1_000_000)
+        ), host_patch, cgroup_patch:
+            rc, art, env, stderr = _run_inprocess_supervisor(
+                case_base,
+                [sys.executable, str(child)],
+                profile=profile,
+                extra_env={"QUERVANT_FIXTURE_CHECKOUT": str(ROOT)},
+                module=module,
+            )
+        log_path = Path(env["FAKE_RUNTIME_LOG"])
+        log_lines = (
+            log_path.read_text(encoding="utf-8").splitlines()
+            if log_path.exists()
+            else []
+        )
+        return {
+            "rc": rc,
+            "art": art,
+            "env": env,
+            "stderr": stderr,
+            "marker": marker,
+            "state_path": state_path,
+            "external_state": external_state,
+            "log_lines": log_lines,
+            "case_base": case_base,
+        }
+
+    def _assert_refusal(self, outcome: dict, label: str) -> None:
+        self.assertEqual(outcome["rc"], 2, outcome["stderr"])
+        result = self._assert_result(
+            outcome["art"], "ENVIRONMENT_FAILURE", 2, "CAPACITY_UNAVAILABLE"
+        )
+        self.assertEqual(result["exit_code"], outcome["rc"])
+        self.assertFalse(outcome["marker"].exists(), label)
+        self.assertIn("CAPACITY_UNAVAILABLE", outcome["stderr"])
+        self.assertEqual(
+            self._runtime_command_counts(outcome["log_lines"]),
+            {"ps": 1, "volume ls": 1, "info": 1},
+            label,
+        )
+        state = json.loads(outcome["state_path"].read_text(encoding="utf-8"))
+        self.assertEqual(state, outcome["external_state"], label)
+        self.assertEqual(
+            list((outcome["case_base"] / "host").glob("quervant-session-*")),
+            [],
+            label,
+        )
+        cases_path = outcome["art"] / "cases.json"
+        if cases_path.exists():
+            cases = json.loads(cases_path.read_text(encoding="utf-8"))["cases"]
+            self.assertFalse(
+                any(case.get("status") == "PASS" for case in cases), label
+            )
+
+    def _assert_admitted(self, outcome: dict, label: str) -> None:
+        self.assertEqual(outcome["rc"], 0, outcome["stderr"])
+        self._assert_result(outcome["art"], "PASS", 0, "PASSED")
+        self.assertTrue(outcome["marker"].exists(), label)
+        state = json.loads(outcome["state_path"].read_text(encoding="utf-8"))
+        self.assertEqual(
+            state["containers"].get("external-container"),
+            outcome["external_state"]["containers"]["external-container"],
+            label,
+        )
+        self.assertEqual(
+            state["volumes"].get("external-volume"),
+            outcome["external_state"]["volumes"]["external-volume"],
+            label,
+        )
+        self.assertEqual(
+            list((outcome["case_base"] / "host").glob("quervant-session-*")),
+            [],
+            label,
+        )
+
+    def test_r9_memory_admission_thresholds_and_negative_control(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            os.chmod(base, 0o700)
+            large = 1 << 40
+            for profile in self.PROFILES:
+                expected = REVIEW9_CAP_TOTALS[profile]
+                corrected = expected["memory_bytes"]
+                for memory_source in ("host", "cgroup"):
+                    for value_label, value, admitted in (
+                        ("old", expected["old_memory_bytes"], False),
+                        ("one_below", corrected - 1, False),
+                        ("exact", corrected, True),
+                    ):
+                        label = f"{profile}-{memory_source}-{value_label}"
+                        host_value = value if memory_source == "host" else large
+                        cgroup_value = value if memory_source == "cgroup" else large
+                        outcome = self._run_case(
+                            supervisor,
+                            base,
+                            label,
+                            profile,
+                            host_memory=host_value,
+                            cgroup_memory=cgroup_value,
+                        )
+                        with self.subTest(case=label):
+                            if admitted:
+                                self._assert_admitted(outcome, label)
+                            else:
+                                self._assert_refusal(outcome, label)
+
+            # Missing host/cgroup readings refuse before producer launch.
+            for missing in ("host", "cgroup"):
+                label = f"etcd-missing-{missing}"
+                outcome = self._run_case(
+                    supervisor,
+                    base,
+                    label,
+                    "etcd",
+                    host_memory=REVIEW9_CAP_TOTALS["etcd"]["memory_bytes"],
+                    cgroup_memory=REVIEW9_CAP_TOTALS["etcd"]["memory_bytes"],
+                    missing_reading=missing,
+                )
+                with self.subTest(case=label):
+                    self._assert_refusal(outcome, label)
+
+            # Safe disposable negative control: restoring the writable-only
+            # filter makes the same old-threshold oracle accept and launch.
+            mutant, _mutant_path = load_writable_only_supervisor(base)
+            for profile in self.PROFILES:
+                label = f"mutant-{profile}-host-old"
+                outcome = self._run_case(
+                    mutant,
+                    base,
+                    label,
+                    profile,
+                    host_memory=REVIEW9_CAP_TOTALS[profile]["old_memory_bytes"],
+                    cgroup_memory=large,
+                )
+                with self.subTest(case=label):
+                    with self.assertRaises(AssertionError):
+                        self._assert_refusal(outcome, label)
+                    self.assertTrue(
+                        outcome["marker"].exists(),
+                        "negative control should reach producer launch",
+                    )
+                    self.assertEqual(
+                        self._assert_result(
+                            outcome["art"], "PASS", 0, "PASSED"
+                        )["outcome"],
+                        "PASS",
+                    )

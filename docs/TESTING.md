@@ -1796,7 +1796,11 @@ bootstrap/output/result publication, 536,870,912 for runtime bookkeeping and
 arithmetic against the inclusive 20,000,000,000-byte ceiling.  The conservative
 between-sample bound is the checked sum of distinct enforced caps and reserves;
 sampled peaks are reported separately and never labeled as the true
-between-sample peak.
+between-sample peak.  Memory headroom charges every distinct finite tmpfs cap,
+including runtime-created `/dev` for both provider and worker, even though `/dev`
+is marked non-writable for layout checks; same-identity aliases collapse once by
+container and mount identity, and the shared requirement is enforced with
+checked arithmetic for host and cgroup admission.
 
 Before the first child the owner resolves one immutable host write-location
 snapshot.  It queries Podman's bounded JSON `store.graphRoot` and

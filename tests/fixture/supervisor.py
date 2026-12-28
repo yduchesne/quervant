@@ -389,9 +389,17 @@ def mount_inventory(profile: str, *, include_etcd_mount: bool = False) -> list[M
 
 def capacity_requirements(profile: str) -> dict[str, int]:
     mounts = mount_inventory(profile)
-    tmpfs_total = checked_add(
-        mount.cap_bytes or 0 for mount in mounts if mount.writable
-    )
+    budget = Budget(mounts, RESERVES)
+    tmpfs_caps: list[int] = []
+    for mount in budget.mount_by_key.values():
+        if not isinstance(mount.kind, str) or not mount.kind:
+            raise BudgetError(f"mount {mount.path} has an invalid kind")
+        if mount.kind != "tmpfs":
+            continue
+        if mount.cap_bytes is None:
+            raise BudgetError(f"unbounded mount {mount.path} is rejected")
+        tmpfs_caps.append(mount.cap_bytes)
+    tmpfs_total = checked_add(tmpfs_caps)
     containers = 0
     if profile in ("rustfs", "publication"):
         containers = checked_add([PROVIDER_MEMORY])
