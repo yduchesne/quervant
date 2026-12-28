@@ -1897,7 +1897,19 @@ owner-wide cleanup recover proven detached named debt, while a selected role
 and exact debt entry clear only after exact container and attributable-volume
 absence independent of whether its container was removed in this invocation;
 `verify_cleanup` includes unresolved saved and debt entries and never reports
-zero residual on unknown inventory.  A token stop merges only the selected
+zero residual on unknown inventory.  Every failed or uncertain scoped or
+owner-wide cleanup result and every CLI `stop`/`verify-cleanup` failure
+diagnostic reports the full checked `Budget` bound for that fixture profile:
+every distinct declared finite mount cap, including the non-writable runtime
+`/dev` tmpfs for both provider and worker, plus all three declared reserves; it
+is never a writable-only subset, a hard-coded profile or zero.  Measured
+residual remains distinct from this conservative bound, CLI failures print
+`residual=unknown residual_bound=<full profile bound>` with their safe reason
+and nonzero exit, and `residual_bound=0` appears only after the relevant
+scoped or owner-wide absence proof succeeds.  An invalid profile or
+uncomputable bound fails closed as a non-PASS accounting error, and persisted
+outer cleanup state must agree with its profile budget before use.  A token
+stop merges only the selected
 roles' cleanup-owned fields, removes resolved `cleanup_volume_debt` entries by
 exact identity without overwriting another token's changes, and preserves other
 role records and concurrent state updates under short state transactions
@@ -1963,7 +1975,9 @@ teardown and exact inventory/host proof: `current=0 residual=0` is reported only
 when absence is proven; otherwise the result fails closed with
 `current=unknown` and `residual=unknown`, keeps the last measured partial value
 labeled as historical, and prints a separately labeled conservative residual
-bound.  Host/build/image capacity and
+bound equal to the owner's already constructed full profile `Budget.bound`
+(including non-writable runtime `/dev` caps and reserves) rather than a lower
+cleanup result or zero.  Host/build/image capacity and
 host/cgroup memory headroom are checked before expensive phases and before each
 case; an unavailable or insufficient observation fails closed.
 

@@ -387,6 +387,11 @@ def mount_inventory(profile: str, *, include_etcd_mount: bool = False) -> list[M
     return mounts
 
 
+def _profile_residual_bound(profile: str) -> int:
+    """Return one profile's checked, full conservative Budget bound."""
+    return Budget(mount_inventory(profile), RESERVES).bound
+
+
 def capacity_requirements(profile: str) -> dict[str, int]:
     mounts = mount_inventory(profile)
     budget = Budget(mounts, RESERVES)
@@ -4988,6 +4993,7 @@ def _remove_owned_resources(
     owner_token: str | None = None,
     session_dir: Path | None = None,
     volume_debt: Any = None,
+    residual_bound: int,
 ) -> dict[str, Any]:
     if owner_token is not None:
         owner_token = _require_owner_token(owner_token)
@@ -5014,7 +5020,7 @@ def _remove_owned_resources(
             "removed": list(removed),
             "failures": list(failures),
             "residual": {"containers": [], "volumes": []},
-            "residual_bound": 0,
+            "residual_bound": residual_bound,
             "recorded_volumes": [],
             "resolved_volume_debt": list(resolved_debt),
             "added_volume_debt": list(added_debt),
@@ -5815,13 +5821,6 @@ def _remove_owned_resources(
         record_data["residual"] = True
 
     ok = not failures and not residual_containers and not residual_volumes
-    residual_bound = 0
-    if not ok:
-        residual_bound = checked_add(
-            (mount.cap_bytes or 0)
-            for mount in mount_inventory("publication")
-            if mount.writable
-        )
     recorded_volumes = []
     for name in sorted(candidates):
         candidate = candidates[name]
@@ -5867,7 +5866,7 @@ def _remove_owned_resources(
         "removed": removed,
         "failures": failures,
         "residual": residual,
-        "residual_bound": residual_bound,
+        "residual_bound": 0 if ok else residual_bound,
         "recorded_volumes": recorded_volumes,
         "resolved_volume_debt": resolved_debt,
         "added_volume_debt": added_debt,
@@ -5889,6 +5888,7 @@ def _stop_owned_containers_inner(
 ) -> dict[str, Any]:
     owner_token = _require_owner_token(owner_token)
     cap, state, session_dir = validate_capability(capability)
+    residual_bound = _profile_residual_bound(cap["profile"])
     runtime = state.get("runtime") or _runtime_name()
     try:
         with observation_fence(session_dir, shared=False):
@@ -5935,6 +5935,7 @@ def _stop_owned_containers_inner(
         owner_token=owner_token,
         session_dir=session_dir,
         volume_debt=committed.get("cleanup_volume_debt", []),
+        residual_bound=residual_bound,
     )
 
     merge_conflicts: list[str] = []
@@ -6011,16 +6012,7 @@ def _stop_owned_containers_inner(
         result["failures"].extend(merge_conflicts)
     if persist_failed or merge_conflicts:
         result["ok"] = False
-    if not result["ok"] or result.get("recorded_volumes"):
-        result["residual_bound"] = (
-            checked_add(
-                (mount.cap_bytes or 0)
-                for mount in mount_inventory(cap["profile"])
-                if mount.writable
-            )
-            if not result["ok"]
-            else 0
-        )
+    result["residual_bound"] = 0 if result["ok"] else residual_bound
     return result
 
 
@@ -6031,6 +6023,7 @@ def verify_cleanup(capability: str | Path) -> dict[str, Any]:
 
 def verify_cleanup_inner(capability: str | Path) -> dict[str, Any]:
     cap, state, session_dir = validate_capability(capability)
+    residual_bound = _profile_residual_bound(cap["profile"])
     failures: list[str] = []
     residual_containers: list[str] = []
     residual_volumes: list[str] = []
@@ -6143,18 +6136,11 @@ def verify_cleanup_inner(capability: str | Path) -> dict[str, Any]:
         "containers": residual_containers,
         "volumes": residual_volumes,
     }
-    residual_bound = 0
-    if residual_containers or residual_volumes or failures:
-        residual_bound = checked_add(
-            (mount.cap_bytes or 0)
-            for mount in mount_inventory(cap["profile"])
-            if mount.writable
-        )
     ok = not residual_containers and not residual_volumes and not failures
     return {
         "ok": ok,
         "residual": residual,
-        "residual_bound": residual_bound,
+        "residual_bound": 0 if ok else residual_bound,
         "private_env_present": credential_present,
         "failures": failures,
     }
@@ -6544,10 +6530,14 @@ def _cleanup_session_containers(
     session_id: str,
     *,
     established_state: Mapping[str, Any] | None = None,
+    profile: str | None = None,
 ) -> tuple[list[str], bool]:
     with _without_producer_admission():
         return _cleanup_session_containers_inner(
-            session_dir, session_id, established_state=established_state
+            session_dir,
+            session_id,
+            established_state=established_state,
+            profile=profile,
         )
 
 
@@ -6556,6 +6546,7 @@ def _cleanup_session_containers_inner(
     session_id: str,
     *,
     established_state: Mapping[str, Any] | None = None,
+    profile: str | None = None,
 ) -> tuple[list[str], bool]:
     try:
         state = (
@@ -6576,6 +6567,24 @@ def _cleanup_session_containers_inner(
                 ], False
     except FixtureError:
         return ["fixture state container inventory is invalid"], False
+    state_profile = state.get("profile")
+    if profile is None:
+        profile = state_profile
+    elif state_profile != profile:
+        return ["fixture state budget does not match its profile"], False
+    if not isinstance(profile, str) or profile not in PROFILES:
+        return ["fixture state profile is invalid"], False
+    try:
+        mounts = mount_inventory(profile)
+        residual_bound = _profile_residual_bound(profile)
+    except FixtureError as exc:
+        return [f"fixture cleanup accounting unavailable ({exc.reason})"], False
+    if (
+        state.get("profile") != profile
+        or state.get("budget_digest") != budget_digest(mounts, RESERVES)
+        or state.get("mount_inventory") != [asdict(m) for m in mounts]
+    ):
+        return ["fixture state budget does not match its profile"], False
     runtime = state.get("runtime") or _runtime_name()
     containers = state.get("containers", {})
     if not isinstance(containers, dict):
@@ -6592,6 +6601,7 @@ def _cleanup_session_containers_inner(
             working,
             session_dir=session_dir,
             volume_debt=state.get("cleanup_volume_debt", []),
+            residual_bound=residual_bound,
         )
     except FixtureError as exc:
         return [f"cleanup unavailable: {exc.reason}"], False
@@ -7209,6 +7219,7 @@ def _exec_supervisor(profile: str, command: Sequence[str]) -> int:
                                 session_dir,
                                 session_id,
                                 established_state=cleaning_state,
+                                profile=profile,
                             )
                         )
                         cleanup_failures.extend(current_failures)
@@ -7225,7 +7236,9 @@ def _exec_supervisor(profile: str, command: Sequence[str]) -> int:
                 else:
                     try:
                         current_failures, cleanup_proof_ok = (
-                            _cleanup_session_containers(session_dir, session_id)
+                            _cleanup_session_containers(
+                                session_dir, session_id, profile=profile
+                            )
                         )
                         cleanup_failures.extend(current_failures)
                         if cleanup_failures:
@@ -8037,9 +8050,12 @@ def _cli(argv: Sequence[str]) -> int:
         if args.command == "stop":
             result = _stop_owned_containers(args.capability, owner_token=args.owner_token)
             if not result["ok"]:
+                detail = "; ".join(
+                    result["failures"][:8] or ["residual resources remain"]
+                )
                 print(
                     "fixture-supervisor: CLEANUP_FAILED: "
-                    + "; ".join(result["failures"][:8] or ["residual resources remain"]),
+                    f"{detail} residual=unknown residual_bound={result['residual_bound']}",
                     file=sys.stderr,
                 )
                 return 2

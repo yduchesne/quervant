@@ -2362,12 +2362,13 @@ def seed_capability(
     status: str = "active",
     containers: dict | None = None,
     with_provider_credentials: bool = False,
+    profile: str = "rustfs",
 ):
     base.mkdir(mode=0o700, parents=True, exist_ok=True)
     os.chmod(base, 0o700)
     session = private_dir(base, "session")
     work = private_dir(base, "work")
-    mounts = supervisor.mount_inventory("rustfs")
+    mounts = supervisor.mount_inventory(profile)
     session_id = "seed-session"
     token = "seed-token"
     owner_pid = os.getpid()
@@ -2398,7 +2399,7 @@ def seed_capability(
         "revision": 0,
         "session_id": session_id,
         "token": token,
-        "profile": "rustfs",
+        "profile": profile,
         "budget_digest": supervisor.budget_digest(mounts, supervisor.RESERVES),
         "mount_inventory": [supervisor.asdict(m) for m in mounts],
         "status": status,
@@ -2421,7 +2422,7 @@ def seed_capability(
         session,
         session_id=session_id,
         token=token,
-        profile="rustfs",
+        profile=profile,
         mounts=mounts,
         reserves=supervisor.RESERVES,
         owner_pid=owner_pid,
@@ -8891,3 +8892,993 @@ class B10Review9TmpfsMemoryAdmissionTests(unittest.TestCase):
                         )["outcome"],
                         "PASS",
                     )
+
+
+REVIEW10_PROVIDER_CAPS = {
+    "/data": 805_306_368,
+    "/tmp": 33_554_432,
+    "/logs": 16_777_216,
+    "/run": 16_777_216,
+    "/dev/shm": 16_777_216,
+    "/dev": 67_108_864,
+}
+REVIEW10_WORKER_CAPS = {
+    "/tmp": 2_147_483_648,
+    "/run": 33_554_432,
+    "/dev/shm": 67_108_864,
+    "/dev": 67_108_864,
+}
+REVIEW10_RESERVES = {
+    "host_bootstrap": 268_435_456,
+    "runtime_bookkeeping": 536_870_912,
+    "controlled_writes": 536_870_912,
+}
+REVIEW10_BOUNDS = {
+    "etcd": 3_657_433_088,
+    "rustfs": 4_613_734_400,
+    "publication": 4_613_734_400,
+}
+
+
+class B11Review10ResidualBoundTests(unittest.TestCase):
+    PROFILES = ("etcd", "rustfs", "publication")
+    SESSION_ID = "seed-session"
+
+    @classmethod
+    def _independent_bound(cls, profile: str) -> int:
+        # Independent literal oracle over the declared caps and reserves.
+        total = sum(REVIEW10_WORKER_CAPS.values())
+        if profile in ("rustfs", "publication"):
+            total += sum(REVIEW10_PROVIDER_CAPS.values())
+        return total + sum(REVIEW10_RESERVES.values())
+
+    def _seed(
+        self,
+        base: Path,
+        *,
+        profile: str = "rustfs",
+        state_containers=None,
+        runtime_containers=None,
+        volumes=None,
+        mounts=None,
+        state_extra=None,
+    ):
+        cap, session, work = seed_capability(
+            base,
+            admission_closed=False,
+            containers=state_containers or {},
+            profile=profile,
+        )
+        _runtime, runtime_env = make_fake_runtime(base)
+        containers = {}
+        for cid, spec in (runtime_containers or {}).items():
+            labels = {
+                "quervant.fixture.session": self.SESSION_ID,
+                "quervant.fixture.owner": "quervant",
+                "quervant.fixture.role": spec["role"],
+            }
+            if "token" in spec:
+                labels["quervant.fixture.owner-token"] = spec["token"]
+            containers[cid] = {
+                "labels": labels,
+                "volume_mounts": list(
+                    (mounts or {}).get(cid, spec.get("volume_mounts", []))
+                ),
+                "image": "img",
+            }
+        Path(runtime_env["FAKE_RUNTIME_STATE"]).write_text(
+            json.dumps({"containers": containers, "volumes": volumes or {}}),
+            encoding="utf-8",
+        )
+        if state_extra:
+            supervisor.update_state(
+                session, lambda payload: payload.update(state_extra)
+            )
+        return cap, session, work, runtime_env
+
+    def _runtime_state(self, env: dict) -> dict:
+        return json.loads(
+            Path(env["FAKE_RUNTIME_STATE"]).read_text(encoding="utf-8")
+        )
+
+    def _log_lines(self, env: dict) -> list[str]:
+        path = Path(env["FAKE_RUNTIME_LOG"])
+        if not path.exists():
+            return []
+        return path.read_text(encoding="utf-8").splitlines()
+
+    def _token_volume(self, token: str) -> dict:
+        return {
+            "labels": {
+                "quervant.fixture.session": self.SESSION_ID,
+                "quervant.fixture.owner": "quervant",
+                "quervant.fixture.owner-token": token,
+            }
+        }
+
+    def _owned_container(self, cid: str = "owned-a", token: str = "token-a") -> dict:
+        return {
+            "id": cid,
+            "owner_token": token,
+            "image_id": "img",
+            "started": True,
+        }
+
+    def test_r10_independent_bounds_alias_overflow_and_dev_caps(self) -> None:
+        # Literal independent totals include both finite runtime /dev caps and
+        # all three declared reserves.
+        self.assertEqual(
+            sum(REVIEW10_WORKER_CAPS.values()) + sum(REVIEW10_RESERVES.values()),
+            3_657_433_088,
+        )
+        self.assertEqual(REVIEW10_BOUNDS["etcd"], 3_657_433_088)
+        self.assertEqual(REVIEW10_BOUNDS["rustfs"], 4_613_734_400)
+        self.assertEqual(
+            REVIEW10_BOUNDS["rustfs"] - REVIEW10_BOUNDS["etcd"],
+            sum(REVIEW10_PROVIDER_CAPS.values()),
+        )
+        self.assertEqual(REVIEW10_PROVIDER_CAPS["/dev"], 67_108_864)
+        self.assertEqual(REVIEW10_WORKER_CAPS["/dev"], 67_108_864)
+        for profile in self.PROFILES:
+            expected = self._independent_bound(profile)
+            self.assertEqual(expected, REVIEW10_BOUNDS[profile])
+            self.assertEqual(supervisor._profile_residual_bound(profile), expected)
+
+        # Same-container/same-identity aliases collapse once at the maximum
+        # cap through Budget identity; distinct containers remain separate.
+        alias_mounts = [
+            supervisor.MountSpec(
+                "provider", "/dev", 80_000_000, 4096, "provider-dev", "tmpfs", False
+            ),
+            supervisor.MountSpec(
+                "provider", "/dev-alias", 67_108_864, 4096, "provider-dev", "tmpfs", False
+            ),
+            supervisor.MountSpec(
+                "worker", "/tmp", 1_000, 16, "worker-tmp", "tmpfs", True
+            ),
+            supervisor.MountSpec(
+                "worker", "/tmp-alias", 1_000, 16, "worker-tmp", "tmpfs", False
+            ),
+            supervisor.MountSpec(
+                "worker", "/dev", 2_000, 4096, "worker-dev", "tmpfs", False
+            ),
+            supervisor.MountSpec(
+                "provider", "/tmp", 3_000, 16, "worker-tmp", "tmpfs", True
+            ),
+        ]
+        with mock.patch.object(
+            supervisor, "mount_inventory", return_value=alias_mounts
+        ):
+            self.assertEqual(
+                supervisor._profile_residual_bound("etcd"),
+                80_006_000 + sum(REVIEW10_RESERVES.values()),
+            )
+
+        with self.assertRaises(supervisor.FixtureError) as unknown:
+            supervisor._profile_residual_bound("unknown-profile")
+        self.assertEqual(unknown.exception.reason, "INVALID_PROFILE")
+
+        overflow_mounts = [
+            supervisor.MountSpec(
+                "worker", "/tmp", supervisor.MAX_CHECKED_BYTES, 16, "w-a"
+            ),
+            supervisor.MountSpec(
+                "worker", "/run", supervisor.MAX_CHECKED_BYTES, 16, "w-b"
+            ),
+        ]
+        with mock.patch.object(
+            supervisor, "mount_inventory", return_value=overflow_mounts
+        ):
+            with self.assertRaises(supervisor.BudgetError):
+                supervisor._profile_residual_bound("etcd")
+
+    def test_r10_failed_removal_listing_and_malformed_debt_exact_bounds(self) -> None:
+        for profile in self.PROFILES:
+            expected = self._independent_bound(profile)
+            # Failed owned container removal keeps the resource and full bound.
+            with self.subTest(profile=profile, failure="removal"):
+                with tempfile.TemporaryDirectory() as raw:
+                    base = Path(raw)
+                    os.chmod(base, 0o700)
+                    cap, session, _work, runtime_env = self._seed(
+                        base,
+                        profile=profile,
+                        state_containers={"provider": self._owned_container()},
+                        runtime_containers={
+                            "owned-a": {"role": "provider", "token": "token-a"}
+                        },
+                    )
+                    marker = base / "fail-rm"
+                    marker.write_text("x", encoding="utf-8")
+                    with mock.patch.dict(
+                        os.environ,
+                        {
+                            **runtime_env,
+                            "FAKE_RUNTIME_FAIL_RM_MARKER": str(marker),
+                        },
+                        clear=False,
+                    ):
+                        result = supervisor._stop_owned_containers_inner(
+                            cap, owner_token="token-a"
+                        )
+                    self.assertFalse(result["ok"])
+                    self.assertFalse(result["unknown"])
+                    self.assertIn("owned-a", result["residual"]["containers"])
+                    self.assertIn(
+                        "container removal failed", " ".join(result["failures"])
+                    )
+                    self.assertEqual(result["residual_bound"], expected)
+                    runtime_state = self._runtime_state(runtime_env)
+                    self.assertIn("owned-a", runtime_state["containers"])
+                    lines = self._log_lines(runtime_env)
+                    self.assertEqual(
+                        sum(line == "rm -f -v owned-a" for line in lines), 1
+                    )
+                    self.assertFalse(any(line.startswith("volume rm") for line in lines))
+                    state = json.loads(
+                        (session / "session.json").read_text(encoding="utf-8")
+                    )
+                    self.assertTrue(state["containers"]["provider"].get("cleaning"))
+
+            # Failed all-container listing before candidate selection reports
+            # unknown, preserves the resource and uses the full bound.
+            with self.subTest(profile=profile, failure="listing"):
+                with tempfile.TemporaryDirectory() as raw:
+                    base = Path(raw)
+                    os.chmod(base, 0o700)
+                    cap, session, _work, runtime_env = self._seed(
+                        base,
+                        profile=profile,
+                        state_containers={"provider": self._owned_container()},
+                        runtime_containers={
+                            "owned-a": {"role": "provider", "token": "token-a"}
+                        },
+                    )
+                    marker = base / "fail-ps"
+                    marker.write_text("x", encoding="utf-8")
+                    with mock.patch.dict(
+                        os.environ,
+                        {
+                            **runtime_env,
+                            "FAKE_RUNTIME_FAIL_PS_MARKER": str(marker),
+                        },
+                        clear=False,
+                    ):
+                        result = supervisor._stop_owned_containers_inner(
+                            cap, owner_token="token-a"
+                        )
+                    self.assertFalse(result["ok"])
+                    self.assertTrue(result["unknown"])
+                    self.assertIn(
+                        "all-container inventory failed with status 1",
+                        " ".join(result["failures"]),
+                    )
+                    self.assertEqual(result["residual_bound"], expected)
+                    self.assertEqual(
+                        result["residual"], {"containers": [], "volumes": []}
+                    )
+                    self.assertIn(
+                        "owned-a", self._runtime_state(runtime_env)["containers"]
+                    )
+                    self.assertFalse(
+                        any(
+                            line.startswith(("rm ", "volume rm"))
+                            for line in self._log_lines(runtime_env)
+                        )
+                    )
+                    state = json.loads(
+                        (session / "session.json").read_text(encoding="utf-8")
+                    )
+                    self.assertIn("provider", state["containers"])
+
+            # Malformed debt before candidate selection reports the full bound,
+            # does not invent measured residual, and performs no runtime work.
+            with self.subTest(profile=profile, failure="malformed_debt"):
+                with tempfile.TemporaryDirectory() as raw:
+                    base = Path(raw)
+                    os.chmod(base, 0o700)
+                    malformed = [
+                        {
+                            "name": "vol-a",
+                            "container": "owned-a",
+                            "role": "provider",
+                            "kind": "not-a-kind",
+                            "owner_token": "token-a",
+                        }
+                    ]
+                    cap, session, _work, runtime_env = self._seed(
+                        base,
+                        profile=profile,
+                        state_containers={"provider": self._owned_container()},
+                        runtime_containers={
+                            "owned-a": {"role": "provider", "token": "token-a"}
+                        },
+                        state_extra={"cleanup_volume_debt": malformed},
+                    )
+                    with mock.patch.dict(os.environ, runtime_env, clear=False):
+                        result = supervisor._stop_owned_containers_inner(
+                            cap, owner_token="token-a"
+                        )
+                    self.assertFalse(result["ok"])
+                    self.assertTrue(result["unknown"])
+                    self.assertIn(
+                        "cleanup volume debt is invalid",
+                        " ".join(result["failures"]),
+                    )
+                    self.assertEqual(result["residual_bound"], expected)
+                    self.assertEqual(
+                        result["residual"], {"containers": [], "volumes": []}
+                    )
+                    self.assertIn(
+                        "owned-a", self._runtime_state(runtime_env)["containers"]
+                    )
+                    self.assertEqual(self._log_lines(runtime_env), [])
+                    state = json.loads(
+                        (session / "session.json").read_text(encoding="utf-8")
+                    )
+                    self.assertEqual(state["cleanup_volume_debt"], malformed)
+                    self.assertIn("provider", state["containers"])
+
+    def test_r10_failed_and_detached_volume_retry_exact_bound_and_recovery(self) -> None:
+        for profile in ("etcd", "rustfs"):
+            expected = self._independent_bound(profile)
+            with self.subTest(profile=profile):
+                with tempfile.TemporaryDirectory() as raw:
+                    base = Path(raw)
+                    os.chmod(base, 0o700)
+                    cap, session, _work, runtime_env = self._seed(
+                        base,
+                        profile=profile,
+                        state_containers={"provider": self._owned_container()},
+                        runtime_containers={
+                            "owned-a": {"role": "provider", "token": "token-a"}
+                        },
+                        volumes={"vol-a": self._token_volume("token-a")},
+                        mounts={"owned-a": ["vol-a"]},
+                    )
+                    marker = base / "fail-volume-rm"
+                    marker.write_text("x", encoding="utf-8")
+                    with mock.patch.dict(
+                        os.environ,
+                        {
+                            **runtime_env,
+                            "FAKE_RUNTIME_FAIL_VOLUME_RM_MARKER": str(marker),
+                        },
+                        clear=False,
+                    ):
+                        first = supervisor._stop_owned_containers_inner(
+                            cap, owner_token="token-a"
+                        )
+                    self.assertFalse(first["ok"])
+                    self.assertEqual(first["residual"]["volumes"], ["vol-a"])
+                    self.assertEqual(first["residual_bound"], expected)
+                    self.assertIn(
+                        "owned volume removal failed", " ".join(first["failures"])
+                    )
+                    runtime_state = self._runtime_state(runtime_env)
+                    self.assertNotIn("owned-a", runtime_state["containers"])
+                    self.assertIn("vol-a", runtime_state["volumes"])
+                    state = json.loads(
+                        (session / "session.json").read_text(encoding="utf-8")
+                    )
+                    self.assertIn("provider", state["containers"])
+                    self.assertTrue(state["containers"]["provider"]["cleaning"])
+
+                    # Detached-volume retry while deletion still fails keeps
+                    # the full bound and never clears saved attribution/debt.
+                    before = len(self._log_lines(runtime_env))
+                    with mock.patch.dict(
+                        os.environ,
+                        {
+                            **runtime_env,
+                            "FAKE_RUNTIME_FAIL_VOLUME_RM_MARKER": str(marker),
+                        },
+                        clear=False,
+                    ):
+                        retry = supervisor._stop_owned_containers_inner(
+                            cap, owner_token="token-a"
+                        )
+                    self.assertFalse(retry["ok"])
+                    self.assertEqual(retry["residual"]["volumes"], ["vol-a"])
+                    self.assertEqual(retry["residual_bound"], expected)
+                    self.assertIn("vol-a", self._runtime_state(runtime_env)["volumes"])
+                    new_lines = self._log_lines(runtime_env)[before:]
+                    self.assertFalse(
+                        any(line.startswith("rm -f -v") for line in new_lines)
+                    )
+                    state = json.loads(
+                        (session / "session.json").read_text(encoding="utf-8")
+                    )
+                    self.assertIn("provider", state["containers"])
+                    self.assertEqual(
+                        [item["name"] for item in state["containers"]["provider"]["volumes"]],
+                        ["vol-a"],
+                    )
+
+                    marker.unlink()
+                    with mock.patch.dict(os.environ, runtime_env, clear=False):
+                        recovered = supervisor._stop_owned_containers_inner(
+                            cap, owner_token="token-a"
+                        )
+                    self.assertTrue(recovered["ok"], recovered)
+                    self.assertEqual(
+                        recovered["residual"], {"containers": [], "volumes": []}
+                    )
+                    self.assertEqual(recovered["residual_bound"], 0)
+                    self.assertNotIn(
+                        "vol-a", self._runtime_state(runtime_env)["volumes"]
+                    )
+                    state = json.loads(
+                        (session / "session.json").read_text(encoding="utf-8")
+                    )
+                    self.assertEqual(state["containers"], {})
+                    self.assertEqual(state.get("cleanup_volume_debt", []), [])
+
+    def test_r10_post_removal_persistence_and_identity_conflicts_full_bound(self) -> None:
+        for profile in ("etcd", "rustfs"):
+            expected = self._independent_bound(profile)
+            with self.subTest(profile=profile, failure="persistence"):
+                with tempfile.TemporaryDirectory() as raw:
+                    base = Path(raw)
+                    os.chmod(base, 0o700)
+                    cap, session, _work, runtime_env = self._seed(
+                        base,
+                        profile=profile,
+                        state_containers={"provider": self._owned_container()},
+                        runtime_containers={
+                            "owned-a": {"role": "provider", "token": "token-a"}
+                        },
+                    )
+                    real_update = supervisor.update_state
+                    calls = {"count": 0}
+
+                    def fail_second_update(session_dir, mutator):
+                        calls["count"] += 1
+                        if calls["count"] == 2:
+                            raise OSError("injected cleanup persistence failure")
+                        return real_update(session_dir, mutator)
+
+                    with mock.patch.dict(
+                        os.environ, runtime_env, clear=False
+                    ), mock.patch.object(
+                        supervisor, "update_state", side_effect=fail_second_update
+                    ):
+                        result = supervisor._stop_owned_containers_inner(
+                            cap, owner_token="token-a"
+                        )
+                    self.assertFalse(result["ok"])
+                    self.assertIn(
+                        "cleanup state persistence failed",
+                        " ".join(result["failures"]),
+                    )
+                    self.assertEqual(result["residual_bound"], expected)
+                    self.assertNotIn(
+                        "owned-a", self._runtime_state(runtime_env)["containers"]
+                    )
+                    state = json.loads(
+                        (session / "session.json").read_text(encoding="utf-8")
+                    )
+                    self.assertIn("provider", state["containers"])
+                    self.assertTrue(state["containers"]["provider"].get("cleaning"))
+
+            with self.subTest(profile=profile, failure="identity_conflict"):
+                with tempfile.TemporaryDirectory() as raw:
+                    base = Path(raw)
+                    os.chmod(base, 0o700)
+                    cap, session, _work, runtime_env = self._seed(
+                        base,
+                        profile=profile,
+                        state_containers={"provider": self._owned_container()},
+                        runtime_containers={
+                            "owned-a": {"role": "provider", "token": "token-a"}
+                        },
+                    )
+                    real_remove = supervisor._remove_owned_resources
+                    real_update = supervisor.update_state
+
+                    def removing_then_changing(*args, **kwargs):
+                        result = real_remove(*args, **kwargs)
+
+                        def change_identity(payload):
+                            payload["containers"]["provider"]["id"] = "replacement-a"
+
+                        real_update(session, change_identity)
+                        return result
+
+                    with mock.patch.dict(
+                        os.environ, runtime_env, clear=False
+                    ), mock.patch.object(
+                        supervisor,
+                        "_remove_owned_resources",
+                        side_effect=removing_then_changing,
+                    ):
+                        result = supervisor._stop_owned_containers_inner(
+                            cap, owner_token="token-a"
+                        )
+                    self.assertFalse(result["ok"])
+                    self.assertIn(
+                        "concurrent state identity change",
+                        " ".join(result["failures"]),
+                    )
+                    self.assertEqual(result["residual_bound"], expected)
+                    self.assertNotIn(
+                        "owned-a", self._runtime_state(runtime_env)["containers"]
+                    )
+                    state = json.loads(
+                        (session / "session.json").read_text(encoding="utf-8")
+                    )
+                    self.assertEqual(
+                        state["containers"]["provider"]["id"], "replacement-a"
+                    )
+
+    def test_r10_verify_cleanup_residual_failed_listing_and_success_bounds(self) -> None:
+        for profile in self.PROFILES:
+            expected = self._independent_bound(profile)
+            with self.subTest(profile=profile, case="residual"):
+                with tempfile.TemporaryDirectory() as raw:
+                    base = Path(raw)
+                    os.chmod(base, 0o700)
+                    cap, _session, _work, runtime_env = self._seed(
+                        base,
+                        profile=profile,
+                        state_containers={"provider": self._owned_container()},
+                        runtime_containers={
+                            "owned-a": {"role": "provider", "token": "token-a"}
+                        },
+                    )
+                    with mock.patch.dict(os.environ, runtime_env, clear=False):
+                        result = supervisor.verify_cleanup(cap)
+                    self.assertFalse(result["ok"])
+                    self.assertEqual(result["residual"]["containers"], ["owned-a"])
+                    self.assertEqual(result["residual_bound"], expected)
+                    self.assertIn(
+                        "owned-a", self._runtime_state(runtime_env)["containers"]
+                    )
+
+            with self.subTest(profile=profile, case="failed_listing"):
+                with tempfile.TemporaryDirectory() as raw:
+                    base = Path(raw)
+                    os.chmod(base, 0o700)
+                    cap, _session, _work, runtime_env = self._seed(
+                        base,
+                        profile=profile,
+                        state_containers={"provider": self._owned_container()},
+                        runtime_containers={
+                            "owned-a": {"role": "provider", "token": "token-a"}
+                        },
+                    )
+                    marker = base / "fail-volume"
+                    marker.write_text("x", encoding="utf-8")
+                    with mock.patch.dict(
+                        os.environ,
+                        {
+                            **runtime_env,
+                            "FAKE_RUNTIME_FAIL_VOLUME_MARKER": str(marker),
+                        },
+                        clear=False,
+                    ):
+                        result = supervisor.verify_cleanup(cap)
+                    self.assertFalse(result["ok"])
+                    self.assertIn(
+                        "session-volume inventory failed with status 1",
+                        " ".join(result["failures"]),
+                    )
+                    self.assertIn("owned-a", result["residual"]["containers"])
+                    self.assertEqual(result["residual_bound"], expected)
+                    self.assertIn(
+                        "owned-a", self._runtime_state(runtime_env)["containers"]
+                    )
+
+            with self.subTest(profile=profile, case="success"):
+                with tempfile.TemporaryDirectory() as raw:
+                    base = Path(raw)
+                    os.chmod(base, 0o700)
+                    cap, _session, _work, runtime_env = self._seed(
+                        base, profile=profile
+                    )
+                    with mock.patch.dict(os.environ, runtime_env, clear=False):
+                        result = supervisor.verify_cleanup(cap)
+                    self.assertTrue(result["ok"], result)
+                    self.assertEqual(
+                        result["residual"], {"containers": [], "volumes": []}
+                    )
+                    self.assertEqual(result["residual_bound"], 0)
+                    lines = self._log_lines(runtime_env)
+                    self.assertEqual(len(lines), 4, lines)
+                    self.assertFalse(
+                        any(
+                            line.startswith(("rm ", "volume rm", "inspect "))
+                            or " inspect " in f" {line} "
+                            for line in lines
+                        )
+                    )
+
+    def test_r10_remove_owned_resources_early_unknown_exact_bound(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            os.chmod(base, 0o700)
+            cap, session, _work, runtime_env = self._seed(
+                base,
+                profile="etcd",
+                state_containers={"provider": self._owned_container()},
+                runtime_containers={
+                    "owned-a": {"role": "provider", "token": "token-a"}
+                },
+            )
+            malformed = [
+                {
+                    "name": "vol-a",
+                    "container": "owned-a",
+                    "role": "provider",
+                    "kind": "not-a-kind",
+                    "owner_token": "token-a",
+                }
+            ]
+            expected = self._independent_bound("etcd")
+            with mock.patch.dict(os.environ, runtime_env, clear=False):
+                debt_result = supervisor._remove_owned_resources(
+                    "podman",
+                    self.SESSION_ID,
+                    {"provider": self._owned_container()},
+                    owner_token="token-a",
+                    session_dir=session,
+                    volume_debt=malformed,
+                    residual_bound=expected,
+                )
+            self.assertFalse(debt_result["ok"])
+            self.assertTrue(debt_result["unknown"])
+            self.assertEqual(debt_result["residual_bound"], expected)
+            self.assertEqual(self._log_lines(runtime_env), [])
+
+            marker = base / "fail-ps"
+            marker.write_text("x", encoding="utf-8")
+            with mock.patch.dict(
+                os.environ,
+                {
+                    **runtime_env,
+                    "FAKE_RUNTIME_FAIL_PS_MARKER": str(marker),
+                },
+                clear=False,
+            ):
+                listing_result = supervisor._remove_owned_resources(
+                    "podman",
+                    self.SESSION_ID,
+                    {"provider": self._owned_container()},
+                    owner_token="token-a",
+                    session_dir=session,
+                    volume_debt=[],
+                    residual_bound=expected,
+                )
+            self.assertFalse(listing_result["ok"])
+            self.assertTrue(listing_result["unknown"])
+            self.assertEqual(listing_result["residual_bound"], expected)
+            self.assertIn(
+                "owned-a", self._runtime_state(runtime_env)["containers"]
+            )
+
+    def test_r10_cli_stop_and_verify_cleanup_diagnostics_exact_bound(self) -> None:
+        for profile in self.PROFILES:
+            expected = str(self._independent_bound(profile))
+            with self.subTest(profile=profile, command="stop"):
+                with tempfile.TemporaryDirectory() as raw:
+                    base = Path(raw)
+                    os.chmod(base, 0o700)
+                    cap, _session, _work, runtime_env = self._seed(
+                        base,
+                        profile=profile,
+                        state_containers={"provider": self._owned_container()},
+                        runtime_containers={
+                            "owned-a": {"role": "provider", "token": "token-a"}
+                        },
+                    )
+                    marker = base / "fail-rm"
+                    marker.write_text("x", encoding="utf-8")
+                    with mock.patch.dict(
+                        os.environ,
+                        {
+                            **runtime_env,
+                            "FAKE_RUNTIME_FAIL_RM_MARKER": str(marker),
+                        },
+                        clear=False,
+                    ):
+                        proc = subprocess.run(
+                            [
+                                sys.executable,
+                                str(SUPERVISOR_PATH),
+                                "stop",
+                                "--capability",
+                                str(cap),
+                                "--owner-token",
+                                "token-a",
+                            ],
+                            cwd=ROOT,
+                            env={**cleanup_env(), **runtime_env},
+                            capture_output=True,
+                            text=True,
+                            timeout=30,
+                        )
+                    self.assertEqual(proc.returncode, 2, proc.stderr)
+                    self.assertIn("CLEANUP_FAILED", proc.stderr)
+                    self.assertIn("container removal failed", proc.stderr)
+                    self.assertIn(
+                        f"residual=unknown residual_bound={expected}", proc.stderr
+                    )
+                    self.assertIn(
+                        "owned-a", self._runtime_state(runtime_env)["containers"]
+                    )
+
+            with self.subTest(profile=profile, command="verify-cleanup"):
+                with tempfile.TemporaryDirectory() as raw:
+                    base = Path(raw)
+                    os.chmod(base, 0o700)
+                    cap, _session, _work, runtime_env = self._seed(
+                        base,
+                        profile=profile,
+                        state_containers={"provider": self._owned_container()},
+                        runtime_containers={
+                            "owned-a": {"role": "provider", "token": "token-a"}
+                        },
+                    )
+                    with mock.patch.dict(os.environ, runtime_env, clear=False):
+                        proc = subprocess.run(
+                            [
+                                sys.executable,
+                                str(SUPERVISOR_PATH),
+                                "verify-cleanup",
+                                "--capability",
+                                str(cap),
+                            ],
+                            cwd=ROOT,
+                            env={**cleanup_env(), **runtime_env},
+                            capture_output=True,
+                            text=True,
+                            timeout=30,
+                        )
+                    self.assertEqual(proc.returncode, 2, proc.stderr)
+                    self.assertIn("CLEANUP_FAILED", proc.stderr)
+                    self.assertIn(
+                        f"residual=unknown residual_bound={expected}", proc.stderr
+                    )
+                    self.assertIn(
+                        "owned-a", self._runtime_state(runtime_env)["containers"]
+                    )
+
+    def test_r10_successful_scoped_and_owner_wide_cleanup_zero_bounds(self) -> None:
+        for profile in ("etcd", "rustfs"):
+            with self.subTest(profile=profile):
+                with tempfile.TemporaryDirectory() as raw:
+                    base = Path(raw)
+                    os.chmod(base, 0o700)
+                    cap, session, _work, runtime_env = self._seed(
+                        base,
+                        profile=profile,
+                        state_containers={
+                            "provider": self._owned_container(),
+                            "worker": self._owned_container("other-b", "token-b"),
+                        },
+                        runtime_containers={
+                            "owned-a": {"role": "provider", "token": "token-a"},
+                            "other-b": {"role": "worker", "token": "token-b"},
+                        },
+                    )
+                    with mock.patch.dict(os.environ, runtime_env, clear=False):
+                        result = supervisor._stop_owned_containers_inner(
+                            cap, owner_token="token-a"
+                        )
+                    self.assertTrue(result["ok"], result)
+                    self.assertEqual(
+                        result["residual"], {"containers": [], "volumes": []}
+                    )
+                    self.assertEqual(result["residual_bound"], 0)
+                    runtime_state = self._runtime_state(runtime_env)
+                    self.assertNotIn("owned-a", runtime_state["containers"])
+                    self.assertIn("other-b", runtime_state["containers"])
+                    lines = self._log_lines(runtime_env)
+                    self.assertFalse(
+                        any(line == "rm -f -v other-b" for line in lines)
+                    )
+                    state = json.loads(
+                        (session / "session.json").read_text(encoding="utf-8")
+                    )
+                    self.assertNotIn("provider", state["containers"])
+                    self.assertIn("worker", state["containers"])
+
+                    with mock.patch.dict(os.environ, runtime_env, clear=False):
+                        failures, ok = supervisor._cleanup_session_containers(
+                            session, self.SESSION_ID
+                        )
+                    self.assertEqual(failures, [])
+                    self.assertTrue(ok)
+                    self.assertEqual(
+                        self._runtime_state(runtime_env)["containers"], {}
+                    )
+                    with mock.patch.dict(os.environ, runtime_env, clear=False):
+                        verified = supervisor.verify_cleanup(cap)
+                    self.assertTrue(verified["ok"], verified)
+                    self.assertEqual(verified["residual_bound"], 0)
+
+        # Empty successful scoped stop performs the same fixed runtime listings.
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            os.chmod(base, 0o700)
+            cap, _session, _work, runtime_env = self._seed(base, profile="etcd")
+            with mock.patch.dict(os.environ, runtime_env, clear=False):
+                result = supervisor._stop_owned_containers_inner(
+                    cap, owner_token="token-a"
+                )
+            self.assertTrue(result["ok"], result)
+            self.assertEqual(result["residual_bound"], 0)
+            lines = self._log_lines(runtime_env)
+            self.assertEqual(len(lines), 10, lines)
+            self.assertEqual(sum(line == "ps -aq" for line in lines), 2)
+            self.assertEqual(sum(line == "volume ls -q" for line in lines), 2)
+            self.assertFalse(any(" inspect " in f" {line} " for line in lines))
+            self.assertFalse(any(line.startswith(("rm ", "volume rm", "exec ")) for line in lines))
+
+    def test_r10_invalid_or_uncomputable_bound_is_non_pass_accounting_error(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            os.chmod(base, 0o700)
+            cap, session, _work, runtime_env = self._seed(
+                base,
+                profile="etcd",
+                state_containers={"provider": self._owned_container()},
+                runtime_containers={
+                    "owned-a": {"role": "provider", "token": "token-a"}
+                },
+            )
+            before_state = (session / "session.json").read_bytes()
+            with mock.patch.dict(
+                os.environ, runtime_env, clear=False
+            ), mock.patch.object(
+                supervisor,
+                "_profile_residual_bound",
+                side_effect=supervisor.BudgetError("injected bound failure"),
+            ):
+                with self.assertRaises(supervisor.FixtureError) as caught:
+                    supervisor._stop_owned_containers_inner(
+                        cap, owner_token="token-a"
+                    )
+                self.assertEqual(caught.exception.reason, "BUDGET_REJECTED")
+                self.assertEqual((session / "session.json").read_bytes(), before_state)
+                self.assertIn(
+                    "owned-a", self._runtime_state(runtime_env)["containers"]
+                )
+                self.assertEqual(self._log_lines(runtime_env), [])
+                with self.assertRaises(supervisor.FixtureError) as verify_caught:
+                    supervisor.verify_cleanup(cap)
+                self.assertEqual(verify_caught.exception.reason, "BUDGET_REJECTED")
+                self.assertEqual(self._log_lines(runtime_env), [])
+                self.assertIn(
+                    "owned-a", self._runtime_state(runtime_env)["containers"]
+                )
+
+    def test_r10_outer_final_diagnostic_and_persisted_profile_mismatch(self) -> None:
+        # Outer final failure diagnostic uses its already constructed full
+        # Budget bound, not a lower cleanup result or zero.
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            os.chmod(base, 0o700)
+            marker = base / "fail-rm"
+            child = write_child_script(
+                base / "child.py",
+                """import json, os, sys
+from pathlib import Path
+sys.path.insert(0, os.environ["ROOT_QA"])
+from test_fixup_oracles import write_staged_pass
+session = os.environ["QUERVANT_FIXTURE_SESSION_ID"]
+state = {"containers": {"owned": {
+    "labels": {"quervant.fixture.session": session, "quervant.fixture.owner": "quervant", "quervant.fixture.role": "provider"},
+    "volume_mounts": [],
+}}, "volumes": {}}
+Path(os.environ["FAKE_RUNTIME_STATE"]).write_text(json.dumps(state), encoding="utf-8")
+Path(os.environ["FAKE_RUNTIME_FAIL_RM_MARKER"]).write_text("x")
+write_staged_pass(os.environ["QUERVANT_FIXTURE_STAGE_DIR"], [("case_one", "PASS")])
+""",
+            )
+            proc, art, _env = run_supervisor(
+                base,
+                [sys.executable, str(child)],
+                extra_env={
+                    "ROOT_QA": str(ROOT / "tests" / "qa"),
+                    "FAKE_RUNTIME_FAIL_RM_MARKER": str(marker),
+                },
+            )
+            self.assertEqual(proc.returncode, 2, proc.stderr)
+            result = read_result(art)
+            self.assertEqual(result["outcome"], "ENVIRONMENT_FAILURE")
+            self.assertEqual(result["reason_code"], "CLEANUP_FAILED")
+            self.assertNotIn("cleanup verified", proc.stderr)
+            lines = [
+                line
+                for line in proc.stderr.splitlines()
+                if line.startswith("FIXTURE_BUDGET ")
+            ]
+            self.assertEqual(len(lines), 1, proc.stderr)
+            fields = {}
+            for token in lines[0].split()[1:]:
+                if "=" in token:
+                    key, value = token.split("=", 1)
+                    fields[key] = value
+            self.assertEqual(fields["current"], "unknown")
+            self.assertEqual(fields["residual"], "unknown")
+            self.assertEqual(
+                fields["residual_bound"], str(REVIEW10_BOUNDS["etcd"])
+            )
+
+        # Persisted outer state must agree with its profile/budget before
+        # cleanup; a mismatch fails closed without deletion while the owner
+        # still reports its own full Budget bound.
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            os.chmod(base, 0o700)
+            child = write_child_script(
+                base / "child.py",
+                """import json, os, sys
+from pathlib import Path
+sys.path.insert(0, os.environ["ROOT_QA"])
+from test_fixup_oracles import write_staged_pass
+session = os.environ["QUERVANT_FIXTURE_SESSION_ID"]
+session_dir = Path(os.environ["QUERVANT_FIXTURE_SESSION_DIR"])
+state = {"containers": {"owned": {
+    "labels": {"quervant.fixture.session": session, "quervant.fixture.owner": "quervant", "quervant.fixture.role": "provider"},
+    "volume_mounts": [],
+}}, "volumes": {}}
+Path(os.environ["FAKE_RUNTIME_STATE"]).write_text(json.dumps(state), encoding="utf-8")
+state_path = session_dir / "session.json"
+payload = json.loads(state_path.read_text(encoding="utf-8"))
+sys.path.insert(0, str(Path(os.environ["QUERVANT_FIXTURE_CHECKOUT"]) / "tests" / "fixture"))
+import supervisor as fixture_supervisor
+publication_mounts = fixture_supervisor.mount_inventory("publication")
+payload["profile"] = "publication"
+payload["mount_inventory"] = [fixture_supervisor.asdict(m) for m in publication_mounts]
+payload["budget_digest"] = fixture_supervisor.budget_digest(
+    publication_mounts, fixture_supervisor.RESERVES
+)
+payload.setdefault("containers", {})["provider"] = {
+    "id": "owned",
+    "owner_token": "owned",
+    "image_id": "img",
+    "started": True,
+}
+state_path.write_text(json.dumps(payload, separators=(",", ":"), sort_keys=True) + "\\n", encoding="utf-8")
+os.chmod(state_path, 0o600)
+write_staged_pass(os.environ["QUERVANT_FIXTURE_STAGE_DIR"], [("case_one", "PASS")])
+""",
+            )
+            proc, art, env = run_supervisor(
+                base,
+                [sys.executable, str(child)],
+                extra_env={"ROOT_QA": str(ROOT / "tests" / "qa")},
+            )
+            self.assertNotEqual(proc.returncode, 0, proc.stderr)
+            result = read_result(art)
+            self.assertNotEqual(result["outcome"], "PASS")
+            self.assertEqual(result["reason_code"], "CLEANUP_FAILED")
+            self.assertIn(
+                "fixture state budget does not match its profile", proc.stderr
+            )
+            self.assertNotIn("cleanup verified", proc.stderr)
+            self.assertIn("owned", self._runtime_state(env)["containers"])
+            lines = [
+                line
+                for line in proc.stderr.splitlines()
+                if line.startswith("FIXTURE_BUDGET ")
+            ]
+            self.assertEqual(len(lines), 1, proc.stderr)
+            fields = {}
+            for token in lines[0].split()[1:]:
+                if "=" in token:
+                    key, value = token.split("=", 1)
+                    fields[key] = value
+            self.assertEqual(fields["current"], "unknown")
+            self.assertEqual(fields["residual"], "unknown")
+            self.assertEqual(
+                fields["residual_bound"], str(REVIEW10_BOUNDS["etcd"])
+            )
+            sessions = list((base / "host").glob("quervant-session-*"))
+            self.assertTrue(sessions)
+            persisted = json.loads(
+                (sessions[0] / "session.json").read_text(encoding="utf-8")
+            )
+            self.assertIn("provider", persisted["containers"])
