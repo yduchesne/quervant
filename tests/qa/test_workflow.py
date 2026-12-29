@@ -3846,27 +3846,184 @@ chmod +x "$dir/etcd" "$dir/etcdctl"
             rows_log = json.loads(
                 (art_log / "cases.json").read_text(encoding="utf-8")
             )["cases"]
+            self.assertEqual(len(rows_log), 77, rows_log)
+            ids_log = [row["id"] for row in rows_log]
+            self.assertEqual(len(ids_log), len(set(ids_log)))
+            recovered_rows = [
+                row for row in rows_log if row["id"].startswith("recovered.")
+            ]
+            self.assertEqual(len(recovered_rows), 1, rows_log)
+            self.assertEqual(recovered_rows[0]["status"], "PASS")
+            self.assertIn("original_id=", recovered_rows[0]["context"])
             self.assertEqual(
-                [
-                    (
-                        row["id"],
-                        row["status"],
-                        row["error_code"],
-                        row["source"],
-                    )
-                    for row in rows_log
-                ],
-                [
-                    (
-                        "fixture_result",
-                        "FAIL",
-                        "CASE_EVIDENCE_INVALID",
-                        "tests/rustfs/run-ci-supervised.sh",
-                    )
-                ],
+                (
+                    rows_log[-1]["id"],
+                    rows_log[-1]["status"],
+                    rows_log[-1]["error_code"],
+                    rows_log[-1]["source"],
+                ),
+                (
+                    "fixture_result",
+                    "FAIL",
+                    "CASE_EVIDENCE_INVALID",
+                    "tests/rustfs/run-ci-supervised.sh",
+                ),
             )
             self.assertLessEqual((art_log / "cases.json").stat().st_size, 65536)
             self.assertEqual(list((base / "duplicate-owned-log" / "tmp").iterdir()), [])
+
+        # A disposable malformed row plus cleanup failure preserves the prior
+        # case rows and cleanup cause while adding the invalid diagnostic.
+        def disposable_ci_repo(case_base: Path, replace_cleanup: bool) -> Path:
+            repo = case_base / "repo"
+            tests_root = repo / "tests"
+            runner_dir = tests_root / "rustfs"
+            runner_dir.mkdir(parents=True)
+            (tests_root / "qa").symlink_to(ROOT / "tests" / "qa")
+            (tests_root / "fixture").symlink_to(ROOT / "tests" / "fixture")
+            source = runner.read_text(encoding="utf-8")
+            marker = "  local case_log_valid=0\n"
+            injection = (
+                "  local case_log_valid=0\n"
+                "  if [[ -s \"$case_log\" ]]; then\n"
+                "    printf 'malformed_ci_row\\tFAIL\\tbad-code\\t"
+                "tests/rustfs/run-ci-supervised.sh\\tSECRET-MARKER="
+                "ffffffffffffffffffffffffffffffffffff\\n' >> \"$case_log\"\n"
+                "  fi\n"
+            )
+            self.assertEqual(source.count(marker), 1)
+            source = source.replace(marker, injection, 1)
+            if replace_cleanup:
+                cleanup_line = "  fixture_cleanup || cleanup_status=$?\n"
+                self.assertEqual(source.count(cleanup_line), 1)
+                source = source.replace(
+                    cleanup_line,
+                    cleanup_line + "  cleanup_status=1\n",
+                    1,
+                )
+            target = runner_dir / "run-ci-supervised.sh"
+            target.write_text(source, encoding="utf-8")
+            return target
+
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            os.chmod(base, 0o700)
+            malformed_runner = disposable_ci_repo(base / "malformed", False)
+            env_mal, art_mal, _log_mal = build_harness(base / "malformed-env")
+            malformed = subprocess.run(
+                ["bash", str(malformed_runner)],
+                cwd=ROOT,
+                env=env_mal,
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            self.assertEqual(malformed.returncode, 1, malformed.stderr)
+            payload_mal = json.loads(
+                (art_mal / "result.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(payload_mal["outcome"], "TEST_FAILURE")
+            self.assertEqual(payload_mal["exit_code"], 1)
+            self.assertEqual(payload_mal["reason_code"], "CASE_EVIDENCE_INVALID")
+            rows_mal = json.loads(
+                (art_mal / "cases.json").read_text(encoding="utf-8")
+            )["cases"]
+            self.assertEqual(len(rows_mal), 76, rows_mal)
+            self.assertEqual(rows_mal[-1]["id"], "fixture_result")
+            self.assertEqual(rows_mal[-1]["error_code"], "CASE_EVIDENCE_INVALID")
+            self.assertIn("rejected=1", rows_mal[-1]["context"])
+            self.assertNotIn("SECRET-MARKER", malformed.stdout + malformed.stderr)
+            for path in art_mal.iterdir():
+                self.assertNotIn(
+                    "SECRET-MARKER", path.read_text(encoding="utf-8")
+                )
+            self.assertEqual(list((base / "malformed-env" / "tmp").iterdir()), [])
+
+            cleanup_runner = disposable_ci_repo(base / "cleanup", True)
+            env_clean, art_clean, _log_clean = build_harness(base / "cleanup-env")
+            cleaned = subprocess.run(
+                ["bash", str(cleanup_runner)],
+                cwd=ROOT,
+                env=env_clean,
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            self.assertEqual(cleaned.returncode, 2, cleaned.stderr)
+            payload_clean = json.loads(
+                (art_clean / "result.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(payload_clean["outcome"], "ENVIRONMENT_FAILURE")
+            self.assertEqual(payload_clean["exit_code"], 2)
+            self.assertEqual(payload_clean["reason_code"], "CLEANUP_FAILED")
+            rows_clean = json.loads(
+                (art_clean / "cases.json").read_text(encoding="utf-8")
+            )["cases"]
+            by_id_clean = {row["id"]: row for row in rows_clean}
+            self.assertEqual(
+                by_id_clean["fixture_cleanup"]["error_code"], "CLEANUP_FAILED"
+            )
+            self.assertEqual(
+                by_id_clean["fixture_result"]["error_code"],
+                "CASE_EVIDENCE_INVALID",
+            )
+            self.assertTrue(
+                any(
+                    row["status"] == "PASS" and not row["id"].startswith("fixture_")
+                    for row in rows_clean
+                ),
+                rows_clean,
+            )
+            self.assertEqual(list((base / "cleanup-env" / "tmp").iterdir()), [])
+
+        # A disposable over-bound owned log publishes BOUND with an explicit
+        # omitted lower bound instead of losing the validated rows.
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            os.chmod(base, 0o700)
+            over_repo = base / "repo"
+            tests_root = over_repo / "tests"
+            runner_dir = tests_root / "rustfs"
+            runner_dir.mkdir(parents=True)
+            (tests_root / "qa").symlink_to(ROOT / "tests" / "qa")
+            (tests_root / "fixture").symlink_to(ROOT / "tests" / "fixture")
+            source = runner.read_text(encoding="utf-8")
+            marker = "  local case_log_valid=0\n"
+            injection = (
+                "  local case_log_valid=0\n"
+                "  if [[ -s \"$case_log\" ]]; then\n"
+                "    head -c 70000 /dev/zero | tr '\\0' 'z' >> \"$case_log\"\n"
+                "    printf '\\n' >> \"$case_log\"\n"
+                "  fi\n"
+            )
+            self.assertEqual(source.count(marker), 1)
+            over_runner = runner_dir / "run-ci-supervised.sh"
+            over_runner.write_text(source.replace(marker, injection, 1), encoding="utf-8")
+            env_over, art_over, _log_over = build_harness(base / "over-env")
+            over = subprocess.run(
+                ["bash", str(over_runner)],
+                cwd=ROOT,
+                env=env_over,
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            self.assertEqual(over.returncode, 1, over.stderr)
+            payload_over = json.loads(
+                (art_over / "result.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(payload_over["outcome"], "TEST_FAILURE")
+            self.assertEqual(payload_over["exit_code"], 1)
+            self.assertEqual(payload_over["reason_code"], "CASE_EVIDENCE_BOUND")
+            rows_over = json.loads(
+                (art_over / "cases.json").read_text(encoding="utf-8")
+            )["cases"]
+            self.assertLessEqual(len(rows_over), 512)
+            self.assertLessEqual((art_over / "cases.json").stat().st_size, 65536)
+            self.assertEqual(rows_over[-1]["id"], "fixture_result")
+            self.assertEqual(rows_over[-1]["error_code"], "CASE_EVIDENCE_BOUND")
+            self.assertIn("omitted_at_least=", rows_over[-1]["context"])
+            self.assertEqual(list((base / "over-env" / "tmp").iterdir()), [])
 
 
 if __name__ == "__main__":

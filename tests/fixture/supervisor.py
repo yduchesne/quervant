@@ -7060,6 +7060,77 @@ def _read_staged_evidence(
     return result, cases, None
 
 
+def _fit_final_cases(
+    artifact_api: Any,
+    merged_cases: list[dict[str, str]],
+    outer_case_ids: set[str],
+) -> tuple[list[dict[str, str]], bytes, bool]:
+    normalized_cases, cases_bytes = artifact_api.prepare_cases(
+        merged_cases, enforce_limits=False
+    )
+    if (
+        len(normalized_cases) <= artifact_api.MAX_CASES
+        and len(cases_bytes) <= artifact_api.MAX_CASE_FILE_BYTES
+    ):
+        return normalized_cases, cases_bytes, False
+    used_ids = {case["id"] for case in normalized_cases}
+    used_ids.add("fixture_result")
+    adjusted: list[dict[str, str]] = []
+    adjusted_outer_ids = set(outer_case_ids)
+    for case in normalized_cases:
+        if case["id"] == "fixture_result":
+            new_id = artifact_api.collision_free_case_id(
+                "fixture_result", used_ids
+            )
+            if new_id is None:
+                raise artifact_api.ArtifactError(
+                    "case evidence identity could not be bounded"
+                )
+            used_ids.add(new_id)
+            replacement = dict(case)
+            replacement["id"] = new_id
+            replacement["context"] = artifact_api._context_with_original_id(
+                replacement["context"], "fixture_result"
+            )
+            if "fixture_result" in adjusted_outer_ids:
+                adjusted_outer_ids.add(new_id)
+            adjusted.append(replacement)
+        else:
+            adjusted.append(case)
+    outer_fail: list[dict[str, str]] = []
+    outer_pass: list[dict[str, str]] = []
+    staged_fail: list[dict[str, str]] = []
+    staged_pass: list[dict[str, str]] = []
+    for case in adjusted:
+        is_outer = case["id"] in adjusted_outer_ids
+        if case["status"] != "PASS":
+            (outer_fail if is_outer else staged_fail).append(case)
+        else:
+            (outer_pass if is_outer else staged_pass).append(case)
+
+    def make_diagnostic(omitted: int) -> dict[str, str]:
+        return {
+            "id": "fixture_result",
+            "status": "FAIL",
+            "error_code": "CASE_EVIDENCE_BOUND",
+            "source": "tests/fixture/supervisor.py",
+            "context": (
+                "case evidence incomplete; validated rows "
+                f"omitted={omitted}"
+            ),
+        }
+
+    fitted, _omitted = artifact_api.fit_cases_with_diagnostic(
+        make_diagnostic=make_diagnostic,
+        groups=[outer_fail, staged_fail, outer_pass, staged_pass],
+        total_candidates=len(adjusted),
+    )
+    fitted_normalized, fitted_bytes = artifact_api.prepare_cases(
+        fitted, enforce_limits=True
+    )
+    return fitted_normalized, fitted_bytes, True
+
+
 def _host_directory_error(path: Path, label: str) -> str | None:
     try:
         info = os.lstat(path)
@@ -7950,6 +8021,9 @@ def _exec_supervisor(profile: str, command: Sequence[str]) -> int:
                 staged_id_seen.add(case_id)
         merged_cases: list[dict[str, str]] = []
         merged_case_index: dict[str, int] = {}
+        outer_case_ids: set[str] = {
+            case["id"] for case in infrastructure_cases
+        }
         case_collision_failed = False
         reserved_infrastructure_ids = {
             case["id"] for case in infrastructure_cases
@@ -8005,9 +8079,11 @@ def _exec_supervisor(profile: str, command: Sequence[str]) -> int:
                 continue
             merged_case_index[case_id] = len(merged_cases)
             merged_cases.append(extra_case)
+            outer_case_ids.add(case_id)
 
         def add_authoritative_case(case: dict[str, str]) -> None:
             case_id = case["id"]
+            outer_case_ids.add(case_id)
             existing_index = merged_case_index.get(case_id)
             if existing_index is not None:
                 merged_cases[existing_index] = case
@@ -8282,6 +8358,35 @@ def _exec_supervisor(profile: str, command: Sequence[str]) -> int:
             final_outcome = "UNKNOWN"
             final_exit = 3
             final_reason = "ABNORMAL_SUPERVISOR_EXIT"
+        prepared_cases = None
+        publication_preparation_failed = False
+        if artifact_present and artifact_api is not None and artifact_raw is not None:
+            if merged_cases:
+                try:
+                    prepared_cases = _fit_final_cases(
+                        artifact_api, merged_cases, outer_case_ids
+                    )
+                    if prepared_cases[2] and final_outcome == "PASS":
+                        final_outcome = "UNKNOWN"
+                        final_exit = 3
+                        final_reason = "CASE_EVIDENCE_BOUND"
+                    prepared_cases = prepared_cases[:2]
+                except Exception as exc:
+                    publication_preparation_failed = True
+                    if exc.__class__.__name__ == "ArtifactError":
+                        print(
+                            "fixture-supervisor: PUBLICATION_FAILED: "
+                            "case evidence could not be prepared safely",
+                            file=sys.stderr,
+                        )
+                    else:
+                        print(
+                            "fixture-supervisor: PUBLICATION_FAILED: "
+                            "sanitized result artifact write failed",
+                            file=sys.stderr,
+                        )
+                    if final_exit == 0:
+                        final_exit = 2
         if infrastructure_cases or final_outcome != "PASS":
             print(
                 f"fixture-supervisor: RESULT: outcome={final_outcome} "
@@ -8289,29 +8394,31 @@ def _exec_supervisor(profile: str, command: Sequence[str]) -> int:
                 file=sys.stderr,
             )
         if artifact_present and artifact_api is not None and artifact_raw is not None:
-            try:
-                artifact_api.write_result(
-                    artifact_raw,
-                    final_outcome,
-                    final_exit,
-                    final_reason,
-                    merged_cases or None,
-                )
-            except Exception as exc:
-                if exc.__class__.__name__ == "ArtifactError":
-                    print(
-                        "fixture-supervisor: PUBLICATION_CONFLICT: "
-                        "sanitized result artifact could not be published",
-                        file=sys.stderr,
+            if not publication_preparation_failed:
+                try:
+                    artifact_api.write_result(
+                        artifact_raw,
+                        final_outcome,
+                        final_exit,
+                        final_reason,
+                        merged_cases or None,
+                        prepared_cases=prepared_cases,
                     )
-                else:
-                    print(
-                        "fixture-supervisor: PUBLICATION_FAILED: "
-                        "sanitized result artifact write failed",
-                        file=sys.stderr,
-                    )
-                if final_exit == 0:
-                    final_exit = 2
+                except Exception as exc:
+                    if exc.__class__.__name__ == "ArtifactError":
+                        print(
+                            "fixture-supervisor: PUBLICATION_CONFLICT: "
+                            "sanitized result artifact could not be published",
+                            file=sys.stderr,
+                        )
+                    else:
+                        print(
+                            "fixture-supervisor: PUBLICATION_FAILED: "
+                            "sanitized result artifact write failed",
+                            file=sys.stderr,
+                        )
+                    if final_exit == 0:
+                        final_exit = 2
         if lock is not None:
             lock.release()
     return final_exit

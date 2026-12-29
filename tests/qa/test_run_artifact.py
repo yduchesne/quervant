@@ -13,6 +13,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from tests.qa import run_artifact as artifact_helper
 
@@ -35,8 +36,13 @@ def private_dir(base: Path, name: str = "artifact") -> Path:
     return path
 
 
-def disposable_runner_copy(base: Path, relative: str) -> Path:
-    """Create an isolated repo view with an injected duplicate owned-case row."""
+def disposable_runner_copy(
+    base: Path,
+    relative: str,
+    injection: str | None = None,
+    cleanup_failure: bool = False,
+) -> Path:
+    """Create an isolated repo view with an injected finalizer case-log edit."""
     repo = base / "repo"
     repo.mkdir(mode=0o700)
     for entry in ROOT.iterdir():
@@ -64,18 +70,31 @@ def disposable_runner_copy(base: Path, relative: str) -> Path:
             (tests_root / entry.name).symlink_to(entry)
     source = (ROOT / relative).read_text(encoding="utf-8")
     marker = "  local case_log_valid=0\n"
-    injection = (
-        "  local case_log_valid=0\n"
-        "  if [[ -s \"$case_log\" ]]; then\n"
-        "    local duplicated_case\n"
-        "    duplicated_case=\"$(head -n 1 \"$case_log\")\"\n"
-        "    printf '%s\\n' \"$duplicated_case\" >> \"$case_log\"\n"
-        "  fi\n"
-    )
+    if injection is None:
+        injection = (
+            "  local case_log_valid=0\n"
+            "  if [[ -s \"$case_log\" ]]; then\n"
+            "    local duplicated_case\n"
+            "    duplicated_case=\"$(head -n 1 \"$case_log\")\"\n"
+            "    printf '%s\\n' \"$duplicated_case\" >> \"$case_log\"\n"
+            "  fi\n"
+        )
     if source.count(marker) != 1:
         raise AssertionError("runner finalizer marker not unique")
+    source = source.replace(marker, injection, 1)
+    if cleanup_failure:
+        cleanup_lines = (
+            "    cleanup || cleanup_status=$?\n"
+            if relative == "tests/rustfs/run-d04.sh"
+            else "  fixture_cleanup || cleanup_status=$?\n"
+        )
+        if source.count(cleanup_lines) != 1:
+            raise AssertionError("cleanup line not unique")
+        source = source.replace(
+            cleanup_lines, cleanup_lines + "  cleanup_status=1\n", 1
+        )
     target = tests_root / script_subdir / script_name
-    target.write_text(source.replace(marker, injection, 1), encoding="utf-8")
+    target.write_text(source, encoding="utf-8")
     target.chmod(0o755)
     return target
 
@@ -275,6 +294,11 @@ class RunArtifactHelperTests(unittest.TestCase):
             # A second attempt never overwrites earlier evidence.
             original_result = (artifact / "result.json").read_bytes()
             original_cases = (artifact / "cases.json").read_bytes()
+            override_cases = base / "override.tsv"
+            override_cases.write_text(
+                "case_override\tPASS\t\ttests/a.sh\tok\n",
+                encoding="utf-8",
+            )
             again = self.run_helper(
                 "write-result",
                 "--dir",
@@ -285,6 +309,8 @@ class RunArtifactHelperTests(unittest.TestCase):
                 "0",
                 "--reason-code",
                 "OVERWRITE",
+                "--cases",
+                str(override_cases),
             )
             self.assertNotEqual(again.returncode, 0)
             self.assertIn("earlier evidence preserved", again.stderr)
@@ -661,6 +687,357 @@ class RunArtifactHelperTests(unittest.TestCase):
             self.assertFalse((over_bytes_artifact / "result.json").exists())
             self.assertFalse((over_bytes_artifact / "cases.json").exists())
 
+    def test_case_free_empty_and_failing_pass_rejected_without_artifacts(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            os.chmod(base, 0o700)
+            # Python API case-free and empty PASS are rejected before writing.
+            for name, cases in (("none", None), ("empty", [])):
+                directory = private_dir(base, f"api-{name}")
+                with self.assertRaises(artifact_helper.ArtifactError):
+                    artifact_helper.write_result(
+                        str(directory), "PASS", 0, "PASSED", cases
+                    )
+                self.assertEqual(list(directory.iterdir()), [])
+            # CLI case-free and empty PASS are rejected before writing.
+            for name, extra in (
+                ("cli-none", ()),
+                ("cli-empty", ("--cases", str(base / "empty.tsv"))),
+            ):
+                if name == "cli-empty":
+                    (base / "empty.tsv").write_text("", encoding="utf-8")
+                directory = private_dir(base, name)
+                result = self.run_helper(
+                    "write-result",
+                    "--dir",
+                    str(directory),
+                    "--outcome",
+                    "PASS",
+                    "--exit-code",
+                    "0",
+                    "--reason-code",
+                    "PASSED",
+                    *extra,
+                )
+                self.assertNotEqual(result.returncode, 0, name)
+                self.assertEqual(list(directory.iterdir()), [], name)
+            # A non-PASS early failure may publish exact result-only evidence.
+            early = private_dir(base, "early-failure")
+            result = self.run_helper(
+                "write-result",
+                "--dir",
+                str(early),
+                "--outcome",
+                "TEST_FAILURE",
+                "--exit-code",
+                "1",
+                "--reason-code",
+                "EARLY_FAILURE",
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            assert_result_schema(self, early, "TEST_FAILURE", 1)
+            self.assertEqual(
+                sorted(path.name for path in early.iterdir()), ["result.json"]
+            )
+            # One valid PASS case publishes exact private artifacts.
+            positive = private_dir(base, "positive-pass")
+            one_pass = base / "one-pass.tsv"
+            one_pass.write_text(
+                "case_pass\tPASS\t\ttests/a.sh\tok\n", encoding="utf-8"
+            )
+            result = self.run_helper(
+                "write-result",
+                "--dir",
+                str(positive),
+                "--outcome",
+                "PASS",
+                "--exit-code",
+                "0",
+                "--reason-code",
+                "PASSED",
+                "--cases",
+                str(one_pass),
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            assert_result_schema(self, positive, "PASS", 0)
+            self.assertEqual(
+                sorted(path.name for path in positive.iterdir()),
+                ["cases.json", "result.json"],
+            )
+
+    def test_recovery_preserves_failures_duplicates_and_isolates_fixture_result(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            os.chmod(base, 0o700)
+            log = base / "owned.tsv"
+            secret = "SECRET-MARKER=" + "f" * 40
+            log.write_text(
+                "prior_fail\tFAIL\tEXIT_42\ttests/etcd/run.sh\tfirst failure line 1 column 2\n"
+                "prior_fail\tFAIL\tASSERTION_FAILED\ttests/etcd/run.sh\tsecond failure line 3 column 4\n"
+                "recovered.prior_fail\tPASS\t\ttests/etcd/run.sh\tfuture native id\n"
+                "fixture_result\tFAIL\tOLD_CODE\ttests/etcd/run.sh\told diagnostic\n"
+                f"bad_row\tFAIL\tbad-code\ttests/etcd/run.sh\t{secret}\n"
+                "case_pass\tPASS\t\ttests/etcd/run.sh\tok\n",
+                encoding="utf-8",
+            )
+            recovered, classification = artifact_helper.recover_cases_file(
+                str(log), source="tests/etcd/run.sh"
+            )
+            self.assertEqual(classification, "CASE_EVIDENCE_INVALID")
+            self.assertEqual(len(recovered), len({c["id"] for c in recovered}))
+            by_id = {case["id"]: case for case in recovered}
+            self.assertEqual(
+                (
+                    by_id["prior_fail"]["status"],
+                    by_id["prior_fail"]["error_code"],
+                    by_id["prior_fail"]["source"],
+                ),
+                ("FAIL", "EXIT_42", "tests/etcd/run.sh"),
+            )
+            duplicate_rows = [
+                case
+                for case in recovered
+                if case["id"] != "prior_fail"
+                and "original_id=prior_fail" in case["context"]
+            ]
+            self.assertEqual(len(duplicate_rows), 1, recovered)
+            duplicate = duplicate_rows[0]
+            self.assertEqual(duplicate["error_code"], "ASSERTION_FAILED")
+            self.assertNotEqual(duplicate["id"], "recovered.prior_fail")
+            self.assertIn("recovered.prior_fail", by_id)
+            self.assertEqual(by_id["recovered.prior_fail"]["status"], "PASS")
+            old_diag = [
+                case
+                for case in recovered
+                if case["id"] != "fixture_result"
+                and "original_id=fixture_result" in case["context"]
+            ]
+            self.assertEqual(len(old_diag), 1, recovered)
+            self.assertEqual(old_diag[0]["error_code"], "OLD_CODE")
+            diagnostic = by_id["fixture_result"]
+            self.assertEqual(
+                (diagnostic["status"], diagnostic["error_code"]),
+                ("FAIL", "CASE_EVIDENCE_INVALID"),
+            )
+            self.assertIn("rejected=1", diagnostic["context"])
+            self.assertIn("duplicates=2", diagnostic["context"])
+            self.assertIn("omitted=0", diagnostic["context"])
+            self.assertNotIn("SECRET-MARKER", json.dumps(recovered))
+            self.assertNotIn("f" * 40, json.dumps(recovered))
+
+            # CLI recovery writes private sanitized TSV without raw secrets.
+            output = base / "recovered.tsv"
+            output.touch(mode=0o600)
+            os.chmod(output, 0o600)
+            cli = self.run_helper(
+                "recover-cases",
+                "--file",
+                str(log),
+                "--output",
+                str(output),
+                "--source",
+                "tests/etcd/run.sh",
+            )
+            self.assertEqual(cli.returncode, 0, cli.stderr)
+            self.assertEqual(cli.stdout.strip(), "CASE_EVIDENCE_INVALID")
+            self.assertEqual(
+                os.lstat(output).st_mode & 0o777,
+                0o600,
+            )
+            output_text = output.read_text(encoding="utf-8")
+            self.assertNotIn("SECRET-MARKER", output_text)
+            self.assertNotIn("f" * 40, output_text)
+            artifact = private_dir(base, "recovered-artifact")
+            written = self.run_helper(
+                "write-result",
+                "--dir",
+                str(artifact),
+                "--outcome",
+                "TEST_FAILURE",
+                "--exit-code",
+                "1",
+                "--reason-code",
+                "PRIOR_FAILURE",
+                "--cases",
+                str(output),
+            )
+            self.assertEqual(written.returncode, 0, written.stderr)
+            assert_result_schema(self, artifact, "TEST_FAILURE", 1)
+            persisted = (artifact / "cases.json").read_text(encoding="utf-8")
+            self.assertNotIn("SECRET-MARKER", persisted)
+            self.assertNotIn("f" * 40, persisted)
+            self.assertLessEqual(len(persisted.encode("utf-8")), 65536)
+
+            # Recovery of an otherwise valid log still appends a diagnostic
+            # and never certifies PASS.
+            valid_log = base / "valid.tsv"
+            valid_log.write_text(
+                "only_pass\tPASS\t\ttests/etcd/run.sh\tok\n",
+                encoding="utf-8",
+            )
+            valid_recovered, valid_class = artifact_helper.recover_cases_file(
+                str(valid_log), source="tests/etcd/run.sh"
+            )
+            self.assertEqual(valid_class, "CASE_EVIDENCE_INVALID")
+            self.assertEqual(
+                [
+                    (case["id"], case["status"], case["error_code"])
+                    for case in valid_recovered
+                ],
+                [
+                    ("only_pass", "PASS", ""),
+                    ("fixture_result", "FAIL", "CASE_EVIDENCE_INVALID"),
+                ],
+            )
+
+    def test_recovery_bounds_reads_preserves_failures_first_and_reports_omitted(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            os.chmod(base, 0o700)
+            # Strict and recovery reads never buffer beyond 65536+1 bytes.
+            oversized = base / "oversized.tsv"
+            prefix = (
+                "prior_fail\tFAIL\tEXIT_42\ttests/a.sh\tfirst failure\n"
+            )
+            rows = "".join(
+                f"pass_{index:04d}\tPASS\t\ttests/a.sh\t{'a' * 220}\n"
+                for index in range(300)
+            )
+            oversized.write_text(prefix + rows, encoding="utf-8")
+            self.assertGreater(oversized.stat().st_size, 65536)
+            read_sizes: list[int] = []
+            real_open = open
+
+            class TrackingReader:
+                def __init__(self, handle):
+                    self._handle = handle
+
+                def read(self, size=-1):
+                    read_sizes.append(size)
+                    return self._handle.read(size)
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *args):
+                    self._handle.close()
+                    return False
+
+            def tracking_open(path, *args, **kwargs):
+                handle = real_open(path, *args, **kwargs)
+                if Path(path) == oversized:
+                    return TrackingReader(handle)
+                return handle
+
+            with mock.patch("builtins.open", side_effect=tracking_open):
+                with self.assertRaises(artifact_helper.ArtifactError):
+                    artifact_helper.load_cases(str(oversized))
+                self.assertEqual(read_sizes, [65537])
+                read_sizes.clear()
+                recovered, classification = artifact_helper.recover_cases_file(
+                    str(oversized), source="tests/a.sh"
+                )
+            self.assertEqual(read_sizes, [65537])
+            self.assertEqual(classification, "CASE_EVIDENCE_BOUND")
+            self.assertLessEqual(len(recovered), 512)
+            self.assertEqual(recovered[0]["id"], "prior_fail")
+            self.assertEqual(recovered[0]["status"], "FAIL")
+            self.assertEqual(recovered[0]["error_code"], "EXIT_42")
+            diagnostic = recovered[-1]
+            self.assertEqual(
+                (diagnostic["id"], diagnostic["status"], diagnostic["error_code"]),
+                ("fixture_result", "FAIL", "CASE_EVIDENCE_BOUND"),
+            )
+            self.assertIn("omitted_at_least=", diagnostic["context"])
+            self.assertLessEqual(
+                len(artifact_helper._serialize_cases_payload(recovered)), 65536
+            )
+
+            # 512 compact PASS rows plus a later FAIL row is bounded with
+            # authoritative failures first and an explicit omitted count.
+            capped = base / "capped.tsv"
+            capped.write_text(
+                "".join(
+                    f"row_{index:04d}\tPASS\t\ttests/a.sh\tok\n"
+                    for index in range(512)
+                )
+                + "late_fail\tFAIL\tASSERTION_FAILED\ttests/a.sh\tline 9 column 2\n",
+                encoding="utf-8",
+            )
+            capped_recovered, capped_class = artifact_helper.recover_cases_file(
+                str(capped), source="tests/a.sh"
+            )
+            self.assertEqual(capped_class, "CASE_EVIDENCE_BOUND")
+            self.assertEqual(len(capped_recovered), 512)
+            self.assertEqual(capped_recovered[0]["id"], "late_fail")
+            self.assertEqual(capped_recovered[-1]["id"], "fixture_result")
+            self.assertEqual(capped_recovered[-1]["error_code"], "CASE_EVIDENCE_BOUND")
+            self.assertIn("omitted=2", capped_recovered[-1]["context"])
+            self.assertLessEqual(
+                len(artifact_helper._serialize_cases_payload(capped_recovered)),
+                65536,
+            )
+
+            # A valid log flagged as an owned overflow receives a bound
+            # diagnostic with an explicit lower bound.
+            valid_log = base / "overflow-flag.tsv"
+            valid_log.write_text(
+                "case_pass\tPASS\t\ttests/a.sh\tok\n", encoding="utf-8"
+            )
+            flagged, flag_class = artifact_helper.recover_cases_file(
+                str(valid_log), source="tests/a.sh", overflow=True
+            )
+            self.assertEqual(flag_class, "CASE_EVIDENCE_BOUND")
+            self.assertEqual(flagged[-1]["id"], "fixture_result")
+            self.assertEqual(flagged[-1]["error_code"], "CASE_EVIDENCE_BOUND")
+            self.assertIn("omitted_at_least=1", flagged[-1]["context"])
+
+    def test_fit_cases_uses_single_final_serialization_and_exact_limits(self) -> None:
+        cases = [
+            {
+                "id": f"row_{index:04d}",
+                "status": "PASS",
+                "error_code": "",
+                "source": "tests/a.sh",
+                "context": "x" * 200,
+            }
+            for index in range(400)
+        ]
+        serializations: list[int] = []
+        real_serialize = artifact_helper._serialize_cases_payload
+
+        def counting_serialize(entries):
+            serializations.append(len(entries))
+            return real_serialize(entries)
+
+        def make_diagnostic(omitted: int) -> dict[str, str]:
+            return {
+                "id": "fixture_result",
+                "status": "FAIL",
+                "error_code": "CASE_EVIDENCE_BOUND",
+                "source": "tests/a.sh",
+                "context": f"case evidence incomplete; omitted={omitted}",
+            }
+
+        with mock.patch.object(
+            artifact_helper,
+            "_serialize_cases_payload",
+            side_effect=counting_serialize,
+        ):
+            fitted, omitted = artifact_helper.fit_cases_with_diagnostic(
+                make_diagnostic=make_diagnostic,
+                groups=[cases],
+                total_candidates=len(cases),
+            )
+        self.assertGreater(omitted, 0)
+        self.assertEqual(omitted, len(cases) - (len(fitted) - 1))
+        self.assertLessEqual(len(fitted), 512)
+        self.assertEqual(fitted[-1]["id"], "fixture_result")
+        payload = real_serialize(fitted)
+        self.assertEqual(len(payload), len(real_serialize(fitted)))
+        self.assertLessEqual(len(payload), 65536)
+        self.assertEqual(len(serializations), 2, serializations)
+
     def test_read_result_and_emit_cases_round_trip_and_reject_tampering(self) -> None:
         with tempfile.TemporaryDirectory() as raw:
             base = Path(raw)
@@ -848,6 +1225,11 @@ class RunArtifactHelperTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as raw:
             base = Path(raw)
             os.chmod(base, 0o700)
+            pass_case = base / "valid-pass.tsv"
+            pass_case.write_text(
+                "case_pass\tPASS\t\ttests/a.sh\tok\n",
+                encoding="utf-8",
+            )
             for outcome, code in (
                 ("PASS", 0),
                 ("TEST_FAILURE", 1),
@@ -855,6 +1237,9 @@ class RunArtifactHelperTests(unittest.TestCase):
                 ("UNKNOWN", 3),
             ):
                 directory = private_dir(base, outcome)
+                extra = (
+                    ("--cases", str(pass_case)) if outcome == "PASS" else ()
+                )
                 result = self.run_helper(
                     "write-result",
                     "--dir",
@@ -865,6 +1250,7 @@ class RunArtifactHelperTests(unittest.TestCase):
                     str(code),
                     "--reason-code",
                     "VALID_REASON",
+                    *extra,
                 )
                 self.assertEqual(result.returncode, 0, result.stderr)
                 assert_result_schema(self, directory, outcome, code)
@@ -3960,19 +4346,35 @@ os.execv({real_bash!r}, [{real_bash!r}] + args)
                 cases = json.loads(
                     (artifact / "cases.json").read_text(encoding="utf-8")
                 )["cases"]
+                by_id = {case["id"]: case for case in cases}
+                self.assertEqual(len(by_id), len(cases))
+                recovered = [
+                    case for case in cases if case["id"].startswith("recovered.")
+                ]
+                self.assertEqual(len(recovered), 1, cases)
+                self.assertEqual(recovered[0]["status"], "PASS")
+                self.assertIn("original_id=", recovered[0]["context"])
+                matched = [
+                    case
+                    for case in cases
+                    if case["id"] != recovered[0]["id"]
+                    and case["status"] == "PASS"
+                    and case["error_code"] == ""
+                ]
+                self.assertTrue(matched, cases)
                 self.assertEqual(
-                    [
-                        (case["id"], case["status"], case["error_code"], case["source"])
-                        for case in cases
-                    ],
-                    [
-                        (
-                            "fixture_result",
-                            "FAIL",
-                            "CASE_EVIDENCE_INVALID",
-                            relative,
-                        )
-                    ],
+                    (
+                        cases[-1]["id"],
+                        cases[-1]["status"],
+                        cases[-1]["error_code"],
+                        cases[-1]["source"],
+                    ),
+                    (
+                        "fixture_result",
+                        "FAIL",
+                        "CASE_EVIDENCE_INVALID",
+                        relative,
+                    ),
                 )
                 self.assertIn("owned case evidence is missing or invalid", result.stderr)
                 self.assertEqual(list(tmp.iterdir()), [])
@@ -4032,14 +4434,183 @@ os.execv({real_bash!r}, [{real_bash!r}] + args)
             cases = json.loads(
                 (artifact / "cases.json").read_text(encoding="utf-8")
             )["cases"]
+            self.assertEqual(len(cases), 3, cases)
+            original_fail, recovered_fail, diagnostic = cases
             self.assertEqual(
-                [
-                    (case["id"], case["status"], case["error_code"])
-                    for case in cases
-                ],
-                [("fixture_result", "FAIL", "CASE_EVIDENCE_INVALID")],
+                (
+                    original_fail["status"],
+                    original_fail["error_code"],
+                    original_fail["source"],
+                ),
+                ("FAIL", "EXIT_42", "tests/rustfs/run-d04.sh"),
             )
+            self.assertTrue(
+                recovered_fail["id"].startswith("recovered.")
+                and recovered_fail["id"] != original_fail["id"]
+            )
+            self.assertEqual(
+                (
+                    recovered_fail["status"],
+                    recovered_fail["error_code"],
+                    recovered_fail["source"],
+                ),
+                ("FAIL", "EXIT_42", "tests/rustfs/run-d04.sh"),
+            )
+            self.assertIn(
+                f"original_id={original_fail['id']}", recovered_fail["context"]
+            )
+            self.assertEqual(
+                (
+                    diagnostic["id"],
+                    diagnostic["status"],
+                    diagnostic["error_code"],
+                ),
+                ("fixture_result", "FAIL", "CASE_EVIDENCE_INVALID"),
+            )
+            self.assertIn("omitted=0", diagnostic["context"])
 
+
+    def test_direct_finalizers_preserve_failures_on_invalid_bound_and_cleanup(self) -> None:
+        malformed_injection = (
+            "  local case_log_valid=0\n"
+            "  if [[ -s \"$case_log\" ]]; then\n"
+            "    printf 'prior_fail\\tFAIL\\tEXIT_42\\ttests/x.sh\\tvalidated failure\\n' >> \"$case_log\"\n"
+            "    printf 'malformed_row\\tFAIL\\tbad-code\\ttests/x.sh\\tSECRET-MARKER=ffffffffffffffffffffffffffffffffffffffff\\n' >> \"$case_log\"\n"
+            "  fi\n"
+        )
+        overbound_injection = (
+            "  local case_log_valid=0\n"
+            "  if [[ -s \"$case_log\" ]]; then\n"
+            "    printf 'prior_fail\\tFAIL\\tEXIT_42\\ttests/x.sh\\tvalidated failure\\n' >> \"$case_log\"\n"
+            "    head -c 70000 /dev/zero | tr '\\0' 'z' >> \"$case_log\"\n"
+            "    printf '\\n' >> \"$case_log\"\n"
+            "  fi\n"
+        )
+        valid_log_control = (
+            "  local case_log_valid=0\n"
+            "  if [[ -s \"$case_log\" ]]; then\n"
+            "    printf 'prior_fail\\tFAIL\\tEXIT_42\\ttests/x.sh\\tvalidated failure\\n' >> \"$case_log\"\n"
+            "  fi\n"
+        )
+        for relative, args in (
+            ("tests/rustfs/run-d04.sh", ["--lifecycle-smoke"]),
+            ("tests/distributed/run-publication.sh", ["--lifecycle-smoke"]),
+        ):
+            common_env = None
+            for label, injection, cleanup_failure, fail_mode in (
+                ("malformed", malformed_injection, False, True),
+                ("overbound", overbound_injection, False, False),
+                ("cleanup", malformed_injection, True, False),
+                ("valid", valid_log_control, False, True),
+            ):
+                with self.subTest(
+                    runner=relative, mode=label
+                ), tempfile.TemporaryDirectory() as raw:
+                    base = Path(raw)
+                    os.chmod(base, 0o700)
+                    tmp = base / "tmp"
+                    tmp.mkdir(mode=0o700)
+                    runner = disposable_runner_copy(
+                        base, relative, injection, cleanup_failure
+                    )
+                    env = self.lifecycle_runner_env(base, os.environ.copy())
+                    env["TMPDIR"] = str(tmp)
+                    env["RUNNER_TEMP"] = str(tmp)
+                    self._install_publication_stubs(base)
+                    if fail_mode:
+                        env["QA_FAIL_LIFECYCLE"] = "1"
+                    artifact = private_dir(base, "artifact")
+                    result = subprocess.run(
+                        ["bash", str(runner), *args],
+                        cwd=base / "repo",
+                        env=dict(
+                            env,
+                            CODEGRINDER_CHECK_ARTIFACT_DIR=str(artifact),
+                        ),
+                        capture_output=True,
+                        text=True,
+                        timeout=120,
+                    )
+                    persisted = result.stdout + result.stderr
+                    self.assertNotIn("SECRET-MARKER", persisted)
+                    for path in artifact.iterdir():
+                        persisted += path.read_text(encoding="utf-8")
+                    self.assertNotIn("SECRET-MARKER", persisted)
+                    cases = json.loads(
+                        (artifact / "cases.json").read_text(encoding="utf-8")
+                    )["cases"]
+                    by_id = {case["id"]: case for case in cases}
+                    self.assertEqual(len(by_id), len(cases))
+                    prior = by_id["prior_fail"]
+                    self.assertEqual(
+                        (
+                            prior["status"],
+                            prior["error_code"],
+                            prior["source"],
+                        ),
+                        ("FAIL", "EXIT_42", "tests/x.sh"),
+                    )
+                    if label == "overbound":
+                        self.assertEqual(result.returncode, 1, result.stderr)
+                        payload = assert_result_schema(
+                            self, artifact, "TEST_FAILURE", 1
+                        )
+                        self.assertEqual(
+                            payload["reason_code"], "CASE_EVIDENCE_BOUND"
+                        )
+                        self.assertEqual(
+                            by_id["fixture_result"]["error_code"],
+                            "CASE_EVIDENCE_BOUND",
+                        )
+                        self.assertIn(
+                            "omitted_at_least=", by_id["fixture_result"]["context"]
+                        )
+                    elif label == "cleanup":
+                        self.assertEqual(result.returncode, 2, result.stderr)
+                        payload = assert_result_schema(
+                            self, artifact, "ENVIRONMENT_FAILURE", 2
+                        )
+                        self.assertEqual(
+                            payload["reason_code"], "CLEANUP_FAILED"
+                        )
+                        self.assertEqual(
+                            by_id["fixture_cleanup"]["error_code"],
+                            "CLEANUP_FAILED",
+                        )
+                        self.assertEqual(
+                            by_id["fixture_result"]["error_code"],
+                            "CASE_EVIDENCE_INVALID",
+                        )
+                    elif label == "malformed":
+                        self.assertEqual(result.returncode, 42, result.stderr)
+                        payload = assert_result_schema(
+                            self, artifact, "UNKNOWN", 42
+                        )
+                        self.assertNotEqual(
+                            payload["reason_code"], "CASE_EVIDENCE_INVALID"
+                        )
+                        self.assertEqual(
+                            by_id["fixture_result"]["error_code"],
+                            "CASE_EVIDENCE_INVALID",
+                        )
+                        self.assertIn(
+                            "rejected=1", by_id["fixture_result"]["context"]
+                        )
+                    else:
+                        self.assertEqual(result.returncode, 42, result.stderr)
+                        payload = assert_result_schema(
+                            self, artifact, "UNKNOWN", 42
+                        )
+                        self.assertNotIn("fixture_result", by_id)
+                        self.assertTrue(
+                            any(
+                                case["status"] == "FAIL"
+                                and "EXIT_42" in case["error_code"]
+                                for case in cases
+                            ),
+                            cases,
+                        )
+                    self.assertEqual(list(tmp.iterdir()), [])
 
 class EtcdRunnerProtocolTests(unittest.TestCase):
     lifecycle_runner_env = SyntheticRunnerProtocolTests.lifecycle_runner_env
@@ -5369,22 +5940,154 @@ class EtcdRunnerProtocolTests(unittest.TestCase):
             cases = json.loads(
                 (artifact / "cases.json").read_text(encoding="utf-8")
             )["cases"]
+            ids = [case["id"] for case in cases]
+            self.assertEqual(len(ids), len(set(ids)), cases)
             self.assertEqual(
+                ids[:2],
                 [
-                    (case["id"], case["status"], case["error_code"], case["source"])
-                    for case in cases
+                    "active_real_catalog_views_rename_and_refusals",
+                    "active_real_grant_allocation_and_missing_domain",
                 ],
-                [
-                    (
-                        "fixture_result",
-                        "FAIL",
-                        "CASE_EVIDENCE_INVALID",
-                        "tests/etcd/run.sh",
-                    )
-                ],
+            )
+            self.assertEqual(
+                [case["status"] for case in cases[:2]], ["PASS", "PASS"]
+            )
+            recovered = [
+                case for case in cases if case["id"].startswith("recovered.")
+            ]
+            self.assertEqual(len(recovered), 1, cases)
+            self.assertEqual(recovered[0]["status"], "PASS")
+            self.assertIn(
+                "original_id=active_real_catalog_views_rename_and_refusals",
+                recovered[0]["context"],
+            )
+            self.assertEqual(
+                (
+                    cases[-1]["id"],
+                    cases[-1]["status"],
+                    cases[-1]["error_code"],
+                    cases[-1]["source"],
+                ),
+                (
+                    "fixture_result",
+                    "FAIL",
+                    "CASE_EVIDENCE_INVALID",
+                    "tests/etcd/run.sh",
+                ),
             )
             self.assertIn("owned case evidence is missing or invalid", result.stderr)
             self.assertEqual(list(tmp.iterdir()), [])
+
+    def test_etcd_direct_finalizer_recovers_malformed_overbound_and_cleanup(self) -> None:
+        malformed_injection = (
+            "  local case_log_valid=0\n"
+            "  if [[ -s \"$case_log\" ]]; then\n"
+            "    printf 'prior_fail\\tFAIL\\tEXIT_42\\ttests/etcd/run.sh\\tvalidated failure\\n' >> \"$case_log\"\n"
+            "    printf 'malformed_row\\tFAIL\\tbad-code\\ttests/etcd/run.sh\\tSECRET-MARKER=ffffffffffffffffffffffffffffffffffffffff\\n' >> \"$case_log\"\n"
+            "  fi\n"
+        )
+        overbound_injection = (
+            "  local case_log_valid=0\n"
+            "  if [[ -s \"$case_log\" ]]; then\n"
+            "    printf 'prior_fail\\tFAIL\\tEXIT_42\\ttests/etcd/run.sh\\tvalidated failure\\n' >> \"$case_log\"\n"
+            "    head -c 70000 /dev/zero | tr '\\0' 'z' >> \"$case_log\"\n"
+            "    printf '\\n' >> \"$case_log\"\n"
+            "  fi\n"
+        )
+        for label, injection, cleanup_failure in (
+            ("malformed", malformed_injection, False),
+            ("overbound", overbound_injection, False),
+            ("cleanup", malformed_injection, True),
+        ):
+            with self.subTest(mode=label), tempfile.TemporaryDirectory() as raw:
+                base = Path(raw)
+                os.chmod(base, 0o700)
+                scratch = base / "scratch"
+                scratch.mkdir(mode=0o700)
+                tmp = base / "tmp"
+                tmp.mkdir(mode=0o700)
+                runner = disposable_runner_copy(
+                    base,
+                    "tests/etcd/run.sh",
+                    injection,
+                    cleanup_failure,
+                )
+                env = self.etcd_runner_env(scratch, os.environ.copy())
+                env["TMPDIR"] = str(tmp)
+                artifact = private_dir(base, "artifact")
+                result = subprocess.run(
+                    ["bash", str(runner), "--active-smoke"],
+                    cwd=base / "repo",
+                    env=dict(
+                        env,
+                        CODEGRINDER_CHECK_ARTIFACT_DIR=str(artifact),
+                    ),
+                    capture_output=True,
+                    text=True,
+                    timeout=120,
+                )
+                persisted = result.stdout + result.stderr
+                self.assertNotIn("SECRET-MARKER", persisted)
+                for path in artifact.iterdir():
+                    persisted += path.read_text(encoding="utf-8")
+                self.assertNotIn("SECRET-MARKER", persisted)
+                cases = json.loads(
+                    (artifact / "cases.json").read_text(encoding="utf-8")
+                )["cases"]
+                by_id = {case["id"]: case for case in cases}
+                self.assertEqual(
+                    (
+                        by_id["prior_fail"]["status"],
+                        by_id["prior_fail"]["error_code"],
+                        by_id["prior_fail"]["source"],
+                    ),
+                    ("FAIL", "EXIT_42", "tests/etcd/run.sh"),
+                )
+                if label == "overbound":
+                    self.assertEqual(result.returncode, 1, result.stderr)
+                    payload = assert_result_schema(
+                        self, artifact, "TEST_FAILURE", 1
+                    )
+                    self.assertEqual(
+                        payload["reason_code"], "CASE_EVIDENCE_BOUND"
+                    )
+                    self.assertEqual(
+                        by_id["fixture_result"]["error_code"],
+                        "CASE_EVIDENCE_BOUND",
+                    )
+                    self.assertIn(
+                        "omitted_at_least=", by_id["fixture_result"]["context"]
+                    )
+                elif label == "cleanup":
+                    self.assertEqual(result.returncode, 2, result.stderr)
+                    payload = assert_result_schema(
+                        self, artifact, "ENVIRONMENT_FAILURE", 2
+                    )
+                    self.assertEqual(payload["reason_code"], "CLEANUP_FAILED")
+                    self.assertEqual(
+                        by_id["fixture_cleanup"]["error_code"],
+                        "CLEANUP_FAILED",
+                    )
+                    self.assertEqual(
+                        by_id["fixture_result"]["error_code"],
+                        "CASE_EVIDENCE_INVALID",
+                    )
+                else:
+                    self.assertEqual(result.returncode, 1, result.stderr)
+                    payload = assert_result_schema(
+                        self, artifact, "TEST_FAILURE", 1
+                    )
+                    self.assertEqual(
+                        payload["reason_code"], "CASE_EVIDENCE_INVALID"
+                    )
+                    self.assertEqual(
+                        by_id["fixture_result"]["error_code"],
+                        "CASE_EVIDENCE_INVALID",
+                    )
+                    self.assertIn(
+                        "rejected=1", by_id["fixture_result"]["context"]
+                    )
+                self.assertEqual(list(tmp.iterdir()), [])
 
 
 if __name__ == "__main__":

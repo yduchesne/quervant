@@ -17,6 +17,7 @@ result_outcome="UNSET"
 result_reason="UNSET"
 result_exit=0
 case_log=""
+recovered_case_log=""
 capture_file=""
 capture_output=""
 capture_child_status=0
@@ -109,6 +110,9 @@ cleanup_artifact_temp() {
   if [[ -n "$case_log" ]]; then
     rm -f -- "$case_log" || true
   fi
+  if [[ -n "$recovered_case_log" ]]; then
+    rm -f -- "$recovered_case_log" || true
+  fi
   if [[ -n "$capture_file" ]]; then
     rm -f -- "$capture_file" || true
   fi
@@ -188,38 +192,64 @@ finish_exit() {
     reason="CASE_EVIDENCE_BOUND"
     exit_code=1
   fi
+  local cases_file=""
   local case_log_valid=0
-  if [[ -s "$case_log" ]]; then
-    if [[ "$outcome" == "PASS" ]]; then
-      if python3 "${repo_root}/tests/qa/run_artifact.py" validate-cases --file "$case_log" --require-pass >/dev/null 2>&1; then
+  if [[ -n "$case_log" && -s "$case_log" ]]; then
+    if [[ "$case_log_overflow" -eq 0 ]]; then
+      if [[ "$outcome" == "PASS" ]]; then
+        if python3 "${repo_root}/tests/qa/run_artifact.py" validate-cases --file "$case_log" --require-pass >/dev/null 2>&1; then
+          case_log_valid=1
+        fi
+      elif python3 "${repo_root}/tests/qa/run_artifact.py" validate-cases --file "$case_log" >/dev/null 2>&1; then
         case_log_valid=1
       fi
-    elif python3 "${repo_root}/tests/qa/run_artifact.py" validate-cases --file "$case_log" >/dev/null 2>&1; then
-      case_log_valid=1
     fi
-  elif [[ "$outcome" != "PASS" ]]; then
+  elif [[ "$outcome" != "PASS" && "$case_log_overflow" -eq 0 && -e "$case_log" ]]; then
     case_log_valid=1
   fi
-  if [[ "$case_log_valid" -ne 1 ]]; then
+  if [[ "$case_log_valid" -eq 1 ]]; then
+    cases_file="$case_log"
+  else
     printf '%s\n' "run.sh: owned case evidence is missing or invalid" >&2
-    if [[ "$outcome" == "PASS" ]]; then
-      outcome="TEST_FAILURE"
-      reason="CASE_EVIDENCE_INVALID"
-      exit_code=1
-    fi
+    local recovery_code=""
+    local recovery_status=0
     if [[ -n "$case_log" ]]; then
-      if : > "$case_log"; then
-        printf 'fixture_result\tFAIL\tCASE_EVIDENCE_INVALID\ttests/etcd/run.sh\towned case log failed validation\n' > "$case_log" || case_log=""
-      else
-        case_log=""
+      if ! recovered_case_log="$(umask 077 && mktemp "${TMPDIR:-/tmp}/quervant-etcd-recovered.XXXXXX")"; then
+        recovered_case_log=""
+      fi
+    fi
+    if [[ -n "$case_log" && -n "$recovered_case_log" ]]; then
+      chmod 600 "$recovered_case_log" || true
+      local -a recovery_args=(recover-cases --file "$case_log" --output "$recovered_case_log" --source tests/etcd/run.sh)
+      if [[ "$case_log_overflow" -ne 0 ]]; then
+        recovery_args+=(--overflow)
+      fi
+      recovery_code="$(python3 "${repo_root}/tests/qa/run_artifact.py" "${recovery_args[@]}")" || recovery_status=$?
+    else
+      recovery_status=2
+    fi
+    if [[ "$recovery_status" -eq 0 && ( "$recovery_code" == "CASE_EVIDENCE_BOUND" || "$recovery_code" == "CASE_EVIDENCE_INVALID" ) ]]; then
+      cases_file="$recovered_case_log"
+      if [[ "$outcome" == "PASS" ]]; then
+        outcome="TEST_FAILURE"
+        reason="$recovery_code"
+        exit_code=1
+      fi
+    else
+      printf 'run.sh: owned case evidence recovery failed; retaining established result\n' >&2
+      cases_file=""
+      if [[ "$outcome" == "PASS" ]]; then
+        outcome="TEST_FAILURE"
+        reason="CASE_EVIDENCE_INVALID"
+        exit_code=1
       fi
     fi
   fi
   local write_status=0
-  if [[ -s "$case_log" ]]; then
+  if [[ -n "$cases_file" && -s "$cases_file" ]]; then
     python3 "${repo_root}/tests/qa/run_artifact.py" write-result \
       --dir "$artifact_dir" --outcome "$outcome" --exit-code "$exit_code" \
-      --reason-code "$reason" --cases "$case_log" || write_status=$?
+      --reason-code "$reason" --cases "$cases_file" || write_status=$?
   else
     python3 "${repo_root}/tests/qa/run_artifact.py" write-result \
       --dir "$artifact_dir" --outcome "$outcome" --exit-code "$exit_code" \

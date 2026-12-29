@@ -153,10 +153,12 @@ def _validate_case_entry(entry: object) -> dict[str, str]:
     return _validate_case("\t".join(raw_fields))
 
 
-def validate_cases(cases: object) -> list[dict[str, str]]:
+def normalize_cases(
+    cases: object, *, enforce_limits: bool = True
+) -> list[dict[str, str]]:
     if not isinstance(cases, list):
         raise ArtifactError("case evidence is not a list")
-    if len(cases) > MAX_CASES:
+    if enforce_limits and len(cases) > MAX_CASES:
         raise ArtifactError("too many case records")
     normalized: list[dict[str, str]] = []
     seen: set[str] = set()
@@ -172,15 +174,49 @@ def validate_cases(cases: object) -> list[dict[str, str]]:
     return normalized
 
 
-def load_cases(path: str | None) -> list[dict[str, str]] | None:
-    if path is None:
-        return None
+def validate_cases(cases: object) -> list[dict[str, str]]:
+    return normalize_cases(cases, enforce_limits=True)
+
+
+def _serialize_cases_payload(cases: list[dict[str, str]]) -> bytes:
+    return (
+        json.dumps(
+            {"version": 1, "cases": cases},
+            separators=(",", ":"),
+            ensure_ascii=True,
+        )
+        + "\n"
+    ).encode("utf-8")
+
+
+def prepare_cases(
+    cases: object, *, enforce_limits: bool = True
+) -> tuple[list[dict[str, str]], bytes]:
+    """Validate once and return exact writer-serialized case bytes."""
+    normalized = normalize_cases(cases, enforce_limits=enforce_limits)
+    payload = _serialize_cases_payload(normalized)
+    if enforce_limits and len(payload) > MAX_CASE_FILE_BYTES:
+        raise ArtifactError("case evidence exceeds maximum size")
+    return normalized, payload
+
+
+def _read_bounded_tsv(path: str, *, recovery: bool) -> tuple[bytes, bool]:
     try:
-        raw = Path(path).read_bytes()
+        with open(path, "rb") as handle:
+            raw = handle.read(MAX_CASE_FILE_BYTES + 1)
     except OSError as error:
         raise ArtifactError("case evidence input is unavailable") from error
     if len(raw) > MAX_CASE_FILE_BYTES:
+        if recovery:
+            return raw[:MAX_CASE_FILE_BYTES], True
         raise ArtifactError("case evidence input is too large")
+    return raw, False
+
+
+def load_cases(path: str | None) -> list[dict[str, str]] | None:
+    if path is None:
+        return None
+    raw, _overflow = _read_bounded_tsv(path, recovery=False)
     try:
         text = raw.decode("utf-8")
     except UnicodeDecodeError as error:
@@ -201,6 +237,271 @@ def load_cases(path: str | None) -> list[dict[str, str]] | None:
     if not cases:
         raise ArtifactError("case evidence input is empty")
     return cases
+
+
+def _context_with_original_id(context: str, original_id: str) -> str:
+    prefix = "original_id="
+    if len(prefix) + len(original_id) <= MAX_CONTEXT:
+        return _sanitize_context(f"{prefix}{original_id} {context}")
+    return _sanitize_context(original_id)
+
+
+def collision_free_case_id(
+    original_id: str, used_ids: set[str], *, prefix: str = "recovered"
+) -> str | None:
+    candidate = f"{prefix}.{original_id}"
+    if len(candidate) <= MAX_CASE_ID and candidate not in used_ids:
+        return candidate
+    for number in range(1, MAX_CASES + 4):
+        marker = f"{prefix}.{number}."
+        room = MAX_CASE_ID - len(marker)
+        if room > 0:
+            candidate = marker + original_id[-room:]
+        else:
+            candidate = f"{prefix}.{number}"
+        if len(candidate) <= MAX_CASE_ID and candidate not in used_ids:
+            return candidate
+    return None
+
+
+def _case_encoded_bytes(case: dict[str, str]) -> bytes:
+    return json.dumps(case, separators=(",", ":"), ensure_ascii=True).encode(
+        "utf-8"
+    )
+
+
+def fit_cases_with_diagnostic(
+    *,
+    make_diagnostic,
+    groups: list[list[dict[str, str]]],
+    total_candidates: int,
+) -> tuple[list[dict[str, str]], int]:
+    """Select bounded cases plus a reserved diagnostic.
+
+    Each group is in stable priority order.  The diagnostic is always retained
+    as the final record and reserves its maximum encoded space before any
+    candidate is admitted.  Omitted rows are counted from all validated
+    candidates, never relabelled.
+    """
+    empty_payload_len = len(_serialize_cases_payload([]))
+    placeholder = _validate_case_entry(make_diagnostic(9_999_999_999))
+    diagnostic_placeholder_len = len(_case_encoded_bytes(placeholder))
+
+    def total_len(native_count: int, native_sum: int, diag_len: int) -> int:
+        return (
+            empty_payload_len
+            + native_sum
+            + diag_len
+            + native_count
+        )
+
+    selected: list[dict[str, str]] = []
+    native_sum = 0
+    max_native = MAX_CASES - 1
+    for group in groups:
+        for case in group:
+            if len(selected) >= max_native:
+                continue
+            encoded_len = len(_case_encoded_bytes(case))
+            if total_len(
+                len(selected) + 1,
+                native_sum + encoded_len,
+                diagnostic_placeholder_len,
+            ) > MAX_CASE_FILE_BYTES:
+                continue
+            selected.append(case)
+            native_sum += encoded_len
+    omitted = max(0, total_candidates - len(selected))
+    diagnostic = _validate_case_entry(make_diagnostic(omitted))
+    diagnostic_len = len(_case_encoded_bytes(diagnostic))
+    if diagnostic_len > diagnostic_placeholder_len:
+        while selected and total_len(
+            len(selected), native_sum, diagnostic_len
+        ) > MAX_CASE_FILE_BYTES:
+            removed = selected.pop()
+            native_sum -= len(_case_encoded_bytes(removed))
+        omitted = max(0, total_candidates - len(selected))
+        diagnostic = _validate_case_entry(make_diagnostic(omitted))
+        diagnostic_len = len(_case_encoded_bytes(diagnostic))
+    final = selected + [diagnostic]
+    payload = _serialize_cases_payload(final)
+    while (
+        len(final) > MAX_CASES or len(payload) > MAX_CASE_FILE_BYTES
+    ) and selected:
+        selected.pop()
+        omitted = max(0, total_candidates - len(selected))
+        diagnostic = _validate_case_entry(make_diagnostic(omitted))
+        final = selected + [diagnostic]
+        payload = _serialize_cases_payload(final)
+    return final, omitted
+
+
+def _parse_recovery_rows(
+    raw: bytes, *, max_native: int
+) -> tuple[list[dict[str, str]], int, int, int]:
+    retained: list[dict[str, str]] = []
+    rejected = 0
+    duplicates = 0
+    valid_total = 0
+    chunks = raw.split(b"\n")
+    if chunks and chunks[-1] == b"":
+        chunks.pop()
+        complete = True
+    else:
+        complete = False
+    if not complete and chunks:
+        # A trailing fragment without a newline is incomplete evidence.
+        rejected += 1
+        chunks.pop()
+    native_ids: set[str] = set()
+    for chunk in chunks:
+        if chunk.endswith(b"\r"):
+            chunk = chunk[:-1]
+        if not chunk:
+            continue
+        try:
+            line = chunk.decode("utf-8")
+        except UnicodeDecodeError:
+            continue
+        try:
+            case = _validate_case(line)
+        except ArtifactError:
+            continue
+        native_ids.add(case["id"])
+    used_ids: set[str] = set(native_ids)
+    used_ids.add("fixture_result")
+    seen_original_ids: set[str] = {"fixture_result"}
+    for chunk in chunks:
+        if chunk.endswith(b"\r"):
+            chunk = chunk[:-1]
+        if not chunk:
+            continue
+        try:
+            line = chunk.decode("utf-8")
+        except UnicodeDecodeError:
+            rejected += 1
+            continue
+        try:
+            case = _validate_case(line)
+        except ArtifactError:
+            rejected += 1
+            continue
+        original_id = case["id"]
+        if original_id in seen_original_ids:
+            duplicates += 1
+            recovered_id = collision_free_case_id(original_id, used_ids)
+            if recovered_id is None:
+                rejected += 1
+                continue
+            used_ids.add(recovered_id)
+            case = dict(case)
+            case["id"] = recovered_id
+            case["context"] = _context_with_original_id(
+                case["context"], original_id
+            )
+        else:
+            seen_original_ids.add(original_id)
+        valid_total += 1
+        if len(retained) < max_native:
+            retained.append(case)
+            continue
+        if case["status"] == "PASS":
+            continue
+        evict_index = None
+        for index in range(len(retained) - 1, -1, -1):
+            if retained[index]["status"] == "PASS":
+                evict_index = index
+                break
+        if evict_index is None:
+            continue
+        retained.pop(evict_index)
+        retained.append(case)
+    return retained, rejected, duplicates, valid_total
+
+
+def recover_cases_file(
+    path: str, *, source: str, overflow: bool = False
+) -> tuple[list[dict[str, str]], str]:
+    """Boundedly recover an owned transient TSV case log without PASS proof."""
+    raw, file_over = _read_bounded_tsv(path, recovery=True)
+    retained, rejected, duplicates, valid_total = _parse_recovery_rows(
+        raw, max_native=MAX_CASES - 1
+    )
+    bound_required = bool(
+        overflow or file_over or valid_total > len(retained)
+    )
+    unknown_tail = bool(overflow or file_over)
+
+    def diagnostic_builder(code: str):
+        def build(omitted: int) -> dict[str, str]:
+            label = "incomplete" if code == "CASE_EVIDENCE_BOUND" else "invalid"
+            if unknown_tail:
+                omitted_text = f"omitted_at_least={max(omitted, 1)}"
+            else:
+                omitted_text = f"omitted={omitted}"
+            context = (
+                f"owned case evidence {label}; rejected={rejected} "
+                f"duplicates={duplicates} {omitted_text}"
+            )
+            return _validate_case(
+                "\t".join(
+                    ("fixture_result", "FAIL", code, source, context)
+                )
+            )
+
+        return build
+
+    if not bound_required:
+        final, omitted = fit_cases_with_diagnostic(
+            make_diagnostic=diagnostic_builder("CASE_EVIDENCE_INVALID"),
+            groups=[retained],
+            total_candidates=valid_total,
+        )
+        if omitted == 0:
+            validate_cases(final)
+            return final, "CASE_EVIDENCE_INVALID"
+    code = "CASE_EVIDENCE_BOUND"
+    failure_rows = [case for case in retained if case["status"] != "PASS"]
+    pass_rows = [case for case in retained if case["status"] == "PASS"]
+    final, _omitted = fit_cases_with_diagnostic(
+        make_diagnostic=diagnostic_builder(code),
+        groups=[failure_rows, pass_rows],
+        total_candidates=valid_total,
+    )
+    validate_cases(final)
+    return final, code
+
+
+def _write_transient_private_file(path: str, data: bytes) -> None:
+    try:
+        info = os.lstat(path)
+    except OSError as error:
+        raise ArtifactError("recovered case output is unavailable") from error
+    if (
+        stat.S_ISLNK(info.st_mode)
+        or not stat.S_ISREG(info.st_mode)
+        or info.st_uid != os.geteuid()
+        or info.st_nlink != 1
+    ):
+        raise ArtifactError("recovered case output is not private regular data")
+    fd = os.open(
+        path,
+        os.O_WRONLY | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0),
+    )
+    try:
+        try:
+            os.fchmod(fd, 0o600)
+        except OSError:
+            pass
+        view = memoryview(data)
+        while view:
+            written = os.write(fd, view)
+            if written <= 0:
+                raise ArtifactError("recovered case output write failed")
+            view = view[written:]
+        os.fsync(fd)
+    finally:
+        os.close(fd)
 
 
 def build_result(outcome: str, exit_code: int, reason_code: str) -> dict[str, object]:
@@ -451,13 +752,35 @@ def write_result(
     exit_code: int,
     reason_code: str,
     cases: list[dict[str, str]] | None,
+    *,
+    prepared_cases: tuple[list[dict[str, str]], bytes] | None = None,
 ) -> None:
     result = build_result(outcome, exit_code, reason_code)
-    validated_cases = validate_cases(cases) if cases is not None else None
-    if outcome == "PASS" and validated_cases is not None:
+    if cases is None and outcome == "PASS":
+        raise ArtifactError("PASS requires nonempty all-PASS case evidence")
+    if prepared_cases is not None:
+        if cases is None:
+            raise ArtifactError("prepared case evidence requires a case list")
+        validated_cases, cases_bytes = prepared_cases
+        if (
+            not isinstance(validated_cases, list)
+            or not validated_cases
+            or len(validated_cases) > MAX_CASES
+            or len(cases_bytes) > MAX_CASE_FILE_BYTES
+        ):
+            raise ArtifactError("prepared case evidence is invalid or too large")
+        normalized_cases = validated_cases
+    elif cases is not None:
+        normalized_cases, cases_bytes = prepare_cases(cases, enforce_limits=True)
+    else:
+        normalized_cases = None
+        cases_bytes = None
+    if outcome == "PASS":
+        if not normalized_cases:
+            raise ArtifactError("PASS requires nonempty all-PASS case evidence")
         if any(
             case["status"] != "PASS" or case["error_code"]
-            for case in validated_cases
+            for case in normalized_cases
         ):
             raise ArtifactError("PASS requires all-PASS case evidence")
     result_bytes = (
@@ -465,17 +788,6 @@ def write_result(
     ).encode("utf-8")
     if len(result_bytes) > MAX_RESULT_BYTES:
         raise ArtifactError("result exceeds maximum size")
-    cases_bytes: bytes | None = None
-    if validated_cases is not None:
-        cases_payload = {
-            "version": 1,
-            "cases": validated_cases,
-        }
-        cases_bytes = (
-            json.dumps(cases_payload, separators=(",", ":"), ensure_ascii=True) + "\n"
-        ).encode("utf-8")
-        if len(cases_bytes) > MAX_CASE_FILE_BYTES:
-            raise ArtifactError("case evidence exceeds maximum size")
     dir_fd = validate_private_dir(directory)
     try:
         # Refuse before writing any secondary evidence if result already exists.
@@ -639,6 +951,11 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     validate_cases_parser = sub.add_parser("validate-cases")
     validate_cases_parser.add_argument("--file", required=True)
     validate_cases_parser.add_argument("--require-pass", action="store_true")
+    recover_parser = sub.add_parser("recover-cases")
+    recover_parser.add_argument("--file", required=True)
+    recover_parser.add_argument("--output", required=True)
+    recover_parser.add_argument("--source", required=True)
+    recover_parser.add_argument("--overflow", action="store_true")
     write = sub.add_parser("write-result")
     write.add_argument("--dir", required=True)
     write.add_argument("--outcome", required=True)
@@ -680,6 +997,26 @@ def main(argv: list[str] | None = None) -> int:
                 for case in validated
             ):
                 raise ArtifactError("PASS requires nonempty all-PASS case evidence")
+            return 0
+        if args.command == "recover-cases":
+            recovered, classification = recover_cases_file(
+                args.file, source=args.source, overflow=args.overflow
+            )
+            lines = "".join(
+                "\t".join(
+                    (
+                        case["id"],
+                        case["status"],
+                        case["error_code"],
+                        case["source"],
+                        case["context"],
+                    )
+                )
+                + "\n"
+                for case in recovered
+            ).encode("utf-8")
+            _write_transient_private_file(args.output, lines)
+            sys.stdout.write(classification + "\n")
             return 0
         cases = load_cases(args.cases)
         write_result(args.dir, args.outcome, args.exit_code, args.reason_code, cases)

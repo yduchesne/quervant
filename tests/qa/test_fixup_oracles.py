@@ -12135,3 +12135,354 @@ sys.exit(1)
             self.assertEqual(
                 by_id["fixture_cleanup"]["error_code"], "CLEANUP_FAILED"
             )
+
+
+    def _f17_child(
+        self,
+        base: Path,
+        *,
+        result: dict,
+        cases: list[dict] | None,
+        fail_cleanup: bool = False,
+        launched: Path | None = None,
+    ) -> Path:
+        result_json = json.dumps(result, separators=(",", ":"))
+        cases_json = (
+            json.dumps({"version": 1, "cases": cases}, separators=(",", ":"))
+            if cases is not None
+            else None
+        )
+        cleanup_setup = ""
+        if fail_cleanup:
+            cleanup_setup = """session = os.environ["QUERVANT_FIXTURE_SESSION_ID"]
+state_path = Path(os.environ["FAKE_RUNTIME_STATE"])
+state = {"containers": {"owned": {
+    "labels": {"quervant.fixture.session": session, "quervant.fixture.owner": "quervant", "quervant.fixture.role": "provider"},
+    "volume_mounts": [],
+}}, "volumes": {}}
+state_path.write_text(json.dumps(state), encoding="utf-8")
+Path(os.environ["FAKE_RUNTIME_FAIL_RM_MARKER"]).write_text("x", encoding="utf-8")
+"""
+        launch_code = (
+            f"Path({str(launched)!r}).write_text('launched', encoding='utf-8')\n"
+            if launched is not None
+            else ""
+        )
+        return write_child_script(
+            base / "child.py",
+            f"""import json, os, sys
+from pathlib import Path
+stage = Path(os.environ["QUERVANT_FIXTURE_STAGE_DIR"])
+{launch_code}{cleanup_setup}result_path = stage / "result.json"
+result_path.write_text({result_json!r} + "\\n", encoding="utf-8")
+os.chmod(result_path, 0o600)
+cases_json = {cases_json!r}
+if cases_json is not None:
+    cases_path = stage / "cases.json"
+    cases_path.write_text(cases_json + "\\n", encoding="utf-8")
+    os.chmod(cases_path, 0o600)
+sys.exit({int(result["exit_code"])})
+""",
+        )
+
+    def test_f17_bounded_final_publication_preserves_causes_and_limits(self) -> None:
+        pass_result = {
+            "version": 1,
+            "outcome": "PASS",
+            "exit_code": 0,
+            "reason_code": "PASSED",
+        }
+
+        def pass_cases(count: int) -> list[dict]:
+            return [
+                {
+                    "id": f"case_{index:04d}",
+                    "status": "PASS",
+                    "error_code": "",
+                    "source": "tests/rustfs/run-d04.sh",
+                    "context": "oracle",
+                }
+                for index in range(count)
+            ]
+
+        # 512 compact child cases plus a late owned cleanup failure publish a
+        # bounded non-PASS result with cleanup and explicit bound diagnostics.
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            os.chmod(base, 0o700)
+            marker = base / "fail-rm"
+            launched = base / "child-launched"
+            child = self._f17_child(
+                base,
+                result=pass_result,
+                cases=pass_cases(512),
+                fail_cleanup=True,
+                launched=launched,
+            )
+            proc, art, _env = run_supervisor(
+                base,
+                [sys.executable, str(child)],
+                extra_env={"FAKE_RUNTIME_FAIL_RM_MARKER": str(marker)},
+            )
+            self.assertEqual(proc.returncode, 2, proc.stderr)
+            self.assertTrue(launched.exists())
+            self.assertTrue(marker.exists())
+            result = self._assert_result_contract(
+                art, proc.returncode, "ENVIRONMENT_FAILURE", 2
+            )
+            self.assertEqual(result["reason_code"], "CLEANUP_FAILED")
+            self.assertNotIn("cleanup verified", proc.stderr)
+            self.assertIn("residual=unknown", proc.stderr)
+            cases = self._cases(art)
+            self.assertLessEqual(len(cases), 512)
+            self.assertLessEqual((art / "cases.json").stat().st_size, 65536)
+            by_id = {row["id"]: row for row in cases}
+            self.assertEqual(
+                by_id["fixture_cleanup"]["error_code"], "CLEANUP_FAILED"
+            )
+            self.assertEqual(
+                by_id["fixture_result"]["error_code"], "CASE_EVIDENCE_BOUND"
+            )
+            self.assertIn("omitted=2", by_id["fixture_result"]["context"])
+            self.assertIn("incomplete", by_id["fixture_result"]["context"])
+
+        # 511 compact child cases plus one cleanup case remain complete with no
+        # overflow diagnostic.
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            os.chmod(base, 0o700)
+            marker = base / "fail-rm"
+            child = self._f17_child(
+                base,
+                result=pass_result,
+                cases=pass_cases(511),
+                fail_cleanup=True,
+            )
+            proc, art, _env = run_supervisor(
+                base,
+                [sys.executable, str(child)],
+                extra_env={"FAKE_RUNTIME_FAIL_RM_MARKER": str(marker)},
+            )
+            self.assertEqual(proc.returncode, 2, proc.stderr)
+            result = self._assert_result_contract(
+                art, proc.returncode, "ENVIRONMENT_FAILURE", 2
+            )
+            self.assertEqual(result["reason_code"], "CLEANUP_FAILED")
+            cases = self._cases(art)
+            self.assertEqual(len(cases), 512)
+            ids = {row["id"] for row in cases}
+            self.assertEqual(len(ids), 512)
+            self.assertIn("fixture_cleanup", ids)
+            self.assertNotIn("fixture_result", ids)
+
+        # 512 child cases with proved cleanup remain ordinary PASS.
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            os.chmod(base, 0o700)
+            child = self._f17_child(
+                base,
+                result=pass_result,
+                cases=pass_cases(512),
+            )
+            rc, art, _env, stderr = _run_inprocess_supervisor(
+                base, [sys.executable, str(child)]
+            )
+            self.assertEqual(rc, 0, stderr)
+            result = self._assert_result_contract(art, rc, "PASS", 0)
+            self.assertEqual(result["reason_code"], "PASSED")
+            cases = self._cases(art)
+            self.assertEqual(len(cases), 512)
+            self.assertTrue(all(row["status"] == "PASS" for row in cases))
+            self.assertNotIn(
+                "fixture_result", {row["id"] for row in cases}
+            )
+            self.assertIn("residual=0", stderr)
+            self.assertIn("cleanup verified", stderr)
+
+        # An encoded-byte overflow caused by the child/outer combination uses
+        # the same bounded fallback and preserves the proved cleanup cause.
+        byte_cases = [
+            {
+                "id": f"byte_case_{index:03d}",
+                "status": "PASS",
+                "error_code": "",
+                "source": "tests/rustfs/run-d04.sh",
+                "context": "x",
+            }
+            for index in range(200)
+        ]
+        base_bytes = len(
+            (
+                json.dumps(
+                    {"version": 1, "cases": byte_cases},
+                    separators=(",", ":"),
+                )
+                + "\n"
+            ).encode("utf-8")
+        )
+        remaining = 65520 - base_bytes
+        for entry in byte_cases:
+            if remaining <= 0:
+                break
+            add = min(255, remaining)
+            entry["context"] = "x" * (1 + add)
+            remaining -= add
+        self.assertEqual(remaining, 0)
+        staged_bytes = len(
+            (
+                json.dumps(
+                    {"version": 1, "cases": byte_cases},
+                    separators=(",", ":"),
+                )
+                + "\n"
+            ).encode("utf-8")
+        )
+        self.assertLessEqual(staged_bytes, 65536)
+        with_cleanup = len(
+            (
+                json.dumps(
+                    {
+                        "version": 1,
+                        "cases": byte_cases
+                        + [
+                            {
+                                "id": "fixture_cleanup",
+                                "status": "FAIL",
+                                "error_code": "CLEANUP_FAILED",
+                                "source": "tests/fixture/supervisor.py",
+                                "context": "owned cleanup or removal verification failed",
+                            }
+                        ],
+                    },
+                    separators=(",", ":"),
+                )
+                + "\n"
+            ).encode("utf-8")
+        )
+        self.assertGreater(with_cleanup, 65536)
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            os.chmod(base, 0o700)
+            marker = base / "fail-rm"
+            child = self._f17_child(
+                base,
+                result=pass_result,
+                cases=byte_cases,
+                fail_cleanup=True,
+            )
+            proc, art, _env = run_supervisor(
+                base,
+                [sys.executable, str(child)],
+                extra_env={"FAKE_RUNTIME_FAIL_RM_MARKER": str(marker)},
+            )
+            self.assertEqual(proc.returncode, 2, proc.stderr)
+            result = self._assert_result_contract(
+                art, proc.returncode, "ENVIRONMENT_FAILURE", 2
+            )
+            self.assertEqual(result["reason_code"], "CLEANUP_FAILED")
+            self.assertLessEqual((art / "cases.json").stat().st_size, 65536)
+            cases = self._cases(art)
+            self.assertLessEqual(len(cases), 512)
+            by_id = {row["id"]: row for row in cases}
+            self.assertEqual(
+                by_id["fixture_cleanup"]["error_code"], "CLEANUP_FAILED"
+            )
+            self.assertEqual(
+                by_id["fixture_result"]["error_code"], "CASE_EVIDENCE_BOUND"
+            )
+            self.assertRegex(
+                by_id["fixture_result"]["context"], r"omitted=[1-9][0-9]*"
+            )
+
+        # A prior staged TEST_FAILURE with many rows keeps its demonstrated
+        # cause while appending cleanup and bounded-evidence observations.
+        failure_cases = pass_cases(512)
+        failure_cases[-1] = {
+            "id": "case_0511",
+            "status": "FAIL",
+            "error_code": "CASE_FAILED",
+            "source": "tests/rustfs/run-d04.sh",
+            "context": "oracle failure line 9 column 2",
+        }
+        failure_result = {
+            "version": 1,
+            "outcome": "TEST_FAILURE",
+            "exit_code": 1,
+            "reason_code": "CASE_FAILED",
+        }
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            os.chmod(base, 0o700)
+            marker = base / "fail-rm"
+            child = self._f17_child(
+                base,
+                result=failure_result,
+                cases=failure_cases,
+                fail_cleanup=True,
+            )
+            proc, art, _env = run_supervisor(
+                base,
+                [sys.executable, str(child)],
+                extra_env={"FAKE_RUNTIME_FAIL_RM_MARKER": str(marker)},
+            )
+            self.assertEqual(proc.returncode, 1, proc.stderr)
+            result = self._assert_result_contract(
+                art, proc.returncode, "TEST_FAILURE", 1
+            )
+            self.assertEqual(result["reason_code"], "CASE_FAILED")
+            cases = self._cases(art)
+            self.assertLessEqual(len(cases), 512)
+            by_id = {row["id"]: row for row in cases}
+            self.assertEqual(by_id["case_0511"]["error_code"], "CASE_FAILED")
+            self.assertEqual(
+                by_id["fixture_cleanup"]["error_code"], "CLEANUP_FAILED"
+            )
+            self.assertEqual(
+                by_id["fixture_result"]["error_code"], "CASE_EVIDENCE_BOUND"
+            )
+            self.assertRegex(
+                by_id["fixture_result"]["context"], r"omitted=[1-9][0-9]*"
+            )
+
+        # Independent monitor loss with a full child case set retains the
+        # environment verdict and bounded evidence.
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            os.chmod(base, 0o700)
+            child = self._f17_child(
+                base,
+                result=pass_result,
+                cases=pass_cases(512),
+            )
+            real_sample = supervisor.StateMonitor.sample
+
+            def sample_with_teardown_loss(self, label, **kwargs):
+                if label == "teardown":
+                    raise supervisor.FixtureError(
+                        "MONITOR_LOST_ACCOUNTING",
+                        "injected teardown accounting loss",
+                    )
+                return real_sample(self, label, **kwargs)
+
+            with mock.patch.object(
+                supervisor.StateMonitor, "sample", sample_with_teardown_loss
+            ):
+                rc, art, _env, stderr = _run_inprocess_supervisor(
+                    base, [sys.executable, str(child)]
+                )
+            self.assertEqual(rc, 2, stderr)
+            result = self._assert_result_contract(
+                art, rc, "ENVIRONMENT_FAILURE", 2
+            )
+            self.assertEqual(result["reason_code"], "MONITOR_FAILED")
+            cases = self._cases(art)
+            self.assertLessEqual(len(cases), 512)
+            by_id = {row["id"]: row for row in cases}
+            self.assertEqual(
+                by_id["fixture_monitor"]["error_code"],
+                "MONITOR_LOST_ACCOUNTING",
+            )
+            self.assertEqual(
+                by_id["fixture_result"]["error_code"], "CASE_EVIDENCE_BOUND"
+            )
+            self.assertIn("MONITOR_FAILED", stderr)

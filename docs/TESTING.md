@@ -1589,12 +1589,34 @@ single-link mode-0600 `result.json` containing exactly `version`, `outcome`,
 bytes, at most 512 rows, and the result to 16,384 bytes. TSV loading, private
 JSON reading and in-memory publication share one validator that rejects
 malformed rows and duplicate case identities rather than keeping the first.
-PASS publication requires a nonempty all-PASS case log with empty error codes.
-Each repository-owned direct finalizer checks its own transient log before
-publication; an invalid or missing PASS log becomes
-`TEST_FAILURE`/`CASE_EVIDENCE_INVALID`/1 with a safe `fixture_result`
-diagnostic while an already established non-PASS outcome is preserved, and an
-earlier result is never overwritten. When `CODEGRINDER_CHECK_ARTIFACT_DIR` is
+PASS publication requires nonempty, unique, all-PASS case evidence with empty
+error codes; `write_result` rejects PASS with absent cases before writing any
+artifact. TSV input reads stop at 65,536 bytes plus an overflow sentinel rather
+than buffering an arbitrary file, and a malformed or over-bound transient owned
+case log is never truncated before safe recovery. Each repository-owned direct
+finalizer checks its own transient log before publication and, when recovery is
+required, uses the shared bounded recovery operation to read at most the bounded
+prefix, retain valid rows with their original status, error code, source and
+sanitized context, and count malformed or incomplete rows without persisting raw
+text. Duplicate valid IDs keep the first row under its identity and each further
+valid row under a deterministic collision-free bounded recovery ID whose
+sanitized context names the original safe ID; `fixture_result` is reserved for
+the diagnostic and native collisions are avoided. Recovery always appends a
+`fixture_result` FAIL diagnostic with `CASE_EVIDENCE_INVALID` or
+`CASE_EVIDENCE_BOUND` and never certifies PASS; when caps force omission it
+keeps authoritative failure rows first in original order, then PASS rows as
+space permits, and reports the omitted count or explicit lower bound. An owned
+overflow flag is treated as incomplete even when the remaining log validates and
+appends the bound diagnostic for a prior non-PASS outcome as well. A PASS log
+with invalid or bounded evidence becomes
+`TEST_FAILURE`/`CASE_EVIDENCE_INVALID`/1 or `CASE_EVIDENCE_BOUND`/1 while an
+already established non-PASS outcome, reason and exit are preserved with the
+recovered safe evidence appended. An unreadable log or recovery execution
+failure reports a safe I/O or execution cause, retains an independently
+established non-PASS verdict and never fabricates case proof or PASS. The
+recovered output is a private transient file under the runner's bounded
+temporary area, passed to the unchanged no-replace writer and removed after
+publication; an earlier result or cases file is never overwritten. When `CODEGRINDER_CHECK_ARTIFACT_DIR` is
 supplied it is used as-is; otherwise a private standalone directory is created
 and removed after the exit result is recorded. In the supervised CI runner,
 each repeated direct invocation records its cases under the unique
@@ -1816,7 +1838,18 @@ colliding child row is retained under `child.<id>` (or the smallest bounded
 `child.<n>.<id>`) with its status, error, source and sanitized context intact;
 if no bounded identity is available, PASS is denied with a safe
 `fixture_result` collision diagnostic.  The merged set is checked for unique IDs
-and, for PASS, exclusively passing rows before publication.  Sanitized
+and, for PASS, exclusively passing rows before publication.  Before final
+publication the supervisor computes the exact merged row count and serialized
+byte size with the writer serializer; if either fixed cap is exceeded it adds a
+`fixture_result` FAIL `CASE_EVIDENCE_BOUND` diagnostic that states the number of
+validated rows omitted, reserves room for that diagnostic and all fitting
+authoritative outer failure cases, and then retains staged non-PASS rows before
+staged PASS rows in stable order without relabelling omitted rows.  A proved
+child `TEST_FAILURE`, monitor failure, cleanup failure or interruption keeps its
+outcome, reason and exit; if unpublishable PASS proof is the only cause the
+result is `UNKNOWN`/`CASE_EVIDENCE_BOUND`/3, never an inferred test failure.
+The cheap valid path retains one strict validation and one final publication
+without an extra runtime probe or child execution.  Sanitized
 `fixture_interruption`, `fixture_monitor` and
 `fixture_cleanup`/session/descendant cases remain distinct without duplicate
 IDs, and a missed deadline reports only allowlisted phase and observation state
