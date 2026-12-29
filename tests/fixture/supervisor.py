@@ -2595,7 +2595,7 @@ def _scrub_stale_sessions(current_session_dir: Path | None = None) -> None:
     containers, volumes, or uncertain directories."""
     root = _stale_session_root()
     try:
-        entries = list(os.scandir(root))
+        iterator = os.scandir(root)
     except FileNotFoundError:
         return
     except OSError as exc:
@@ -2603,54 +2603,78 @@ def _scrub_stale_sessions(current_session_dir: Path | None = None) -> None:
             "STALE_SESSION_UNAVAILABLE",
             "fixture host session root is unreadable",
         ) from exc
-    for entry in entries:
-        if not entry.name.startswith("quervant-session-"):
-            continue
-        candidate = Path(entry.path)
-        try:
-            st = entry.stat(follow_symlinks=False)
-        except OSError as exc:
-            raise FixtureError(
-                "STALE_SESSION_UNSAFE",
-                "stale fixture session directory cannot be inspected",
-            ) from exc
-        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
-            raise FixtureError(
-                "STALE_SESSION_UNSAFE",
-                "stale fixture session path is not an owned directory",
-            )
-        if st.st_uid != os.geteuid() or st.st_mode & 0o077:
-            raise FixtureError(
-                "STALE_SESSION_UNSAFE",
-                "stale fixture session directory is not private and owned",
-            )
-        if current_session_dir is not None and candidate == current_session_dir:
-            continue
-        state_path = candidate / "session.json"
-        owner_alive = False
-        state_verified = False
-        try:
-            _private_regular(state_path, RESULT_MAX_BYTES * 2)
-            state = json.loads(state_path.read_text(encoding="utf-8"))
-        except (FixtureError, OSError, json.JSONDecodeError):
-            state = None
-        if isinstance(state, dict) and state.get("version") == 1:
-            state_verified = True
-            owner_pid = state.get("owner_pid")
-            owner_start = state.get("owner_starttime")
-            if isinstance(owner_pid, int) and isinstance(owner_start, int):
-                owner_alive = _owner_alive(owner_pid, owner_start, os.geteuid())
-        if state_verified and owner_alive:
-            continue
-        # Only exact private credential files in this verified private owned
-        # session directory are scrubbed.  Containers, volumes and uncertain
-        # directories are never adopted or deleted.
-        failures = _scrub_credential_files(candidate)
-        if failures:
-            raise FixtureError(
-                "STALE_SESSION_CREDENTIAL_RESIDUAL",
-                "stale fixture session credential scrubbing failed",
-            )
+    visits = 0
+    try:
+        while True:
+            try:
+                entry = next(iterator)
+            except StopIteration:
+                break
+            except OSError as exc:
+                raise FixtureError(
+                    "STALE_SESSION_UNAVAILABLE",
+                    "fixture host session root is unreadable",
+                ) from exc
+            visits += 1
+            if visits > HOST_TREE_VISIT_LIMIT:
+                raise FixtureError(
+                    "STALE_SESSION_UNAVAILABLE",
+                    "fixture host session root exceeds its finite entry bound",
+                )
+            raw_name = getattr(entry, "name", None)
+            entry_name = raw_name if isinstance(raw_name, str) else os.path.basename(entry.path)
+            if not entry_name.startswith("quervant-session-"):
+                continue
+            candidate = Path(entry.path)
+            try:
+                st = entry.stat(follow_symlinks=False)
+            except OSError as exc:
+                raise FixtureError(
+                    "STALE_SESSION_UNSAFE",
+                    "stale fixture session directory cannot be inspected",
+                ) from exc
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+                raise FixtureError(
+                    "STALE_SESSION_UNSAFE",
+                    "stale fixture session path is not an owned directory",
+                )
+            if st.st_uid != os.geteuid() or st.st_mode & 0o077:
+                raise FixtureError(
+                    "STALE_SESSION_UNSAFE",
+                    "stale fixture session directory is not private and owned",
+                )
+            if current_session_dir is not None and candidate == current_session_dir:
+                continue
+            state_path = candidate / "session.json"
+            owner_alive = False
+            state_verified = False
+            try:
+                _private_regular(state_path, RESULT_MAX_BYTES * 2)
+                state = json.loads(state_path.read_text(encoding="utf-8"))
+            except (FixtureError, OSError, json.JSONDecodeError):
+                state = None
+            if isinstance(state, dict) and state.get("version") == 1:
+                state_verified = True
+                owner_pid = state.get("owner_pid")
+                owner_start = state.get("owner_starttime")
+                if isinstance(owner_pid, int) and isinstance(owner_start, int):
+                    owner_alive = _owner_alive(owner_pid, owner_start, os.geteuid())
+            if state_verified and owner_alive:
+                continue
+            # Only exact private credential files in this verified private owned
+            # session directory are scrubbed.  Containers, volumes and uncertain
+            # directories are never adopted or deleted.
+            failures = _scrub_credential_files(candidate)
+            if failures:
+                raise FixtureError(
+                    "STALE_SESSION_CREDENTIAL_RESIDUAL",
+                    "stale fixture session credential scrubbing failed",
+                )
+    finally:
+        close = getattr(iterator, "close", None)
+        if callable(close):
+            with contextlib.suppress(OSError):
+                close()
 
 
 def reject_stale_owned_resources(session_id: str) -> None:
@@ -3387,6 +3411,7 @@ def _container_usage(
 
 
 HOST_ACCOUNTING_AREAS = ("state", "stage", "work", "other")
+HOST_TREE_VISIT_LIMIT = 65_536
 HOST_STATE_NAMES = frozenset(
     {
         "state",
@@ -3451,6 +3476,69 @@ def _host_tree_usage(
 ) -> int:
     total = 0
     seen: set[tuple[int, int]] = set()
+
+    def check_deadline(area: str) -> None:
+        if deadline is not None and time.monotonic() > deadline:
+            raise _host_accounting_error(
+                "MONITOR_DEADLINE_MISSED",
+                "host workspace accounting exceeded its deadline",
+                area=area,
+                allocated=total,
+            )
+
+    def charge(info: Any, *, area: str) -> bool:
+        nonlocal total
+        blocks = getattr(info, "st_blocks", None)
+        dev = getattr(info, "st_dev", None)
+        ino = getattr(info, "st_ino", None)
+        if (
+            not isinstance(blocks, int)
+            or isinstance(blocks, bool)
+            or blocks < 0
+            or not isinstance(dev, int)
+            or isinstance(dev, bool)
+            or dev < 0
+            or not isinstance(ino, int)
+            or isinstance(ino, bool)
+            or ino < 0
+        ):
+            raise _host_accounting_error(
+                "MONITOR_LOST_ACCOUNTING",
+                "host workspace allocation metadata is invalid",
+                area=area,
+                allocated=total,
+            )
+        allocated = blocks * 512
+        if allocated > MAX_CHECKED_BYTES:
+            raise _host_accounting_error(
+                "MONITOR_LOST_ACCOUNTING",
+                "host workspace allocated-byte accounting overflowed",
+                area=area,
+                allocated=total,
+            )
+        key = (dev, ino)
+        if key in seen:
+            return False
+        seen.add(key)
+        try:
+            total = checked_add([total, allocated])
+        except BudgetError as exc:
+            raise _host_accounting_error(
+                "MONITOR_LOST_ACCOUNTING",
+                "host workspace allocated-byte accounting overflowed",
+                area=area,
+                allocated=total,
+            ) from exc
+        if total > HOST_BOOTSTRAP_AGGREGATE_LIMIT:
+            raise _host_accounting_error(
+                "HOST_OUTPUT_BOUND",
+                "host-controlled aggregate output exceeds its reserve",
+                area=area,
+                allocated=total,
+            )
+        return True
+
+    check_deadline("state")
     try:
         root_info = os.lstat(root)
     except FileNotFoundError:
@@ -3481,18 +3569,22 @@ def _host_tree_usage(
             area="state",
             allocated=total,
         )
+    charge(root_info, area="state")
+    check_deadline("state")
+    visit_count = 1
+    if visit_count > HOST_TREE_VISIT_LIMIT:
+        raise _host_accounting_error(
+            "MONITOR_LOST_ACCOUNTING",
+            "host workspace traversal exceeds its finite entry bound",
+            area="state",
+            allocated=total,
+        )
     stack: list[tuple[Path, str, bool]] = [(root, "state", True)]
     while stack:
-        if deadline is not None and time.monotonic() > deadline:
-            raise _host_accounting_error(
-                "MONITOR_DEADLINE_MISSED",
-                "host workspace accounting exceeded its deadline",
-                area=stack[-1][1],
-                allocated=total,
-            )
         current, current_area, current_is_root = stack.pop()
+        check_deadline(current_area)
         try:
-            entries = list(os.scandir(current))
+            iterator = os.scandir(current)
         except FileNotFoundError:
             continue
         except OSError as exc:
@@ -3502,104 +3594,101 @@ def _host_tree_usage(
                 area=current_area,
                 allocated=total,
             ) from exc
-        for entry in entries:
-            if deadline is not None and time.monotonic() > deadline:
-                raise _host_accounting_error(
-                    "MONITOR_DEADLINE_MISSED",
-                    "host workspace accounting exceeded its deadline",
-                    area=current_area,
-                    allocated=total,
+        try:
+            while True:
+                check_deadline(current_area)
+                try:
+                    entry = next(iterator)
+                except StopIteration:
+                    check_deadline(current_area)
+                    break
+                except OSError as exc:
+                    raise _host_accounting_error(
+                        "MONITOR_LOST_ACCOUNTING",
+                        "host workspace accounting is unavailable",
+                        area=current_area,
+                        allocated=total,
+                    ) from exc
+                check_deadline(current_area)
+                if visit_count >= HOST_TREE_VISIT_LIMIT:
+                    raise _host_accounting_error(
+                        "MONITOR_LOST_ACCOUNTING",
+                        "host workspace traversal exceeds its finite entry bound",
+                        area=current_area,
+                        allocated=total,
+                    )
+                visit_count += 1
+                raw_name = getattr(entry, "name", None)
+                entry_name = (
+                    raw_name if isinstance(raw_name, str) else os.path.basename(entry.path)
                 )
-            entry_name = Path(entry.path).name
-            entry_area = _host_entry_area(
-                entry_name,
-                current_area,
-                parent_is_root=current_is_root,
-                is_dir=False,
-            )
-            try:
-                st = entry.stat(follow_symlinks=False)
-            except FileNotFoundError:
-                continue
-            except OSError as exc:
-                raise _host_accounting_error(
-                    "MONITOR_LOST_ACCOUNTING",
-                    "host workspace accounting is unavailable",
-                    area=entry_area,
-                    allocated=total,
-                ) from exc
-            entry_area = _host_entry_area(
-                entry_name,
-                current_area,
-                parent_is_root=current_is_root,
-                is_dir=stat.S_ISDIR(st.st_mode),
-            )
-            entry_uid = getattr(st, "st_uid", None)
-            if (
-                isinstance(entry_uid, int)
-                and not isinstance(entry_uid, bool)
-                and entry_uid not in (0, os.geteuid())
-            ):
-                raise _host_accounting_error(
-                    "MONITOR_LOST_ACCOUNTING",
-                    "host workspace entry is not owned by the current user",
-                    area=entry_area,
-                    allocated=total,
+                entry_area = _host_entry_area(
+                    entry_name,
+                    current_area,
+                    parent_is_root=current_is_root,
+                    is_dir=False,
                 )
-            if stat.S_ISDIR(st.st_mode):
-                stack.append((Path(entry.path), entry_area, False))
-                continue
-            if stat.S_ISLNK(st.st_mode):
-                continue
-            if not stat.S_ISREG(st.st_mode):
+                try:
+                    st = entry.stat(follow_symlinks=False)
+                except FileNotFoundError:
+                    check_deadline(entry_area)
+                    continue
+                except OSError as exc:
+                    raise _host_accounting_error(
+                        "MONITOR_LOST_ACCOUNTING",
+                        "host workspace accounting is unavailable",
+                        area=entry_area,
+                        allocated=total,
+                    ) from exc
+                is_dir = stat.S_ISDIR(st.st_mode)
+                entry_area = _host_entry_area(
+                    entry_name,
+                    current_area,
+                    parent_is_root=current_is_root,
+                    is_dir=is_dir,
+                )
+                entry_uid = getattr(st, "st_uid", None)
+                if (
+                    isinstance(entry_uid, int)
+                    and not isinstance(entry_uid, bool)
+                    and entry_uid not in (0, os.geteuid())
+                ):
+                    raise _host_accounting_error(
+                        "MONITOR_LOST_ACCOUNTING",
+                        "host workspace entry is not owned by the current user",
+                        area=entry_area,
+                        allocated=total,
+                    )
+                check_deadline(entry_area)
+                if is_dir:
+                    new_inode = charge(st, area=entry_area)
+                    check_deadline(entry_area)
+                    if new_inode:
+                        stack.append((Path(entry.path), entry_area, False))
+                        if len(stack) > HOST_TREE_VISIT_LIMIT:
+                            raise _host_accounting_error(
+                                "MONITOR_LOST_ACCOUNTING",
+                                "host workspace traversal exceeds its finite entry bound",
+                                area=entry_area,
+                                allocated=total,
+                            )
+                    continue
+                if stat.S_ISLNK(st.st_mode) or stat.S_ISREG(st.st_mode):
+                    charge(st, area=entry_area)
+                    check_deadline(entry_area)
+                    continue
                 raise _host_accounting_error(
                     "MONITOR_LOST_ACCOUNTING",
                     "host workspace contains an unaccountable file type",
                     area=entry_area,
                     allocated=total,
                 )
-            blocks = getattr(st, "st_blocks", None)
-            if (
-                not isinstance(blocks, int)
-                or isinstance(blocks, bool)
-                or blocks < 0
-            ):
-                raise _host_accounting_error(
-                    "MONITOR_LOST_ACCOUNTING",
-                    "host workspace allocation metadata is invalid",
-                    area=entry_area,
-                    allocated=total,
-                )
-            allocated = blocks * 512
-            if allocated > MAX_CHECKED_BYTES:
-                raise _host_accounting_error(
-                    "MONITOR_LOST_ACCOUNTING",
-                    "host workspace allocated-byte accounting overflowed",
-                    area=entry_area,
-                    allocated=total,
-                )
-            key = (st.st_dev, st.st_ino)
-            if key in seen:
-                continue
-            seen.add(key)
-            try:
-                total = checked_add([total, allocated])
-            except BudgetError as exc:
-                raise _host_accounting_error(
-                    "MONITOR_LOST_ACCOUNTING",
-                    "host workspace allocated-byte accounting overflowed",
-                    area=entry_area,
-                    allocated=total,
-                ) from exc
-            if total > HOST_BOOTSTRAP_AGGREGATE_LIMIT:
-                raise _host_accounting_error(
-                    "HOST_OUTPUT_BOUND",
-                    "host-controlled aggregate output exceeds its reserve",
-                    area=entry_area,
-                    allocated=total,
-                )
+        finally:
+            close = getattr(iterator, "close", None)
+            if callable(close):
+                with contextlib.suppress(OSError):
+                    close()
     return total
-
 
 def _proc_container_usage(
     record: Mapping[str, Any],
@@ -7698,6 +7787,34 @@ def _exec_supervisor(profile: str, command: Sequence[str]) -> int:
                     residual_bound=budget.bound,
                     cause=f"{final_cause} historical_measured_partial",
                 )
+        if (
+            admission_failure is not None
+            and child is None
+            and not monitor_failure
+            and not any(
+                case.get("id") == "fixture_admission"
+                for case in infrastructure_cases
+            )
+        ):
+            admission_reason = _safe_failure_reason(
+                admission_failure, "MONITOR_FAILED"
+            )
+            admission_context = (
+                "fixture admission failed reason=" + admission_reason
+            )
+            if admission_reason == "STALE_SESSION_UNAVAILABLE":
+                admission_context = (
+                    "fixture host session root enumeration refused within its finite bound"
+                )
+            infrastructure_cases.append(
+                {
+                    "id": "fixture_admission",
+                    "status": "FAIL",
+                    "error_code": admission_reason,
+                    "source": "tests/fixture/supervisor.py",
+                    "context": admission_context,
+                }
+            )
         merged_cases: list[dict[str, str]] = list(staged_cases or [])
         for extra_case in infrastructure_cases:
             if not any(

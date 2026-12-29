@@ -49,7 +49,7 @@ use quervant_core::remote::{
 use quervant_core::search::{LexicalSearcher, SearchLimits};
 use quervant_objectstore::{ObjectStore, S3ObjectStore};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader};
-use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout};
+use tokio::process::{Child, ChildStdin, ChildStdout};
 
 use cluster_fixture::{ClusterFixture, ExactKeyEvent, ExactKeyEventKind, RawRecord};
 use support_publication::PublicationFixture;
@@ -394,6 +394,10 @@ impl<R: AsyncBufRead + Unpin> BoundedFrameReader<R> {
         }
     }
 
+    fn into_inner(self) -> R {
+        self.reader
+    }
+
     async fn next_line_at(
         &mut self,
         deadline: tokio::time::Instant,
@@ -527,11 +531,12 @@ struct ChildDiagnostics {
     text: String,
     outcome: DiagnosticOutcome,
     bytes: usize,
+    overflow: bool,
 }
 
 impl ChildDiagnostics {
     fn complete(&self) -> bool {
-        self.outcome == DiagnosticOutcome::Complete
+        self.outcome == DiagnosticOutcome::Complete && !self.overflow
     }
 
     fn markers(&self) -> Vec<&'static str> {
@@ -543,9 +548,11 @@ impl ChildDiagnostics {
     }
 
     fn safe_summary(&self) -> String {
+        let overflow = if self.overflow { " overflow=true" } else { "" };
         format!(
-            "status={} bytes={} markers=[{}]",
+            "status={}{} bytes={} markers=[{}]",
             self.outcome,
+            overflow,
             self.bytes,
             self.markers().join(",")
         )
@@ -561,55 +568,221 @@ impl ChildDiagnostics {
     }
 }
 
-async fn collect_child_diagnostics<R: AsyncRead + Unpin>(
+#[derive(Debug, Default)]
+struct StderrDrainState {
+    retained: Vec<u8>,
+    overflow: bool,
+    outcome: Option<DiagnosticOutcome>,
+}
+
+#[derive(Debug)]
+struct ChildStderrDrain {
+    state: Arc<std::sync::Mutex<StderrDrainState>>,
+    task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl ChildStderrDrain {
+    fn completed_empty() -> Self {
+        Self {
+            state: Arc::new(std::sync::Mutex::new(StderrDrainState {
+                retained: Vec::new(),
+                overflow: false,
+                outcome: Some(DiagnosticOutcome::Complete),
+            })),
+            task: None,
+        }
+    }
+
+    fn spawn<R>(reader: Option<R>) -> Self
+    where
+        R: AsyncRead + Unpin + Send + 'static,
+    {
+        let Some(mut reader) = reader else {
+            return Self::completed_empty();
+        };
+        let state = Arc::new(std::sync::Mutex::new(StderrDrainState::default()));
+        let task_state = Arc::clone(&state);
+        let task = tokio::spawn(async move {
+            let mut chunk = [0u8; 4096];
+            let mut read_error = false;
+            loop {
+                match reader.read(&mut chunk).await {
+                    Ok(0) => break,
+                    Ok(read) => {
+                        let mut guard = task_state
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        let room = MAX_SELF_CHILD_STDERR_BYTES.saturating_sub(guard.retained.len());
+                        if read > room {
+                            guard.retained.extend_from_slice(&chunk[..room]);
+                            guard.overflow = true;
+                        } else {
+                            guard.retained.extend_from_slice(&chunk[..read]);
+                        }
+                    }
+                    Err(_) => {
+                        read_error = true;
+                        break;
+                    }
+                }
+            }
+            let mut guard = task_state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.outcome = Some(if read_error {
+                DiagnosticOutcome::IoError
+            } else if guard.overflow {
+                DiagnosticOutcome::ExceededCap
+            } else {
+                DiagnosticOutcome::Complete
+            });
+        });
+        Self {
+            state,
+            task: Some(task),
+        }
+    }
+
+    fn snapshot_state(state: &StderrDrainState) -> ChildDiagnostics {
+        ChildDiagnostics {
+            text: String::from_utf8_lossy(&state.retained).into_owned(),
+            outcome: state.outcome.unwrap_or(DiagnosticOutcome::TimedOut),
+            bytes: state.retained.len(),
+            overflow: state.overflow,
+        }
+    }
+
+    async fn read_at(&mut self, deadline: tokio::time::Instant) -> ChildDiagnostics {
+        if let Some(handle) = self.task.as_mut() {
+            match tokio::time::timeout_at(deadline, handle).await {
+                Ok(joined) => {
+                    self.task = None;
+                    if let Err(error) = joined
+                        && !error.is_cancelled()
+                    {
+                        let mut guard = self
+                            .state
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        if guard.outcome.is_none() {
+                            guard.outcome = Some(DiagnosticOutcome::IoError);
+                        }
+                    }
+                }
+                Err(_) => {
+                    let guard = self
+                        .state
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    let mut snapshot = Self::snapshot_state(&guard);
+                    snapshot.outcome = DiagnosticOutcome::TimedOut;
+                    return snapshot;
+                }
+            }
+        }
+        let guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        Self::snapshot_state(&guard)
+    }
+
+    async fn finish(&mut self, deadline: tokio::time::Instant) -> ChildDiagnostics {
+        let mut forced_timeout = false;
+        if let Some(mut handle) = self.task.take() {
+            match tokio::time::timeout_at(deadline, &mut handle).await {
+                Ok(joined) => {
+                    if let Err(error) = joined
+                        && !error.is_cancelled()
+                    {
+                        let mut guard = self
+                            .state
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        if guard.outcome.is_none() {
+                            guard.outcome = Some(DiagnosticOutcome::IoError);
+                        }
+                    }
+                }
+                Err(_) => {
+                    forced_timeout = true;
+                    handle.abort();
+                    let _ = handle.await;
+                }
+            }
+        }
+        let guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut snapshot = Self::snapshot_state(&guard);
+        if forced_timeout {
+            snapshot.outcome = DiagnosticOutcome::TimedOut;
+        }
+        snapshot
+    }
+}
+
+impl Drop for ChildStderrDrain {
+    fn drop(&mut self) {
+        if let Some(handle) = self.task.take() {
+            handle.abort();
+        }
+    }
+}
+
+#[derive(Debug)]
+struct ChildDiscardDrain {
+    task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl ChildDiscardDrain {
+    fn spawn<R>(reader: Option<R>) -> Self
+    where
+        R: AsyncRead + Unpin + Send + 'static,
+    {
+        let Some(mut reader) = reader else {
+            return Self { task: None };
+        };
+        let task = tokio::spawn(async move {
+            let mut chunk = [0u8; 4096];
+            loop {
+                match reader.read(&mut chunk).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+            }
+        });
+        Self { task: Some(task) }
+    }
+
+    async fn finish(&mut self, deadline: tokio::time::Instant) {
+        if let Some(mut handle) = self.task.take() {
+            match tokio::time::timeout_at(deadline, &mut handle).await {
+                Ok(_) => {}
+                Err(_) => {
+                    handle.abort();
+                    let _ = handle.await;
+                }
+            }
+        }
+    }
+}
+
+impl Drop for ChildDiscardDrain {
+    fn drop(&mut self) {
+        if let Some(handle) = self.task.take() {
+            handle.abort();
+        }
+    }
+}
+
+async fn collect_child_diagnostics<R: AsyncRead + Unpin + Send + 'static>(
     reader: Option<R>,
     deadline: tokio::time::Instant,
 ) -> ChildDiagnostics {
-    let Some(mut reader) = reader else {
-        return ChildDiagnostics {
-            text: String::new(),
-            outcome: DiagnosticOutcome::Complete,
-            bytes: 0,
-        };
-    };
-    let mut retained = Vec::new();
-    let mut chunk = [0u8; 4096];
-    loop {
-        let read = match tokio::time::timeout_at(deadline, reader.read(&mut chunk)).await {
-            Err(_) => {
-                return ChildDiagnostics {
-                    text: String::from_utf8_lossy(&retained).into_owned(),
-                    outcome: DiagnosticOutcome::TimedOut,
-                    bytes: retained.len(),
-                };
-            }
-            Ok(Err(_)) => {
-                return ChildDiagnostics {
-                    text: String::from_utf8_lossy(&retained).into_owned(),
-                    outcome: DiagnosticOutcome::IoError,
-                    bytes: retained.len(),
-                };
-            }
-            Ok(Ok(0)) => {
-                return ChildDiagnostics {
-                    text: String::from_utf8_lossy(&retained).into_owned(),
-                    outcome: DiagnosticOutcome::Complete,
-                    bytes: retained.len(),
-                };
-            }
-            Ok(Ok(read)) => read,
-        };
-        let room = MAX_SELF_CHILD_STDERR_BYTES.saturating_sub(retained.len());
-        if read > room {
-            retained.extend_from_slice(&chunk[..room]);
-            return ChildDiagnostics {
-                text: String::from_utf8_lossy(&retained).into_owned(),
-                outcome: DiagnosticOutcome::ExceededCap,
-                bytes: retained.len(),
-            };
-        }
-        retained.extend_from_slice(&chunk[..read]);
-    }
+    let mut drain = ChildStderrDrain::spawn(reader);
+    drain.finish(deadline).await
 }
 
 async fn kill_and_reap(child: &mut Child, label: &str) -> std::process::ExitStatus {
@@ -680,21 +853,50 @@ struct HostStopResult {
     readiness: &'static str,
     signal_sent: bool,
     failed: bool,
+    diagnostics_summary: Option<String>,
 }
 
 impl HostStopResult {
+    fn new(
+        status: std::process::ExitStatus,
+        reason: &'static str,
+        readiness: &'static str,
+        signal_sent: bool,
+        failed: bool,
+    ) -> Self {
+        Self {
+            status,
+            reason,
+            readiness,
+            signal_sent,
+            failed,
+            diagnostics_summary: None,
+        }
+    }
+
+    fn apply_diagnostics(&mut self, diagnostics: &ChildDiagnostics) {
+        if !diagnostics.complete() {
+            self.failed = true;
+        }
+        self.diagnostics_summary = Some(diagnostics.safe_summary());
+    }
+
     fn success(&self) -> bool {
         !self.failed && self.status.success()
     }
 
     fn safe_summary(&self) -> String {
-        format!(
+        let base = format!(
             "reason={} {} signal_sent={} readiness={}",
             self.reason,
             describe_exit_status(self.status),
             self.signal_sent,
             self.readiness
-        )
+        );
+        match &self.diagnostics_summary {
+            Some(summary) => format!("{base} stderr={summary}"),
+            None => base,
+        }
     }
 }
 
@@ -709,7 +911,7 @@ enum SignalReadinessWait {
 
 struct HostChild {
     child: Child,
-    stderr: Option<ChildStderr>,
+    stderr: ChildStderrDrain,
 }
 
 impl HostChild {
@@ -723,9 +925,23 @@ impl HostChild {
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        let mut child = command.spawn().expect("spawn host process");
+        let child = command.spawn().expect("spawn host process");
+        Self::from_child(child)
+    }
+
+    fn from_child(mut child: Child) -> Self {
         let stderr = child.stderr.take();
-        Self { child, stderr }
+        Self::from_child_with_stderr(child, stderr)
+    }
+
+    fn from_child_with_stderr<R>(child: Child, stderr: Option<R>) -> Self
+    where
+        R: AsyncRead + Unpin + Send + 'static,
+    {
+        Self {
+            child,
+            stderr: ChildStderrDrain::spawn(stderr),
+        }
     }
 
     fn pid(&self) -> u32 {
@@ -733,7 +949,7 @@ impl HostChild {
     }
 
     async fn read_stderr_at(&mut self, deadline: tokio::time::Instant) -> ChildDiagnostics {
-        collect_child_diagnostics(self.stderr.take(), deadline).await
+        self.stderr.read_at(deadline).await
     }
 
     async fn read_stderr(&mut self) -> ChildDiagnostics {
@@ -741,15 +957,39 @@ impl HostChild {
         self.read_stderr_at(deadline).await
     }
 
-    async fn wait_timeout(&mut self, limit: Duration) -> Option<std::process::ExitStatus> {
+    async fn wait_child_timeout(&mut self, limit: Duration) -> Option<std::process::ExitStatus> {
         tokio::time::timeout(limit, self.child.wait())
             .await
             .ok()
             .and_then(Result::ok)
     }
 
+    async fn wait_timeout(&mut self, limit: Duration) -> Option<std::process::ExitStatus> {
+        let status = self.wait_child_timeout(limit).await;
+        if status.is_some() {
+            let deadline = tokio::time::Instant::now() + CHILD_STDERR_TIMEOUT;
+            let diagnostics = self.stderr.finish(deadline).await;
+            if !diagnostics.complete() {
+                eprintln!(
+                    "host child diagnostics incomplete after wait: {}",
+                    diagnostics.safe_summary()
+                );
+            }
+        }
+        status
+    }
+
     async fn kill_abrupt(mut self) -> std::process::ExitStatus {
-        kill_and_reap(&mut self.child, "host child").await
+        let status = kill_and_reap(&mut self.child, "host child").await;
+        let deadline = tokio::time::Instant::now() + CHILD_STDERR_TIMEOUT;
+        let diagnostics = self.stderr.finish(deadline).await;
+        if !diagnostics.complete() {
+            eprintln!(
+                "host child diagnostics incomplete after abrupt reap: {}",
+                diagnostics.safe_summary()
+            );
+        }
+        status
     }
 
     async fn wait_for_sigterm_handler(&mut self, pid: u32) -> SignalReadinessWait {
@@ -809,23 +1049,11 @@ impl HostChild {
         match self.wait_for_sigterm_handler(pid).await {
             SignalReadinessWait::Ready => {}
             SignalReadinessWait::Exited(status) => {
-                return HostStopResult {
-                    status,
-                    reason: "exited_before_signal",
-                    readiness: "exited",
-                    signal_sent: false,
-                    failed: false,
-                };
+                return HostStopResult::new(status, "exited_before_signal", "exited", false, false);
             }
             SignalReadinessWait::Failed { readiness, reason } => {
                 let status = kill_and_reap(&mut self.child, "host child readiness failure").await;
-                return HostStopResult {
-                    status,
-                    reason,
-                    readiness,
-                    signal_sent: false,
-                    failed: true,
-                };
+                return HostStopResult::new(status, reason, readiness, false, true);
             }
         }
         let sent = rustix::process::kill_process(
@@ -834,53 +1062,46 @@ impl HostChild {
         );
         if sent.is_err() {
             return match self.child.try_wait() {
-                Ok(Some(status)) => HostStopResult {
-                    status,
-                    reason: "exited_before_signal",
-                    readiness: "ready",
-                    signal_sent: false,
-                    failed: false,
-                },
+                Ok(Some(status)) => {
+                    HostStopResult::new(status, "exited_before_signal", "ready", false, false)
+                }
                 _ => {
                     let status =
                         kill_and_reap(&mut self.child, "host child signal send failure").await;
-                    HostStopResult {
-                        status,
-                        reason: "signal_send_failed",
-                        readiness: "send_failed",
-                        signal_sent: false,
-                        failed: true,
-                    }
+                    HostStopResult::new(status, "signal_send_failed", "send_failed", false, true)
                 }
             };
         }
-        if let Some(status) = self.wait_timeout(CHILD_GRACEFUL_STOP_TIMEOUT).await {
-            return HostStopResult {
-                status,
-                reason: "stopped_after_term",
-                readiness: "ready",
-                signal_sent: true,
-                failed: false,
-            };
+        if let Some(status) = self.wait_child_timeout(CHILD_GRACEFUL_STOP_TIMEOUT).await {
+            return HostStopResult::new(status, "stopped_after_term", "ready", true, false);
         }
         let status = kill_and_reap(&mut self.child, "host child graceful stop").await;
-        HostStopResult {
-            status,
-            reason: "graceful_wait_timed_out",
-            readiness: "ready",
-            signal_sent: true,
-            failed: true,
-        }
+        HostStopResult::new(status, "graceful_wait_timed_out", "ready", true, true)
+    }
+
+    async fn stop_graceful_with_diagnostics_result(
+        &mut self,
+    ) -> (HostStopResult, ChildDiagnostics) {
+        let mut result = self.stop_graceful_result().await;
+        let deadline = tokio::time::Instant::now() + CHILD_STDERR_TIMEOUT;
+        let diagnostics = self.stderr.finish(deadline).await;
+        result.apply_diagnostics(&diagnostics);
+        (result, diagnostics)
     }
 
     async fn stop_graceful(mut self) -> HostStopResult {
-        self.stop_graceful_result().await
+        let (result, diagnostics) = self.stop_graceful_with_diagnostics_result().await;
+        if !diagnostics.complete() {
+            eprintln!(
+                "host child stop diagnostics incomplete: {}",
+                result.safe_summary()
+            );
+        }
+        result
     }
 
     async fn stop_graceful_with_stderr(mut self) -> (HostStopResult, ChildDiagnostics) {
-        let result = self.stop_graceful_result().await;
-        let stderr = self.read_stderr().await;
-        (result, stderr)
+        self.stop_graceful_with_diagnostics_result().await
     }
 }
 
@@ -897,9 +1118,9 @@ async fn stop_host_child_gracefully(child: HostChild, context: &str) -> HostStop
 
 struct SelfChild {
     child: Child,
-    stdout: BoundedFrameReader<BufReader<ChildStdout>>,
+    stdout: Option<BoundedFrameReader<BufReader<ChildStdout>>>,
     stdin: Option<ChildStdin>,
-    stderr: Option<ChildStderr>,
+    stderr: ChildStderrDrain,
 }
 
 impl SelfChild {
@@ -927,15 +1148,29 @@ impl SelfChild {
     }
 
     fn from_child(mut child: Child) -> Self {
+        let stderr = child.stderr.take();
+        Self::from_child_with_stderr(child, stderr)
+    }
+
+    fn from_child_with_stderr<R>(mut child: Child, stderr: Option<R>) -> Self
+    where
+        R: AsyncRead + Unpin + Send + 'static,
+    {
         let stdin = child.stdin.take();
         let stdout = child.stdout.take().expect("child stdout");
-        let stderr = child.stderr.take();
         Self {
             child,
-            stdout: BoundedFrameReader::new(BufReader::new(stdout), MAX_SELF_CHILD_FRAME_BYTES),
+            stdout: Some(BoundedFrameReader::new(
+                BufReader::new(stdout),
+                MAX_SELF_CHILD_FRAME_BYTES,
+            )),
             stdin,
-            stderr,
+            stderr: ChildStderrDrain::spawn(stderr),
         }
+    }
+
+    fn stdout_mut(&mut self) -> &mut BoundedFrameReader<BufReader<ChildStdout>> {
+        self.stdout.as_mut().expect("self child stdout available")
     }
 
     fn pid(&self) -> u32 {
@@ -994,7 +1229,8 @@ impl SelfChild {
         &mut self,
         deadline: tokio::time::Instant,
     ) -> Result<String, String> {
-        match self.stdout.next_line_at(deadline).await {
+        let read = self.stdout_mut().next_line_at(deadline).await;
+        match read {
             Ok(Some(line)) => Ok(line),
             Ok(None) => {
                 let diagnostics = self.read_stderr_at(deadline).await;
@@ -1038,7 +1274,8 @@ impl SelfChild {
         prefix: &str,
         deadline: tokio::time::Instant,
     ) -> Result<String, String> {
-        match read_prefixed_line(&mut self.stdout, prefix, deadline).await {
+        let result = read_prefixed_line(self.stdout_mut(), prefix, deadline).await;
+        match result {
             Ok(line) => Ok(line),
             Err(PrefixedLineError::Eof { prefix, skipped }) => {
                 let diagnostics = self.read_stderr_at(deadline).await;
@@ -1060,7 +1297,7 @@ impl SelfChild {
     }
 
     async fn read_stderr_at(&mut self, deadline: tokio::time::Instant) -> ChildDiagnostics {
-        collect_child_diagnostics(self.stderr.take(), deadline).await
+        self.stderr.read_at(deadline).await
     }
 
     async fn read_stderr(&mut self) -> ChildDiagnostics {
@@ -1068,42 +1305,78 @@ impl SelfChild {
         self.read_stderr_at(deadline).await
     }
 
-    async fn wait_timeout(&mut self, limit: Duration) -> Option<std::process::ExitStatus> {
+    async fn wait_child_timeout(&mut self, limit: Duration) -> Option<std::process::ExitStatus> {
         tokio::time::timeout(limit, self.child.wait())
             .await
             .ok()
             .and_then(Result::ok)
     }
 
-    async fn kill_abrupt(&mut self) -> std::process::ExitStatus {
-        kill_and_reap(&mut self.child, "self child").await
-    }
-
-    async fn stop_graceful(mut self) -> std::process::ExitStatus {
-        let pid = self.pid();
-        let _ = rustix::process::kill_process(
-            rustix::process::Pid::from_raw(pid as i32).expect("valid pid"),
-            rustix::process::Signal::TERM,
-        );
-        if let Some(status) = self.wait_timeout(Duration::from_secs(20)).await {
-            return status;
+    async fn wait_timeout(&mut self, limit: Duration) -> Option<std::process::ExitStatus> {
+        let status = self.wait_child_timeout(limit).await;
+        if status.is_some() {
+            let deadline = tokio::time::Instant::now() + CHILD_STDERR_TIMEOUT;
+            let diagnostics = self.stderr.finish(deadline).await;
+            if !diagnostics.complete() {
+                eprintln!(
+                    "self child diagnostics incomplete after wait: {}",
+                    diagnostics.safe_summary()
+                );
+            }
         }
-        kill_and_reap(&mut self.child, "self child graceful stop").await
+        status
     }
 
-    async fn stop_graceful_with_stderr(mut self) -> (std::process::ExitStatus, ChildDiagnostics) {
+    async fn kill_abrupt(&mut self) -> std::process::ExitStatus {
+        let status = kill_and_reap(&mut self.child, "self child").await;
+        let deadline = tokio::time::Instant::now() + CHILD_STDERR_TIMEOUT;
+        let diagnostics = self.stderr.finish(deadline).await;
+        if !diagnostics.complete() {
+            eprintln!(
+                "self child diagnostics incomplete after abrupt reap: {}",
+                diagnostics.safe_summary()
+            );
+        }
+        status
+    }
+
+    async fn terminal_stop(mut self) -> (HostStopResult, ChildDiagnostics) {
+        let stdout_reader = self.stdout.take().map(BoundedFrameReader::into_inner);
+        let mut stdout_drain = ChildDiscardDrain::spawn(stdout_reader);
         let pid = self.pid();
-        let _ = rustix::process::kill_process(
+        let signal_sent = rustix::process::kill_process(
             rustix::process::Pid::from_raw(pid as i32).expect("valid pid"),
             rustix::process::Signal::TERM,
-        );
-        let status = if let Some(status) = self.wait_timeout(Duration::from_secs(20)).await {
-            status
-        } else {
-            kill_and_reap(&mut self.child, "self child graceful stop").await
-        };
-        let stderr = self.read_stderr().await;
-        (status, stderr)
+        )
+        .is_ok();
+        let (status, reason, failed) =
+            if let Some(status) = self.wait_child_timeout(Duration::from_secs(20)).await {
+                (status, "stopped_after_term", false)
+            } else {
+                let status = kill_and_reap(&mut self.child, "self child graceful stop").await;
+                (status, "graceful_wait_timed_out", true)
+            };
+        let deadline = tokio::time::Instant::now() + CHILD_STDERR_TIMEOUT;
+        let (diagnostics, ()) =
+            tokio::join!(self.stderr.finish(deadline), stdout_drain.finish(deadline));
+        let mut result = HostStopResult::new(status, reason, "terminal", signal_sent, failed);
+        result.apply_diagnostics(&diagnostics);
+        (result, diagnostics)
+    }
+
+    async fn stop_graceful(self) -> HostStopResult {
+        let (result, diagnostics) = self.terminal_stop().await;
+        if !diagnostics.complete() {
+            eprintln!(
+                "self child stop diagnostics incomplete: {}",
+                result.safe_summary()
+            );
+        }
+        result
+    }
+
+    async fn stop_graceful_with_stderr(self) -> (HostStopResult, ChildDiagnostics) {
+        self.terminal_stop().await
     }
 }
 
@@ -12614,4 +12887,647 @@ async fn host_child_stop_failure_diagnostics_are_bounded_and_marked_only() {
         !message.contains("SECRET_SHOULD_NOT_LEAK"),
         "raw non-marker child stderr leaked into failure: {message}"
     );
+}
+
+#[cfg(unix)]
+fn python_self_child(script: &Path) -> SelfChild {
+    let mut command = tokio::process::Command::new("/usr/bin/python3");
+    command
+        .arg(script)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    SelfChild::from_child(command.spawn().expect("spawn disposable python self child"))
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn host_child_stderr_backpressure_before_handler_and_during_term() {
+    let dir = temp_dir("host-child-stderr-backpressure");
+    let pre = dir.path().join("pre");
+    let post = dir.path().join("post");
+    let installed = dir.path().join("installed");
+    let pre_script = dir.path().join("pre-handler.py");
+    write_private(
+        &pre_script,
+        format!(
+            r#"import fcntl, os, signal, time
+from pathlib import Path
+try:
+    fcntl.fcntl(2, 1031, 4096)
+except OSError:
+    pass
+def write_all(fd, data):
+    view = memoryview(data)
+    while view:
+        count = os.write(fd, view)
+        view = view[count:]
+Path({pre:?}).write_text("pre")
+write_all(2, b"HOST_CONTROL_FATAL\n" + b"x" * 8000)
+Path({post:?}).write_text("post")
+def on_term(signum, frame):
+    os._exit(0)
+signal.signal(signal.SIGTERM, on_term)
+Path({installed:?}).write_text("installed")
+while True:
+    time.sleep(0.05)
+"#,
+            pre = pre.display().to_string(),
+            post = post.display().to_string(),
+            installed = installed.display().to_string(),
+        )
+        .as_bytes(),
+    );
+    let child = HostChild::spawn(Path::new("/usr/bin/python3"), &pre_script);
+    let pid = child.pid();
+    wait_for_test_path(&pre, Duration::from_secs(5), "pre-handler stderr write").await;
+    let (stop, diagnostics) =
+        tokio::time::timeout(Duration::from_secs(10), child.stop_graceful_with_stderr())
+            .await
+            .expect("pre-handler stderr backpressure stop exceeded outer guard");
+    assert!(post.exists(), "post-write marker missing");
+    assert!(installed.exists(), "SIGTERM handler was never installed");
+    assert!(
+        stop.success(),
+        "pre-handler backpressure stop failed: {}",
+        stop.safe_summary()
+    );
+    assert_eq!(stop.status.code(), Some(0));
+    assert!(diagnostics.complete(), "{}", diagnostics.safe_summary());
+    assert!(diagnostics.text.contains("HOST_CONTROL_FATAL"));
+    assert!(!Path::new(&format!("/proc/{pid}/status")).exists());
+
+    for exit_code in [0, 7] {
+        let case = dir.path().join(format!("term-{exit_code}"));
+        std::fs::create_dir(&case).unwrap();
+        let ready = case.join("ready");
+        let post = case.join("post");
+        let script = case.join("term-handler.py");
+        write_private(
+            &script,
+            format!(
+                r#"import fcntl, os, signal, time
+from pathlib import Path
+try:
+    fcntl.fcntl(2, 1031, 4096)
+except OSError:
+    pass
+def write_all(fd, data):
+    view = memoryview(data)
+    while view:
+        count = os.write(fd, view)
+        view = view[count:]
+def on_term(signum, frame):
+    write_all(2, b"HOST_TASK_FAILED\n" + b"y" * 8000)
+    Path({post:?}).write_text("post")
+    os._exit({exit_code})
+signal.signal(signal.SIGTERM, on_term)
+Path({ready:?}).write_text("ready")
+while True:
+    time.sleep(0.05)
+"#,
+                post = post.display().to_string(),
+                ready = ready.display().to_string(),
+                exit_code = exit_code,
+            )
+            .as_bytes(),
+        );
+        let child = HostChild::spawn(Path::new("/usr/bin/python3"), &script);
+        let pid = child.pid();
+        wait_for_test_path(&ready, Duration::from_secs(5), "TERM handler readiness").await;
+        let mask = caught_signal_mask_for_test(pid).expect("child SigCgt");
+        assert_ne!(mask & CHILD_SIGTERM_BIT, 0);
+        let (stop, diagnostics) =
+            tokio::time::timeout(Duration::from_secs(10), child.stop_graceful_with_stderr())
+                .await
+                .expect("during-TERM stderr backpressure stop exceeded outer guard");
+        assert!(post.exists(), "TERM-handler post-write marker missing");
+        assert_eq!(stop.status.code(), Some(exit_code));
+        assert_eq!(stop.success(), exit_code == 0, "{}", stop.safe_summary());
+        assert!(diagnostics.complete(), "{}", diagnostics.safe_summary());
+        assert!(diagnostics.text.contains("HOST_TASK_FAILED"));
+        assert!(diagnostics.bytes < MAX_SELF_CHILD_STDERR_BYTES);
+        assert!(!Path::new(&format!("/proc/{pid}/status")).exists());
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn host_child_stderr_snapshot_oversized_and_visible_overflow() {
+    let dir = temp_dir("host-child-stderr-snapshot");
+    let started = dir.path().join("started");
+    let snapshot_script = dir.path().join("snapshot.py");
+    write_private(
+        &snapshot_script,
+        format!(
+            r#"import os, sys, time
+from pathlib import Path
+os.write(2, b"HOST_CONTROL_FATAL\n")
+Path({started:?}).write_text("started")
+time.sleep(0.3)
+os.write(2, b"HOST_TASK_FAILED\n")
+sys.exit(0)
+"#,
+            started = started.display().to_string(),
+        )
+        .as_bytes(),
+    );
+    let mut child = HostChild::spawn(Path::new("/usr/bin/python3"), &snapshot_script);
+    wait_for_test_path(&started, Duration::from_secs(5), "snapshot stderr child").await;
+    let early = child
+        .read_stderr_at(tokio::time::Instant::now() + Duration::from_millis(50))
+        .await;
+    assert_eq!(early.outcome, DiagnosticOutcome::TimedOut);
+    assert!(early.text.contains("HOST_CONTROL_FATAL"));
+    let status = tokio::time::timeout(
+        Duration::from_secs(5),
+        child.wait_timeout(Duration::from_secs(5)),
+    )
+    .await
+    .expect("snapshot child wait outer guard")
+    .expect("snapshot child exit");
+    assert!(status.success());
+    let final_diagnostics = child.read_stderr().await;
+    assert!(final_diagnostics.complete());
+    assert!(final_diagnostics.text.contains("HOST_CONTROL_FATAL"));
+    assert!(final_diagnostics.text.contains("HOST_TASK_FAILED"));
+
+    let overflow_post = dir.path().join("overflow-post");
+    let overflow_ready = dir.path().join("overflow-ready");
+    let overflow_script = dir.path().join("overflow.py");
+    write_private(
+        &overflow_script,
+        format!(
+            r#"import fcntl, os, signal, time
+from pathlib import Path
+try:
+    fcntl.fcntl(2, 1031, 4096)
+except OSError:
+    pass
+def write_all(fd, data):
+    view = memoryview(data)
+    while view:
+        count = os.write(fd, view)
+        view = view[count:]
+write_all(2, b"HOST_CONTROL_FATAL\n" + b"z" * (70 * 1024))
+Path({post:?}).write_text("post")
+def on_term(signum, frame):
+    os._exit(0)
+signal.signal(signal.SIGTERM, on_term)
+Path({ready:?}).write_text("ready")
+while True:
+    time.sleep(0.05)
+"#,
+            post = overflow_post.display().to_string(),
+            ready = overflow_ready.display().to_string(),
+        )
+        .as_bytes(),
+    );
+    let child = HostChild::spawn(Path::new("/usr/bin/python3"), &overflow_script);
+    wait_for_test_path(
+        &overflow_ready,
+        Duration::from_secs(5),
+        "overflow child ready",
+    )
+    .await;
+    let (stop, diagnostics) =
+        tokio::time::timeout(Duration::from_secs(10), child.stop_graceful_with_stderr())
+            .await
+            .expect("overflow stop outer guard");
+    assert!(overflow_post.exists());
+    assert_eq!(stop.status.code(), Some(0));
+    assert!(
+        !stop.success(),
+        "incomplete diagnostics must not turn stop into success: {}",
+        stop.safe_summary()
+    );
+    assert_eq!(diagnostics.outcome, DiagnosticOutcome::ExceededCap);
+    assert!(diagnostics.overflow);
+    assert_eq!(diagnostics.bytes, MAX_SELF_CHILD_STDERR_BYTES);
+    assert!(diagnostics.text.len() <= MAX_SELF_CHILD_STDERR_BYTES);
+    let summary = diagnostics.safe_summary();
+    assert!(
+        summary.contains("status=exceeded_cap")
+            && summary.contains("overflow=true")
+            && summary.contains("bytes=65536")
+            && summary.contains("HOST_CONTROL_FATAL"),
+        "{summary}"
+    );
+    assert!(summary.len() < 256, "{summary}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn host_child_stderr_leaked_writer_times_out_and_joins_drain() {
+    let dir = temp_dir("host-child-leaked-stderr");
+    let ready = dir.path().join("ready");
+    let script = dir.path().join("leaked.py");
+    write_private(
+        &script,
+        format!(
+            r#"import os, signal, time
+from pathlib import Path
+def on_term(signum, frame):
+    os.write(2, b"HOST_CONTROL_FATAL\n")
+    os._exit(0)
+signal.signal(signal.SIGTERM, on_term)
+Path({ready:?}).write_text("ready")
+while True:
+    time.sleep(0.05)
+"#,
+            ready = ready.display().to_string(),
+        )
+        .as_bytes(),
+    );
+    let (reader, writer) = tokio::net::UnixStream::pair().expect("unix socket pair");
+    let writer_std = writer.into_std().expect("unix stream into std");
+    let child_writer = writer_std.try_clone().expect("clone writer");
+    let child_fd: std::os::fd::OwnedFd = child_writer.into();
+    let mut command = tokio::process::Command::new("/usr/bin/python3");
+    command
+        .arg(&script)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(child_fd))
+        .kill_on_drop(true);
+    let child = command.spawn().expect("spawn leaked-writer child");
+    let child = HostChild::from_child_with_stderr(child, Some(reader));
+    let pid = child.pid();
+    wait_for_test_path(&ready, Duration::from_secs(5), "leaked-writer child").await;
+    let (stop, diagnostics) =
+        tokio::time::timeout(Duration::from_secs(8), child.stop_graceful_with_stderr())
+            .await
+            .expect("leaked-writer stop did not honor the five-second drain deadline");
+    assert_eq!(stop.status.code(), Some(0));
+    assert!(
+        !stop.success(),
+        "timed-out stderr drain must not report success: {}",
+        stop.safe_summary()
+    );
+    assert_eq!(diagnostics.outcome, DiagnosticOutcome::TimedOut);
+    assert!(diagnostics.text.contains("HOST_CONTROL_FATAL"));
+    let summary = diagnostics.safe_summary();
+    assert!(
+        summary.contains("status=timed_out") && summary.contains("HOST_CONTROL_FATAL"),
+        "{summary}"
+    );
+    assert!(summary.len() < 256, "{summary}");
+    assert!(!Path::new(&format!("/proc/{pid}/status")).exists());
+    use std::io::Write;
+    let write = (&writer_std).write_all(b"x");
+    let error = write.expect_err("aborted drain must leave no detached stderr reader");
+    assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
+}
+
+#[cfg(unix)]
+struct FailingStderrReader;
+
+#[cfg(unix)]
+impl AsyncRead for FailingStderrReader {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+        _buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Err(std::io::Error::other("synthetic stderr read failure")))
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn host_child_stderr_io_error_and_drop_abort_guard() {
+    let mut drain = ChildStderrDrain::spawn(Some(FailingStderrReader));
+    let diagnostics = drain
+        .finish(tokio::time::Instant::now() + Duration::from_secs(2))
+        .await;
+    assert_eq!(diagnostics.outcome, DiagnosticOutcome::IoError);
+    assert!(!diagnostics.complete());
+    let summary = diagnostics.safe_summary();
+    assert!(summary.contains("status=io_error"), "{summary}");
+    assert!(summary.len() < 256, "{summary}");
+
+    let dir = temp_dir("host-child-stderr-io-error");
+    let ready = dir.path().join("ready");
+    let script = dir.path().join("io-error.sh");
+    write_private(
+        &script,
+        format!(
+            "#!/bin/sh\ntrap 'exit 0' TERM\nprintf 'ready\\n' > '{}'\nwhile :; do sleep 0.05; done\n",
+            ready.display()
+        )
+        .as_bytes(),
+    );
+    let mut command = tokio::process::Command::new("/bin/sh");
+    command
+        .arg(&script)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    let child = command.spawn().expect("spawn io-error child");
+    let child = HostChild::from_child_with_stderr(child, Some(FailingStderrReader));
+    wait_for_test_path(&ready, Duration::from_secs(5), "io-error child ready").await;
+    let (stop, diagnostics) =
+        tokio::time::timeout(Duration::from_secs(5), child.stop_graceful_with_stderr())
+            .await
+            .expect("io-error stop outer guard");
+    assert_eq!(stop.status.code(), Some(0));
+    assert!(
+        !stop.success(),
+        "diagnostic I/O error must be visible and non-success: {}",
+        stop.safe_summary()
+    );
+    assert_eq!(diagnostics.outcome, DiagnosticOutcome::IoError);
+
+    let (reader, writer) = tokio::net::UnixStream::pair().expect("unix socket pair");
+    let dropped = ChildStderrDrain::spawn(Some(reader));
+    drop(dropped);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+    loop {
+        match writer.try_write(b"x") {
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => break,
+            Err(error) => panic!("unexpected writer error after drain drop: {error}"),
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "dropping the drain left a detached stderr reader"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn self_child_stderr_backpressure_prestart_and_during_term() {
+    let dir = temp_dir("self-child-stderr-backpressure");
+    let post = dir.path().join("pre-post");
+    let pre_script = dir.path().join("pre-stderr.py");
+    write_private(
+        &pre_script,
+        format!(
+            r#"import fcntl, os, signal, sys, time
+from pathlib import Path
+try:
+    fcntl.fcntl(2, 1031, 4096)
+except OSError:
+    pass
+def write_all(fd, data):
+    view = memoryview(data)
+    while view:
+        count = os.write(fd, view)
+        view = view[count:]
+def on_term(signum, frame):
+    os._exit(0)
+signal.signal(signal.SIGTERM, on_term)
+write_all(2, b"HOST_TASK_FAILED\n" + b"s" * 8000)
+Path({post:?}).write_text("post")
+os.write(1, b"QVREADY\t1\n")
+while True:
+    time.sleep(0.05)
+"#,
+            post = post.display().to_string(),
+        )
+        .as_bytes(),
+    );
+    let mut child = python_self_child(&pre_script);
+    let pid = child.pid();
+    let frame = tokio::time::timeout(
+        Duration::from_secs(5),
+        child.next_prefixed_line_result("QVREADY", Duration::from_secs(2)),
+    )
+    .await
+    .expect("pre-start stderr backpressure frame outer guard")
+    .expect("pre-start stderr backpressure frame");
+    assert_eq!(frame, "QVREADY\t1");
+    assert!(post.exists());
+    let stop = tokio::time::timeout(Duration::from_secs(10), child.stop_graceful())
+        .await
+        .expect("pre-start stderr stop outer guard");
+    assert!(stop.success(), "{}", stop.safe_summary());
+    assert!(!Path::new(&format!("/proc/{pid}/status")).exists());
+
+    let ready = dir.path().join("term-ready");
+    let term_post = dir.path().join("term-post");
+    let term_script = dir.path().join("term-stderr.py");
+    write_private(
+        &term_script,
+        format!(
+            r#"import fcntl, os, signal, time
+from pathlib import Path
+try:
+    fcntl.fcntl(2, 1031, 4096)
+except OSError:
+    pass
+def write_all(fd, data):
+    view = memoryview(data)
+    while view:
+        count = os.write(fd, view)
+        view = view[count:]
+def on_term(signum, frame):
+    write_all(2, b"HOST_CONTROL_FATAL\n" + b"t" * 8000)
+    Path({post:?}).write_text("post")
+    os._exit(5)
+signal.signal(signal.SIGTERM, on_term)
+Path({ready:?}).write_text("ready")
+while True:
+    time.sleep(0.05)
+"#,
+            post = term_post.display().to_string(),
+            ready = ready.display().to_string(),
+        )
+        .as_bytes(),
+    );
+    let child = python_self_child(&term_script);
+    let pid = child.pid();
+    wait_for_test_path(&ready, Duration::from_secs(5), "self child TERM readiness").await;
+    let (stop, diagnostics) =
+        tokio::time::timeout(Duration::from_secs(10), child.stop_graceful_with_stderr())
+            .await
+            .expect("self child TERM stderr backpressure stop outer guard");
+    assert!(term_post.exists(), "self child TERM post marker missing");
+    assert_eq!(stop.status.code(), Some(5));
+    assert!(!stop.success());
+    assert!(diagnostics.complete(), "{}", diagnostics.safe_summary());
+    assert!(diagnostics.text.contains("HOST_CONTROL_FATAL"));
+    assert!(!Path::new(&format!("/proc/{pid}/status")).exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn self_child_terminal_stdout_drain_unblocks_stop_and_keeps_frames() {
+    let dir = temp_dir("self-child-terminal-stdout");
+    let ready = dir.path().join("ready");
+    let post = dir.path().join("post");
+    let script = dir.path().join("stdout-drain.py");
+    write_private(
+        &script,
+        format!(
+            r#"import fcntl, os, signal, time
+from pathlib import Path
+try:
+    fcntl.fcntl(1, 1031, 4096)
+except OSError:
+    pass
+def write_all(fd, data):
+    view = memoryview(data)
+    while view:
+        count = os.write(fd, view)
+        view = view[count:]
+os.write(1, b"QVOK\t1\n")
+def on_term(signum, frame):
+    write_all(1, b"x" * 12000)
+    Path({post:?}).write_text("post")
+    os._exit(0)
+signal.signal(signal.SIGTERM, on_term)
+Path({ready:?}).write_text("ready")
+while True:
+    time.sleep(0.05)
+"#,
+            post = post.display().to_string(),
+            ready = ready.display().to_string(),
+        )
+        .as_bytes(),
+    );
+    let mut child = python_self_child(&script);
+    let pid = child.pid();
+    let frame = tokio::time::timeout(
+        Duration::from_secs(5),
+        child.next_prefixed_line_result("QVOK", Duration::from_secs(2)),
+    )
+    .await
+    .expect("terminal stdout positive frame outer guard")
+    .expect("terminal stdout positive frame");
+    assert_eq!(frame, "QVOK\t1");
+    wait_for_test_path(&ready, Duration::from_secs(5), "stdout drain child ready").await;
+    let stop = tokio::time::timeout(Duration::from_secs(10), child.stop_graceful())
+        .await
+        .expect("terminal stdout drain stop exceeded outer guard");
+    assert!(
+        stop.success(),
+        "terminal stdout drain stop failed: {}",
+        stop.safe_summary()
+    );
+    assert!(post.exists(), "terminal stdout post-write marker missing");
+    assert!(!Path::new(&format!("/proc/{pid}/status")).exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn self_child_stderr_oversized_and_leaked_writer_paths() {
+    let dir = temp_dir("self-child-stderr-oversized");
+    let post = dir.path().join("overflow-post");
+    let overflow_script = dir.path().join("overflow.py");
+    write_private(
+        &overflow_script,
+        format!(
+            r#"import fcntl, os, signal, time
+from pathlib import Path
+try:
+    fcntl.fcntl(2, 1031, 4096)
+except OSError:
+    pass
+def write_all(fd, data):
+    view = memoryview(data)
+    while view:
+        count = os.write(fd, view)
+        view = view[count:]
+def on_term(signum, frame):
+    os._exit(0)
+signal.signal(signal.SIGTERM, on_term)
+write_all(2, b"HOST_CONTROL_FATAL\n" + b"q" * (70 * 1024))
+Path({post:?}).write_text("post")
+os.write(1, b"QVBIG\t1\n")
+while True:
+    time.sleep(0.05)
+"#,
+            post = post.display().to_string(),
+        )
+        .as_bytes(),
+    );
+    let mut child = python_self_child(&overflow_script);
+    let pid = child.pid();
+    let frame = tokio::time::timeout(
+        Duration::from_secs(5),
+        child.next_prefixed_line_result("QVBIG", Duration::from_secs(3)),
+    )
+    .await
+    .expect("self child oversized stderr frame outer guard")
+    .expect("self child oversized stderr frame");
+    assert_eq!(frame, "QVBIG\t1");
+    assert!(post.exists());
+    let snapshot = child
+        .read_stderr_at(tokio::time::Instant::now() + Duration::from_millis(50))
+        .await;
+    assert_eq!(snapshot.outcome, DiagnosticOutcome::TimedOut);
+    assert!(snapshot.overflow);
+    assert_eq!(snapshot.bytes, MAX_SELF_CHILD_STDERR_BYTES);
+    assert!(snapshot.text.len() <= MAX_SELF_CHILD_STDERR_BYTES);
+    let (stop, diagnostics) =
+        tokio::time::timeout(Duration::from_secs(10), child.stop_graceful_with_stderr())
+            .await
+            .expect("self child oversized stderr stop outer guard");
+    assert_eq!(stop.status.code(), Some(0));
+    assert!(
+        !stop.success(),
+        "self child overflow diagnostics must not report success: {}",
+        stop.safe_summary()
+    );
+    assert_eq!(diagnostics.outcome, DiagnosticOutcome::ExceededCap);
+    assert!(diagnostics.overflow);
+    assert!(!Path::new(&format!("/proc/{pid}/status")).exists());
+
+    let ready = dir.path().join("leaked-ready");
+    let leaked_script = dir.path().join("leaked.py");
+    write_private(
+        &leaked_script,
+        format!(
+            r#"import os, signal, time
+from pathlib import Path
+def on_term(signum, frame):
+    os.write(2, b"HOST_TASK_FAILED\n")
+    os._exit(0)
+signal.signal(signal.SIGTERM, on_term)
+Path({ready:?}).write_text("ready")
+while True:
+    time.sleep(0.05)
+"#,
+            ready = ready.display().to_string(),
+        )
+        .as_bytes(),
+    );
+    let (reader, writer) = tokio::net::UnixStream::pair().expect("unix socket pair");
+    let writer_std = writer.into_std().expect("unix stream into std");
+    let child_writer = writer_std.try_clone().expect("clone writer");
+    let child_fd: std::os::fd::OwnedFd = child_writer.into();
+    let mut command = tokio::process::Command::new("/usr/bin/python3");
+    command
+        .arg(&leaked_script)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::from(child_fd))
+        .kill_on_drop(true);
+    let runtime_child = command.spawn().expect("spawn leaked self child");
+    let child = SelfChild::from_child_with_stderr(runtime_child, Some(reader));
+    let pid = child.pid();
+    wait_for_test_path(&ready, Duration::from_secs(5), "leaked self child ready").await;
+    let (stop, diagnostics) =
+        tokio::time::timeout(Duration::from_secs(8), child.stop_graceful_with_stderr())
+            .await
+            .expect("leaked self child stop did not honor the five-second drain deadline");
+    assert_eq!(stop.status.code(), Some(0));
+    assert!(
+        !stop.success(),
+        "timed-out self child stderr drain must not report success: {}",
+        stop.safe_summary()
+    );
+    assert_eq!(diagnostics.outcome, DiagnosticOutcome::TimedOut);
+    assert!(diagnostics.text.contains("HOST_TASK_FAILED"));
+    assert!(!Path::new(&format!("/proc/{pid}/status")).exists());
+    use std::io::Write;
+    let write = (&writer_std).write_all(b"x");
+    let error = write.expect_err("aborted self child drain must leave no detached reader");
+    assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
 }

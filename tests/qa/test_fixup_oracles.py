@@ -1998,10 +1998,13 @@ class B3MonitorDeadlineTests(unittest.TestCase):
             supervisor.MountSpec("provider", "/data", 400, 16, "p-data"),
             supervisor.MountSpec("provider", "/tmp", 100, 16, "p-tmp"),
         ]
-        budget = supervisor.Budget(mounts, {}, ceiling=500)
         with tempfile.TemporaryDirectory() as raw:
             base = Path(raw)
             session = private_dir(base, "session")
+            host_alloc = os.lstat(session).st_blocks * 512
+            budget = supervisor.Budget(
+                mounts, {"host_bootstrap": host_alloc}, ceiling=500 + host_alloc
+            )
             state = {
                 "runtime": "podman",
                 "containers": {
@@ -2028,9 +2031,9 @@ class B3MonitorDeadlineTests(unittest.TestCase):
             reading = budget.report(snapshot)
             self.assertIsNone(reading.current_bytes)
             self.assertIsNone(reading.sampled_peak_bytes)
-            self.assertEqual(reading.measured_partial_bytes, 0)
+            self.assertEqual(reading.measured_partial_bytes, host_alloc)
             self.assertEqual(reading.reserved_bound_bytes, 500)
-            self.assertEqual(reading.conservative_peak_bytes, 500)
+            self.assertEqual(reading.conservative_peak_bytes, 500 + host_alloc)
         # Omitted requested path is accounting loss, not zero.
         completed = subprocess.CompletedProcess(
             ["podman"], 0, "Filesystem 1K-blocks Used Available Use% Mounted on\n"
@@ -9904,22 +9907,43 @@ class B12Fixup11HostAccountingTests(unittest.TestCase):
             st_uid=os.geteuid() if uid is None else uid,
         )
 
+    @classmethod
+    def _fake_root_stat(cls, *, blocks: int = 1, ino: int = 1, dev: int = 200):
+        return cls._fake_stat(
+            mode=stat.S_IFDIR | 0o700,
+            blocks=blocks,
+            dev=dev,
+            ino=ino,
+        )
+
     @staticmethod
-    def _fake_entry(path: Path, st: types.SimpleNamespace):
+    def _fake_entry(path: Path, st: types.SimpleNamespace, stats: list | None = None):
         class Entry:
             def __init__(self, entry_path: Path, info: types.SimpleNamespace) -> None:
                 self.path = str(entry_path)
+                self.name = entry_path.name
                 self._info = info
 
             def stat(self, *, follow_symlinks: bool = True):
                 assert follow_symlinks is False
+                if stats is not None:
+                    stats.append(self.name)
                 return self._info
 
         return Entry(path, st)
 
-    def _scan_with_tree(self, root: Path, tree: dict[str, list]):
+    def _scan_with_tree(
+        self,
+        root: Path,
+        tree: dict[str, list],
+        *,
+        root_stat: types.SimpleNamespace | None = None,
+        deadline: float | None = None,
+    ):
         calls: list[str] = []
         real_lookup = {str(key): value for key, value in tree.items()}
+        real_lstat = os.lstat
+        fake_root_stat = self._fake_root_stat() if root_stat is None else root_stat
 
         def fake_scandir(path):
             key = str(path)
@@ -9929,15 +9953,27 @@ class B12Fixup11HostAccountingTests(unittest.TestCase):
             value = real_lookup[key]
             if isinstance(value, Exception):
                 raise value
+            if callable(value) and not hasattr(value, "__iter__"):
+                return value()
             return iter(value)
 
-        with mock.patch.object(supervisor.os, "scandir", side_effect=fake_scandir):
-            return calls, supervisor._host_tree_usage(root)
+        def fake_lstat(path, *args, **kwargs):
+            if os.path.normpath(str(path)) == os.path.normpath(str(root)):
+                return fake_root_stat
+            return real_lstat(path, *args, **kwargs)
 
-    def test_f11_sparse_logical_size_alias_absent_empty_symlink_and_single_scan(self) -> None:
+        with mock.patch.object(supervisor.os, "scandir", side_effect=fake_scandir), mock.patch.object(
+            supervisor.os, "lstat", side_effect=fake_lstat
+        ):
+            return calls, supervisor._host_tree_usage(root, deadline=deadline)
+
+    def test_f13_owned_root_directory_symlink_hardlink_and_sparse_accounting(self) -> None:
         with tempfile.TemporaryDirectory() as raw:
             base = Path(raw)
             os.chmod(base, 0o700)
+
+            # Real sparse file: only allocated blocks of root, stage and file
+            # are charged, while the huge logical length is ignored.
             session = private_dir(base, "session")
             stage = private_dir(session, "stage")
             sparse = stage / "sparse.bin"
@@ -9947,28 +9983,61 @@ class B12Fixup11HostAccountingTests(unittest.TestCase):
             st = sparse.stat()
             self.assertEqual(st.st_size, supervisor.HOST_BOOTSTRAP_FILE_LIMIT + 1)
             self.assertLess(st.st_blocks * 512, supervisor.HOST_BOOTSTRAP_FILE_LIMIT)
+            independent = sum(
+                os.lstat(path).st_blocks * 512 for path in (session, stage, sparse)
+            )
             used = supervisor._host_tree_usage(session)
-            self.assertEqual(used, st.st_blocks * 512)
+            self.assertEqual(used, independent)
             self.assertLess(used, supervisor.HOST_BOOTSTRAP_AGGREGATE_LIMIT)
 
-            # Injected stat with a huge logical length still charges only
-            # allocated blocks through the shared scanner.
-            file_path = session / "state-file"
-            calls, injected = self._scan_with_tree(
-                session,
+            # Injected exact sum includes root, nested directory, symlink and
+            # regular file, deduplicates hardlinks and never stats the symlink
+            # target or follows it into another tree.
+            injected_root = private_dir(base, "injected")
+            tree_root = injected_root / "session"
+            tree_stage = tree_root / "stage"
+            tree_link = tree_root / "link"
+            tree_file = tree_stage / "file"
+            tree_alias = tree_stage / "alias"
+            calls, total = self._scan_with_tree(
+                tree_root,
                 {
-                    str(session): [
+                    str(tree_root): [
                         self._fake_entry(
-                            file_path,
-                            self._fake_stat(blocks=3, size=10 * 1024**3, ino=11),
-                        )
-                    ]
+                            tree_stage,
+                            self._fake_stat(
+                                mode=stat.S_IFDIR | 0o700, blocks=2, ino=2
+                            ),
+                        ),
+                        self._fake_entry(
+                            tree_root / "stage-alias",
+                            self._fake_stat(
+                                mode=stat.S_IFDIR | 0o700, blocks=2, ino=2
+                            ),
+                        ),
+                        self._fake_entry(
+                            tree_link,
+                            self._fake_stat(
+                                mode=stat.S_IFLNK | 0o777, blocks=3, ino=3
+                            ),
+                        ),
+                    ],
+                    str(tree_stage): [
+                        self._fake_entry(
+                            tree_file, self._fake_stat(blocks=4, ino=4)
+                        ),
+                        self._fake_entry(
+                            tree_alias,
+                            self._fake_stat(blocks=4, ino=4),
+                        ),
+                    ],
                 },
+                root_stat=self._fake_root_stat(blocks=1, ino=1),
             )
-            self.assertEqual(calls, [str(session)])
-            self.assertEqual(injected, 3 * 512)
+            self.assertEqual(calls, [str(tree_root), str(tree_stage)])
+            self.assertEqual(total, (1 + 2 + 3 + 4) * 512)
 
-            # Same-inode hardlinks are charged once.
+            # Same-inode hardlinks are charged once on the real filesystem.
             hard_root = private_dir(base, "hardlinks")
             first = hard_root / "first"
             second = hard_root / "second"
@@ -9976,18 +10045,30 @@ class B12Fixup11HostAccountingTests(unittest.TestCase):
             os.link(first, second)
             hard_stat = first.stat()
             hard_used = supervisor._host_tree_usage(hard_root)
-            self.assertEqual(hard_used, hard_stat.st_blocks * 512)
+            root_blocks = os.lstat(hard_root).st_blocks * 512
+            self.assertEqual(hard_used, root_blocks + hard_stat.st_blocks * 512)
             self.assertGreater(hard_used, 0)
-            self.assertLess(hard_used, hard_stat.st_blocks * 512 * 2)
+            self.assertLess(
+                hard_used,
+                root_blocks + hard_stat.st_blocks * 512 * 2,
+            )
 
-            # Non-following traversal ignores symlinks, including a link to a
-            # large sparse file outside the owned tree.
+            # A real owned symlink charges its own allocation and never the
+            # large sparse target outside the owned root.
             symlink_root = private_dir(base, "symlinks")
-            (symlink_root / "link").symlink_to(sparse)
-            self.assertEqual(supervisor._host_tree_usage(symlink_root), 0)
+            symlink = symlink_root / "link"
+            symlink.symlink_to(sparse)
+            symlink_info = os.lstat(symlink)
+            symlink_used = supervisor._host_tree_usage(symlink_root)
+            self.assertEqual(
+                symlink_used,
+                os.lstat(symlink_root).st_blocks * 512
+                + symlink_info.st_blocks * 512,
+            )
+            self.assertLess(symlink_used, st.st_blocks * 512 + 1024 * 1024)
 
-            # Absent and empty directories remain cheap; empty success scans
-            # the root exactly once with no second pass.
+            # Absent root stays cheap with no scan; an empty real root charges
+            # exactly its own lstat allocation with one empty scan.
             absent = base / "absent"
             with mock.patch.object(
                 supervisor.os,
@@ -10003,11 +10084,12 @@ class B12Fixup11HostAccountingTests(unittest.TestCase):
                 empty_scans.append(str(path))
                 return real_scandir(path)
 
+            empty_alloc = os.lstat(empty).st_blocks * 512
             with mock.patch.object(supervisor.os, "scandir", side_effect=counting_scandir):
-                self.assertEqual(supervisor._host_tree_usage(empty), 0)
+                self.assertEqual(supervisor._host_tree_usage(empty), empty_alloc)
             self.assertEqual(empty_scans, [str(empty)])
 
-    def test_f11_allocated_boundaries_safe_context_and_fail_closed_cases(self) -> None:
+    def test_f13_allocated_boundaries_metadata_validation_and_safe_context(self) -> None:
         ceiling = supervisor.HOST_BOOTSTRAP_AGGREGATE_LIMIT
         exact_blocks = ceiling // 512
         self.assertEqual(exact_blocks * 512, ceiling)
@@ -10018,29 +10100,34 @@ class B12Fixup11HostAccountingTests(unittest.TestCase):
             stage = root / "stage"
             secret = "SECRET-NAME-LEAK-42"
 
-            # Aggregate equality is admitted exactly at the retained reserve.
+            # Exact aggregate equality includes root and directory metadata.
             calls, total = self._scan_with_tree(
                 root,
                 {
                     str(root): [
                         self._fake_entry(
                             stage,
-                            self._fake_stat(mode=stat.S_IFDIR | 0o700, ino=1),
+                            self._fake_stat(
+                                mode=stat.S_IFDIR | 0o700, blocks=2, ino=2
+                            ),
                         )
                     ],
                     str(stage): [
                         self._fake_entry(
                             stage / secret,
-                            self._fake_stat(blocks=exact_blocks, ino=2),
+                            self._fake_stat(
+                                blocks=exact_blocks - 3, ino=3
+                            ),
                         )
                     ],
                 },
+                root_stat=self._fake_root_stat(blocks=1, ino=1),
             )
             self.assertEqual(calls, [str(root), str(stage)])
             self.assertEqual(total, ceiling)
 
-            # One allocated block above the aggregate fails in the offending
-            # safe top-level area and never discloses the path or filename.
+            # One allocated block over the including-metadata aggregate fails
+            # in the offending safe top-level area without disclosing paths.
             with self.assertRaises(supervisor.FixtureError) as caught:
                 self._scan_with_tree(
                     root,
@@ -10048,16 +10135,21 @@ class B12Fixup11HostAccountingTests(unittest.TestCase):
                         str(root): [
                             self._fake_entry(
                                 stage,
-                                self._fake_stat(mode=stat.S_IFDIR | 0o700, ino=1),
+                                self._fake_stat(
+                                    mode=stat.S_IFDIR | 0o700, blocks=2, ino=2
+                                ),
                             )
                         ],
                         str(stage): [
                             self._fake_entry(
                                 stage / secret,
-                                self._fake_stat(blocks=exact_blocks + 1, ino=2),
+                                self._fake_stat(
+                                    blocks=exact_blocks - 2, ino=3
+                                ),
                             )
                         ],
                     },
+                    root_stat=self._fake_root_stat(blocks=1, ino=1),
                 )
             exc = caught.exception
             self.assertEqual(exc.reason, "HOST_OUTPUT_BOUND")
@@ -10073,6 +10165,22 @@ class B12Fixup11HostAccountingTests(unittest.TestCase):
                 "reason=HOST_OUTPUT_BOUND",
             )
 
+            # The root allocation alone is checked before any directory scan.
+            with mock.patch.object(
+                supervisor.os,
+                "scandir",
+                side_effect=AssertionError("over-bound root must not be scanned"),
+            ), mock.patch.object(
+                supervisor.os,
+                "lstat",
+                return_value=self._fake_root_stat(blocks=exact_blocks + 1, ino=1),
+            ):
+                with self.assertRaises(supervisor.FixtureError) as root_caught:
+                    supervisor._host_tree_usage(root)
+            self.assertEqual(root_caught.exception.reason, "HOST_OUTPUT_BOUND")
+            self.assertIn("area=state", root_caught.exception.message)
+            self.assertIn(f"allocated={ceiling + 512}", root_caught.exception.message)
+
             def expect_failure(
                 entries: list,
                 *,
@@ -10080,15 +10188,14 @@ class B12Fixup11HostAccountingTests(unittest.TestCase):
                 area: str,
                 allocated: int,
                 expected_message: str,
-                deadline: float | None = None,
+                root_stat: types.SimpleNamespace | None = None,
             ) -> supervisor.FixtureError:
-                with mock.patch.object(
-                    supervisor.os,
-                    "scandir",
-                    side_effect=lambda _path: iter(entries),
-                ):
-                    with self.assertRaises(supervisor.FixtureError) as failure:
-                        supervisor._host_tree_usage(root, deadline=deadline)
+                with self.assertRaises(supervisor.FixtureError) as failure:
+                    self._scan_with_tree(
+                        root,
+                        {str(root): entries},
+                        root_stat=root_stat,
+                    )
                 error = failure.exception
                 self.assertEqual(error.reason, reason)
                 self.assertIn(expected_message, error.message)
@@ -10102,19 +10209,45 @@ class B12Fixup11HostAccountingTests(unittest.TestCase):
 
             # Invalid and overflowing allocation metadata fail closed without
             # returning a partial measurement.
-            for bad_blocks in (-1, True, "512"):
+            for bad_metadata in (
+                self._fake_stat(blocks=-1, ino=10),
+                self._fake_stat(blocks=True, ino=10),
+                self._fake_stat(blocks="512", ino=10),
+                self._fake_stat(blocks=1, dev=-1, ino=10),
+                self._fake_stat(blocks=1, dev=True, ino=10),
+                self._fake_stat(blocks=1, dev="100", ino=10),
+                self._fake_stat(blocks=1, ino=-1),
+                self._fake_stat(blocks=1, ino=True),
+                self._fake_stat(blocks=1, ino="10"),
+                types.SimpleNamespace(
+                    st_mode=stat.S_IFREG | 0o600,
+                    st_size=0,
+                    st_uid=os.geteuid(),
+                ),
+            ):
                 expect_failure(
                     [
                         self._fake_entry(
                             root / secret,
-                            self._fake_stat(blocks=bad_blocks, ino=10),
+                            bad_metadata,
                         )
                     ],
                     reason="MONITOR_LOST_ACCOUNTING",
                     area="state",
-                    allocated=0,
+                    allocated=512,
                     expected_message="allocation metadata is invalid",
                 )
+            expect_failure(
+                [],
+                reason="MONITOR_LOST_ACCOUNTING",
+                area="state",
+                allocated=0,
+                expected_message="allocation metadata is invalid",
+                root_stat=types.SimpleNamespace(
+                    st_mode=stat.S_IFDIR | 0o700,
+                    st_uid=os.geteuid(),
+                ),
+            )
             expect_failure(
                 [
                     self._fake_entry(
@@ -10124,7 +10257,7 @@ class B12Fixup11HostAccountingTests(unittest.TestCase):
                 ],
                 reason="MONITOR_LOST_ACCOUNTING",
                 area="state",
-                allocated=0,
+                allocated=512,
                 expected_message="allocated-byte accounting overflowed",
             )
             # Checked addition overflow preserves the already-seen total.
@@ -10144,11 +10277,12 @@ class B12Fixup11HostAccountingTests(unittest.TestCase):
                 ],
                 reason="MONITOR_LOST_ACCOUNTING",
                 area="state",
-                allocated=512,
+                allocated=1024,
                 expected_message="allocated-byte accounting overflowed",
             )
 
-            # Unaccountable file types and unowned entries are rejected.
+            # Unaccountable file types and unowned entries are rejected after
+            # the root charge without returning a partial PASS measurement.
             expect_failure(
                 [
                     self._fake_entry(
@@ -10158,7 +10292,7 @@ class B12Fixup11HostAccountingTests(unittest.TestCase):
                 ],
                 reason="MONITOR_LOST_ACCOUNTING",
                 area="state",
-                allocated=0,
+                allocated=512,
                 expected_message="unaccountable file type",
             )
             expect_failure(
@@ -10170,7 +10304,7 @@ class B12Fixup11HostAccountingTests(unittest.TestCase):
                 ],
                 reason="MONITOR_LOST_ACCOUNTING",
                 area="state",
-                allocated=0,
+                allocated=512,
                 expected_message="not owned by the current user",
             )
 
@@ -10179,13 +10313,15 @@ class B12Fixup11HostAccountingTests(unittest.TestCase):
             stage_entries = [
                 self._fake_entry(
                     stage,
-                    self._fake_stat(mode=stat.S_IFDIR | 0o700, ino=20),
+                    self._fake_stat(mode=stat.S_IFDIR | 0o700, blocks=2, ino=20),
                 )
             ]
+            stage_allocated = (1 + 2) * 512
 
             class FailingStatEntry:
                 def __init__(self, path: Path) -> None:
                     self.path = str(path)
+                    self.name = path.name
 
                 def stat(self, *, follow_symlinks: bool = True):
                     assert follow_symlinks is False
@@ -10193,61 +10329,415 @@ class B12Fixup11HostAccountingTests(unittest.TestCase):
 
             failing_stage_entries = [FailingStatEntry(stage / secret)]
 
-            def stat_failure_scandir(path):
-                if str(path) == str(root):
-                    return iter(stage_entries)
-                if str(path) == str(stage):
-                    return iter(failing_stage_entries)
-                raise AssertionError("unexpected scan")
-
-            with mock.patch.object(
-                supervisor.os, "scandir", side_effect=stat_failure_scandir
+            with mock.patch.object(supervisor.os, "scandir") as fake_scandir, mock.patch.object(
+                supervisor.os,
+                "lstat",
+                return_value=self._fake_root_stat(blocks=1, ino=1),
             ):
+                fake_scandir.side_effect = lambda path: (
+                    iter(stage_entries)
+                    if str(path) == str(root)
+                    else iter(failing_stage_entries)
+                )
                 with self.assertRaises(supervisor.FixtureError) as stat_failure:
                     supervisor._host_tree_usage(root)
             self.assertEqual(stat_failure.exception.reason, "MONITOR_LOST_ACCOUNTING")
             self.assertIn("area=stage", stat_failure.exception.message)
-            self.assertIn("allocated=0", stat_failure.exception.message)
+            self.assertIn(
+                f"allocated={stage_allocated}", stat_failure.exception.message
+            )
 
-            def stage_scandir(path):
-                if str(path) == str(root):
-                    return iter(stage_entries)
-                if str(path) == str(stage):
-                    raise OSError("injected traversal failure")
-                raise AssertionError("unexpected scan")
-
-            with mock.patch.object(
-                supervisor.os, "scandir", side_effect=stage_scandir
+            with mock.patch.object(supervisor.os, "scandir") as fake_scandir, mock.patch.object(
+                supervisor.os,
+                "lstat",
+                return_value=self._fake_root_stat(blocks=1, ino=1),
             ):
+                fake_scandir.side_effect = lambda path: (
+                    iter(stage_entries)
+                    if str(path) == str(root)
+                    else (_ for _ in ()).throw(OSError("injected traversal failure"))
+                )
                 with self.assertRaises(supervisor.FixtureError) as scan_failure:
                     supervisor._host_tree_usage(root)
             self.assertEqual(scan_failure.exception.reason, "MONITOR_LOST_ACCOUNTING")
             self.assertIn("area=stage", scan_failure.exception.message)
-            self.assertIn("allocated=0", scan_failure.exception.message)
+            self.assertIn(
+                f"allocated={stage_allocated}", scan_failure.exception.message
+            )
 
-            # Deadline refusal preserves the area and allocated bytes already
-            # observed, including when the deadline trips between entries.
+    def test_f13_bounded_traversal_deadline_iterator_closure_and_visit_ceiling(self) -> None:
+        self.assertEqual(supervisor.HOST_TREE_VISIT_LIMIT, 65_536)
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            os.chmod(base, 0o700)
+            root = private_dir(base, "session")
+
+            class ScriptedEntries:
+                def __init__(self, entries, *, on_next=None, on_close=None, on_exhaust=None):
+                    self.entries = list(entries)
+                    self.index = 0
+                    self.yielded = 0
+                    self.closed = False
+                    self.on_next = on_next
+                    self.on_close = on_close
+                    self.on_exhaust = on_exhaust
+
+                def __iter__(self):
+                    return self
+
+                def __next__(self):
+                    if self.index >= len(self.entries):
+                        if self.on_exhaust is not None:
+                            self.on_exhaust()
+                        raise StopIteration
+                    value = self.entries[self.index]
+                    self.index += 1
+                    self.yielded += 1
+                    if self.on_next is not None:
+                        self.on_next(self.index, value)
+                    if isinstance(value, BaseException):
+                        raise value
+                    return value
+
+                def close(self):
+                    self.closed = True
+                    if self.on_close is not None:
+                        self.on_close()
+
+            # A deadline that expires while obtaining an entry is observed
+            # immediately: no further entries are consumed and no stat occurs.
+            clock = {"now": 0.0}
+            stat_calls: list[str] = []
+            entry = self._fake_entry(
+                root / "first",
+                self._fake_stat(blocks=2, ino=2),
+                stats=stat_calls,
+            )
+            iterator = ScriptedEntries(
+                [entry, self._fake_entry(root / "two", self._fake_stat(ino=3)),
+                 self._fake_entry(root / "three", self._fake_stat(ino=4)),
+                 self._fake_entry(root / "four", self._fake_stat(ino=5))],
+                on_next=lambda index, _value: (
+                    clock.__setitem__("now", 2.0) if index == 1 else None
+                ),
+            )
+            with mock.patch.object(
+                supervisor.os, "scandir", side_effect=lambda _path: iterator
+            ), mock.patch.object(
+                supervisor.os, "lstat", return_value=self._fake_root_stat(blocks=1, ino=1)
+            ), mock.patch.object(
+                supervisor.time, "monotonic", side_effect=lambda: clock["now"]
+            ):
+                with self.assertRaises(supervisor.FixtureError) as late_entry:
+                    supervisor._host_tree_usage(root, deadline=1.0)
+            self.assertEqual(late_entry.exception.reason, "MONITOR_DEADLINE_MISSED")
+            self.assertIn("area=state", late_entry.exception.message)
+            self.assertIn("allocated=512", late_entry.exception.message)
+            self.assertEqual(iterator.yielded, 1)
+            self.assertTrue(iterator.closed)
+            self.assertEqual(stat_calls, [])
+
+            # A deadline expiring during entry metadata stops after that stat,
+            # before charging the entry, and closes the iterator.
+            clock = {"now": 0.0}
+            stat_calls = []
+
+            class ClockedStatEntry:
+                def __init__(self, path: Path, info) -> None:
+                    self.path = str(path)
+                    self.name = path.name
+                    self.info = info
+
+                def stat(self, *, follow_symlinks: bool = True):
+                    assert follow_symlinks is False
+                    stat_calls.append(self.name)
+                    clock["now"] = 2.0
+                    return self.info
+
+            iterator = ScriptedEntries(
+                [
+                    ClockedStatEntry(
+                        root / "slow",
+                        self._fake_stat(blocks=2, ino=9),
+                    )
+                ]
+            )
+            with mock.patch.object(
+                supervisor.os, "scandir", side_effect=lambda _path: iterator
+            ), mock.patch.object(
+                supervisor.os, "lstat", return_value=self._fake_root_stat(blocks=1, ino=1)
+            ), mock.patch.object(
+                supervisor.time, "monotonic", side_effect=lambda: clock["now"]
+            ):
+                with self.assertRaises(supervisor.FixtureError) as late_stat:
+                    supervisor._host_tree_usage(root, deadline=1.0)
+            self.assertEqual(late_stat.exception.reason, "MONITOR_DEADLINE_MISSED")
+            self.assertIn("area=state", late_stat.exception.message)
+            self.assertIn("allocated=512", late_stat.exception.message)
+            self.assertTrue(iterator.closed)
+            self.assertEqual(stat_calls, ["slow"])
+
+            # EOF is also checked against the deadline and closes the iterator.
+            clock = {"now": 0.0}
+            iterator = ScriptedEntries(
+                [], on_exhaust=lambda: clock.__setitem__("now", 2.0)
+            )
+            with mock.patch.object(
+                supervisor.os, "scandir", side_effect=lambda _path: iterator
+            ), mock.patch.object(
+                supervisor.os, "lstat", return_value=self._fake_root_stat(blocks=1, ino=1)
+            ), mock.patch.object(
+                supervisor.time, "monotonic", side_effect=lambda: clock["now"]
+            ):
+                with self.assertRaises(supervisor.FixtureError) as late_eof:
+                    supervisor._host_tree_usage(root, deadline=1.0)
+            self.assertEqual(late_eof.exception.reason, "MONITOR_DEADLINE_MISSED")
+            self.assertTrue(iterator.closed)
+            self.assertEqual(iterator.yielded, 0)
+
+            # Traversal errors close the iterator and report the current area.
+            inner = ScriptedEntries([OSError("injected child scan failure")])
+            outer = ScriptedEntries(
+                [
+                    self._fake_entry(
+                        root / "stage",
+                        self._fake_stat(
+                            mode=stat.S_IFDIR | 0o700, blocks=2, ino=22
+                        ),
+                    )
+                ]
+            )
+            with mock.patch.object(
+                supervisor.os,
+                "scandir",
+                side_effect=lambda path: outer if str(path) == str(root) else inner,
+            ), mock.patch.object(
+                supervisor.os, "lstat", return_value=self._fake_root_stat(blocks=1, ino=1)
+            ):
+                with self.assertRaises(supervisor.FixtureError) as inner_error:
+                    supervisor._host_tree_usage(root)
+            self.assertEqual(inner_error.exception.reason, "MONITOR_LOST_ACCOUNTING")
+            self.assertIn("area=stage", inner_error.exception.message)
+            self.assertIn("allocated=1536", inner_error.exception.message)
+            self.assertTrue(outer.closed)
+            self.assertTrue(inner.closed)
+
+            # Exact visit boundary (root plus two entries) succeeds; one more
+            # entry fails before its stat without charging or launching work.
+            entries = [
+                self._fake_entry(root / "a", self._fake_stat(blocks=2, ino=31)),
+                self._fake_entry(root / "b", self._fake_stat(blocks=3, ino=32)),
+            ]
+            iterator = ScriptedEntries(entries)
+            with mock.patch.object(supervisor, "HOST_TREE_VISIT_LIMIT", 3):
+                calls, total = self._scan_with_tree(
+                    root,
+                    {str(root): iterator},
+                    root_stat=self._fake_root_stat(blocks=1, ino=1),
+                )
+            self.assertEqual(calls, [str(root)])
+            self.assertEqual(total, (1 + 2 + 3) * 512)
+            self.assertEqual(iterator.yielded, 2)
+            self.assertTrue(iterator.closed)
+
+            stat_calls = []
             entries = [
                 self._fake_entry(
-                    root / "first",
-                    self._fake_stat(blocks=2, ino=30, dev=5),
+                    root / "a", self._fake_stat(blocks=2, ino=41), stats=stat_calls
                 ),
                 self._fake_entry(
-                    root / secret,
-                    self._fake_stat(blocks=3, ino=31, dev=5),
+                    root / "b", self._fake_stat(blocks=2, ino=42), stats=stat_calls
+                ),
+                self._fake_entry(
+                    root / "c", self._fake_stat(blocks=2, ino=43), stats=stat_calls
                 ),
             ]
-            with mock.patch.object(
-                supervisor.os, "scandir", side_effect=lambda _path: iter(entries)
+            iterator = ScriptedEntries(entries)
+            with mock.patch.object(supervisor, "HOST_TREE_VISIT_LIMIT", 3):
+                with self.assertRaises(supervisor.FixtureError) as bounded:
+                    self._scan_with_tree(
+                        root,
+                        {str(root): iterator},
+                        root_stat=self._fake_root_stat(blocks=1, ino=1),
+                    )
+            error = bounded.exception
+            self.assertEqual(error.reason, "MONITOR_LOST_ACCOUNTING")
+            self.assertIn("finite entry bound", error.message)
+            self.assertIn("area=state", error.message)
+            self.assertIn(f"allocated={(1 + 2 + 2) * 512}", error.message)
+            self.assertNotIn(str(root / "c"), error.message)
+            self.assertNotIn(str(base), error.message)
+            self.assertEqual(iterator.yielded, 3)
+            self.assertTrue(iterator.closed)
+            self.assertEqual(stat_calls, ["a", "b"])
+
+    def test_f13_stale_enumeration_streams_with_finite_ceiling(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            os.chmod(base, 0o700)
+            host = private_dir(base, "host")
+            stale = private_dir(host, "quervant-session-stale")
+            credential = stale / "provider-credentials.json"
+            credential.write_text("SECRET=synthetic\n", encoding="utf-8")
+            os.chmod(credential, 0o600)
+            unrelated = host / "unrelated"
+            unrelated.write_text("untouched", encoding="utf-8")
+
+            class LimitedEntries:
+                def __init__(self, entries):
+                    self.entries = list(entries)
+                    self.index = 0
+                    self.closed = False
+
+                def __iter__(self):
+                    return self
+
+                def __next__(self):
+                    if self.index >= len(self.entries):
+                        raise StopIteration
+                    value = self.entries[self.index]
+                    self.index += 1
+                    if isinstance(value, BaseException):
+                        raise value
+                    return value
+
+                def close(self):
+                    self.closed = True
+
+            real_entries = list(os.scandir(host))
+            self.assertGreaterEqual(len(real_entries), 2)
+            iterator = LimitedEntries(real_entries)
+            with mock.patch.dict(
+                os.environ, {"QUERVANT_FIXTURE_HOST_ROOT": str(host)}
             ), mock.patch.object(
-                supervisor.time, "monotonic", side_effect=[0.0, 0.0, 2.0]
+                supervisor.os, "scandir", return_value=iterator
+            ), mock.patch.object(
+                supervisor, "HOST_TREE_VISIT_LIMIT", 0
             ):
-                with self.assertRaises(supervisor.FixtureError) as deadline_error:
-                    supervisor._host_tree_usage(root, deadline=1.0)
-            self.assertEqual(deadline_error.exception.reason, "MONITOR_DEADLINE_MISSED")
-            self.assertIn("area=state", deadline_error.exception.message)
-            self.assertIn("allocated=1024", deadline_error.exception.message)
-            self.assertIn(f"ceiling={ceiling}", deadline_error.exception.message)
+                with self.assertRaises(supervisor.FixtureError) as caught:
+                    supervisor._scrub_stale_sessions()
+            self.assertEqual(caught.exception.reason, "STALE_SESSION_UNAVAILABLE")
+            self.assertIn("finite entry bound", caught.exception.message)
+            self.assertTrue(iterator.closed)
+            self.assertTrue(credential.exists())
+            self.assertEqual(unrelated.read_text(encoding="utf-8"), "untouched")
+
+            error_iterator = LimitedEntries([OSError("injected scan failure")])
+            with mock.patch.dict(
+                os.environ, {"QUERVANT_FIXTURE_HOST_ROOT": str(host)}
+            ), mock.patch.object(
+                supervisor.os, "scandir", return_value=error_iterator
+            ):
+                with self.assertRaises(supervisor.FixtureError) as scan_error:
+                    supervisor._scrub_stale_sessions()
+            self.assertEqual(scan_error.exception.reason, "STALE_SESSION_UNAVAILABLE")
+            self.assertTrue(error_iterator.closed)
+
+            # Pre-setup refusal terminates before creating a child or touching
+            # unrelated resources and publishes a non-PASS environment result.
+            integration_base = private_dir(base, "integration")
+            started = integration_base / "child-started"
+            child = _write_marker_child(integration_base, started)
+            with mock.patch.object(
+                supervisor, "_stale_session_root", return_value=host
+            ), mock.patch.object(supervisor, "HOST_TREE_VISIT_LIMIT", 0):
+                rc, art, _env, _stderr = _run_inprocess_supervisor(
+                    integration_base, [sys.executable, str(child)]
+                )
+            self.assertEqual(rc, 2)
+            self.assertFalse(started.exists())
+            self.assertTrue(credential.exists())
+            self.assertEqual(unrelated.read_text(encoding="utf-8"), "untouched")
+            result = read_result(art)
+            self.assertEqual(set(result), {"version", "outcome", "exit_code", "reason_code"})
+            self.assertEqual(result["version"], 1)
+            self.assertEqual(result["outcome"], "ENVIRONMENT_FAILURE")
+            self.assertEqual(result["exit_code"], 2)
+            self.assertEqual(result["reason_code"], "STALE_SESSION_UNAVAILABLE")
+            cases = json.loads((art / "cases.json").read_text(encoding="utf-8"))["cases"]
+            admission = next(c for c in cases if c["id"] == "fixture_admission")
+            self.assertEqual(admission["status"], "FAIL")
+            self.assertEqual(admission["error_code"], "STALE_SESSION_UNAVAILABLE")
+            self.assertEqual(admission["source"], "tests/fixture/supervisor.py")
+            self.assertNotIn(str(base), admission["context"])
+
+    def test_f13_traversal_limit_closes_admission_reaps_child_and_reports_safe_case(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            os.chmod(base, 0o700)
+            started = base / "started"
+            finished = base / "finished"
+            pid_file = base / "child.pid"
+            child = write_child_script(
+                base / "child.py",
+                f"""import json, os, sys, time
+from pathlib import Path
+sys.path.insert(0, os.environ["ROOT_QA"])
+from test_fixup_oracles import write_staged_pass
+stage = Path(os.environ["QUERVANT_FIXTURE_STAGE_DIR"])
+write_staged_pass(str(stage), [("case_one", "PASS")])
+for index in range(80):
+    (stage / f"owned-{{index:03d}}.bin").write_bytes(b"x" * 4096)
+Path(os.environ["CHILD_PID_FILE"]).write_text(str(os.getpid()), encoding="utf-8")
+Path(os.environ["CHILD_STARTED"]).write_text("started", encoding="utf-8")
+time.sleep(20)
+Path(os.environ["CHILD_FINISHED"]).write_text("after", encoding="utf-8")
+""",
+            )
+            with mock.patch.object(supervisor, "HOST_TREE_VISIT_LIMIT", 30):
+                rc, art, _env, stderr = _run_inprocess_supervisor(
+                    base,
+                    [sys.executable, str(child)],
+                    extra_env={
+                        "ROOT_QA": str(ROOT / "tests" / "qa"),
+                        "CHILD_STARTED": str(started),
+                        "CHILD_FINISHED": str(finished),
+                        "CHILD_PID_FILE": str(pid_file),
+                    },
+                )
+            self.assertEqual(rc, 2, stderr)
+            self.assertTrue(started.exists())
+            self.assertFalse(finished.exists())
+            pid = int(pid_file.read_text(encoding="utf-8"))
+            with self.assertRaises(ProcessLookupError):
+                os.kill(pid, 0)
+            result = read_result(art)
+            self.assertEqual(result["outcome"], "ENVIRONMENT_FAILURE")
+            self.assertEqual(result["exit_code"], 2)
+            self.assertEqual(result["reason_code"], "MONITOR_FAILED")
+            self.assertIn("MONITOR_FAILED: MONITOR_LOST_ACCOUNTING", stderr)
+            self.assertIn("finite entry bound", stderr)
+            self.assertNotIn(str(base), stderr)
+            self.assertNotIn("cleanup verified", stderr)
+            cases = json.loads((art / "cases.json").read_text(encoding="utf-8"))["cases"]
+            self.assertIn(("case_one", "PASS"), [(c["id"], c["status"]) for c in cases])
+            monitor_case = next(c for c in cases if c["id"] == "fixture_monitor")
+            self.assertEqual(monitor_case["status"], "FAIL")
+            self.assertEqual(monitor_case["error_code"], "MONITOR_LOST_ACCOUNTING")
+            self.assertEqual(monitor_case["source"], "tests/fixture/supervisor.py")
+            self.assertIn("area=stage", monitor_case["context"])
+            self.assertIn("reason=MONITOR_LOST_ACCOUNTING", monitor_case["context"])
+            self.assertNotIn(str(base), monitor_case["context"])
+            budget_lines = [
+                line for line in stderr.splitlines() if line.startswith("FIXTURE_BUDGET ")
+            ]
+            self.assertEqual(len(budget_lines), 1, stderr)
+            fields = {}
+            for token in budget_lines[0].split()[1:]:
+                if "=" in token:
+                    key, value = token.split("=", 1)
+                    fields[key] = value
+            self.assertEqual(fields["current"], "unknown")
+            self.assertEqual(fields["residual"], "unknown")
+            self.assertEqual(fields["residual_bound"], str(REVIEW10_BOUNDS["etcd"]))
+            sessions = list((base / "host").glob("quervant-session-*"))
+            self.assertTrue(sessions)
+            persisted = json.loads(
+                (sessions[0] / "session.json").read_text(encoding="utf-8")
+            )
+            self.assertTrue(persisted["admission_closed"])
+            self.assertTrue(persisted["monitor_failed"])
+            self.assertTrue(persisted["accounting_lost"])
 
     def test_f11_sparse_logical_file_in_stage_passes_supervisor(self) -> None:
         with tempfile.TemporaryDirectory() as raw:

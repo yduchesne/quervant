@@ -1794,15 +1794,24 @@ at most 67,108,864 bytes.  Reserves of 268,435,456 bytes for bounded host
 bootstrap/output/result publication, 536,870,912 for runtime bookkeeping and
 536,870,912 for replacement, shutdown and rounding are charged with checked
 arithmetic against the inclusive 20,000,000,000-byte ceiling.  Host session
-accounting charges checked allocated blocks (`st_blocks * 512`) for regular
-files under the private session tree, deduplicating hardlink identities and
-skipping symlinks without following them, against that single 268,435,456-byte
-host-session aggregate; it intentionally has no generic per-file logical-length
-cap, so a sparse or transient file whose allocated blocks keep the aggregate
-within its reserve is admitted.  Host accounting failures report only safe
-fixed context (owned top-level area `state`, `stage`, `work` or `other`,
-checked allocated bytes, aggregate ceiling and safe reason code) and fail
-closed.  Separately, the pinned etcd installer retains its own 64 MiB per-file
+accounting charges checked allocated blocks (`st_blocks * 512`) for the owned
+root, directories, regular files and symlinks under the private session tree,
+deduplicating owned inode identities and never following symlink targets,
+against that single 268,435,456-byte host-session aggregate; it intentionally
+has no generic per-file logical-length cap, so a sparse or transient file whose
+allocated blocks keep the aggregate within its reserve is admitted.  Each scan
+uses one directory iterator at a time with per-entry deadline checks and a
+finite 65,536 root-plus-entry visit ceiling, and stale-session enumeration uses
+the same incremental finite ceiling, failing closed with an environment error
+instead of treating an unbounded inventory as empty.  Host accounting failures
+report only safe fixed context (owned top-level area `state`, `stage`, `work`
+or `other`, checked allocated bytes, aggregate ceiling and safe reason code) and
+fail closed.  Real host test child helpers own one concurrent stderr drain with
+fixed 4 KiB reads retaining at most 64 KiB plus an overflow flag, join it within
+the five-second diagnostic deadline after every reap (abort-and-join on timeout)
+and move terminal `SelfChild` stdout into a concurrent discard drain; incomplete
+diagnostics remain visible in safe marker summaries and cannot turn a stop into
+success.  Separately, the pinned etcd installer retains its own 64 MiB per-file
 and 256 MiB aggregate logical transfer/extraction bounds before files enter the
 session.  The conservative
 between-sample bound is the checked sum of distinct enforced caps and reserves;
