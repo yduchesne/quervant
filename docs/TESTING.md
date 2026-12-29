@@ -1757,3 +1757,116 @@ etcd topology. Active is an admission record, not a cross-store generation
 vector, continuing readiness guarantee, or protection against out-of-band
 metadata deletion/rollback (D14 responsibility). No vector, query fan-out,
 external activation RPC, arbitrary S3 provider or timing claim is included.
+
+## D06-PRE-A0-A fixture capacity admission and shared reservation ledger
+
+`tests/fixture/` now contains the standalone admission contract consumed by
+later D06 fixture work. It is test tooling only: there is no qualification CLI
+and the existing `tests/qa/run_artifact.py`, `tests/etcd/run.sh`,
+`tests/distributed/run-publication.sh` and `tests/rustfs/run-d04.sh` runners and
+result protocols are unchanged.
+
+`tests/fixture/budget.py` defines immutable `Allocation`,
+`CompetingReservation`, `TargetScope` and `FixturePlan` records; host
+observation records `FilesystemIdentity`, `PathObservation`,
+`CgroupObservation` and `HostObservation`; and the typed `AdmissionError` with
+stable non-secret codes. `validate_plan()` requires one explicit nonnegative
+byte limit for every I1 category (`setup`, exactly three `etcd_members`,
+`provider_data`, `provider_writable_layers`, `workspaces`, `scratch`,
+`diagnostics`, `overlap`, `retry_retention` and `cleanup`), a non-empty
+`no_writer_reason` for any zero category, explicit `build`/`image`/`cache`
+reservations, process-memory, buffer and tmpfs-growth bounds, explicit
+prefix-closed target cgroup ancestors, and positive disk and memory safety
+margins. Alias references with one allocation ID count once only when their
+category, identity, bound and backing path are identical; changed identity or
+bound is refused. Every plan integer is validated in `0..2^64-1`, and checked
+addition/multiplication rejects overflow even at the Python boundary.
+
+The I1 fixture formula is the checked sum of unique allocation limits across the
+ten mandatory categories, including all three etcd members and explicit
+overlap, retry-retention and cleanup allowances; `total == 20_000_000_000`
+admits and any larger total returns `CAP_EXCEEDED` before a reservation write.
+Separate build/image/cache reservations are reported independently and never
+enter the fixture total, but they compete in filesystem headroom. The pure
+`calculate_envelope()` result exposes the fixture total, per-filesystem fixture
+bytes, separate competing bytes, total host-memory demand and the demand for
+each applicable cgroup. The D05 logical workspace charges are not treated as
+allocated bytes or RSS estimates.
+
+`RealHostReader` is the default probe and can be replaced only for deterministic
+QA through the `HostReader` protocol. Each planned backing directory is resolved
+to its real path, mount identity and `st_dev`, symlink/bind aliases sharing one
+device are grouped, and available bytes are computed with checked
+`f_bavail * f_frsize`. Missing paths, unreadable mount data, overlays without
+a verified host backing, unbound remote filesystems, changed identities,
+missing observations, inconsistent alias capacities and unknown values are
+refused without a reservation write. Remote provider allocations must name an
+explicit local host backing path rather than infer provider capacity from the
+client host. Host `MemAvailable` and every explicitly mapped cgroup v2
+`memory.max`/`memory.current` value are read in the same probe; a verified
+`max` cgroup is interpreted through the known host availability, never through
+an invented unlimited capacity, and an unverified unlimited value is refused.
+
+Admission requires a caller-supplied, canonical, owned, non-symlink private
+coordination directory (no group/other access) on a trusted local filesystem.
+It contains the private regular `budget-ledger.sqlite3` database; a missing or
+isolated directory, a symlinked/public database or a coordination path under
+`CODEGRINDER_CHECK_ARTIFACT_DIR` fails closed. `FixtureBudgetLedger.admit()`
+uses one SQLite `BEGIN IMMEDIATE` transaction with full synchronous commits and
+a finite busy timeout. Inside that transaction it validates ledger state, reads
+outstanding ledger charges, performs exactly one fresh host probe (including
+outstanding charge backing paths), checks headroom for the complete path and
+refuses on any shortfall or busy lock before inserting the owner row,
+per-allocation fixture charges and competing reservations atomically. Nested
+subreservations perform one ledger transaction and no host reprobe.
+
+Per filesystem, admission requires
+
+`new fixture bytes + new competing bytes + outstanding ledger bytes + disk safety margin <= available bytes`.
+
+For memory and each applicable cgroup it requires
+
+`process memory + buffers + tmpfs growth + outstanding owner memory + memory safety margin <= headroom`.
+
+Equality is admitted; one byte short returns `DISK_HEADROOM`,
+`MEMORY_HEADROOM` or `CGROUP_HEADROOM` as appropriate. A verified unlimited
+cgroup uses host availability as its effective headroom, so host memory remains
+the binding limit. Conservative double counting of outstanding charges or
+already consumed free space may reject a run but cannot over-admit it.
+
+Owner capabilities and distinct delegated child capabilities are generated with
+the standard-library `secrets` module and are never rendered in reprs, errors or
+runner output. A child may subreserve only a named allocation already in its
+parent's envelope, with identical identity and backing and bytes not exceeding
+the parent's remaining named charge; identical repeated child requests are
+idempotent and changed bounds or identity are refused. Child rows are excluded
+from global outstanding totals because all nested work spends the one root
+owner envelope.
+
+Owner states are `active -> sealed -> released`. Sealing is transactional and
+stops all new nested charges. Release first requires a verifier tied to the
+sealed owner and revision and receives the root resources, competing charges
+and all child records; it must establish joined children and absent owned
+resources. A rejecting, unavailable or stale proof retains every charge, and
+no PID- or time-based expiry exists. Only a successful revalidated proof marks
+the owner and descendants released so a later owner can reuse the capacity.
+Corrupt or ambiguous ledger rows are kept intact and fail closed with
+`LEDGER_CORRUPT`; interrupted or aborted transactions recover without partial
+rows. `validate_plan()`/`calculate_envelope()` cover the pure model, while the
+disposable-ledger QA cases in `tests/qa/test_fixture_budget.py` cover I1-I5,
+including exact/one-byte boundaries, aliases, cgroup fallback, cross-process
+serialization, child envelopes, failed release, process exit and transaction
+recovery.
+
+```sh
+python3 -m unittest discover -s tests/qa -p 'test_fixture_budget.py' -v
+```
+
+This admission ledger owns arithmetic and reservation charges only, not
+measured usage, mount/runtime enforcement, peak sampling, worker cleanup or
+real proof verification. Those trust and recovery boundaries remain with
+A0-B (physical limits and mount verification), A0-C (sampling and peak
+accounting), A0-D (worker cleanup and real release verifier) and A0 (runner
+integration). Capacity can change after preflight and noncooperating host
+writers need the later A0-B/A0-C controls; these deterministic tests do not
+claim that any real fixture run is bounded by its plan arithmetic alone.
