@@ -228,8 +228,51 @@ fn write_private(path: &Path, bytes: &[u8]) -> PathBuf {
 }
 
 fn free_port() -> u16 {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind free port");
-    listener.local_addr().unwrap().port()
+    static RESERVED: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<u16>>> =
+        std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+    for _ in 0..1024 {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind free port");
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let mut reserved = RESERVED.lock().expect("reserved port lock");
+        if reserved.insert(port) {
+            return port;
+        }
+    }
+    panic!("could not reserve a distinct free port");
+}
+
+#[test]
+fn free_port_reservations_are_unique_and_bindable() {
+    let ports: Vec<u16> = (0..64).map(|_| free_port()).collect();
+    let unique: std::collections::HashSet<u16> = ports.iter().copied().collect();
+    assert_eq!(unique.len(), ports.len());
+    let listeners: Vec<std::net::TcpListener> = ports
+        .iter()
+        .map(|port| {
+            std::net::TcpListener::bind(("127.0.0.1", *port))
+                .expect("reserved free port is bindable")
+        })
+        .collect();
+    assert_eq!(listeners.len(), ports.len());
+}
+
+async fn assert_probe_port_released(port: u16, context: &str) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        match tokio::net::TcpListener::bind(("127.0.0.1", port)).await {
+            Ok(listener) => {
+                drop(listener);
+                return;
+            }
+            Err(error) => {
+                if tokio::time::Instant::now() >= deadline {
+                    panic!("{context}: {error}");
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+    }
 }
 
 fn host_binary(name: &str, env_name: &str) -> PathBuf {
@@ -731,9 +774,40 @@ impl Drop for ChildStderrDrain {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChildDiscardOutcome {
+    Eof,
+    ReadError,
+    TimedOut,
+    TaskFailed,
+    MissingReader,
+}
+
+impl ChildDiscardOutcome {
+    fn complete(self) -> bool {
+        self == Self::Eof
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Eof => "eof",
+            Self::ReadError => "read_error",
+            Self::TimedOut => "timed_out",
+            Self::TaskFailed => "task_failed",
+            Self::MissingReader => "missing_reader",
+        }
+    }
+}
+
+impl std::fmt::Display for ChildDiscardOutcome {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.label())
+    }
+}
+
 #[derive(Debug)]
 struct ChildDiscardDrain {
-    task: Option<tokio::task::JoinHandle<()>>,
+    task: Option<tokio::task::JoinHandle<ChildDiscardOutcome>>,
 }
 
 impl ChildDiscardDrain {
@@ -748,7 +822,8 @@ impl ChildDiscardDrain {
             let mut chunk = [0u8; 4096];
             loop {
                 match reader.read(&mut chunk).await {
-                    Ok(0) | Err(_) => break,
+                    Ok(0) => return ChildDiscardOutcome::Eof,
+                    Err(_) => return ChildDiscardOutcome::ReadError,
                     Ok(_) => {}
                 }
             }
@@ -756,14 +831,17 @@ impl ChildDiscardDrain {
         Self { task: Some(task) }
     }
 
-    async fn finish(&mut self, deadline: tokio::time::Instant) {
-        if let Some(mut handle) = self.task.take() {
-            match tokio::time::timeout_at(deadline, &mut handle).await {
-                Ok(_) => {}
-                Err(_) => {
-                    handle.abort();
-                    let _ = handle.await;
-                }
+    async fn finish(&mut self, deadline: tokio::time::Instant) -> ChildDiscardOutcome {
+        let Some(mut handle) = self.task.take() else {
+            return ChildDiscardOutcome::MissingReader;
+        };
+        match tokio::time::timeout_at(deadline, &mut handle).await {
+            Ok(Ok(outcome)) => outcome,
+            Ok(Err(_)) => ChildDiscardOutcome::TaskFailed,
+            Err(_) => {
+                handle.abort();
+                let _ = handle.await;
+                ChildDiscardOutcome::TimedOut
             }
         }
     }
@@ -853,6 +931,7 @@ struct HostStopResult {
     readiness: &'static str,
     signal_sent: bool,
     failed: bool,
+    stdout: ChildDiscardOutcome,
     diagnostics_summary: Option<String>,
 }
 
@@ -870,8 +949,20 @@ impl HostStopResult {
             readiness,
             signal_sent,
             failed,
+            stdout: ChildDiscardOutcome::Eof,
             diagnostics_summary: None,
         }
+    }
+
+    fn apply_stdout(&mut self, outcome: ChildDiscardOutcome) {
+        if !outcome.complete() {
+            self.failed = true;
+        }
+        self.stdout = outcome;
+    }
+
+    fn stdout_complete(&self) -> bool {
+        self.stdout.complete()
     }
 
     fn apply_diagnostics(&mut self, diagnostics: &ChildDiagnostics) {
@@ -887,11 +978,12 @@ impl HostStopResult {
 
     fn safe_summary(&self) -> String {
         let base = format!(
-            "reason={} {} signal_sent={} readiness={}",
+            "reason={} {} signal_sent={} readiness={} stdout={}",
             self.reason,
             describe_exit_status(self.status),
             self.signal_sent,
-            self.readiness
+            self.readiness,
+            self.stdout
         );
         match &self.diagnostics_summary {
             Some(summary) => format!("{base} stderr={summary}"),
@@ -1342,6 +1434,17 @@ impl SelfChild {
 
     async fn terminal_stop(mut self) -> (HostStopResult, ChildDiagnostics) {
         let stdout_reader = self.stdout.take().map(BoundedFrameReader::into_inner);
+        self.terminal_stop_with_stdout_reader(stdout_reader).await
+    }
+
+    async fn terminal_stop_with_stdout_reader<R>(
+        mut self,
+        stdout_reader: Option<R>,
+    ) -> (HostStopResult, ChildDiagnostics)
+    where
+        R: AsyncRead + Unpin + Send + 'static,
+    {
+        let _ = self.stdout.take();
         let mut stdout_drain = ChildDiscardDrain::spawn(stdout_reader);
         let pid = self.pid();
         let signal_sent = rustix::process::kill_process(
@@ -1357,16 +1460,17 @@ impl SelfChild {
                 (status, "graceful_wait_timed_out", true)
             };
         let deadline = tokio::time::Instant::now() + CHILD_STDERR_TIMEOUT;
-        let (diagnostics, ()) =
+        let (diagnostics, stdout_outcome) =
             tokio::join!(self.stderr.finish(deadline), stdout_drain.finish(deadline));
         let mut result = HostStopResult::new(status, reason, "terminal", signal_sent, failed);
+        result.apply_stdout(stdout_outcome);
         result.apply_diagnostics(&diagnostics);
         (result, diagnostics)
     }
 
     async fn stop_graceful(self) -> HostStopResult {
         let (result, diagnostics) = self.terminal_stop().await;
-        if !diagnostics.complete() {
+        if !diagnostics.complete() || !result.stdout_complete() {
             eprintln!(
                 "self child stop diagnostics incomplete: {}",
                 result.safe_summary()
@@ -3500,10 +3604,7 @@ async fn host_real_r04_coordinator_restart_requires_fresh_probes() {
         .stop_with_timeout(Duration::from_secs(5))
         .await
         .expect("probe listener normal stop");
-    let rebound = tokio::net::TcpListener::bind(("127.0.0.1", node_port))
-        .await
-        .expect("probe listener port released for reuse");
-    drop(rebound);
+    assert_probe_port_released(node_port, "probe listener port released for reuse").await;
     rig.finish().await;
 }
 
@@ -3566,10 +3667,7 @@ async fn r04_probe_listener_stop_propagates_panic_and_reaps_delayed_cancel() {
         .await
         .expect("normal probe listener stop");
     drop(stream);
-    let rebound = tokio::net::TcpListener::bind(("127.0.0.1", port))
-        .await
-        .expect("normal probe listener port released");
-    drop(rebound);
+    assert_probe_port_released(port, "normal probe listener port released").await;
 
     let panic_port = free_port();
     let panicking = ProbeRefusalListener::start_with_options(
@@ -3596,10 +3694,7 @@ async fn r04_probe_listener_stop_propagates_panic_and_reaps_delayed_cancel() {
         error.contains("panic") && error.contains("last_event=Panicked"),
         "{error}"
     );
-    let rebound = tokio::net::TcpListener::bind(("127.0.0.1", panic_port))
-        .await
-        .expect("panicking probe listener port released");
-    drop(rebound);
+    assert_probe_port_released(panic_port, "panicking probe listener port released").await;
 
     let delayed_port = free_port();
     let delayed = ProbeRefusalListener::start_with_options(
@@ -3618,10 +3713,11 @@ async fn r04_probe_listener_stop_propagates_panic_and_reaps_delayed_cancel() {
         error.contains("timed out") && error.contains("aborted and reaped"),
         "{error}"
     );
-    let rebound = tokio::net::TcpListener::bind(("127.0.0.1", delayed_port))
-        .await
-        .expect("delayed probe listener port released after reap");
-    drop(rebound);
+    assert_probe_port_released(
+        delayed_port,
+        "delayed probe listener port released after reap",
+    )
+    .await;
 }
 
 fn endpoint_host_port(endpoint: &str) -> (String, u16) {
@@ -12468,6 +12564,14 @@ async fn self_child_bounded_io_positive_and_oversized_frames() {
     .expect("positive child wait outer guard")
     .expect("positive child exit");
     assert!(status.success());
+    let eof = tokio::time::timeout(
+        Duration::from_secs(2),
+        child.next_prefixed_line_result("QVEOF", Duration::from_secs(2)),
+    )
+    .await
+    .expect("positive child stdout EOF outer guard")
+    .expect_err("positive raw-status child must reach stdout EOF");
+    assert!(eof.contains("child stdout closed before QVEOF"), "{eof}");
     let diagnostics = child.read_stderr().await;
     assert!(diagnostics.complete());
     assert_eq!(diagnostics.require_complete("positive child stderr"), "");
@@ -13410,8 +13514,210 @@ while True:
         "terminal stdout drain stop failed: {}",
         stop.safe_summary()
     );
+    assert_eq!(stop.status.code(), Some(0));
+    let summary = stop.safe_summary();
+    assert!(summary.contains("stdout=eof"), "{summary}");
+    assert!(summary.contains("stderr=status=complete"), "{summary}");
     assert!(post.exists(), "terminal stdout post-write marker missing");
     assert!(!Path::new(&format!("/proc/{pid}/status")).exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn self_child_terminal_stdout_held_writer_times_out_and_fails_stop() {
+    use std::io::Write;
+
+    let (reader, writer) = tokio::net::UnixStream::pair().expect("unix socket pair");
+    let reader_std = reader.into_std().expect("unix stream into std");
+    let reader_std_child = std::process::ChildStdout::from(std::os::fd::OwnedFd::from(reader_std));
+    let tokio_stdout =
+        tokio::process::ChildStdout::from_std(reader_std_child).expect("adopt child stdout reader");
+    let writer_std = writer.into_std().expect("unix stream into std");
+    let child_writer = writer_std.try_clone().expect("clone child writer");
+    let holder_writer = writer_std.try_clone().expect("clone holder writer");
+    let child_fd: std::os::fd::OwnedFd = child_writer.into();
+    let holder_fd: std::os::fd::OwnedFd = holder_writer.into();
+
+    let mut holder_command = tokio::process::Command::new("/usr/bin/python3");
+    holder_command
+        .arg("-c")
+        .arg("import time; time.sleep(30)")
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(holder_fd))
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    let mut holder = holder_command.spawn().expect("spawn bounded stdout holder");
+    let holder_pid = holder.id().expect("holder pid");
+
+    let mut command = tokio::process::Command::new("/bin/sh");
+    command
+        .arg("-c")
+        .arg("printf 'HOST_CONTROL_FATAL\\n' >&2; exit 0")
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(child_fd))
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let mut runtime_child = command
+        .spawn()
+        .expect("spawn direct child behind held stdout");
+    let stdin = runtime_child.stdin.take();
+    let stderr = runtime_child.stderr.take();
+    let child = SelfChild {
+        child: runtime_child,
+        stdout: Some(BoundedFrameReader::new(
+            BufReader::new(tokio_stdout),
+            MAX_SELF_CHILD_FRAME_BYTES,
+        )),
+        stdin,
+        stderr: ChildStderrDrain::spawn(stderr),
+    };
+    let child_pid = child.pid();
+    wait_for_test_zombie(child_pid, Duration::from_secs(5)).await;
+    assert!(
+        Path::new(&format!("/proc/{holder_pid}/status")).exists(),
+        "stdout holder must be live before finalization"
+    );
+    let (stop, diagnostics) =
+        tokio::time::timeout(Duration::from_secs(8), child.stop_graceful_with_stderr())
+            .await
+            .expect("held stdout terminal stop exceeded outer guard");
+    assert_eq!(stop.status.code(), Some(0));
+    assert!(diagnostics.complete(), "{}", diagnostics.safe_summary());
+    assert!(diagnostics.text.contains("HOST_CONTROL_FATAL"));
+    assert!(
+        !Path::new(&format!("/proc/{child_pid}/status")).exists(),
+        "direct child must be reaped"
+    );
+    assert!(
+        Path::new(&format!("/proc/{holder_pid}/status")).exists(),
+        "stdout holder must remain live through finalization"
+    );
+    assert!(
+        !stop.success(),
+        "held stdout drain must not report success: {}",
+        stop.safe_summary()
+    );
+    let summary = stop.safe_summary();
+    assert!(summary.contains("stdout=timed_out"), "{summary}");
+    assert!(summary.contains("exit_code=0"), "{summary}");
+    assert!(summary.contains("stderr=status=complete"), "{summary}");
+    assert!(summary.contains("HOST_CONTROL_FATAL"), "{summary}");
+    assert!(summary.len() < 256, "{summary}");
+
+    let _ = holder.start_kill();
+    let holder_status = tokio::time::timeout(Duration::from_secs(3), holder.wait())
+        .await
+        .expect("holder reap outer guard")
+        .expect("holder reap");
+    assert!(!holder_status.success());
+    assert!(
+        !Path::new(&format!("/proc/{holder_pid}/status")).exists(),
+        "stdout holder must be cleaned by exact pid"
+    );
+    let write = (&writer_std).write_all(b"x");
+    let error = write.expect_err("aborted terminal stdout drain must leave no detached reader");
+    assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
+}
+
+#[cfg(unix)]
+struct FailingStdoutReader;
+
+#[cfg(unix)]
+impl AsyncRead for FailingStdoutReader {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+        _buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Err(std::io::Error::other("synthetic stdout read failure")))
+    }
+}
+
+#[cfg(unix)]
+struct PanickingStdoutReader;
+
+#[cfg(unix)]
+impl AsyncRead for PanickingStdoutReader {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+        _buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        panic!("synthetic stdout task failure")
+    }
+}
+
+#[cfg(unix)]
+async fn spawn_exited_self_child_with_terminal_stderr() -> (SelfChild, u32) {
+    let mut command = tokio::process::Command::new("/bin/sh");
+    command
+        .arg("-c")
+        .arg("printf 'HOST_CONTROL_FATAL\\n' >&2; exit 0")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let runtime_child = command.spawn().expect("spawn exited terminal self child");
+    let child = SelfChild::from_child(runtime_child);
+    let pid = child.pid();
+    wait_for_test_zombie(pid, Duration::from_secs(5)).await;
+    (child, pid)
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn self_child_terminal_stdout_error_task_and_missing_outcomes_fail_stop() {
+    for (label, expected) in [
+        ("read", "read_error"),
+        ("task", "task_failed"),
+        ("missing", "missing_reader"),
+    ] {
+        let (child, pid) = spawn_exited_self_child_with_terminal_stderr().await;
+        let (stop, diagnostics) = match label {
+            "read" => {
+                child
+                    .terminal_stop_with_stdout_reader(Some(FailingStdoutReader))
+                    .await
+            }
+            "task" => {
+                child
+                    .terminal_stop_with_stdout_reader(Some(PanickingStdoutReader))
+                    .await
+            }
+            _ => {
+                child
+                    .terminal_stop_with_stdout_reader(None::<FailingStdoutReader>)
+                    .await
+            }
+        };
+        assert_eq!(stop.status.code(), Some(0), "{label}");
+        assert!(
+            diagnostics.complete(),
+            "{label}: {}",
+            diagnostics.safe_summary()
+        );
+        assert!(diagnostics.text.contains("HOST_CONTROL_FATAL"), "{label}");
+        assert!(
+            !stop.success(),
+            "{label} stdout outcome must fail stop: {}",
+            stop.safe_summary()
+        );
+        let summary = stop.safe_summary();
+        assert!(
+            summary.contains(&format!("stdout={expected}")),
+            "{label}: {summary}"
+        );
+        assert!(
+            summary.contains("stderr=status=complete") && summary.contains("HOST_CONTROL_FATAL"),
+            "{label}: {summary}"
+        );
+        assert!(!summary.contains("synthetic"), "{label}: {summary}");
+        assert!(summary.len() < 256, "{label}: {summary}");
+        assert!(
+            !Path::new(&format!("/proc/{pid}/status")).exists(),
+            "{label}: direct child must be reaped"
+        );
+    }
 }
 
 #[cfg(unix)]

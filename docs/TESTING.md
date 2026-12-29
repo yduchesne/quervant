@@ -1373,17 +1373,21 @@ are bounded to 32 lines of at most 4,096 bytes each, discard response lines for
 on a 33rd line as `CHILD_RESPONSE_OVER_BUDGET`, and parent command/refresh
 diagnostics render only an allowlisted command verb and a fixed category.
 
-Directly journaled runners use `CODEGRINDER_CHECK_ARTIFACT_DIR` when supplied:
-they validate it as an owned private directory, write sanitized per-case
-evidence to `cases.json` and an exact four-field `result.json` through a
+Directly journaled runners test `CODEGRINDER_CHECK_ARTIFACT_DIR` presence first:
+when present it must be a nonempty owned private directory and takes priority
+over staged or argument artifact paths, while an empty or unsafe present value
+fails before fixture launch without writing elsewhere. They write sanitized
+per-case evidence to `cases.json` and an exact four-field `result.json` through a
 mode-0600 temporary regular file with `fsync`, atomic no-replace link, temporary
 unlink and final single-link regular-file/schema verification. Earlier evidence
-is never overwritten. Without the variable the runners retain a private
-temporary workspace/result and remove it on exit. Synthetic QA children construct
-a private environment copy with `CODEGRINDER_CHECK_ARTIFACT_DIR` removed rather
-than forwarding the parent check's directory. The combined publication runner
-invokes its RustFS child without forwarding that variable, so the child uses its
-own private standalone output and cannot overwrite the parent result. Every
+is never overwritten. Without the variable the runners retain the existing
+nested stage/argument routing and private standalone temporary workspace/result,
+removing the standalone directory after result publication. Synthetic QA
+children construct a private environment copy with
+`CODEGRINDER_CHECK_ARTIFACT_DIR` removed rather than forwarding the parent
+check's directory. The combined publication runner invokes its RustFS child
+without forwarding that variable, so the child uses its own private delegated
+artifact directory and cannot overwrite the parent result. Every
 delegated mode, including `--integration-smoke`, requires a readable private
 child `cases.json` and compares the validated rows in one pass against that
 mode's complete expected case roster (1 integration, 1 authority, 1 authority
@@ -1777,7 +1781,25 @@ unexpectedly-dead sampler states while the child runs and during teardown; a
 late wake or missed completion records `MONITOR_DEADLINE_MISSED` once, persists
 closed admission and accounting loss in the private session state before
 signaling the child, cancels and reaps the owned child and in-flight runtime
-clients, and prevents the next case.  Every producer boundary (`phase`, `start`,
+clients, and prevents the next case.  At its owned-child signal boundary the
+owner records one causal stop observation: a successful signal sent during an
+established monitor failure is monitor-caused cancellation, an independently
+forwarded TERM/INT is recorded separately before forwarding, and conflicting
+or unproven causes stay ambiguous.  Stage validation and process-exit matching
+still precede any child verdict.  A matching staged `UNKNOWN`/`INTERRUPTED`
+becomes `ENVIRONMENT_FAILURE` (`MONITOR_FAILED`, exit 2) only when
+monitor-caused child cancellation was recorded; an independently signaled or
+ambiguous interruption retains `UNKNOWN`/`INTERRUPTED` (exit 3), even if
+monitor loss is observed later during teardown.  Matching staged
+`TEST_FAILURE` and unrelated child `ENVIRONMENT_FAILURE` verdicts keep their
+outcome and reason while monitor or cleanup failures are appended as separate
+cases; invalid, mismatched or missing stage evidence never becomes PASS or a
+proven test failure, and monitor loss with missing stage evidence stays
+fail-closed.  Sanitized `fixture_interruption`, `fixture_monitor` and
+`fixture_cleanup`/session/descendant cases remain distinct without duplicate
+IDs, and a missed deadline reports only allowlisted phase and observation state
+(`idle`, `waiting` or `in_flight`) context rather than paths or arbitrary
+labels.  Every producer boundary (`phase`, `start`,
 `attach-provider`, worker execution, Cargo worker dispatch and supervised shell
 commands) validates the same admission state under the short session lock and
 creates its process before releasing the lock; a process created before closure
@@ -1809,9 +1831,13 @@ or `other`, checked allocated bytes, aggregate ceiling and safe reason code) and
 fail closed.  Real host test child helpers own one concurrent stderr drain with
 fixed 4 KiB reads retaining at most 64 KiB plus an overflow flag, join it within
 the five-second diagnostic deadline after every reap (abort-and-join on timeout)
-and move terminal `SelfChild` stdout into a concurrent discard drain; incomplete
-diagnostics remain visible in safe marker summaries and cannot turn a stop into
-success.  Separately, the pinned etcd installer retains its own 64 MiB per-file
+and move terminal `SelfChild` stdout into a concurrent discard drain with a
+checked outcome (`eof`, `read_error`, `timed_out`, `task_failed`,
+`missing_reader`). Only EOF is complete; every other outcome marks the stop
+result failed, stdout and stderr outcomes remain visible in bounded safe marker
+summaries and cannot turn a stop into success, and raw `wait_timeout` probes
+assert stdout EOF plus complete stderr before treating an isolated child as
+fully observed.  Separately, the pinned etcd installer retains its own 64 MiB per-file
 and 256 MiB aggregate logical transfer/extraction bounds before files enter the
 session.  The conservative
 between-sample bound is the checked sum of distinct enforced caps and reserves;

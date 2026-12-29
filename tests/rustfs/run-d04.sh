@@ -842,7 +842,19 @@ if [[ -n "${QUERVANT_FIXTURE_ACTIVE:-}" && "${QUERVANT_FIXTURE_LEGACY_EXTERNAL:-
   fixture_supervised=1
 fi
 stage_dir="${QUERVANT_FIXTURE_STAGE_DIR:-}"
-if [[ "$fixture_supervised" == "1" && -n "$child_artifact_arg" ]]; then
+if [[ -n "${CODEGRINDER_CHECK_ARTIFACT_DIR+x}" ]]; then
+  artifact_dir="${CODEGRINDER_CHECK_ARTIFACT_DIR}"
+  if [[ -z "$artifact_dir" ]]; then
+    cleanup_artifact_temp
+    printf '[rustfs-d04] ERROR: CODEGRINDER_CHECK_ARTIFACT_DIR is set but empty\n' >&2
+    exit 2
+  fi
+  if ! python3 "${REPO_ROOT}/tests/qa/run_artifact.py" validate-dir "$artifact_dir"; then
+    cleanup_artifact_temp
+    printf '[rustfs-d04] ERROR: CODEGRINDER_CHECK_ARTIFACT_DIR is not an owned private directory\n' >&2
+    exit 2
+  fi
+elif [[ "$fixture_supervised" == "1" && -n "$child_artifact_arg" ]]; then
   artifact_dir="$child_artifact_arg"
   if ! python3 "${REPO_ROOT}/tests/qa/run_artifact.py" validate-dir "$artifact_dir"; then
     cleanup_artifact_temp
@@ -854,13 +866,6 @@ elif [[ "$fixture_supervised" == "1" && -n "$stage_dir" ]]; then
   if ! python3 "${REPO_ROOT}/tests/qa/run_artifact.py" validate-dir "$artifact_dir"; then
     cleanup_artifact_temp
     printf '[rustfs-d04] ERROR: staged artifact directory is not private\n' >&2
-    exit 2
-  fi
-elif [[ -n "${CODEGRINDER_CHECK_ARTIFACT_DIR:-}" ]]; then
-  artifact_dir="${CODEGRINDER_CHECK_ARTIFACT_DIR}"
-  if ! python3 "${REPO_ROOT}/tests/qa/run_artifact.py" validate-dir "$artifact_dir"; then
-    cleanup_artifact_temp
-    printf '[rustfs-d04] ERROR: CODEGRINDER_CHECK_ARTIFACT_DIR is not an owned private directory\n' >&2
     exit 2
   fi
 elif [[ -n "$child_artifact_arg" ]]; then

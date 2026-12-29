@@ -2899,6 +2899,28 @@ class _SessionPeakTracker:
             return self._peak
 
 
+MONITOR_PHASE_LABELS = frozenset(
+    {"startup", "periodic", "phase", "teardown", "post-cleanup"}
+)
+MONITOR_OBSERVATION_STATES = frozenset({"idle", "waiting", "in_flight"})
+
+
+def _monitor_deadline_context(
+    phase_label: str | None, observation_state: str
+) -> str:
+    phase = (
+        phase_label
+        if isinstance(phase_label, str) and phase_label in MONITOR_PHASE_LABELS
+        else "other"
+    )
+    state = (
+        observation_state
+        if observation_state in MONITOR_OBSERVATION_STATES
+        else "idle"
+    )
+    return f"phase={phase} state={state} reason=MONITOR_DEADLINE_MISSED"
+
+
 class StateMonitor:
     """Bounded single-thread sampler with anchor-derived fixed deadlines."""
 
@@ -2954,6 +2976,27 @@ class StateMonitor:
         self._sample_waiting = False
         self._waiting_deadline: float | None = None
         self._waiting_label: str | None = None
+        self._last_phase: str | None = None
+
+    @staticmethod
+    def _safe_phase_label(label: str | None) -> str | None:
+        if isinstance(label, str) and label in MONITOR_PHASE_LABELS:
+            return label
+        return None
+
+    def _deadline_context_locked(self) -> str:
+        if self._sample_in_flight:
+            return _monitor_deadline_context(self._sample_label, "in_flight")
+        if self._sample_waiting:
+            return _monitor_deadline_context(self._waiting_label, "waiting")
+        return _monitor_deadline_context(self._last_phase, "idle")
+
+    def _deadline_error_locked(self) -> FixtureError:
+        return FixtureError(
+            "MONITOR_DEADLINE_MISSED",
+            "fixture monitor missed its sampling deadline",
+            context=self._deadline_context_locked(),
+        )
 
     def _effective_deadline_locked(self) -> float | None:
         if self._next_deadline is None:
@@ -3017,16 +3060,10 @@ class StateMonitor:
             now = self._clock()
             if self._sample_in_flight:
                 if self._sample_deadline is not None and now > self._sample_deadline:
-                    failure = FixtureError(
-                        "MONITOR_DEADLINE_MISSED",
-                        "fixture monitor missed its sampling deadline",
-                    )
+                    failure = self._deadline_error_locked()
             if failure is None and self._sample_waiting:
                 if self._waiting_deadline is not None and now > self._waiting_deadline:
-                    failure = FixtureError(
-                        "MONITOR_DEADLINE_MISSED",
-                        "fixture monitor missed its sampling deadline",
-                    )
+                    failure = self._deadline_error_locked()
             if failure is None and not self._stop.is_set():
                 thread = self._thread
                 if thread is not None and not thread.is_alive():
@@ -3039,10 +3076,7 @@ class StateMonitor:
                     if now > self._next_deadline or (
                         effective is not None and now > effective
                     ):
-                        failure = FixtureError(
-                            "MONITOR_DEADLINE_MISSED",
-                            "fixture monitor missed its sampling deadline",
-                        )
+                        failure = self._deadline_error_locked()
         if failure is not None:
             self._record_failure(failure)
 
@@ -3091,6 +3125,9 @@ class StateMonitor:
                     effective = min(effective, deadline)
             elif deadline is not None:
                 effective = deadline
+            safe_phase = self._safe_phase_label(label)
+            if safe_phase is not None:
+                self._last_phase = safe_phase
             self._sample_waiting = True
             self._waiting_deadline = effective
             self._waiting_label = label
@@ -3132,6 +3169,7 @@ class StateMonitor:
                         pending_failure = FixtureError(
                             "MONITOR_DEADLINE_MISSED",
                             "fixture monitor missed its sampling deadline",
+                            context=_monitor_deadline_context(label, "waiting"),
                         )
                     else:
                         self._sample_in_flight = True
@@ -3154,6 +3192,7 @@ class StateMonitor:
                         raise FixtureError(
                             "MONITOR_DEADLINE_MISSED",
                             "fixture monitor missed its sampling deadline",
+                            context=_monitor_deadline_context(label, "in_flight"),
                         )
                     snapshot = self._normalize_usage(raw)
                     shared_peak: int | None = None
@@ -3164,6 +3203,7 @@ class StateMonitor:
                             raise FixtureError(
                                 "MONITOR_DEADLINE_MISSED",
                                 "fixture monitor missed its sampling deadline",
+                                context=_monitor_deadline_context(label, "in_flight"),
                             )
                     with self._lock:
                         previous_peak = (
@@ -3210,7 +3250,37 @@ class StateMonitor:
                         self.samples += 1
                         result_reading = self.last_report
                 except Exception as exc:  # noqa: BLE001 - fail closed on any read failure
-                    pending_failure = exc
+                    if getattr(exc, "reason", "") == "MONITOR_DEADLINE_MISSED":
+                        existing_context = getattr(exc, "context", None)
+                        has_phase_state = (
+                            isinstance(existing_context, str)
+                            and "phase=" in existing_context
+                            and "state=" in existing_context
+                        )
+                        if not has_phase_state:
+                            deadline_context = _monitor_deadline_context(
+                                label, "in_flight"
+                            )
+                            if isinstance(existing_context, str) and existing_context:
+                                context_value = (
+                                    f"{existing_context} {deadline_context}"
+                                )[:256]
+                            else:
+                                context_value = deadline_context
+                            message = getattr(
+                                exc,
+                                "message",
+                                "fixture monitor missed its sampling deadline",
+                            )
+                            pending_failure = FixtureError(
+                                "MONITOR_DEADLINE_MISSED",
+                                str(message),
+                                context=context_value,
+                            )
+                        else:
+                            pending_failure = exc
+                    else:
+                        pending_failure = exc
                 finally:
                     with self._lock:
                         self._sample_in_flight = False
@@ -3276,15 +3346,9 @@ class StateMonitor:
                         effective_now = self._effective_deadline_locked()
                         now = self._clock()
                         if scheduled is None or effective_now is None:
-                            failure = FixtureError(
-                                "MONITOR_DEADLINE_MISSED",
-                                "fixture monitor missed its sampling deadline",
-                            )
+                            failure = self._deadline_error_locked()
                         elif now > scheduled or now > effective_now:
-                            failure = FixtureError(
-                                "MONITOR_DEADLINE_MISSED",
-                                "fixture monitor missed its sampling deadline",
-                            )
+                            failure = self._deadline_error_locked()
                     if failure is not None:
                         self._record_failure(failure)
                         return
@@ -7057,9 +7121,16 @@ def _exec_supervisor(profile: str, command: Sequence[str]) -> int:
     if not command:
         raise FixtureError("INVALID_USAGE", "supervisor exec requires a command")
     artifact_raw = os.environ.get("CODEGRINDER_CHECK_ARTIFACT_DIR")
-    artifact_enabled = artifact_raw is not None and artifact_raw != ""
+    artifact_present = artifact_raw is not None
     artifact_api = None
-    if artifact_enabled:
+    if artifact_present:
+        if artifact_raw == "":
+            print(
+                "fixture-supervisor: ARTIFACT_DIRECTORY_INVALID: "
+                "supplied artifact directory is empty",
+                file=sys.stderr,
+            )
+            return 2
         artifact_api = _load_artifact_module()
         try:
             _validate_artifact_target(artifact_api, artifact_raw or "")
@@ -7079,7 +7150,7 @@ def _exec_supervisor(profile: str, command: Sequence[str]) -> int:
     locations: list[HostLocation] | None = None
     cargo_env: dict[str, str] | None = None
     artifact_dir: Path | None = (
-        Path(artifact_raw) if artifact_enabled and artifact_raw else None
+        Path(artifact_raw) if artifact_present and artifact_raw else None
     )
     monitor: StateMonitor | None = None
     peak_tracker: _SessionPeakTracker | None = None
@@ -7089,6 +7160,8 @@ def _exec_supervisor(profile: str, command: Sequence[str]) -> int:
     admission_closure_lock = threading.Lock()
     admission_closure = {"closed": False, "failed": False}
     monitor_failure: list[Exception] = []
+    child_stop_lock = threading.RLock()
+    child_stop = {"cause": None}
     child_status: int | None = None
     state_written = False
     admission_failure: FixtureError | None = None
@@ -7103,6 +7176,7 @@ def _exec_supervisor(profile: str, command: Sequence[str]) -> int:
     exit_code = 3
     final_outcome = "UNKNOWN"
     final_reason = "INTERNAL_FAILURE"
+    staged_interruption_valid = False
     try:
         _ = _runtime_name()
         lock = acquire_host_lock([repo_root, Path("/tmp")])
@@ -7236,6 +7310,47 @@ def _exec_supervisor(profile: str, command: Sequence[str]) -> int:
             except Exception:
                 admission_closure["failed"] = True
 
+        def record_child_stop_cause(cause: str) -> None:
+            with child_stop_lock:
+                current = child_stop["cause"]
+                if current is None:
+                    child_stop["cause"] = cause
+                elif current != cause:
+                    child_stop["cause"] = "ambiguous"
+
+        def proven_running_child_pgid() -> int | None:
+            child_obj = child
+            if child_obj is None or child_obj.poll() is not None:
+                return None
+            if child_obj.pid <= 1:
+                return None
+            if child_pgid is not None and child_pgid != child_obj.pid:
+                return None
+            return child_obj.pid
+
+        def signal_running_child(
+            signum: int, cause: str | None, *, direct_kill: bool = False
+        ) -> bool:
+            child_obj = child
+            if child_obj is None or child_obj.poll() is not None:
+                return False
+            proven = proven_running_child_pgid()
+            signaled = False
+            try:
+                os.killpg(child_obj.pid, signum)
+                signaled = True
+            except OSError:
+                pass
+            if direct_kill:
+                try:
+                    child_obj.kill()
+                    signaled = True
+                except OSError:
+                    pass
+            if signaled and cause is not None and proven == child_obj.pid:
+                record_child_stop_cause(cause)
+            return signaled
+
         def handle_monitor_failure(exc: Exception) -> None:
             monitor_failure.append(exc)
             stop_admission.set()
@@ -7249,14 +7364,11 @@ def _exec_supervisor(profile: str, command: Sequence[str]) -> int:
                     )
                 )
             if child is not None and child.poll() is None:
-                with contextlib.suppress(OSError):
-                    os.killpg(
-                        child.pid,
-                        signal.SIGTERM if closed else signal.SIGKILL,
-                    )
-                if not closed:
-                    with contextlib.suppress(OSError):
-                        child.kill()
+                signal_running_child(
+                    signal.SIGTERM if closed else signal.SIGKILL,
+                    "monitor_cancelled",
+                    direct_kill=not closed,
+                )
 
         peak_tracker = _SessionPeakTracker(session_dir, budget)
         reader = _make_usage_reader(
@@ -7313,7 +7425,12 @@ def _exec_supervisor(profile: str, command: Sequence[str]) -> int:
 
         def forward_signal(signum: int, _frame: Any) -> None:
             stop_admission.set()
-            if child is not None and child.poll() is None:
+            pgid = proven_running_child_pgid()
+            if pgid is not None:
+                record_child_stop_cause("independent_interrupted")
+                with contextlib.suppress(OSError):
+                    os.killpg(pgid, signum)
+            elif child is not None and child.poll() is None:
                 with contextlib.suppress(OSError):
                     os.killpg(child.pid, signum)
 
@@ -7354,18 +7471,21 @@ def _exec_supervisor(profile: str, command: Sequence[str]) -> int:
                                 )
                             )
                         if child.poll() is None:
-                            with contextlib.suppress(OSError):
-                                os.killpg(child.pid, signal.SIGKILL)
+                            signal_running_child(
+                                signal.SIGKILL,
+                                "monitor_cancelled" if monitor_failure else None,
+                            )
                 if monitor_failure or admission_closure["failed"]:
+                    stop_cause = (
+                        "monitor_cancelled" if monitor_failure else None
+                    )
                     if child.poll() is None:
-                        with contextlib.suppress(OSError):
-                            os.killpg(child.pid, signal.SIGTERM)
+                        signal_running_child(signal.SIGTERM, stop_cause)
                         stop_deadline = time.monotonic() + 2.0
                         while child.poll() is None and time.monotonic() < stop_deadline:
                             time.sleep(0.05)
                         if child.poll() is None:
-                            with contextlib.suppress(OSError):
-                                os.killpg(child.pid, signal.SIGKILL)
+                            signal_running_child(signal.SIGKILL, stop_cause)
                     with contextlib.suppress(Exception):
                         child.wait(timeout=5)
                     status = child.poll()
@@ -7815,15 +7935,41 @@ def _exec_supervisor(profile: str, command: Sequence[str]) -> int:
                     "context": admission_context,
                 }
             )
-        merged_cases: list[dict[str, str]] = list(staged_cases or [])
+        merged_cases: list[dict[str, str]] = []
+        merged_case_ids: set[str] = set()
+        for staged_case in staged_cases or []:
+            case_id = staged_case.get("id")
+            if case_id in merged_case_ids:
+                continue
+            merged_case_ids.add(case_id)
+            merged_cases.append(staged_case)
         for extra_case in infrastructure_cases:
-            if not any(
-                case["id"] == extra_case["id"]
-                and case["status"] == extra_case["status"]
-                and case["error_code"] == extra_case["error_code"]
-                for case in merged_cases
-            ):
-                merged_cases.append(extra_case)
+            case_id = extra_case["id"]
+            if case_id in merged_case_ids:
+                existing_index = next(
+                    index
+                    for index, case in enumerate(merged_cases)
+                    if case["id"] == case_id
+                )
+                existing = merged_cases[existing_index]
+                if (
+                    existing.get("status") == extra_case.get("status")
+                    and existing.get("error_code") == extra_case.get("error_code")
+                ):
+                    continue
+                merged_cases[existing_index] = extra_case
+                continue
+            merged_case_ids.add(case_id)
+            merged_cases.append(extra_case)
+
+        def add_authoritative_case(case: dict[str, str]) -> None:
+            case_id = case["id"]
+            for index, existing in enumerate(merged_cases):
+                if existing["id"] == case_id:
+                    merged_cases[index] = case
+                    return
+            merged_cases.append(case)
+            merged_case_ids.add(case_id)
 
         if admission_failure is not None and child is None:
             if monitor_failure:
@@ -7842,36 +7988,56 @@ def _exec_supervisor(profile: str, command: Sequence[str]) -> int:
             final_outcome = "UNKNOWN"
             final_exit = 3
             final_reason = "INTERNAL_FAILURE"
-        elif staged_result is not None:
-            child_exit = staged_result.get("exit_code")
-            child_outcome = staged_result.get("outcome")
-            child_reason = staged_result.get("reason_code")
+        elif staged_result is not None or staged_error == "invalid":
+            child_exit = (
+                staged_result.get("exit_code")
+                if staged_result is not None
+                else None
+            )
+            child_outcome = (
+                staged_result.get("outcome")
+                if staged_result is not None
+                else None
+            )
+            child_reason = (
+                staged_result.get("reason_code")
+                if staged_result is not None
+                else None
+            )
             deterministic_child_exit = (
                 child_status
                 if child_status is not None and 1 <= child_status <= 123
                 else (0 if child_status == 0 else 3)
             )
             if staged_error is not None or child_exit != child_status:
-                if child_outcome == "PASS" and monitor_failure:
+                if (
+                    child_outcome == "PASS"
+                    and monitor_failure
+                    and staged_error is None
+                ):
                     final_outcome = "ENVIRONMENT_FAILURE"
                     final_exit = 2
                     final_reason = "MONITOR_FAILED"
                 else:
                     final_outcome = "UNKNOWN"
-                    final_exit = deterministic_child_exit
+                    final_exit = (
+                        deterministic_child_exit
+                        if 1 <= deterministic_child_exit <= 123
+                        else 3
+                    )
                     final_reason = "CHILD_RESULT_MISMATCH"
-                if staged_error == "invalid_cases":
-                    merged_cases.append(
+                if staged_error in ("invalid", "invalid_cases"):
+                    add_authoritative_case(
                         {
                             "id": "fixture_result",
                             "status": "FAIL",
                             "error_code": "CHILD_EVIDENCE_INVALID",
                             "source": "tests/fixture/supervisor.py",
-                            "context": "staged child case evidence is invalid",
+                            "context": "staged child result or case evidence is invalid",
                         }
                     )
                 else:
-                    merged_cases.append(
+                    add_authoritative_case(
                         {
                             "id": "fixture_result",
                             "status": "FAIL",
@@ -7884,6 +8050,14 @@ def _exec_supervisor(profile: str, command: Sequence[str]) -> int:
                 final_outcome = str(child_outcome)
                 final_exit = int(child_exit)
                 final_reason = str(child_reason)
+                if final_outcome == "UNKNOWN" and final_reason == "INTERRUPTED":
+                    staged_interruption_valid = True
+                    with child_stop_lock:
+                        stop_cause = child_stop["cause"]
+                    if stop_cause == "monitor_cancelled":
+                        final_outcome = "ENVIRONMENT_FAILURE"
+                        final_exit = 2
+                        final_reason = "MONITOR_FAILED"
                 if final_outcome == "PASS" and infrastructure_cases:
                     final_outcome = "ENVIRONMENT_FAILURE"
                     final_exit = 2
@@ -7933,6 +8107,16 @@ def _exec_supervisor(profile: str, command: Sequence[str]) -> int:
                 final_outcome = "UNKNOWN"
                 final_exit = normalized_child_exit
                 final_reason = "CHILD_EVIDENCE_MISSING"
+        if staged_interruption_valid:
+            add_authoritative_case(
+                {
+                    "id": "fixture_interruption",
+                    "status": "FAIL",
+                    "error_code": "INTERRUPTED",
+                    "source": "tests/fixture/supervisor.py",
+                    "context": "staged child result reported an interrupted run",
+                }
+            )
         if final_outcome == "PASS":
             if (
                 final_exit != 0
@@ -7957,7 +8141,7 @@ def _exec_supervisor(profile: str, command: Sequence[str]) -> int:
                 f"exit_code={final_exit} reason={final_reason}",
                 file=sys.stderr,
             )
-        if artifact_enabled and artifact_api is not None and artifact_raw:
+        if artifact_present and artifact_api is not None and artifact_raw is not None:
             try:
                 artifact_api.write_result(
                     artifact_raw,

@@ -179,9 +179,6 @@ cleanup_noncase_temp_files() {
   if [[ -n "$capture_file" ]]; then
     rm -f -- "$capture_file" || status=1
   fi
-  if [[ -n "$standalone_artifact_dir" ]]; then
-    rm -rf -- "$standalone_artifact_dir" || status=1
-  fi
   if [[ -n "$work" ]]; then
     rm -rf -- "$work" || status=1
   fi
@@ -276,6 +273,9 @@ finish_exit() {
     if [[ "$exit_code" -eq 0 ]]; then
       exit_code=1
     fi
+  fi
+  if [[ -n "$standalone_artifact_dir" ]]; then
+    rm -rf -- "$standalone_artifact_dir" || true
   fi
   exit "$exit_code"
 }
@@ -689,16 +689,20 @@ early_supervised=0
 if [[ -n "${QUERVANT_FIXTURE_ACTIVE:-}" && "${QUERVANT_FIXTURE_LEGACY_EXTERNAL:-0}" != "1" ]]; then
   early_supervised=1
 fi
-if [[ "$early_supervised" == "1" && -n "$stage_dir" ]]; then
+if [[ -n "${CODEGRINDER_CHECK_ARTIFACT_DIR+x}" ]]; then
+  artifact_dir="${CODEGRINDER_CHECK_ARTIFACT_DIR}"
+  if [[ -z "$artifact_dir" ]]; then
+    printf 'run-ci-supervised: CODEGRINDER_CHECK_ARTIFACT_DIR is set but empty\n' >&2
+    exit 2
+  fi
+  if ! python3 "${REPO_ROOT}/tests/qa/run_artifact.py" validate-dir "$artifact_dir"; then
+    printf 'run-ci-supervised: CODEGRINDER_CHECK_ARTIFACT_DIR is not an owned private directory\n' >&2
+    exit 2
+  fi
+elif [[ "$early_supervised" == "1" && -n "$stage_dir" ]]; then
   artifact_dir="$stage_dir"
   if ! python3 "${REPO_ROOT}/tests/qa/run_artifact.py" validate-dir "$artifact_dir"; then
     printf 'run-ci-supervised: staged artifact directory is not private\n' >&2
-    exit 2
-  fi
-elif [[ -n "${CODEGRINDER_CHECK_ARTIFACT_DIR:-}" ]]; then
-  artifact_dir="${CODEGRINDER_CHECK_ARTIFACT_DIR}"
-  if ! python3 "${REPO_ROOT}/tests/qa/run_artifact.py" validate-dir "$artifact_dir"; then
-    printf 'run-ci-supervised: CODEGRINDER_CHECK_ARTIFACT_DIR is not an owned private directory\n' >&2
     exit 2
   fi
 else

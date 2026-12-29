@@ -247,18 +247,23 @@ early_supervised=0
 if [[ -n "${QUERVANT_FIXTURE_ACTIVE:-}" && "${QUERVANT_FIXTURE_LEGACY_EXTERNAL:-0}" != "1" ]]; then
   early_supervised=1
 fi
-if [[ "$early_supervised" == "1" && -n "$stage_dir" ]]; then
+if [[ -n "${CODEGRINDER_CHECK_ARTIFACT_DIR+x}" ]]; then
+  artifact_dir="${CODEGRINDER_CHECK_ARTIFACT_DIR}"
+  if [[ -z "$artifact_dir" ]]; then
+    rm -f -- "$case_log" || true
+    printf 'run-publication.sh: CODEGRINDER_CHECK_ARTIFACT_DIR is set but empty\n' >&2
+    exit 2
+  fi
+  if ! python3 tests/qa/run_artifact.py validate-dir "$artifact_dir"; then
+    rm -f -- "$case_log" || true
+    printf 'run-publication.sh: CODEGRINDER_CHECK_ARTIFACT_DIR is not an owned private directory\n' >&2
+    exit 2
+  fi
+elif [[ "$early_supervised" == "1" && -n "$stage_dir" ]]; then
   artifact_dir="$stage_dir"
   if ! python3 tests/qa/run_artifact.py validate-dir "$artifact_dir"; then
     rm -f -- "$case_log" || true
     printf 'run-publication.sh: staged artifact directory is not private\n' >&2
-    exit 2
-  fi
-elif [[ -n "${CODEGRINDER_CHECK_ARTIFACT_DIR:-}" ]]; then
-  artifact_dir="${CODEGRINDER_CHECK_ARTIFACT_DIR}"
-  if ! python3 tests/qa/run_artifact.py validate-dir "$artifact_dir"; then
-    rm -f -- "$case_log" || true
-    printf 'run-publication.sh: CODEGRINDER_CHECK_ARTIFACT_DIR is not an owned private directory\n' >&2
     exit 2
   fi
 else

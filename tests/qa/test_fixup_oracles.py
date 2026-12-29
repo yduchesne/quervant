@@ -706,6 +706,29 @@ time.sleep(3.0)
             self.assertEqual((preserved / "result.json").read_bytes(), sentinel)
             self.assertFalse((preserved / "cases.json").exists())
 
+    def test_o2_present_empty_artifact_is_invalid_before_child_launch(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            os.chmod(base, 0o700)
+            marker = base / "child-launched"
+            child = write_child_script(
+                base / "child.py",
+                f"from pathlib import Path\nPath({str(marker)!r}).write_text('launched', encoding='utf-8')\n",
+            )
+            proc, art, _env = run_supervisor(
+                base,
+                [sys.executable, str(child)],
+                extra_env={"CODEGRINDER_CHECK_ARTIFACT_DIR": ""},
+            )
+            self.assertEqual(proc.returncode, 2, proc.stderr)
+            self.assertIn("ARTIFACT_DIRECTORY_INVALID", proc.stderr)
+            self.assertIn("empty", proc.stderr)
+            self.assertFalse(
+                marker.exists(),
+                "a present empty artifact variable must refuse before child launch",
+            )
+            self.assertEqual(list(art.iterdir()), [])
+
     def test_o2_supervisor_scoped_child_secret_never_retained(self) -> None:
         with tempfile.TemporaryDirectory() as raw:
             base = Path(raw)
@@ -2813,6 +2836,7 @@ class B5Fixup3Oracles(unittest.TestCase):
             T3 = fixture_tests.T3RunnerLifecycleTests()
             env_shell, art_shell, _bin, _tmp = T3._setup(shell_base / "run")
             stage = private_dir(shell_base, "stage")
+            env_shell.pop("CODEGRINDER_CHECK_ARTIFACT_DIR", None)
             env_shell.update(
                 {
                     "QUERVANT_FIXTURE_ACTIVE": "1",
@@ -10918,6 +10942,809 @@ Path(os.environ["CHILD_FINISHED"]).write_text("after", encoding="utf-8")
             self.assertEqual(fields["ceiling"], str(supervisor.TOTAL_CEILING))
 
             # Earlier published evidence is preserved on a repeated attempt.
+            earlier_result = (art / "result.json").read_bytes()
+            earlier_cases = (art / "cases.json").read_bytes()
+            repeated = subprocess.run(
+                [
+                    sys.executable,
+                    str(SUPERVISOR_PATH),
+                    "exec",
+                    "--profile",
+                    "etcd",
+                    "--",
+                    "/bin/true",
+                ],
+                cwd=ROOT,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(repeated.returncode, 2, repeated.stderr)
+            self.assertIn("PUBLICATION_CONFLICT", repeated.stderr)
+            self.assertEqual((art / "result.json").read_bytes(), earlier_result)
+            self.assertEqual((art / "cases.json").read_bytes(), earlier_cases)
+
+
+class B13Fixup15CausalClassificationTests(unittest.TestCase):
+    def _assert_result_contract(
+        self, art: Path, proc_exit: int, outcome: str, exit_code: int
+    ) -> dict:
+        result_path = art / "result.json"
+        info = os.lstat(result_path)
+        self.assertTrue(stat.S_ISREG(info.st_mode))
+        self.assertEqual(info.st_mode & 0o777, 0o600)
+        self.assertEqual(info.st_nlink, 1)
+        self.assertLessEqual(info.st_size, 16384)
+        result = read_result(art)
+        self.assertEqual(
+            set(result), {"version", "outcome", "exit_code", "reason_code"}
+        )
+        self.assertEqual(result["version"], 1)
+        self.assertEqual(result["outcome"], outcome)
+        self.assertEqual(result["exit_code"], exit_code)
+        self.assertEqual(proc_exit, exit_code)
+        self.assertRegex(result["reason_code"], r"^[A-Z][A-Z0-9_]{0,79}$")
+        return result
+
+    def _cases(self, art: Path) -> list[dict]:
+        path = art / "cases.json"
+        if not path.exists():
+            return []
+        cases = json.loads(path.read_text(encoding="utf-8"))["cases"]
+        ids = [case["id"] for case in cases]
+        self.assertEqual(len(ids), len(set(ids)), cases)
+        return cases
+
+    def test_f15_monitor_caused_interruption_is_environment_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            os.chmod(base, 0o700)
+            started = base / "child-started"
+            signalled = base / "child-signalled"
+            finished = base / "child-finished"
+            df_sleep = {"FAKE_RUNTIME_DF_SLEEP_SECONDS": "5"}
+            child = write_child_script(
+                base / "child.py",
+                """import json, os, signal, sys, time
+from pathlib import Path
+session = os.environ["QUERVANT_FIXTURE_SESSION_ID"]
+session_dir = Path(os.environ["QUERVANT_FIXTURE_SESSION_DIR"])
+stage = Path(os.environ["QUERVANT_FIXTURE_STAGE_DIR"])
+runtime_state = {"containers": {"owned-worker": {
+    "labels": {
+        "quervant.fixture.session": session,
+        "quervant.fixture.owner": "quervant",
+        "quervant.fixture.role": "worker",
+    },
+    "volume_mounts": [],
+}}, "volumes": {}}
+Path(os.environ["FAKE_RUNTIME_STATE"]).write_text(
+    json.dumps(runtime_state), encoding="utf-8"
+)
+state_path = session_dir / "session.json"
+payload = json.loads(state_path.read_text(encoding="utf-8"))
+payload.setdefault("containers", {})["worker"] = {
+    "id": "owned-worker",
+    "owner_token": "owned",
+    "image_id": "img",
+    "started": True,
+}
+state_path.write_text(
+    json.dumps(payload, separators=(",", ":"), sort_keys=True) + "\\n",
+    encoding="utf-8",
+)
+os.chmod(state_path, 0o600)
+def stage_interrupted():
+    result_path = stage / "result.json"
+    result_path.write_text(
+        json.dumps(
+            {"version": 1, "outcome": "UNKNOWN", "exit_code": 3, "reason_code": "INTERRUPTED"},
+            separators=(",", ":"),
+        ) + "\\n",
+        encoding="utf-8",
+    )
+    os.chmod(result_path, 0o600)
+    cases_path = stage / "cases.json"
+    cases_path.write_text(
+        json.dumps(
+            {"version": 1, "cases": [{
+                "id": "fixture_cleanup",
+                "status": "FAIL",
+                "error_code": "CLEANUP_FAILED",
+                "source": "tests/etcd/run.sh",
+                "context": "owned fixture cleanup or removal verification failed",
+            }]},
+            separators=(",", ":"),
+        ) + "\\n",
+        encoding="utf-8",
+    )
+    os.chmod(cases_path, 0o600)
+def on_term(signum, frame):
+    Path(os.environ["CHILD_SIGNAL"]).write_text(str(signum), encoding="utf-8")
+    stage_interrupted()
+    os._exit(3)
+signal.signal(signal.SIGTERM, on_term)
+Path(os.environ["CHILD_STARTED"]).write_text(str(os.getpid()), encoding="utf-8")
+Path(os.environ["FAKE_RUNTIME_FAIL_RM_MARKER"]).write_text("x", encoding="utf-8")
+time.sleep(20)
+Path(os.environ["CHILD_FINISHED"]).write_text("finished", encoding="utf-8")
+""",
+            )
+            proc, art, env = run_supervisor(
+                base,
+                [sys.executable, str(child)],
+                extra_env={
+                    **df_sleep,
+                    "CHILD_STARTED": str(started),
+                    "CHILD_SIGNAL": str(signalled),
+                    "CHILD_FINISHED": str(finished),
+                    "FAKE_RUNTIME_FAIL_RM_MARKER": str(base / "rm-fail"),
+                },
+                timeout=40,
+            )
+            self.assertEqual(proc.returncode, 2, proc.stderr)
+            result = self._assert_result_contract(
+                art, proc.returncode, "ENVIRONMENT_FAILURE", 2
+            )
+            self.assertEqual(result["reason_code"], "MONITOR_FAILED")
+            self.assertTrue(started.exists(), "child was not running before failure")
+            self.assertEqual(signalled.read_text(encoding="utf-8"), "15")
+            self.assertFalse(finished.exists(), "child was not canceled by the owner")
+            pid = int(started.read_text(encoding="utf-8"))
+            with self.assertRaises(ProcessLookupError):
+                os.kill(pid, 0)
+            cases = self._cases(art)
+            by_id = {case["id"]: case for case in cases}
+            self.assertEqual(
+                set(by_id),
+                {"fixture_interruption", "fixture_monitor", "fixture_cleanup"},
+            )
+            self.assertEqual(by_id["fixture_interruption"]["status"], "FAIL")
+            self.assertEqual(
+                by_id["fixture_interruption"]["error_code"], "INTERRUPTED"
+            )
+            monitor = by_id["fixture_monitor"]
+            self.assertEqual(monitor["status"], "FAIL")
+            self.assertEqual(monitor["error_code"], "MONITOR_DEADLINE_MISSED")
+            self.assertRegex(
+                monitor["context"],
+                r"^phase=(startup|periodic|phase|teardown|post-cleanup|other) "
+                r"state=(idle|waiting|in_flight) reason=MONITOR_DEADLINE_MISSED$",
+            )
+            self.assertNotIn(str(base), monitor["context"])
+            self.assertNotIn("case:", monitor["context"])
+            self.assertEqual(by_id["fixture_cleanup"]["error_code"], "CLEANUP_FAILED")
+            self.assertIn("MONITOR_FAILED", proc.stderr)
+            self.assertIn(
+                "RESULT: outcome=ENVIRONMENT_FAILURE exit_code=2 reason=MONITOR_FAILED",
+                proc.stderr,
+            )
+            self.assertNotIn("cleanup verified", proc.stderr)
+            budget_lines = [
+                line
+                for line in proc.stderr.splitlines()
+                if line.startswith("FIXTURE_BUDGET ")
+            ]
+            self.assertEqual(len(budget_lines), 1, proc.stderr)
+            self.assertIn("current=unknown", budget_lines[0])
+            self.assertIn("residual=unknown", budget_lines[0])
+            self.assertIn("residual_bound=3657433088", budget_lines[0])
+
+            # Earlier published evidence is preserved on a repeated attempt.
+            earlier_result = (art / "result.json").read_bytes()
+            earlier_cases = (art / "cases.json").read_bytes()
+            repeated = subprocess.run(
+                [
+                    sys.executable,
+                    str(SUPERVISOR_PATH),
+                    "exec",
+                    "--profile",
+                    "etcd",
+                    "--",
+                    "/bin/true",
+                ],
+                cwd=ROOT,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(repeated.returncode, 2, repeated.stderr)
+            self.assertIn("PUBLICATION_CONFLICT", repeated.stderr)
+            self.assertEqual((art / "result.json").read_bytes(), earlier_result)
+            self.assertEqual((art / "cases.json").read_bytes(), earlier_cases)
+
+    def test_f15_independent_signal_and_late_monitor_loss_stay_unknown(self) -> None:
+        for signum in (signal.SIGTERM, signal.SIGINT):
+            with self.subTest(signal=signum):
+                with tempfile.TemporaryDirectory() as raw:
+                    base = Path(raw)
+                    os.chmod(base, 0o700)
+                    runtime, runtime_env = make_fake_runtime(base)
+                    host = private_dir(base, "host")
+                    art = private_dir(base, "artifact")
+                    started = base / "started"
+                    received = base / "received"
+                    child = write_child_script(
+                        base / "child.py",
+                        """import json, os, signal, sys, time
+from pathlib import Path
+stage = Path(os.environ["QUERVANT_FIXTURE_STAGE_DIR"])
+def stage_interrupted():
+    result_path = stage / "result.json"
+    result_path.write_text(
+        json.dumps(
+            {"version": 1, "outcome": "UNKNOWN", "exit_code": 3, "reason_code": "INTERRUPTED"},
+            separators=(",", ":"),
+        ) + "\\n",
+        encoding="utf-8",
+    )
+    os.chmod(result_path, 0o600)
+def on_signal(signum, frame):
+    Path(os.environ["CHILD_RECEIVED"]).write_text(str(signum), encoding="utf-8")
+    stage_interrupted()
+    os._exit(3)
+signal.signal(signal.SIGTERM, on_signal)
+signal.signal(signal.SIGINT, on_signal)
+Path(os.environ["CHILD_STARTED"]).write_text(str(os.getpid()), encoding="utf-8")
+time.sleep(30)
+""",
+                    )
+                    env = cleanup_env(
+                        {
+                            "PATH": os.environ.get("PATH", ""),
+                            "TMPDIR": str(base),
+                            "RUNNER_TEMP": str(base),
+                            "QUERVANT_FIXTURE_LOCK_ROOT": str(base / "locks"),
+                            "QUERVANT_FIXTURE_HOST_ROOT": str(host),
+                            "CODEGRINDER_CHECK_ARTIFACT_DIR": str(art),
+                            **runtime_env,
+                            "CHILD_STARTED": str(started),
+                            "CHILD_RECEIVED": str(received),
+                        }
+                    )
+                    proc = subprocess.Popen(
+                        [
+                            sys.executable,
+                            str(SUPERVISOR_PATH),
+                            "exec",
+                            "--profile",
+                            "etcd",
+                            "--",
+                            sys.executable,
+                            str(child),
+                        ],
+                        cwd=ROOT,
+                        env=env,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                        start_new_session=True,
+                    )
+                    deadline = time.monotonic() + 10
+                    while not started.exists() and time.monotonic() < deadline:
+                        time.sleep(0.05)
+                    self.assertTrue(started.exists())
+                    os.killpg(proc.pid, signum)
+                    _out, err = proc.communicate(timeout=20)
+                    self.assertEqual(proc.returncode, 3, err)
+                    result = self._assert_result_contract(
+                        art, proc.returncode, "UNKNOWN", 3
+                    )
+                    self.assertEqual(result["reason_code"], "INTERRUPTED")
+                    self.assertEqual(received.read_text(encoding="utf-8"), str(int(signum)))
+                    cases = self._cases(art)
+                    self.assertEqual(
+                        [(case["id"], case["error_code"]) for case in cases],
+                        [("fixture_interruption", "INTERRUPTED")],
+                    )
+                    self.assertNotIn("MONITOR_FAILED", err)
+                    self.assertIn("residual=0", err)
+                    self.assertIn("cause=cleanup verified", err)
+
+        # Monitor loss during teardown after an independent forwarding cannot
+        # retroactively claim the child stop as monitor-caused.
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            os.chmod(base, 0o700)
+            started = base / "started"
+            received = base / "received"
+            child = write_child_script(
+                base / "child.py",
+                """import json, os, signal, sys, time
+from pathlib import Path
+stage = Path(os.environ["QUERVANT_FIXTURE_STAGE_DIR"])
+def stage_interrupted():
+    result_path = stage / "result.json"
+    result_path.write_text(
+        json.dumps(
+            {"version": 1, "outcome": "UNKNOWN", "exit_code": 3, "reason_code": "INTERRUPTED"},
+            separators=(",", ":"),
+        ) + "\\n",
+        encoding="utf-8",
+    )
+    os.chmod(result_path, 0o600)
+def on_signal(signum, frame):
+    Path(os.environ["CHILD_RECEIVED"]).write_text(str(signum), encoding="utf-8")
+    stage_interrupted()
+    os._exit(3)
+signal.signal(signal.SIGTERM, on_signal)
+Path(os.environ["CHILD_STARTED"]).write_text(str(os.getpid()), encoding="utf-8")
+os.kill(os.getppid(), signal.SIGTERM)
+time.sleep(20)
+""",
+            )
+            real_sample = supervisor.StateMonitor.sample
+            teardown_failures: list[str] = []
+
+            def sample_with_teardown_loss(self, label, **kwargs):
+                if label == "teardown":
+                    teardown_failures.append(label)
+                    raise supervisor.FixtureError(
+                        "MONITOR_LOST_ACCOUNTING",
+                        "injected teardown accounting loss",
+                    )
+                return real_sample(self, label, **kwargs)
+
+            with mock.patch.object(
+                supervisor.StateMonitor, "sample", sample_with_teardown_loss
+            ):
+                rc, art, _env, stderr = _run_inprocess_supervisor(
+                    base,
+                    [sys.executable, str(child)],
+                    extra_env={
+                        "CHILD_STARTED": str(started),
+                        "CHILD_RECEIVED": str(received),
+                    },
+                )
+            self.assertEqual(rc, 3, stderr)
+            self.assertEqual(teardown_failures, ["teardown"])
+            self.assertTrue(started.exists())
+            self.assertEqual(received.read_text(encoding="utf-8"), "15")
+            result = self._assert_result_contract(art, rc, "UNKNOWN", 3)
+            self.assertEqual(result["reason_code"], "INTERRUPTED")
+            self.assertIn(
+                "RESULT: outcome=UNKNOWN exit_code=3 reason=INTERRUPTED",
+                stderr,
+            )
+            cases = self._cases(art)
+            by_id = {case["id"]: case for case in cases}
+            self.assertIn("fixture_interruption", by_id)
+            self.assertEqual(
+                by_id["fixture_monitor"]["error_code"], "MONITOR_LOST_ACCOUNTING"
+            )
+
+    def test_f15_prior_failure_and_valid_environment_are_preserved(self) -> None:
+        for outcome, code, reason in (
+            ("TEST_FAILURE", 1, "CASE_FAILED"),
+            ("ENVIRONMENT_FAILURE", 2, "CHILD_ENV"),
+        ):
+            with self.subTest(outcome=outcome):
+                with tempfile.TemporaryDirectory() as raw:
+                    base = Path(raw)
+                    os.chmod(base, 0o700)
+                    child = write_child_script(
+                        base / "child.py",
+                        f"""import json, os, sys
+from pathlib import Path
+session = os.environ["QUERVANT_FIXTURE_SESSION_ID"]
+session_dir = Path(os.environ["QUERVANT_FIXTURE_SESSION_DIR"])
+stage = Path(os.environ["QUERVANT_FIXTURE_STAGE_DIR"])
+runtime_state = {{"containers": {{"owned-worker": {{
+    "labels": {{
+        "quervant.fixture.session": session,
+        "quervant.fixture.owner": "quervant",
+        "quervant.fixture.role": "worker",
+    }},
+    "volume_mounts": [],
+}}}}, "volumes": {{}}}}
+Path(os.environ["FAKE_RUNTIME_STATE"]).write_text(
+    json.dumps(runtime_state), encoding="utf-8"
+)
+state_path = session_dir / "session.json"
+payload = json.loads(state_path.read_text(encoding="utf-8"))
+payload.setdefault("containers", {{}})["worker"] = {{
+    "id": "owned-worker",
+    "owner_token": "owned",
+    "image_id": "img",
+    "started": True,
+}}
+state_path.write_text(
+    json.dumps(payload, separators=(",", ":"), sort_keys=True) + "\\n",
+    encoding="utf-8",
+)
+os.chmod(state_path, 0o600)
+result_path = stage / "result.json"
+result_path.write_text(
+    json.dumps(
+        {{"version": 1, "outcome": {outcome!r}, "exit_code": {code}, "reason_code": {reason!r}}},
+        separators=(",", ":"),
+    ) + "\\n",
+    encoding="utf-8",
+)
+os.chmod(result_path, 0o600)
+Path(os.environ["FAKE_RUNTIME_DF_FAIL_MARKER"]).write_text("x", encoding="utf-8")
+Path(os.environ["FAKE_RUNTIME_FAIL_RM_MARKER"]).write_text("x", encoding="utf-8")
+sys.exit({code})
+""",
+                    )
+                    proc, art, _env = run_supervisor(
+                        base,
+                        [sys.executable, str(child)],
+                        extra_env={
+                            "FAKE_RUNTIME_DF_FAIL_MARKER": str(base / "df-fail"),
+                            "FAKE_RUNTIME_FAIL_RM_MARKER": str(base / "rm-fail"),
+                        },
+                        timeout=40,
+                    )
+                    self.assertEqual(proc.returncode, code, proc.stderr)
+                    result = self._assert_result_contract(
+                        art, proc.returncode, outcome, code
+                    )
+                    self.assertEqual(result["reason_code"], reason)
+                    cases = self._cases(art)
+                    by_id = {case["id"]: case for case in cases}
+                    self.assertEqual(
+                        by_id["fixture_monitor"]["error_code"],
+                        "MONITOR_LOST_ACCOUNTING",
+                    )
+                    self.assertEqual(
+                        by_id["fixture_cleanup"]["error_code"], "CLEANUP_FAILED"
+                    )
+                    self.assertNotIn("cleanup verified", proc.stderr)
+
+    def test_f15_stage_validation_never_trusts_invalid_or_mismatched_evidence(self) -> None:
+        # Matching result exit mismatch under monitor cancellation stays UNKNOWN.
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            os.chmod(base, 0o700)
+            child = write_child_script(
+                base / "child.py",
+                """import json, os, signal, sys, time
+from pathlib import Path
+session = os.environ["QUERVANT_FIXTURE_SESSION_ID"]
+session_dir = Path(os.environ["QUERVANT_FIXTURE_SESSION_DIR"])
+stage = Path(os.environ["QUERVANT_FIXTURE_STAGE_DIR"])
+runtime_state = {"containers": {"owned-worker": {
+    "labels": {
+        "quervant.fixture.session": session,
+        "quervant.fixture.owner": "quervant",
+        "quervant.fixture.role": "worker",
+    },
+    "volume_mounts": [],
+}}, "volumes": {}}
+Path(os.environ["FAKE_RUNTIME_STATE"]).write_text(
+    json.dumps(runtime_state), encoding="utf-8"
+)
+state_path = session_dir / "session.json"
+payload = json.loads(state_path.read_text(encoding="utf-8"))
+payload.setdefault("containers", {})["worker"] = {
+    "id": "owned-worker",
+    "owner_token": "owned",
+    "image_id": "img",
+    "started": True,
+}
+state_path.write_text(
+    json.dumps(payload, separators=(",", ":"), sort_keys=True) + "\\n",
+    encoding="utf-8",
+)
+os.chmod(state_path, 0o600)
+def on_term(signum, frame):
+    result_path = stage / "result.json"
+    result_path.write_text(
+        json.dumps(
+            {"version": 1, "outcome": "UNKNOWN", "exit_code": 3, "reason_code": "INTERRUPTED"},
+            separators=(",", ":"),
+        ) + "\\n",
+        encoding="utf-8",
+    )
+    os.chmod(result_path, 0o600)
+    os._exit(4)
+signal.signal(signal.SIGTERM, on_term)
+Path(os.environ["FAKE_RUNTIME_DF_FAIL_MARKER"]).write_text("x", encoding="utf-8")
+time.sleep(20)
+""",
+            )
+            proc, art, _env = run_supervisor(
+                base,
+                [sys.executable, str(child)],
+                extra_env={
+                    "FAKE_RUNTIME_DF_FAIL_MARKER": str(base / "df-fail"),
+                },
+                timeout=40,
+            )
+            self.assertEqual(proc.returncode, 4, proc.stderr)
+            result = self._assert_result_contract(art, proc.returncode, "UNKNOWN", 4)
+            self.assertEqual(result["reason_code"], "CHILD_RESULT_MISMATCH")
+            by_id = {case["id"]: case for case in self._cases(art)}
+            self.assertEqual(
+                by_id["fixture_result"]["error_code"], "CHILD_RESULT_MISMATCH"
+            )
+            self.assertNotIn("fixture_interruption", by_id)
+
+        # Invalid result.json under monitor cancellation stays UNKNOWN.
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            os.chmod(base, 0o700)
+            child = write_child_script(
+                base / "child.py",
+                """import json, os, signal, sys, time
+from pathlib import Path
+session = os.environ["QUERVANT_FIXTURE_SESSION_ID"]
+session_dir = Path(os.environ["QUERVANT_FIXTURE_SESSION_DIR"])
+stage = Path(os.environ["QUERVANT_FIXTURE_STAGE_DIR"])
+runtime_state = {"containers": {"owned-worker": {
+    "labels": {
+        "quervant.fixture.session": session,
+        "quervant.fixture.owner": "quervant",
+        "quervant.fixture.role": "worker",
+    },
+    "volume_mounts": [],
+}}, "volumes": {}}
+Path(os.environ["FAKE_RUNTIME_STATE"]).write_text(
+    json.dumps(runtime_state), encoding="utf-8"
+)
+state_path = session_dir / "session.json"
+payload = json.loads(state_path.read_text(encoding="utf-8"))
+payload.setdefault("containers", {})["worker"] = {
+    "id": "owned-worker",
+    "owner_token": "owned",
+    "image_id": "img",
+    "started": True,
+}
+state_path.write_text(
+    json.dumps(payload, separators=(",", ":"), sort_keys=True) + "\\n",
+    encoding="utf-8",
+)
+os.chmod(state_path, 0o600)
+def on_term(signum, frame):
+    result_path = stage / "result.json"
+    result_path.write_text("not-json\\n", encoding="utf-8")
+    os.chmod(result_path, 0o600)
+    os._exit(3)
+signal.signal(signal.SIGTERM, on_term)
+Path(os.environ["FAKE_RUNTIME_DF_FAIL_MARKER"]).write_text("x", encoding="utf-8")
+time.sleep(20)
+""",
+            )
+            proc, art, _env = run_supervisor(
+                base,
+                [sys.executable, str(child)],
+                extra_env={
+                    "FAKE_RUNTIME_DF_FAIL_MARKER": str(base / "df-fail"),
+                },
+                timeout=40,
+            )
+            self.assertEqual(proc.returncode, 3, proc.stderr)
+            result = self._assert_result_contract(art, proc.returncode, "UNKNOWN", 3)
+            self.assertEqual(result["reason_code"], "CHILD_RESULT_MISMATCH")
+            by_id = {case["id"]: case for case in self._cases(art)}
+            self.assertEqual(
+                by_id["fixture_result"]["error_code"], "CHILD_EVIDENCE_INVALID"
+            )
+            self.assertNotIn("fixture_interruption", by_id)
+
+        # Invalid case evidence and duplicate case ids never become PASS or
+        # duplicate records in the published evidence.
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            os.chmod(base, 0o700)
+            child = write_child_script(
+                base / "child.py",
+                """import json, os, sys
+from pathlib import Path
+stage = Path(os.environ["QUERVANT_FIXTURE_STAGE_DIR"])
+result_path = stage / "result.json"
+result_path.write_text(
+    json.dumps(
+        {"version": 1, "outcome": "UNKNOWN", "exit_code": 3, "reason_code": "INTERRUPTED"},
+        separators=(",", ":"),
+    ) + "\\n",
+    encoding="utf-8",
+)
+os.chmod(result_path, 0o600)
+cases_path = stage / "cases.json"
+cases_path.write_text(
+    json.dumps(
+        {"version": 1, "cases": [
+            {"id": "fixture_interruption", "status": "FAIL", "error_code": "INTERRUPTED",
+             "source": "tests/etcd/run.sh", "context": "duplicate"},
+            {"id": "fixture_interruption", "status": "PASS", "error_code": "",
+             "source": "tests/etcd/run.sh", "context": "duplicate"},
+        ]},
+        separators=(",", ":"),
+    ) + "\\n",
+    encoding="utf-8",
+)
+os.chmod(cases_path, 0o600)
+sys.exit(3)
+""",
+            )
+            proc, art, _env = run_supervisor(
+                base, [sys.executable, str(child)], timeout=40
+            )
+            self.assertEqual(proc.returncode, 3, proc.stderr)
+            result = self._assert_result_contract(art, proc.returncode, "UNKNOWN", 3)
+            self.assertEqual(result["reason_code"], "INTERRUPTED")
+            cases = self._cases(art)
+            self.assertEqual(len(cases), 1)
+            self.assertEqual(cases[0]["id"], "fixture_interruption")
+            self.assertEqual(cases[0]["error_code"], "INTERRUPTED")
+
+        # Missing stage evidence with an ordinary child failure stays UNKNOWN.
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            os.chmod(base, 0o700)
+            child = write_child_script(
+                base / "child.py",
+                "import sys\nsys.exit(5)\n",
+            )
+            proc, art, _env = run_supervisor(
+                base, [sys.executable, str(child)], timeout=40
+            )
+            self.assertEqual(proc.returncode, 5, proc.stderr)
+            result = self._assert_result_contract(art, proc.returncode, "UNKNOWN", 5)
+            self.assertEqual(result["reason_code"], "CHILD_EVIDENCE_MISSING")
+
+    def test_f15_deadline_context_is_allowlisted_phase_and_state(self) -> None:
+        self.assertEqual(
+            supervisor._monitor_deadline_context("case:secret /tmp/path", "bogus"),
+            "phase=other state=idle reason=MONITOR_DEADLINE_MISSED",
+        )
+        mounts = [supervisor.MountSpec("worker", "/tmp", 1024, 16, "tmp")]
+        budget = supervisor.Budget(mounts, {}, ceiling=1024)
+
+        # Idle scheduler overdue wake.
+        clock = [0.0]
+        failures: list[Exception] = []
+        failed = threading.Event()
+
+        def late_waiter(_delay: float) -> bool:
+            clock[0] = 2.0
+            return False
+
+        monitor = supervisor.StateMonitor(
+            budget,
+            lambda: ({"/tmp": 0}, "sampled"),
+            interval=1.0,
+            clock=lambda: clock[0],
+            waiter=late_waiter,
+            on_failure=lambda exc: (failures.append(exc), failed.set()),
+        )
+        monitor.sample("startup")
+        monitor.start()
+        self.assertTrue(failed.wait(timeout=5))
+        monitor.stop_and_join()
+        self.assertEqual(getattr(failures[0], "reason", ""), "MONITOR_DEADLINE_MISSED")
+        self.assertEqual(
+            failures[0].context,
+            "phase=startup state=idle reason=MONITOR_DEADLINE_MISSED",
+        )
+
+        # In-flight sample deadline.
+        clock2 = [0.0]
+        started = threading.Event()
+        release = threading.Event()
+        reads = [0]
+        failures2: list[Exception] = []
+
+        def blocking_reader():
+            reads[0] += 1
+            if reads[0] == 1:
+                return ({"/tmp": 0}, "sampled")
+            started.set()
+            release.wait(timeout=5)
+            return ({"/tmp": 0}, "sampled")
+
+        def advance_waiter(delay: float) -> bool:
+            clock2[0] += delay
+            return False
+
+        monitor2 = supervisor.StateMonitor(
+            budget,
+            blocking_reader,
+            interval=1.0,
+            clock=lambda: clock2[0],
+            waiter=advance_waiter,
+            on_failure=failures2.append,
+        )
+        monitor2.sample("startup")
+        monitor2.start()
+        self.assertTrue(started.wait(timeout=5))
+        clock2[0] = 2.5
+        monitor2.check_deadline()
+        self.assertTrue(failures2)
+        self.assertEqual(
+            getattr(failures2[0], "reason", ""), "MONITOR_DEADLINE_MISSED"
+        )
+        self.assertEqual(
+            failures2[0].context,
+            "phase=periodic state=in_flight reason=MONITOR_DEADLINE_MISSED",
+        )
+        release.set()
+        monitor2.stop_and_join()
+
+        # Waiting for the sample lock.
+        clock3 = [0.0]
+        failures3: list[Exception] = []
+        monitor3 = supervisor.StateMonitor(
+            budget,
+            lambda: ({"/tmp": 0}, "sampled"),
+            interval=1.0,
+            clock=lambda: clock3[0],
+            on_failure=failures3.append,
+        )
+        monitor3.sample("startup")
+        monitor3._sample_lock.acquire()
+        errors: list[Exception] = []
+
+        def waiting_sample() -> None:
+            try:
+                monitor3.sample("phase", deadline=1.0)
+            except Exception as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        thread = threading.Thread(target=waiting_sample)
+        thread.start()
+        deadline = time.monotonic() + 5
+        while (
+            not monitor3.schedule_snapshot()["waiting"]
+            and time.monotonic() < deadline
+        ):
+            time.sleep(0.01)
+        self.assertTrue(monitor3.schedule_snapshot()["waiting"])
+        clock3[0] = 1.5
+        monitor3.check_deadline()
+        self.assertTrue(failures3)
+        self.assertEqual(
+            getattr(failures3[0], "reason", ""), "MONITOR_DEADLINE_MISSED"
+        )
+        self.assertEqual(
+            failures3[0].context,
+            "phase=phase state=waiting reason=MONITOR_DEADLINE_MISSED",
+        )
+        monitor3._sample_lock.release()
+        thread.join(timeout=5)
+        self.assertFalse(thread.is_alive())
+        monitor3.stop_and_join()
+
+    def test_f15_cheap_success_and_artifact_private_single_result(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            os.chmod(base, 0o700)
+            child = write_child_script(
+                base / "child.py",
+                """import os, sys
+from pathlib import Path
+sys.path.insert(0, os.environ["ROOT_QA"])
+from test_fixup_oracles import write_staged_pass
+write_staged_pass(os.environ["QUERVANT_FIXTURE_STAGE_DIR"], [("case_one", "PASS")])
+""",
+            )
+            rc, art, env, stderr = _run_inprocess_supervisor(
+                base,
+                [sys.executable, str(child)],
+                extra_env={"ROOT_QA": str(ROOT / "tests" / "qa")},
+            )
+            self.assertEqual(rc, 0, stderr)
+            result = self._assert_result_contract(art, rc, "PASS", 0)
+            self.assertEqual(result["reason_code"], "PASSED")
+            cases = self._cases(art)
+            self.assertEqual(
+                [(case["id"], case["status"]) for case in cases],
+                [("case_one", "PASS")],
+            )
+            log = Path(env["FAKE_RUNTIME_LOG"]).read_text(encoding="utf-8")
+            self.assertEqual(
+                len([line for line in log.splitlines() if line.startswith("info ")]),
+                1,
+                log,
+            )
+            self.assertFalse(
+                any(line.startswith("exec ") for line in log.splitlines()), log
+            )
+            self.assertEqual(list((base / "host").glob("quervant-session-*")), [])
             earlier_result = (art / "result.json").read_bytes()
             earlier_cases = (art / "cases.json").read_bytes()
             repeated = subprocess.run(

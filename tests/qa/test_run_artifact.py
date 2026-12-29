@@ -4555,6 +4555,227 @@ class EtcdRunnerProtocolTests(unittest.TestCase):
             self.assertIn(" --exact ", calls[-1])
             self.assertEqual(list(tmp.iterdir()), [])
 
+    def test_runner_artifact_priority_empty_present_and_nested_routing(self) -> None:
+        etcd_runner = ROOT / "tests" / "etcd" / "run.sh"
+        ci_runner = ROOT / "tests" / "rustfs" / "run-ci-supervised.sh"
+        removed_keys = (
+            "CODEGRINDER_CHECK_ARTIFACT_DIR",
+            "QUERVANT_FIXTURE_ACTIVE",
+            "QUERVANT_FIXTURE_CAPABILITY",
+            "QUERVANT_FIXTURE_SESSION_ID",
+            "QUERVANT_FIXTURE_SESSION_DIR",
+            "QUERVANT_FIXTURE_WORK_ROOT",
+            "QUERVANT_FIXTURE_STAGE_DIR",
+            "QUERVANT_FIXTURE_LEGACY_EXTERNAL",
+            "QUERVANT_FIXTURE_EXTERNAL_SUPPLIED",
+            "QUERVANT_FIXTURE_RUNTIME",
+            "QUERVANT_FIXTURE_CHECKOUT",
+            "QUERVANT_FIXTURE_HOST_ROOT",
+            "QUERVANT_FIXTURE_LOCK_ROOT",
+            "PROTOC",
+        )
+
+        def clean_env(tmp: Path, **extra: str) -> dict:
+            env = os.environ.copy()
+            for key in removed_keys:
+                env.pop(key, None)
+            env["TMPDIR"] = str(tmp)
+            env["RUNNER_TEMP"] = str(tmp)
+            env.update(extra)
+            return env
+
+        def run_script(
+            script: Path, args: list[str], env: dict
+        ) -> subprocess.CompletedProcess:
+            return subprocess.run(
+                ["bash", str(script), *args],
+                cwd=ROOT,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+
+        def private_case_dir(base: Path, name: str) -> tuple[Path, Path, Path, Path]:
+            root = base / name
+            root.mkdir(mode=0o700)
+            tmp = private_dir(root, "tmp")
+            stage = private_dir(root, "stage")
+            child = private_dir(root, "child")
+            return root, tmp, stage, child
+
+        sentinel = (
+            b'{"version":1,"outcome":"UNKNOWN","exit_code":3,'
+            b'"reason_code":"SENTINEL"}\n'
+        )
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            os.chmod(base, 0o700)
+
+            # Present-empty supplied artifact refuses before fixture launch and
+            # never falls through to stage, --artifact-dir, or standalone.
+            empty_cases = (
+                ("etcd", etcd_runner, ["--bogus"], False),
+                ("publication", RUN_PUBLICATION, ["--bogus"], False),
+                ("d04", RUN_D04, None, True),
+                ("ci", ci_runner, [], False),
+            )
+            for name, script, args, with_child_arg in empty_cases:
+                root, tmp, stage, child = private_case_dir(base, f"empty-{name}")
+                actual_args = list(args) if args is not None else []
+                if with_child_arg:
+                    actual_args = ["--artifact-dir", str(child), "--bogus"]
+                env = clean_env(
+                    tmp,
+                    QUERVANT_FIXTURE_ACTIVE="1",
+                    QUERVANT_FIXTURE_STAGE_DIR=str(stage),
+                    QUERVANT_FIXTURE_CAPABILITY=str(root / "missing-capability"),
+                    QUERVANT_FIXTURE_HOST_ROOT=str(root / "host"),
+                    QUERVANT_FIXTURE_LOCK_ROOT=str(root / "locks"),
+                    CODEGRINDER_CHECK_ARTIFACT_DIR="",
+                )
+                result = run_script(script, actual_args, env)
+                self.assertEqual(result.returncode, 2, (name, result.stderr))
+                self.assertIn("CODEGRINDER_CHECK_ARTIFACT_DIR", result.stderr)
+                self.assertIn("empty", result.stderr)
+                self.assertEqual(list(tmp.iterdir()), [], name)
+                self.assertEqual(list(stage.iterdir()), [], name)
+                self.assertEqual(list(child.iterdir()), [], name)
+
+            # A present supplied directory outranks stage and --artifact-dir;
+            # only that directory receives the completed sanitized result.
+            precedence_cases = (
+                ("etcd", etcd_runner, ["--bogus"], False),
+                ("publication", RUN_PUBLICATION, ["--bogus"], False),
+                ("d04", RUN_D04, None, True),
+                ("ci", ci_runner, [], False),
+            )
+            for name, script, args, with_child_arg in precedence_cases:
+                root, tmp, stage, child = private_case_dir(base, f"priority-{name}")
+                supplied = private_dir(root, "supplied")
+                actual_args = list(args) if args is not None else []
+                if with_child_arg:
+                    actual_args = ["--artifact-dir", str(child), "--bogus"]
+                env = clean_env(
+                    tmp,
+                    QUERVANT_FIXTURE_ACTIVE="1",
+                    QUERVANT_FIXTURE_STAGE_DIR=str(stage),
+                    QUERVANT_FIXTURE_CAPABILITY=str(root / "missing-capability"),
+                    QUERVANT_FIXTURE_HOST_ROOT=str(root / "host"),
+                    QUERVANT_FIXTURE_LOCK_ROOT=str(root / "locks"),
+                    CODEGRINDER_CHECK_ARTIFACT_DIR=str(supplied),
+                )
+                result = run_script(script, actual_args, env)
+                self.assertEqual(result.returncode, 2, (name, result.stderr))
+                assert_result_schema(self, supplied, "ENVIRONMENT_FAILURE", 2)
+                self.assertEqual(list(stage.iterdir()), [], name)
+                self.assertEqual(list(child.iterdir()), [], name)
+                self.assertEqual(list(tmp.iterdir()), [], name)
+
+                # Earlier evidence in the supplied directory is never replaced.
+                preserved_root, preserved_tmp, preserved_stage, preserved_child = (
+                    private_case_dir(base, f"preserved-{name}")
+                )
+                preserved = private_dir(preserved_root, "supplied")
+                (preserved / "result.json").write_bytes(sentinel)
+                os.chmod(preserved / "result.json", 0o600)
+                preserved_args = list(args) if args is not None else []
+                if with_child_arg:
+                    preserved_args = [
+                        "--artifact-dir",
+                        str(preserved_child),
+                        "--bogus",
+                    ]
+                preserved_env = clean_env(
+                    preserved_tmp,
+                    QUERVANT_FIXTURE_ACTIVE="1",
+                    QUERVANT_FIXTURE_STAGE_DIR=str(preserved_stage),
+                    QUERVANT_FIXTURE_CAPABILITY=str(
+                        preserved_root / "missing-capability"
+                    ),
+                    QUERVANT_FIXTURE_HOST_ROOT=str(preserved_root / "host"),
+                    QUERVANT_FIXTURE_LOCK_ROOT=str(preserved_root / "locks"),
+                    CODEGRINDER_CHECK_ARTIFACT_DIR=str(preserved),
+                )
+                preserved_result = run_script(script, preserved_args, preserved_env)
+                self.assertNotEqual(preserved_result.returncode, 0, name)
+                self.assertEqual((preserved / "result.json").read_bytes(), sentinel)
+                self.assertFalse((preserved / "cases.json").exists())
+                self.assertEqual(list(preserved_stage.iterdir()), [], name)
+                self.assertEqual(list(preserved_child.iterdir()), [], name)
+                self.assertEqual(list(preserved_tmp.iterdir()), [], name)
+
+            # With the variable absent, nested stage and --artifact-dir routing
+            # remain unchanged.
+            stage_cases = (
+                ("etcd", etcd_runner, ["--bogus"], False),
+                ("publication", RUN_PUBLICATION, ["--bogus"], False),
+                ("d04", RUN_D04, ["--bogus"], False),
+                ("ci", ci_runner, [], False),
+            )
+            for name, script, args, _with_child_arg in stage_cases:
+                root, tmp, stage, _child = private_case_dir(base, f"stage-{name}")
+                env = clean_env(
+                    tmp,
+                    QUERVANT_FIXTURE_ACTIVE="1",
+                    QUERVANT_FIXTURE_STAGE_DIR=str(stage),
+                    QUERVANT_FIXTURE_CAPABILITY=str(root / "missing-capability"),
+                    QUERVANT_FIXTURE_HOST_ROOT=str(root / "host"),
+                    QUERVANT_FIXTURE_LOCK_ROOT=str(root / "locks"),
+                )
+                result = run_script(script, args, env)
+                self.assertEqual(result.returncode, 2, (name, result.stderr))
+                assert_result_schema(self, stage, "ENVIRONMENT_FAILURE", 2)
+                self.assertEqual(list(tmp.iterdir()), [], name)
+
+            # D04 keeps its explicit --artifact-dir selection ahead of stage when
+            # the supplied variable is absent.
+            root, tmp, stage, child = private_case_dir(base, "d04-child-routing")
+            env = clean_env(
+                tmp,
+                QUERVANT_FIXTURE_ACTIVE="1",
+                QUERVANT_FIXTURE_STAGE_DIR=str(stage),
+                QUERVANT_FIXTURE_CAPABILITY=str(root / "missing-capability"),
+                QUERVANT_FIXTURE_HOST_ROOT=str(root / "host"),
+                QUERVANT_FIXTURE_LOCK_ROOT=str(root / "locks"),
+            )
+            result = run_script(
+                RUN_D04,
+                ["--artifact-dir", str(child), "--bogus"],
+                env,
+            )
+            self.assertEqual(result.returncode, 2, result.stderr)
+            assert_result_schema(self, child, "ENVIRONMENT_FAILURE", 2)
+            self.assertEqual(list(stage.iterdir()), [])
+            self.assertEqual(list(tmp.iterdir()), [])
+
+            # Without the supplied variable or supervisor, the supervised CI
+            # runner retains private standalone output and cleans it after
+            # writing the final result.
+            standalone_root = base / "ci-standalone"
+            standalone_root.mkdir(mode=0o700)
+            standalone_tmp = private_dir(standalone_root, "tmp")
+            bin_dir = private_dir(standalone_root, "bin")
+            cargo = bin_dir / "cargo"
+            cargo.write_text(
+                "#!/usr/bin/env bash\n"
+                'if [[ "${1:-}" == "--version" ]]; then echo "cargo 1.98.1 (stub)"; exit 0; fi\n'
+                "exit 7\n",
+                encoding="utf-8",
+            )
+            cargo.chmod(0o755)
+            env = clean_env(
+                standalone_tmp,
+                QUERVANT_FIXTURE_LEGACY_EXTERNAL="1",
+                PATH=f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+            )
+            result = run_script(ci_runner, [], env)
+            self.assertEqual(result.returncode, 2, result.stderr)
+            self.assertNotIn(
+                "failed to write sanitized result artifact", result.stderr
+            )
+            self.assertEqual(list(standalone_tmp.iterdir()), [])
+
     def test_runners_unmarked_abnormal_exit_writes_unknown(self) -> None:
         real_mktemp = shutil.which("mktemp")
         self.assertIsNotNone(real_mktemp)
