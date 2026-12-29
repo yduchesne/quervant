@@ -1,7 +1,7 @@
 # D06-PRE — Scalable control plane and resource-driven admission implementation roadmap
 
 version: 2
-roadmap-revision: d06-pre-v2
+roadmap-revision: d06-pre-v3
 base-branch: main
 command-timeout-seconds: 7200
 merge-mode: auto
@@ -15,7 +15,7 @@ Start after the design is merged on main. D01–D05 are external prerequisites. 
 ## D06-PRE-SYNC: Make distributed concurrency tests prove ordering and cleanup
 
 ### Status
-PENDING
+DONE
 
 ### Goal
 Resolve all eight findings from the distributed test synchronization review of `6c14c5b` on fresh main. Source paths in the acceptance criteria are relative to `crates/quervant-distributed/`. Limit changes to tests, test-only hooks and necessary test support. Preserve production behavior, protocols, coverage thresholds, runner selection, the D05-I guarded handoff and the Coordinator worker settlement checks.
@@ -68,10 +68,216 @@ Use the existing authenticated etcd and scoped RustFS runners serially at their 
 - bash tests/distributed/run-publication.sh
 - python3 -m unittest discover -s tests/qa -p 'test_*.py'
 
-## D06-PRE-A0: Enforce real fixture resource limits and verify owned cleanup
+## D06-PRE-A0-A: Admit fixture storage and memory against shared host capacity
 
 ### Status
 PENDING
+
+### Goal
+Provide a test-only budget and reservation API for one run and its nested callers. Keep resource arithmetic independent of container launch, sampling and runner integration.
+
+Work from current main and merged dependencies. Use docs/distributed/D06-PRE-ROADMAP-ASSESSMENT.md for the split, the D06-PRE control-plane architecture §8 and D06 ingestion architecture §9 for the combined 20,000,000,000-byte ceiling and resource limits. Preserve production behavior and legacy gates. Register native tests at introduction. Follow docs/QA_EXECUTION_POLICY.md and docs/DETAILED_PR_PLAN_AUTHORING_GUIDE.md. PLAN and REPLAN must specify AUTO-RESOLVE within this scope, work bounds, affected features and additional QA. Codegrinder owns verification, independent review, hosted rust and merge.
+
+### Dependencies
+- D06-PRE-SYNC
+
+### Acceptance
+- Compute a checked inclusive bound for setup, three etcd members, provider data and writable layers, test workspaces, scratch, diagnostics, overlap, retries and cleanup. Count shared allocations once. Keep separate reservations for competing build, image and cache storage.
+- Resolve aliases and backing filesystems and check available disk, host memory and applicable cgroup headroom before expensive setup. Include allowed tmpfs growth, process memory, buffering and safety margin. Unknown capacity, arithmetic overflow or insufficient headroom must refuse admission before writes.
+- Serialize competing reservations across processes on the same host. A nested caller shares the owner's budget and cannot mint capacity. Keep outstanding charges until release is proven. Exercise contention, rejection, release and reuse with controlled interleavings.
+- Use small injected measurements to prove exact equality, one byte over, individually safe stores whose sum exceeds the cap, shared devices, low space, low memory and unreadable limits. Do not allocate the budget or launch a service to test arithmetic.
+
+### Allowed Paths
+- tests/fixture/**
+- tests/qa/**
+- docs/TESTING.md
+
+### Checks
+- cargo fmt --all -- --check
+- cargo fetch --locked && PROTOC="$(python3 tests/etcd/protoc-path.py)" && export PROTOC && cargo clippy --locked -p quervant-distributed --all-targets --all-features -- -D warnings
+- cargo fetch --locked && PROTOC="$(python3 tests/etcd/protoc-path.py)" && export PROTOC && cargo llvm-cov --locked -p quervant-distributed --all-targets --all-features --no-cfg-coverage --fail-under-lines 85
+- cargo fetch --locked && PROTOC="$(python3 tests/etcd/protoc-path.py)" && export PROTOC && RUSTDOCFLAGS="-D warnings" cargo doc --locked -p quervant-distributed --all-features --no-deps
+- git diff --check
+- bash tests/etcd/run.sh
+- bash tests/distributed/run-publication.sh
+- python3 -m unittest discover -s tests/qa -p 'test_*.py'
+
+## D06-PRE-A0-B: Enforce and inspect bounded provider and worker filesystems
+
+### Status
+PENDING
+
+### Goal
+Build the test-only launch and inspection primitives that realize A0-A reservations with rootless Podman locally and Docker on hosted Ubuntu. Exercise them with a disposable, bounded probe. Leave the live runner switchover to A0.
+
+Work from current main and merged dependencies. Use docs/distributed/D06-PRE-ROADMAP-ASSESSMENT.md for the split, the D06-PRE control-plane architecture §8 and D06 ingestion architecture §9 for the combined 20,000,000,000-byte ceiling and resource limits. Preserve production behavior and legacy gates. Register native tests at introduction. Follow docs/QA_EXECUTION_POLICY.md and docs/DETAILED_PR_PLAN_AUTHORING_GUIDE.md. PLAN and REPLAN must specify AUTO-RESOLVE within this scope, work bounds, affected features and additional QA. Codegrinder owns verification, independent review, hosted rust and merge.
+
+### Dependencies
+- D06-PRE-A0-A
+
+### Acceptance
+- Use unprivileged read-only roots and explicitly size-limited writable paths. Cover RustFS's declared /data parent, logs, temporary paths, shared memory and runtime-created mounts. Keep the pinned RustFS image and scoped credentials. The worker must isolate scratch, etcd and test output from writable checkout, toolchain and build caches.
+- Inspect effective mount types, identities, capacity, permissions, log configuration and image-created volumes behind a startup barrier. Refuse unknown or unexpected writable storage before allowing workload writes. Verify both runtime variants without privileged setup or host filesystem changes.
+- Require a verified dedicated bound before using a supplied service for bounded work. Reject an unqualified endpoint before mutation. Preserve legacy external service handling. Never redirect, stop or inspect unrelated storage.
+- Prove the kernel limit and reclamation with a tiny real allocation and a refused excess write. Exercise a hidden parent volume and incorrect effective limits. The probe must own, remove and verify its own resources on success and failure without relying on later cleanup work. Keep multi-service execution out of this PR.
+
+### Allowed Paths
+- tests/fixture/**
+- tests/qa/**
+- docs/TESTING.md
+
+### Checks
+- cargo fmt --all -- --check
+- cargo fetch --locked && PROTOC="$(python3 tests/etcd/protoc-path.py)" && export PROTOC && cargo clippy --locked -p quervant-distributed --all-targets --all-features -- -D warnings
+- cargo fetch --locked && PROTOC="$(python3 tests/etcd/protoc-path.py)" && export PROTOC && cargo llvm-cov --locked -p quervant-distributed --all-targets --all-features --no-cfg-coverage --fail-under-lines 85
+- cargo fetch --locked && PROTOC="$(python3 tests/etcd/protoc-path.py)" && export PROTOC && RUSTDOCFLAGS="-D warnings" cargo doc --locked -p quervant-distributed --all-features --no-deps
+- git diff --check
+- bash tests/etcd/run.sh
+- bash tests/distributed/run-publication.sh
+- python3 -m unittest discover -s tests/qa -p 'test_*.py'
+
+## D06-PRE-A0-C: Monitor shared usage and stop admission on accounting loss
+
+### Status
+PENDING
+
+### Goal
+Implement a monitor over the admitted stores and launch primitives. Supply a bounded sampling interface and a single stop signal for the owner. Leave process teardown and final result publication to their respective owners.
+
+Work from current main and merged dependencies. Use docs/distributed/D06-PRE-ROADMAP-ASSESSMENT.md for the split, the D06-PRE control-plane architecture §8 and D06 ingestion architecture §9 for the combined 20,000,000,000-byte ceiling and resource limits. Preserve production behavior and legacy gates. Register native tests at introduction. Follow docs/QA_EXECUTION_POLICY.md and docs/DETAILED_PR_PLAN_AUTHORING_GUIDE.md. PLAN and REPLAN must specify AUTO-RESOLVE within this scope, work bounds, affected features and additional QA. Codegrinder owns verification, independent review, hosted rust and merge.
+
+### Dependencies
+- D06-PRE-A0-B
+
+### Acceptance
+- Read allocated usage before setup, at every phase boundary, at least once per second during execution and through cleanup. Count aliases once, include unlinked-open allocations and keep combined current, sampled peak and conservative peak across retries. Distinguish measured bytes from reservations.
+- Require an enforced sublimit or reserve worst-case growth before dispatch. Cover bursts between observations, writes in flight and shutdown. A sample cannot authorize unbounded growth. Refuse the next operation on lost input, missed deadline, monitor death or exhausted capacity.
+- Order admission, sampling and transition to cleanup so a disappearing mount cannot produce a false zero. Keep the last defensible residual bound until verified removal. Expose store, cause, ceiling, peak and residual to the owner. Report unknown accounting as failure.
+- Use controlled clocks, barriers and small stores to test short bursts, unlinked files, slow probes, simultaneous nested dispatch, monitor loss and cleanup races. Prove no dispatch after closure and bounded monitor shutdown without fixed sleeps as evidence.
+
+### Allowed Paths
+- tests/fixture/**
+- tests/qa/**
+- docs/TESTING.md
+
+### Checks
+- cargo fmt --all -- --check
+- cargo fetch --locked && PROTOC="$(python3 tests/etcd/protoc-path.py)" && export PROTOC && cargo clippy --locked -p quervant-distributed --all-targets --all-features -- -D warnings
+- cargo fetch --locked && PROTOC="$(python3 tests/etcd/protoc-path.py)" && export PROTOC && cargo llvm-cov --locked -p quervant-distributed --all-targets --all-features --no-cfg-coverage --fail-under-lines 85
+- cargo fetch --locked && PROTOC="$(python3 tests/etcd/protoc-path.py)" && export PROTOC && RUSTDOCFLAGS="-D warnings" cargo doc --locked -p quervant-distributed --all-features --no-deps
+- git diff --check
+- bash tests/etcd/run.sh
+- bash tests/distributed/run-publication.sh
+- python3 -m unittest discover -s tests/qa -p 'test_*.py'
+
+## D06-PRE-A0-D: Reap owned workers and verify cleanup across interruption and recovery
+
+### Status
+PENDING
+
+### Goal
+Connect the budget, launch primitives and monitor in a reusable fixture lifecycle. Exercise this lifecycle independently of the legacy runner entry points and of the final CI wiring.
+
+Work from current main and merged dependencies. Use docs/distributed/D06-PRE-ROADMAP-ASSESSMENT.md for the split, the D06-PRE control-plane architecture §8 and D06 ingestion architecture §9 for the combined 20,000,000,000-byte ceiling and resource limits. Preserve production behavior and legacy gates. Register native tests at introduction. Follow docs/QA_EXECUTION_POLICY.md and docs/DETAILED_PR_PLAN_AUTHORING_GUIDE.md. PLAN and REPLAN must specify AUTO-RESOLVE within this scope, work bounds, affected features and additional QA. Codegrinder owns verification, independent review, hosted rust and merge.
+
+### Dependencies
+- D06-PRE-A0-C
+
+### Acceptance
+- Give each run and nested operation a verifiable owner. Track exact process and runtime identities through partial creation, replacement and teardown. A nested stop must leave siblings and the outer reservation intact.
+- On success, failure, startup error, monitor loss and handled signals close admission, cancel and join owned workers, then remove and verify owned temporary files, containers and volumes. Bound every wait and inventory call. Preserve failures and report uncertain removal with the remaining charge.
+- Detect stale resources before reuse. Preserve detached volume identity across a failed removal or interrupted cleanup. Failed enumeration is unknown. Protect reused names, foreign or shared attachments, external providers, quarantines and caches. Never authorize deletion from a name, timing or inventory difference alone.
+- Test retries, concurrent ownership, lost inventories, abrupt owner loss and bounded cleanup using small deterministic cases. Include a real owned lifecycle with independent absence checks and a surviving foreign control. Prove that uncertain cleanup blocks success and new work. No global prune or runtime reset.
+
+### Allowed Paths
+- tests/fixture/**
+- tests/qa/**
+- docs/TESTING.md
+
+### Checks
+- cargo fmt --all -- --check
+- cargo fetch --locked && PROTOC="$(python3 tests/etcd/protoc-path.py)" && export PROTOC && cargo clippy --locked -p quervant-distributed --all-targets --all-features -- -D warnings
+- cargo fetch --locked && PROTOC="$(python3 tests/etcd/protoc-path.py)" && export PROTOC && cargo llvm-cov --locked -p quervant-distributed --all-targets --all-features --no-cfg-coverage --fail-under-lines 85
+- cargo fetch --locked && PROTOC="$(python3 tests/etcd/protoc-path.py)" && export PROTOC && RUSTDOCFLAGS="-D warnings" cargo doc --locked -p quervant-distributed --all-features --no-deps
+- git diff --check
+- bash tests/etcd/run.sh
+- bash tests/distributed/run-publication.sh
+- python3 -m unittest discover -s tests/qa -p 'test_*.py'
+
+## D06-PRE-A0-E: Finalize native test results after verified artifact cleanup
+
+### Status
+PENDING
+
+### Goal
+Make the repository's existing QA result helper responsible for preparing case output, cleaning its private temporary inputs and publishing one final outcome. Exercise its public calling convention independently. Keep service wiring in A0.
+
+Work from current main and merged dependencies. Use docs/distributed/D06-PRE-ROADMAP-ASSESSMENT.md for the split, the D06-PRE control-plane architecture §8 and D06 ingestion architecture §9 for the combined 20,000,000,000-byte ceiling and resource limits. Preserve production behavior and legacy gates. Register native tests at introduction. Follow docs/QA_EXECUTION_POLICY.md and docs/DETAILED_PR_PLAN_AUTHORING_GUIDE.md. PLAN and REPLAN must specify AUTO-RESOLVE within this scope, work bounds, affected features and additional QA. Codegrinder owns verification, independent review, hosted rust and merge.
+
+### Dependencies
+- D06-PRE-A0-D
+
+### Acceptance
+- Keep the existing versioned result and case schemas, exit codes, required case identities and standalone behavior. Validate bounded input and the complete outcome before publication. Preserve credential isolation and redact diagnostics.
+- Use the lifecycle outcome and verified ownership of temporary files. A late cleanup, accounting or monitor failure must prevent PASS. Preserve an independently established earlier failure and its reason while surfacing cleanup errors. Distinguish monitor-driven cancellation from unrelated interruption or missing evidence.
+- Reject malformed, conflicting, stale or oversized evidence, identity substitution and failed removal. Preserve unrelated files and existing authoritative results. Ensure publication cannot expose premature success. No new receipt format or log-based acceptance.
+- Test normal, nonzero, interrupted, missing-case and partial-output paths through the helper and its public entry point. Use targeted fault injection and positive controls for finalization failures. Preserve current callers while allowing the retained integration to use the shared finalizer.
+
+### Allowed Paths
+- tests/qa/**
+- docs/QA_EXECUTION_POLICY.md
+- docs/TESTING.md
+
+### Checks
+- cargo fmt --all -- --check
+- cargo fetch --locked && PROTOC="$(python3 tests/etcd/protoc-path.py)" && export PROTOC && cargo clippy --locked -p quervant-distributed --all-targets --all-features -- -D warnings
+- cargo fetch --locked && PROTOC="$(python3 tests/etcd/protoc-path.py)" && export PROTOC && cargo llvm-cov --locked -p quervant-distributed --all-targets --all-features --no-cfg-coverage --fail-under-lines 85
+- cargo fetch --locked && PROTOC="$(python3 tests/etcd/protoc-path.py)" && export PROTOC && RUSTDOCFLAGS="-D warnings" cargo doc --locked -p quervant-distributed --all-features --no-deps
+- git diff --check
+- bash tests/etcd/run.sh
+- bash tests/distributed/run-publication.sh
+- python3 -m unittest discover -s tests/qa -p 'test_*.py'
+
+## D06-PRE-A0-F: Make distributed host test subprocess shutdown deterministic
+
+### Status
+PENDING
+
+### Goal
+Bound the existing Rust host test subprocess lifecycle and diagnostic capture. Resolve process synchronization independently of the Python fixture implementation. Keep production process semantics and the merged SYNC assertions intact.
+
+Work from current main and merged dependencies. Use docs/distributed/D06-PRE-ROADMAP-ASSESSMENT.md for the split, the D06-PRE control-plane architecture §8 and D06 ingestion architecture §9 for the combined 20,000,000,000-byte ceiling and resource limits. Preserve production behavior and legacy gates. Register native tests at introduction. Follow docs/QA_EXECUTION_POLICY.md and docs/DETAILED_PR_PLAN_AUTHORING_GUIDE.md. PLAN and REPLAN must specify AUTO-RESOLVE within this scope, work bounds, affected features and additional QA. Codegrinder owns verification, independent review, hosted rust and merge.
+
+### Dependencies
+- D06-PRE-A0-E
+
+### Acceptance
+- In crates/quervant-distributed/src/host/tests/real.rs and necessary test-only support, tie readiness, signal delivery, settlement and shutdown to the intended child and observed transition. Keep real process paths and existing authority, lock, lease and quarantine assertions.
+- Bound output and drain pipes concurrently. Handle delayed handlers, child exit, closed or inherited pipes, startup errors and cancellation. Use finite deadlines, surface the last observed state on failure and join or reap every owned child and reader on each exit.
+- Use deterministic positive and negative controls for premature signals, failing exits, saturated output and delayed termination. A sleep, larger timeout, retry or elapsed time cannot prove progress. Prove release and cleanup independently of diagnostic text.
+- Exercise affected host tests under default and all-feature configurations and through their registered authenticated etcd and scoped RustFS runners. Preserve exact case selection, feature coverage and missing-case failures. Avoid production edits or extra physical clusters.
+
+### Allowed Paths
+- crates/quervant-distributed/src/host/tests/**
+- crates/quervant-distributed/src/host/test_support.rs
+- crates/quervant-distributed/tests/support/**
+- tests/qa/**
+- docs/TESTING.md
+
+### Checks
+- cargo fmt --all -- --check
+- cargo fetch --locked && PROTOC="$(python3 tests/etcd/protoc-path.py)" && export PROTOC && cargo clippy --locked -p quervant-distributed --all-targets --all-features -- -D warnings
+- cargo fetch --locked && PROTOC="$(python3 tests/etcd/protoc-path.py)" && export PROTOC && cargo llvm-cov --locked -p quervant-distributed --all-targets --all-features --no-cfg-coverage --fail-under-lines 85
+- cargo fetch --locked && PROTOC="$(python3 tests/etcd/protoc-path.py)" && export PROTOC && RUSTDOCFLAGS="-D warnings" cargo doc --locked -p quervant-distributed --all-features --no-deps
+- git diff --check
+- bash tests/etcd/run.sh
+- bash tests/distributed/run-publication.sh
+- python3 -m unittest discover -s tests/qa -p 'test_*.py'
+
+## D06-PRE-A0: Enforce real fixture resource limits and verify owned cleanup
+
+### Status
+SUSPENDED
 
 ### Goal
 Implement §8 and docs/distributed/D06-INGESTION-ARCHITECTURE.md §9 in test support and the existing etcd, RustFS and combined runners before adding service cases. Preserve the original suite, result protocol and product behavior. Count nested runners once.
@@ -79,7 +285,7 @@ Implement §8 and docs/distributed/D06-INGESTION-ARCHITECTURE.md §9 in test sup
 Apply docs/distributed/D06-PRE-CONTROL-PLANE-ARCHITECTURE.md, docs/distributed/D03-COORDINATOR-PLACEMENT.md, docs/distributed/D04-PUBLICATION-AUTHORITY.md, docs/distributed/D05-SEARCH-NODE-ARCHITECTURE.md, docs/HIGH_PERFORMANCE_ENGINEERING_GUIDE.md, docs/QA_EXECUTION_POLICY.md and docs/DETAILED_PR_PLAN_AUTHORING_GUIDE.md against fresh main after the design and dependencies merge. Preserve standalone Core, legacy behavior, existing QA, independent review and required hosted rust. Roadmaps, architecture decisions and grind.toml are operator-owned. PLAN and REPLAN must include AUTO-RESOLVE for necessary in-scope edits to any allowed path, including files absent from the first map. Specify exact design, work bounds, commands and feature regimes for every affected crate. Run mandatory Checks and additional QA gates. Own real runner registration and CI selection when behavior first becomes executable. Follow §8 for every test, including the shared 20,000,000,000-byte storage limit for the real fixture. High counts use compact metadata and zero shard engines. Repair in-scope failures and rerun affected gates. Escalate evidenced blockers or architectural conflicts. Codegrinder owns verification, review, publication, hosted CI and merge.
 
 ### Dependencies
-- D06-PRE-SYNC
+- D06-PRE-A0-F
 
 ### Acceptance
 - Keep D06-PRE and D06 real cases serial on one small cluster using at most two real data shards and bounded documents, versions, caches and output. Explicitly budget the temporary files, etcd, local provider, concurrent processes and workspace overlap. Never create real or memory-backed engines for high-count routing tests.
