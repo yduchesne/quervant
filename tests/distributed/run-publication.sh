@@ -184,6 +184,33 @@ finish_exit() {
     reason="CASE_EVIDENCE_BOUND"
     exit_code=1
   fi
+  local case_log_valid=0
+  if [[ -s "$case_log" ]]; then
+    if [[ "$outcome" == "PASS" ]]; then
+      if python3 tests/qa/run_artifact.py validate-cases --file "$case_log" --require-pass >/dev/null 2>&1; then
+        case_log_valid=1
+      fi
+    elif python3 tests/qa/run_artifact.py validate-cases --file "$case_log" >/dev/null 2>&1; then
+      case_log_valid=1
+    fi
+  elif [[ "$outcome" != "PASS" ]]; then
+    case_log_valid=1
+  fi
+  if [[ "$case_log_valid" -ne 1 ]]; then
+    printf '%s\n' "run-publication.sh: owned case evidence is missing or invalid" >&2
+    if [[ "$outcome" == "PASS" ]]; then
+      outcome="TEST_FAILURE"
+      reason="CASE_EVIDENCE_INVALID"
+      exit_code=1
+    fi
+    if [[ -n "$case_log" ]]; then
+      if : > "$case_log"; then
+        printf 'fixture_result\tFAIL\tCASE_EVIDENCE_INVALID\ttests/distributed/run-publication.sh\towned case log failed validation\n' > "$case_log" || case_log=""
+      else
+        case_log=""
+      fi
+    fi
+  fi
   local write_status=0
   if [[ -s "$case_log" ]]; then
     python3 tests/qa/run_artifact.py write-result \

@@ -92,9 +92,12 @@ def validate_private_dir(path: str) -> int:
 
 
 def _sanitize_context(raw: str) -> str:
-    cleaned = SAFE_CONTEXT.sub(" ", raw)
-    cleaned = HEX_RUN.sub("<redacted>", cleaned)
-    cleaned = " ".join(cleaned.split())
+    parts: list[str] = []
+    for part in raw.split("<redacted>"):
+        cleaned = SAFE_CONTEXT.sub(" ", part)
+        cleaned = HEX_RUN.sub("<redacted>", cleaned)
+        parts.append(cleaned)
+    cleaned = " ".join("<redacted>".join(parts).split())
     if not cleaned:
         return "-"
     return cleaned[:MAX_CONTEXT]
@@ -129,6 +132,46 @@ def _validate_case(raw: str) -> dict[str, str]:
     }
 
 
+def _validate_case_entry(entry: object) -> dict[str, str]:
+    if not isinstance(entry, dict) or set(entry) != {
+        "id",
+        "status",
+        "error_code",
+        "source",
+        "context",
+    }:
+        raise ArtifactError("case record schema is invalid")
+    raw_fields = [
+        entry["id"],
+        entry["status"],
+        entry["error_code"],
+        entry["source"],
+        entry["context"],
+    ]
+    if not all(isinstance(field, str) for field in raw_fields):
+        raise ArtifactError("case record field type is invalid")
+    return _validate_case("\t".join(raw_fields))
+
+
+def validate_cases(cases: object) -> list[dict[str, str]]:
+    if not isinstance(cases, list):
+        raise ArtifactError("case evidence is not a list")
+    if len(cases) > MAX_CASES:
+        raise ArtifactError("too many case records")
+    normalized: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for entry in cases:
+        case = _validate_case_entry(entry)
+        case_id = case["id"]
+        if case_id in seen:
+            raise ArtifactError("duplicate case id")
+        seen.add(case_id)
+        normalized.append(case)
+    if not normalized:
+        raise ArtifactError("case evidence is empty")
+    return normalized
+
+
 def load_cases(path: str | None) -> list[dict[str, str]] | None:
     if path is None:
         return None
@@ -143,12 +186,18 @@ def load_cases(path: str | None) -> list[dict[str, str]] | None:
     except UnicodeDecodeError as error:
         raise ArtifactError("case evidence input is not UTF-8") from error
     cases: list[dict[str, str]] = []
+    seen: set[str] = set()
     for line in text.splitlines():
         if not line:
             continue
-        cases.append(_validate_case(line))
-        if len(cases) > MAX_CASES:
+        if len(cases) >= MAX_CASES:
             raise ArtifactError("too many case records")
+        case = _validate_case(line)
+        case_id = case["id"]
+        if case_id in seen:
+            raise ArtifactError("duplicate case id")
+        seen.add(case_id)
+        cases.append(case)
     if not cases:
         raise ArtifactError("case evidence input is empty")
     return cases
@@ -343,31 +392,7 @@ def read_cases(directory: str) -> list[dict[str, str]]:
         or not isinstance(payload.get("cases"), list)
     ):
         raise ArtifactError("cases evidence schema is invalid")
-    cases: list[dict[str, str]] = []
-    for entry in payload["cases"]:
-        if not isinstance(entry, dict) or set(entry) != {
-            "id",
-            "status",
-            "error_code",
-            "source",
-            "context",
-        }:
-            raise ArtifactError("case record schema is invalid")
-        raw_fields = [
-            entry["id"],
-            entry["status"],
-            entry["error_code"],
-            entry["source"],
-            entry["context"],
-        ]
-        if not all(isinstance(field, str) for field in raw_fields):
-            raise ArtifactError("case record field type is invalid")
-        cases.append(_validate_case("\t".join(raw_fields)))
-        if len(cases) > MAX_CASES:
-            raise ArtifactError("too many case records")
-    if not cases:
-        raise ArtifactError("case evidence is empty")
-    return cases
+    return validate_cases(payload["cases"])
 
 
 def emit_cases_tsv(directory: str) -> str:
@@ -428,11 +453,29 @@ def write_result(
     cases: list[dict[str, str]] | None,
 ) -> None:
     result = build_result(outcome, exit_code, reason_code)
+    validated_cases = validate_cases(cases) if cases is not None else None
+    if outcome == "PASS" and validated_cases is not None:
+        if any(
+            case["status"] != "PASS" or case["error_code"]
+            for case in validated_cases
+        ):
+            raise ArtifactError("PASS requires all-PASS case evidence")
     result_bytes = (
         json.dumps(result, separators=(",", ":"), ensure_ascii=True) + "\n"
     ).encode("utf-8")
     if len(result_bytes) > MAX_RESULT_BYTES:
         raise ArtifactError("result exceeds maximum size")
+    cases_bytes: bytes | None = None
+    if validated_cases is not None:
+        cases_payload = {
+            "version": 1,
+            "cases": validated_cases,
+        }
+        cases_bytes = (
+            json.dumps(cases_payload, separators=(",", ":"), ensure_ascii=True) + "\n"
+        ).encode("utf-8")
+        if len(cases_bytes) > MAX_CASE_FILE_BYTES:
+            raise ArtifactError("case evidence exceeds maximum size")
     dir_fd = validate_private_dir(directory)
     try:
         # Refuse before writing any secondary evidence if result already exists.
@@ -444,16 +487,7 @@ def write_result(
             raise ArtifactError("result destination cannot be inspected") from error
         else:
             raise ArtifactError("result already exists; earlier evidence preserved")
-        if cases is not None:
-            cases_payload = {
-                "version": 1,
-                "cases": cases,
-            }
-            cases_bytes = (
-                json.dumps(cases_payload, separators=(",", ":"), ensure_ascii=True) + "\n"
-            ).encode("utf-8")
-            if len(cases_bytes) > MAX_CASE_FILE_BYTES:
-                raise ArtifactError("case evidence exceeds maximum size")
+        if cases_bytes is not None:
             _write_bytes_no_replace(dir_fd, "cases.json", cases_bytes)
         _write_bytes_no_replace(dir_fd, "result.json", result_bytes)
     finally:
@@ -602,6 +636,9 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     emit_cases_parser.add_argument("--dir", required=True)
     failure_summary_parser = sub.add_parser("failure-summary")
     failure_summary_parser.add_argument("--dir", required=True)
+    validate_cases_parser = sub.add_parser("validate-cases")
+    validate_cases_parser.add_argument("--file", required=True)
+    validate_cases_parser.add_argument("--require-pass", action="store_true")
     write = sub.add_parser("write-result")
     write.add_argument("--dir", required=True)
     write.add_argument("--outcome", required=True)
@@ -633,6 +670,16 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if args.command == "failure-summary":
             sys.stdout.write(format_failure_summary(args.dir))
+            return 0
+        if args.command == "validate-cases":
+            validated = load_cases(args.file)
+            if validated is None:
+                raise ArtifactError("case evidence input is unavailable")
+            if args.require_pass and any(
+                case["status"] != "PASS" or case["error_code"]
+                for case in validated
+            ):
+                raise ArtifactError("PASS requires nonempty all-PASS case evidence")
             return 0
         cases = load_cases(args.cases)
         write_result(args.dir, args.outcome, args.exit_code, args.reason_code, cases)

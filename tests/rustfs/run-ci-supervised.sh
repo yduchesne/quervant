@@ -35,6 +35,7 @@ fixture_owner_token=""
 case_log_overflow=0
 temp_cleanup_failed=0
 declare -A DISCOVERY_DONE=()
+declare -A DIRECT_LABELS_DONE=()
 
 record_case() {
   local case_id="$1" status="$2" error_code="${3:-}" source="$4" context="${5:-}"
@@ -254,6 +255,33 @@ finish_exit() {
     outcome="TEST_FAILURE"
     reason="CASE_EVIDENCE_BOUND"
     exit_code=1
+  fi
+  local case_log_valid=0
+  if [[ -s "$case_log" ]]; then
+    if [[ "$outcome" == "PASS" ]]; then
+      if python3 "${REPO_ROOT}/tests/qa/run_artifact.py" validate-cases --file "$case_log" --require-pass >/dev/null 2>&1; then
+        case_log_valid=1
+      fi
+    elif python3 "${REPO_ROOT}/tests/qa/run_artifact.py" validate-cases --file "$case_log" >/dev/null 2>&1; then
+      case_log_valid=1
+    fi
+  elif [[ "$outcome" != "PASS" ]]; then
+    case_log_valid=1
+  fi
+  if [[ "$case_log_valid" -ne 1 ]]; then
+    printf '%s\n' "run-ci-supervised: owned case evidence is missing or invalid" >&2
+    if [[ "$outcome" == "PASS" ]]; then
+      outcome="TEST_FAILURE"
+      reason="CASE_EVIDENCE_INVALID"
+      exit_code=1
+    fi
+    if [[ -n "$case_log" ]]; then
+      if : > "$case_log"; then
+        printf 'fixture_result\tFAIL\tCASE_EVIDENCE_INVALID\ttests/rustfs/run-ci-supervised.sh\towned case log failed validation\n' > "$case_log" || case_log=""
+      else
+        case_log=""
+      fi
+    fi
   fi
   local write_status=0
   if [[ -s "$case_log" ]]; then
@@ -493,6 +521,15 @@ run_direct_case() {
   local roster_key="$2"
   shift 2
   local -a exec_cmd=("$@")
+  if [[ ! "$label" =~ ^[A-Za-z0-9_.:-]{1,128}$ ]]; then
+    test_fail INVALID_CASE_SELECTION "direct invocation label is invalid"
+  fi
+  if [[ -n "${DIRECT_LABELS_DONE[$label]:-}" ]]; then
+    record_case "fixture_case_identity" FAIL "DUPLICATE_CASE_LABEL" \
+      "tests/rustfs/run-ci-supervised.sh" "direct invocation label reused"
+    test_fail DUPLICATE_CASE_LABEL "${label} direct invocation label was already used"
+  fi
+  DIRECT_LABELS_DONE["$label"]=1
   local -a before=()
   local target="" filter="" i=0
   while (( i < ${#exec_cmd[@]} )); do
@@ -591,9 +628,15 @@ run_direct_case() {
     unknown_fail TARGET_COMMAND_UNKNOWN "$status" "${label} failed with status ${status}"
   fi
   validate_direct_proof "$label" "$roster"
-  local name
+  local name case_id
   for name in "${expected_ids[@]}"; do
-    record_case "$name" PASS "" "tests/rustfs/run-ci-supervised.sh" "$label"
+    case_id="${label}::${name}"
+    if [[ ! "$case_id" =~ ^[A-Za-z0-9_.:-]{1,256}$ ]]; then
+      record_case "fixture_case_identity" FAIL "INVALID_CASE_IDENTITY" \
+        "tests/rustfs/run-ci-supervised.sh" "direct invocation case identity exceeds its bound"
+      test_fail INVALID_CASE_SELECTION "${label} direct case identity exceeds its bound"
+    fi
+    record_case "$case_id" PASS "" "tests/rustfs/run-ci-supervised.sh" "$label"
   done
 }
 

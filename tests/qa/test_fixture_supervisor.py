@@ -1127,9 +1127,12 @@ class T5ResultProtocolTests(unittest.TestCase):
             ):
                 directory = private_dir(base, outcome.lower())
                 cases = base / f"{outcome.lower()}.tsv"
+                second_status = "PASS" if outcome == "PASS" else "FAIL"
+                second_code = "" if outcome == "PASS" else "ASSERTION_FAILED"
                 cases.write_text(
                     "case_one\tPASS\t\ttests/rustfs/run-d04.sh\tok context\n"
-                    "case_two\tFAIL\tASSERTION_FAILED\ttests/qa/test_fixture_supervisor.py\t"
+                    f"case_two\t{second_status}\t{second_code}\t"
+                    "tests/qa/test_fixture_supervisor.py\t"
                     "line 1 column 1 secret=abcdef0123456789abcdef0123456789\n",
                     encoding="utf-8",
                 )

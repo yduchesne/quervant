@@ -4220,6 +4220,15 @@ result = {{"version": 1, "outcome": "PASS", "exit_code": 0, "reason_code": "PASS
 result_path = stage / "result.json"
 result_path.write_text(json.dumps(result, separators=(",", ":")) + "\\n", encoding="utf-8")
 os.chmod(result_path, 0o600)
+cases_path = stage / "cases.json"
+cases_path.write_text(
+    json.dumps({{"version": 1, "cases": [{{
+        "id": "case_one", "status": "PASS", "error_code": "",
+        "source": "tests/rustfs/run-d04.sh", "context": "oracle",
+    }}]}}, separators=(",", ":")) + "\\n",
+    encoding="utf-8",
+)
+os.chmod(cases_path, 0o600)
 """,
             )
             rc, art, _env, stderr = _run_inprocess_supervisor(
@@ -11098,7 +11107,12 @@ Path(os.environ["CHILD_FINISHED"]).write_text("finished", encoding="utf-8")
             by_id = {case["id"]: case for case in cases}
             self.assertEqual(
                 set(by_id),
-                {"fixture_interruption", "fixture_monitor", "fixture_cleanup"},
+                {
+                    "fixture_interruption",
+                    "fixture_monitor",
+                    "fixture_cleanup",
+                    "child.fixture_cleanup",
+                },
             )
             self.assertEqual(by_id["fixture_interruption"]["status"], "FAIL")
             self.assertEqual(
@@ -11566,11 +11580,11 @@ sys.exit(3)
             )
             self.assertEqual(proc.returncode, 3, proc.stderr)
             result = self._assert_result_contract(art, proc.returncode, "UNKNOWN", 3)
-            self.assertEqual(result["reason_code"], "INTERRUPTED")
+            self.assertEqual(result["reason_code"], "CHILD_RESULT_MISMATCH")
             cases = self._cases(art)
             self.assertEqual(len(cases), 1)
-            self.assertEqual(cases[0]["id"], "fixture_interruption")
-            self.assertEqual(cases[0]["error_code"], "INTERRUPTED")
+            self.assertEqual(cases[0]["id"], "fixture_result")
+            self.assertEqual(cases[0]["error_code"], "CHILD_EVIDENCE_INVALID")
 
         # Missing stage evidence with an ordinary child failure stays UNKNOWN.
         with tempfile.TemporaryDirectory() as raw:
@@ -11767,3 +11781,357 @@ write_staged_pass(os.environ["QUERVANT_FIXTURE_STAGE_DIR"], [("case_one", "PASS"
             self.assertIn("PUBLICATION_CONFLICT", repeated.stderr)
             self.assertEqual((art / "result.json").read_bytes(), earlier_result)
             self.assertEqual((art / "cases.json").read_bytes(), earlier_cases)
+
+    def test_f16_final_publication_case_evidence_validation(self) -> None:
+        def write_child(base: Path, result: dict, cases: list[dict] | None) -> Path:
+            result_json = json.dumps(result, separators=(",", ":"))
+            cases_json = (
+                json.dumps({"version": 1, "cases": cases}, separators=(",", ":"))
+                if cases is not None
+                else None
+            )
+            return write_child_script(
+                base / "child.py",
+                f"""import json, os, sys
+from pathlib import Path
+stage = Path(os.environ["QUERVANT_FIXTURE_STAGE_DIR"])
+Path(os.environ["CHILD_MARKER"]).write_text("launched", encoding="utf-8")
+result_path = stage / "result.json"
+result_path.write_text({result_json!r} + "\\n", encoding="utf-8")
+os.chmod(result_path, 0o600)
+cases_json = {cases_json!r}
+if cases_json is not None:
+    cases_path = stage / "cases.json"
+    cases_path.write_text(cases_json + "\\n", encoding="utf-8")
+    os.chmod(cases_path, 0o600)
+sys.exit(0)
+""",
+            )
+
+        def case(case_id: str, status: str, error_code: str = "") -> dict:
+            return {
+                "id": case_id,
+                "status": status,
+                "error_code": error_code,
+                "source": "tests/rustfs/run-d04.sh",
+                "context": "oracle",
+            }
+
+        pass_result = {
+            "version": 1,
+            "outcome": "PASS",
+            "exit_code": 0,
+            "reason_code": "PASSED",
+        }
+        invalid_stages = (
+            ("fail_row", [case("case_one", "PASS"), case("case_bad", "FAIL", "CASE_FAILED")]),
+            ("duplicate_id", [case("case_dup", "PASS"), case("case_dup", "FAIL", "CASE_FAILED")]),
+            ("no_cases", None),
+            ("error_status", [case("case_error", "ERROR", "OUTPUT_FILTER_FAILED")]),
+            ("not_run_status", [case("case_not_run", "NOT_RUN", "MISSING_CASE")]),
+            ("pass_with_error", [case("case_pass_error", "PASS", "UNEXPECTED")]),
+        )
+        for name, cases in invalid_stages:
+            with self.subTest(stage=name), tempfile.TemporaryDirectory() as raw:
+                base = Path(raw)
+                os.chmod(base, 0o700)
+                marker = base / "child-marker"
+                child = write_child(base, pass_result, cases)
+                rc, art, _env, stderr = _run_inprocess_supervisor(
+                    base,
+                    [sys.executable, str(child)],
+                    extra_env={"CHILD_MARKER": str(marker)},
+                )
+                self.assertTrue(marker.exists(), (name, stderr))
+                self.assertEqual(rc, 3, (name, stderr))
+                result = self._assert_result_contract(
+                    art, rc, "UNKNOWN", 3
+                )
+                self.assertEqual(result["reason_code"], "CHILD_EVIDENCE_INVALID")
+                published = self._cases(art)
+                self.assertTrue(
+                    any(
+                        row["id"] == "fixture_result"
+                        and row["status"] == "FAIL"
+                        and row["error_code"] == "CHILD_EVIDENCE_INVALID"
+                        for row in published
+                    ),
+                    (name, published),
+                )
+                self.assertNotIn("RESULT: outcome=PASS", stderr)
+                self.assertIn("residual=0", stderr)
+                self.assertIn("cause=cleanup verified", stderr)
+
+        # A valid all-PASS stage remains an eligible PASS with proved cleanup.
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            os.chmod(base, 0o700)
+            marker = base / "child-marker"
+            child = write_child(
+                base,
+                pass_result,
+                [case("case_one", "PASS"), case("case_two", "PASS")],
+            )
+            rc, art, _env, stderr = _run_inprocess_supervisor(
+                base,
+                [sys.executable, str(child)],
+                extra_env={"CHILD_MARKER": str(marker)},
+            )
+            self.assertTrue(marker.exists(), stderr)
+            self.assertEqual(rc, 0, stderr)
+            result = self._assert_result_contract(art, rc, "PASS", 0)
+            self.assertEqual(result["reason_code"], "PASSED")
+            self.assertEqual(
+                [(row["id"], row["status"]) for row in self._cases(art)],
+                [("case_one", "PASS"), ("case_two", "PASS")],
+            )
+            self.assertIn("residual=0", stderr)
+            self.assertIn("cause=cleanup verified", stderr)
+
+    def test_f16_case_collision_identity_preservation(self) -> None:
+        def write_child(base: Path, result: dict, cases: list[dict]) -> Path:
+            result_json = json.dumps(result, separators=(",", ":"))
+            cases_json = json.dumps(
+                {"version": 1, "cases": cases}, separators=(",", ":")
+            )
+            return write_child_script(
+                base / "child.py",
+                f"""import json, os, sys
+from pathlib import Path
+stage = Path(os.environ["QUERVANT_FIXTURE_STAGE_DIR"])
+result_path = stage / "result.json"
+result_path.write_text({result_json!r} + "\\n", encoding="utf-8")
+os.chmod(result_path, 0o600)
+cases_path = stage / "cases.json"
+cases_path.write_text({cases_json!r} + "\\n", encoding="utf-8")
+os.chmod(cases_path, 0o600)
+sys.exit({int(result["exit_code"])})
+""",
+            )
+
+        interrupted_result = {
+            "version": 1,
+            "outcome": "UNKNOWN",
+            "exit_code": 3,
+            "reason_code": "INTERRUPTED",
+        }
+        child_interruption = {
+            "id": "fixture_interruption",
+            "status": "FAIL",
+            "error_code": "CHILD_INTERRUPTION",
+            "source": "tests/etcd/run.sh",
+            "context": "child reported interruption",
+        }
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            os.chmod(base, 0o700)
+            child = write_child(base, interrupted_result, [child_interruption])
+            rc, art, _env, stderr = _run_inprocess_supervisor(
+                base, [sys.executable, str(child)]
+            )
+            self.assertEqual(rc, 3, stderr)
+            result = self._assert_result_contract(art, rc, "UNKNOWN", 3)
+            self.assertEqual(result["reason_code"], "INTERRUPTED")
+            cases = self._cases(art)
+            by_id = {row["id"]: row for row in cases}
+            self.assertEqual(
+                set(by_id), {"child.fixture_interruption", "fixture_interruption"}
+            )
+            self.assertEqual(
+                by_id["fixture_interruption"]["error_code"], "INTERRUPTED"
+            )
+            renamed = by_id["child.fixture_interruption"]
+            self.assertEqual(renamed["status"], "FAIL")
+            self.assertEqual(renamed["error_code"], "CHILD_INTERRUPTION")
+            self.assertEqual(renamed["source"], "tests/etcd/run.sh")
+            self.assertEqual(renamed["context"], "child reported interruption")
+            self.assertFalse(any(row["status"] == "PASS" for row in cases))
+
+        # If no bounded child identity fits, publication denies PASS with a
+        # safe collision diagnostic instead of dropping the rows or passing.
+        long_id = "fixture_" + "a" * 248
+        self.assertEqual(len(long_id), 256)
+        pass_result = {
+            "version": 1,
+            "outcome": "PASS",
+            "exit_code": 0,
+            "reason_code": "PASSED",
+        }
+        long_case = {
+            "id": long_id,
+            "status": "PASS",
+            "error_code": "",
+            "source": "tests/rustfs/run-d04.sh",
+            "context": "long child identity",
+        }
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            os.chmod(base, 0o700)
+            child = write_child(base, pass_result, [long_case])
+            rc, art, _env, stderr = _run_inprocess_supervisor(
+                base, [sys.executable, str(child)]
+            )
+            self.assertEqual(rc, 1, stderr)
+            result = self._assert_result_contract(art, rc, "TEST_FAILURE", 1)
+            self.assertEqual(result["reason_code"], "CASE_EVIDENCE_COLLISION")
+            cases = self._cases(art)
+            self.assertEqual(
+                [
+                    (row["id"], row["status"], row["error_code"])
+                    for row in cases
+                ],
+                [("fixture_result", "FAIL", "CASE_EVIDENCE_COLLISION")],
+            )
+            self.assertIn("RESULT: outcome=TEST_FAILURE", stderr)
+
+    def test_f16_invalid_pass_with_independent_environment_failure(self) -> None:
+        # Monitor failure independently proved at teardown retains the
+        # environment verdict while adding invalid-evidence evidence.
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            os.chmod(base, 0o700)
+            child = write_child_script(
+                base / "child.py",
+                """import json, os, sys
+from pathlib import Path
+stage = Path(os.environ["QUERVANT_FIXTURE_STAGE_DIR"])
+result_path = stage / "result.json"
+result_path.write_text(
+    json.dumps({"version": 1, "outcome": "PASS", "exit_code": 0, "reason_code": "PASSED"}) + "\\n",
+    encoding="utf-8",
+)
+os.chmod(result_path, 0o600)
+sys.exit(0)
+""",
+            )
+            real_sample = supervisor.StateMonitor.sample
+
+            def sample_with_teardown_loss(self, label, **kwargs):
+                if label == "teardown":
+                    raise supervisor.FixtureError(
+                        "MONITOR_LOST_ACCOUNTING",
+                        "injected teardown accounting loss",
+                    )
+                return real_sample(self, label, **kwargs)
+
+            with mock.patch.object(
+                supervisor.StateMonitor, "sample", sample_with_teardown_loss
+            ):
+                rc, art, _env, stderr = _run_inprocess_supervisor(
+                    base, [sys.executable, str(child)]
+                )
+            self.assertEqual(rc, 2, stderr)
+            result = self._assert_result_contract(
+                art, rc, "ENVIRONMENT_FAILURE", 2
+            )
+            self.assertEqual(result["reason_code"], "MONITOR_FAILED")
+            cases = self._cases(art)
+            by_id = {row["id"]: row for row in cases}
+            self.assertEqual(
+                by_id["fixture_result"]["error_code"], "CHILD_EVIDENCE_INVALID"
+            )
+            self.assertEqual(
+                by_id["fixture_monitor"]["error_code"], "MONITOR_LOST_ACCOUNTING"
+            )
+            self.assertIn("MONITOR_FAILED", stderr)
+
+        # An independently proved cleanup failure keeps CLEANUP_FAILED while
+        # recording invalid PASS stage evidence.
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            os.chmod(base, 0o700)
+            marker = base / "fail-rm"
+            child = write_child_script(
+                base / "child.py",
+                """import json, os, sys
+from pathlib import Path
+session = os.environ["QUERVANT_FIXTURE_SESSION_ID"]
+state_path = Path(os.environ["FAKE_RUNTIME_STATE"])
+state = {"containers": {"owned": {
+    "labels": {"quervant.fixture.session": session, "quervant.fixture.owner": "quervant", "quervant.fixture.role": "provider"},
+    "volume_mounts": [],
+}}, "volumes": {}}
+state_path.write_text(json.dumps(state), encoding="utf-8")
+Path(os.environ["FAKE_RUNTIME_FAIL_RM_MARKER"]).write_text("x")
+stage = Path(os.environ["QUERVANT_FIXTURE_STAGE_DIR"])
+result_path = stage / "result.json"
+result_path.write_text(
+    json.dumps({"version": 1, "outcome": "PASS", "exit_code": 0, "reason_code": "PASSED"}) + "\\n",
+    encoding="utf-8",
+)
+os.chmod(result_path, 0o600)
+sys.exit(0)
+""",
+            )
+            proc, art, _env = run_supervisor(
+                base,
+                [sys.executable, str(child)],
+                extra_env={"FAKE_RUNTIME_FAIL_RM_MARKER": str(marker)},
+            )
+            self.assertEqual(proc.returncode, 2, proc.stderr)
+            result = self._assert_result_contract(
+                art, proc.returncode, "ENVIRONMENT_FAILURE", 2
+            )
+            self.assertEqual(result["reason_code"], "CLEANUP_FAILED")
+            cases = self._cases(art)
+            by_id = {row["id"]: row for row in cases}
+            self.assertEqual(
+                by_id["fixture_result"]["error_code"], "CHILD_EVIDENCE_INVALID"
+            )
+            self.assertEqual(
+                by_id["fixture_cleanup"]["error_code"], "CLEANUP_FAILED"
+            )
+
+        # A valid matching prior TEST_FAILURE and cleanup proof failure keep
+        # the demonstrated test failure and append the outer observation.
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            os.chmod(base, 0o700)
+            marker = base / "fail-rm"
+            child = write_child_script(
+                base / "child.py",
+                """import json, os, sys
+from pathlib import Path
+session = os.environ["QUERVANT_FIXTURE_SESSION_ID"]
+state_path = Path(os.environ["FAKE_RUNTIME_STATE"])
+state = {"containers": {"owned": {
+    "labels": {"quervant.fixture.session": session, "quervant.fixture.owner": "quervant", "quervant.fixture.role": "provider"},
+    "volume_mounts": [],
+}}, "volumes": {}}
+state_path.write_text(json.dumps(state), encoding="utf-8")
+Path(os.environ["FAKE_RUNTIME_FAIL_RM_MARKER"]).write_text("x")
+stage = Path(os.environ["QUERVANT_FIXTURE_STAGE_DIR"])
+result_path = stage / "result.json"
+result_path.write_text(
+    json.dumps({"version": 1, "outcome": "TEST_FAILURE", "exit_code": 1, "reason_code": "CASE_FAILED"}) + "\\n",
+    encoding="utf-8",
+)
+os.chmod(result_path, 0o600)
+cases_path = stage / "cases.json"
+cases_path.write_text(
+    json.dumps({"version": 1, "cases": [{
+        "id": "case_failed", "status": "FAIL", "error_code": "CASE_FAILED",
+        "source": "tests/rustfs/run-d04.sh", "context": "oracle",
+    }]}, separators=(",", ":")) + "\\n",
+    encoding="utf-8",
+)
+os.chmod(cases_path, 0o600)
+sys.exit(1)
+""",
+            )
+            proc, art, _env = run_supervisor(
+                base,
+                [sys.executable, str(child)],
+                extra_env={"FAKE_RUNTIME_FAIL_RM_MARKER": str(marker)},
+            )
+            self.assertEqual(proc.returncode, 1, proc.stderr)
+            result = self._assert_result_contract(
+                art, proc.returncode, "TEST_FAILURE", 1
+            )
+            self.assertEqual(result["reason_code"], "CASE_FAILED")
+            cases = self._cases(art)
+            by_id = {row["id"]: row for row in cases}
+            self.assertEqual(by_id["case_failed"]["error_code"], "CASE_FAILED")
+            self.assertEqual(
+                by_id["fixture_cleanup"]["error_code"], "CLEANUP_FAILED"
+            )

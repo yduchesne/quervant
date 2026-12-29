@@ -1586,10 +1586,21 @@ Both `tests/etcd/run.sh` and the existing RustFS/combined runners use
 output filtering, private per-case `cases.json` evidence and an atomic
 single-link mode-0600 `result.json` containing exactly `version`, `outcome`,
 `exit_code` and `reason_code`. The private case artifact is bounded to 65,536
-bytes and the result to 16,384 bytes. When `CODEGRINDER_CHECK_ARTIFACT_DIR` is
-supplied it is used as-is and earlier evidence is never overwritten; otherwise a
-private standalone directory is created and removed after the exit result is
-recorded. Successful Cargo test commands in the RustFS runner are validated in
+bytes, at most 512 rows, and the result to 16,384 bytes. TSV loading, private
+JSON reading and in-memory publication share one validator that rejects
+malformed rows and duplicate case identities rather than keeping the first.
+PASS publication requires a nonempty all-PASS case log with empty error codes.
+Each repository-owned direct finalizer checks its own transient log before
+publication; an invalid or missing PASS log becomes
+`TEST_FAILURE`/`CASE_EVIDENCE_INVALID`/1 with a safe `fixture_result`
+diagnostic while an already established non-PASS outcome is preserved, and an
+earlier result is never overwritten. When `CODEGRINDER_CHECK_ARTIFACT_DIR` is
+supplied it is used as-is; otherwise a private standalone directory is created
+and removed after the exit result is recorded. In the supervised CI runner,
+each repeated direct invocation records its cases under the unique
+`<invocation-label>::<native-case-name>` identity, a reused invocation label is
+refused before its target executes, and the complete log remains within the
+existing row and byte bounds. Successful Cargo test commands in the RustFS runner are validated in
 one bounded pass against the exact expected roster: exactly one complete libtest
 summary whose passed count equals the unique executed `ok` identities, zero
 failed/ignored/measured cases, no failed/ignored case lines, no sanitizer
@@ -1795,7 +1806,18 @@ monitor loss is observed later during teardown.  Matching staged
 outcome and reason while monitor or cleanup failures are appended as separate
 cases; invalid, mismatched or missing stage evidence never becomes PASS or a
 proven test failure, and monitor loss with missing stage evidence stays
-fail-closed.  Sanitized `fixture_interruption`, `fixture_monitor` and
+fail-closed.  A matching staged PASS is eligible only with a private nonempty
+`cases.json` whose rows are unique, all `PASS` and carry empty error codes;
+otherwise it publishes a safe `fixture_result`/`CHILD_EVIDENCE_INVALID` case
+and returns `UNKNOWN`/3 unless an independently proved monitor or cleanup
+failure retains the environment verdict, and it never PASSes.  Staged IDs are
+validated before merge: outer `fixture_*` observations stay authoritative and a
+colliding child row is retained under `child.<id>` (or the smallest bounded
+`child.<n>.<id>`) with its status, error, source and sanitized context intact;
+if no bounded identity is available, PASS is denied with a safe
+`fixture_result` collision diagnostic.  The merged set is checked for unique IDs
+and, for PASS, exclusively passing rows before publication.  Sanitized
+`fixture_interruption`, `fixture_monitor` and
 `fixture_cleanup`/session/descendant cases remain distinct without duplicate
 IDs, and a missed deadline reports only allowlisted phase and observation state
 (`idle`, `waiting` or `in_flight`) context rather than paths or arbitrary

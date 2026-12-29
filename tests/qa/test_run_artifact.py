@@ -14,6 +14,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from tests.qa import run_artifact as artifact_helper
+
 ROOT = Path(__file__).resolve().parents[2]
 HELPER = ROOT / "tests" / "qa" / "run_artifact.py"
 RUN_D04 = ROOT / "tests" / "rustfs" / "run-d04.sh"
@@ -31,6 +33,51 @@ def private_dir(base: Path, name: str = "artifact") -> Path:
     path.mkdir(mode=0o700)
     os.chmod(path, 0o700)
     return path
+
+
+def disposable_runner_copy(base: Path, relative: str) -> Path:
+    """Create an isolated repo view with an injected duplicate owned-case row."""
+    repo = base / "repo"
+    repo.mkdir(mode=0o700)
+    for entry in ROOT.iterdir():
+        if entry.name == "tests":
+            continue
+        (repo / entry.name).symlink_to(entry)
+    tests_root = repo / "tests"
+    tests_root.mkdir(mode=0o700)
+    script_rel = Path(relative)
+    script_parts = script_rel.parts
+    if script_parts and script_parts[0] == "tests":
+        script_parts = script_parts[1:]
+    script_subdir = script_parts[0]
+    script_name = script_parts[-1]
+    source_tests = ROOT / "tests"
+    for entry in source_tests.iterdir():
+        if entry.name == script_subdir:
+            target_dir = tests_root / entry.name
+            target_dir.mkdir(mode=0o700)
+            for child in entry.iterdir():
+                if child.name == script_name:
+                    continue
+                (target_dir / child.name).symlink_to(child)
+        else:
+            (tests_root / entry.name).symlink_to(entry)
+    source = (ROOT / relative).read_text(encoding="utf-8")
+    marker = "  local case_log_valid=0\n"
+    injection = (
+        "  local case_log_valid=0\n"
+        "  if [[ -s \"$case_log\" ]]; then\n"
+        "    local duplicated_case\n"
+        "    duplicated_case=\"$(head -n 1 \"$case_log\")\"\n"
+        "    printf '%s\\n' \"$duplicated_case\" >> \"$case_log\"\n"
+        "  fi\n"
+    )
+    if source.count(marker) != 1:
+        raise AssertionError("runner finalizer marker not unique")
+    target = tests_root / script_subdir / script_name
+    target.write_text(source.replace(marker, injection, 1), encoding="utf-8")
+    target.chmod(0o755)
+    return target
 
 
 def read_result(directory: Path) -> dict:
@@ -314,6 +361,305 @@ class RunArtifactHelperTests(unittest.TestCase):
             self.assertNotEqual(rejected.returncode, 0)
             self.assertFalse((too_large_dir / "result.json").exists())
             self.assertFalse((too_large_dir / "cases.json").exists())
+
+    def test_duplicate_case_identities_and_bounds_reject_without_publication(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            os.chmod(base, 0o700)
+
+            # Duplicate TSV identities are rejected by both validation and
+            # write-result without publishing a result or cases artifact.
+            duplicate_tsv = base / "duplicate.tsv"
+            duplicate_tsv.write_text(
+                "dup_case\tPASS\t\ttests/a.sh\tfirst\n"
+                "dup_case\tFAIL\tCASE_FAILED\ttests/a.sh\tsecond\n",
+                encoding="utf-8",
+            )
+            checked = self.run_helper(
+                "validate-cases", "--file", str(duplicate_tsv)
+            )
+            self.assertNotEqual(checked.returncode, 0)
+            self.assertEqual(checked.stdout, "")
+            self.assertNotIn("CASE_FAILED", checked.stderr)
+            duplicate_artifact = private_dir(base, "duplicate-tsv")
+            rejected = self.run_helper(
+                "write-result",
+                "--dir",
+                str(duplicate_artifact),
+                "--outcome",
+                "PASS",
+                "--exit-code",
+                "0",
+                "--reason-code",
+                "PASSED",
+                "--cases",
+                str(duplicate_tsv),
+            )
+            self.assertNotEqual(rejected.returncode, 0)
+            self.assertFalse((duplicate_artifact / "result.json").exists())
+            self.assertFalse((duplicate_artifact / "cases.json").exists())
+
+            duplicate_pass_tsv = base / "duplicate-pass.tsv"
+            duplicate_pass_tsv.write_text(
+                "dup_pass\tPASS\t\ttests/a.sh\tone\n"
+                "dup_pass\tPASS\t\ttests/a.sh\ttwo\n",
+                encoding="utf-8",
+            )
+            self.assertNotEqual(
+                self.run_helper(
+                    "validate-cases",
+                    "--file",
+                    str(duplicate_pass_tsv),
+                    "--require-pass",
+                ).returncode,
+                0,
+            )
+
+            # PASS with a non-PASS row or nonempty PASS error code never
+            # publishes a result.
+            for name, body in (
+                (
+                    "fail-row",
+                    "case_one\tPASS\t\ttests/a.sh\tok\n"
+                    "case_two\tFAIL\tCASE_FAILED\ttests/a.sh\tbad\n",
+                ),
+                (
+                    "pass-error-code",
+                    "case_one\tPASS\tUNEXPECTED\ttests/a.sh\tok\n",
+                ),
+            ):
+                cases = base / f"{name}.tsv"
+                cases.write_text(body, encoding="utf-8")
+                self.assertNotEqual(
+                    self.run_helper(
+                        "validate-cases",
+                        "--file",
+                        str(cases),
+                        "--require-pass",
+                    ).returncode,
+                    0,
+                )
+                artifact = private_dir(base, f"reject-{name}")
+                result = self.run_helper(
+                    "write-result",
+                    "--dir",
+                    str(artifact),
+                    "--outcome",
+                    "PASS",
+                    "--exit-code",
+                    "0",
+                    "--reason-code",
+                    "PASSED",
+                    "--cases",
+                    str(cases),
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse((artifact / "result.json").exists())
+                self.assertFalse((artifact / "cases.json").exists())
+
+            # Duplicate private JSON case evidence is rejected by read paths.
+            duplicate_json_dir = private_dir(base, "duplicate-json")
+            duplicate_payload = {
+                "version": 1,
+                "cases": [
+                    {
+                        "id": "dup_json",
+                        "status": "PASS",
+                        "error_code": "",
+                        "source": "tests/a.sh",
+                        "context": "one",
+                    },
+                    {
+                        "id": "dup_json",
+                        "status": "FAIL",
+                        "error_code": "CASE_FAILED",
+                        "source": "tests/a.sh",
+                        "context": "two",
+                    },
+                ],
+            }
+            cases_path = duplicate_json_dir / "cases.json"
+            cases_path.write_text(
+                json.dumps(duplicate_payload, separators=(",", ":")) + "\n",
+                encoding="utf-8",
+            )
+            os.chmod(cases_path, 0o600)
+            self.assertNotEqual(
+                self.run_helper(
+                    "emit-cases", "--dir", str(duplicate_json_dir)
+                ).returncode,
+                0,
+            )
+            self.assertNotEqual(
+                self.run_helper(
+                    "failure-summary", "--dir", str(duplicate_json_dir)
+                ).returncode,
+                0,
+            )
+            with self.assertRaises(artifact_helper.ArtifactError):
+                artifact_helper.read_cases(str(duplicate_json_dir))
+
+            # Duplicate in-memory input and a rejected in-memory PASS publish
+            # no artifact.
+            in_memory_dir = private_dir(base, "duplicate-memory")
+            duplicate_records = [
+                {
+                    "id": "dup_memory",
+                    "status": "PASS",
+                    "error_code": "",
+                    "source": "tests/a.sh",
+                    "context": "one",
+                },
+                {
+                    "id": "dup_memory",
+                    "status": "PASS",
+                    "error_code": "",
+                    "source": "tests/a.sh",
+                    "context": "two",
+                },
+            ]
+            with self.assertRaises(artifact_helper.ArtifactError):
+                artifact_helper.write_result(
+                    str(in_memory_dir), "PASS", 0, "PASSED", duplicate_records
+                )
+            self.assertFalse((in_memory_dir / "result.json").exists())
+            self.assertFalse((in_memory_dir / "cases.json").exists())
+            with self.assertRaises(artifact_helper.ArtifactError):
+                artifact_helper.write_result(
+                    str(in_memory_dir),
+                    "PASS",
+                    0,
+                    "PASSED",
+                    [
+                        {
+                            "id": "mixed",
+                            "status": "FAIL",
+                            "error_code": "CASE_FAILED",
+                            "source": "tests/a.sh",
+                            "context": "bad",
+                        }
+                    ],
+                )
+            self.assertFalse((in_memory_dir / "result.json").exists())
+
+            # Exact 512-row and exact 65536-byte cases are accepted; one row
+            # or byte beyond either bound is rejected without publication.
+            exact_rows = base / "exact-rows.tsv"
+            exact_rows.write_text(
+                "".join(
+                    f"row_{index:04d}\tPASS\t\ttests/a.sh\tok\n"
+                    for index in range(512)
+                ),
+                encoding="utf-8",
+            )
+            rows_artifact = private_dir(base, "exact-rows")
+            accepted_rows = self.run_helper(
+                "write-result",
+                "--dir",
+                str(rows_artifact),
+                "--outcome",
+                "PASS",
+                "--exit-code",
+                "0",
+                "--reason-code",
+                "PASSED",
+                "--cases",
+                str(exact_rows),
+            )
+            self.assertEqual(accepted_rows.returncode, 0, accepted_rows.stderr)
+            published_rows = json.loads(
+                (rows_artifact / "cases.json").read_text(encoding="utf-8")
+            )["cases"]
+            self.assertEqual(len(published_rows), 512)
+            over_rows = base / "over-rows.tsv"
+            over_rows.write_text(
+                "".join(
+                    f"row_{index:04d}\tPASS\t\ttests/a.sh\tok\n"
+                    for index in range(513)
+                ),
+                encoding="utf-8",
+            )
+            over_rows_artifact = private_dir(base, "over-rows")
+            self.assertNotEqual(
+                self.run_helper(
+                    "write-result",
+                    "--dir",
+                    str(over_rows_artifact),
+                    "--outcome",
+                    "PASS",
+                    "--exit-code",
+                    "0",
+                    "--reason-code",
+                    "PASSED",
+                    "--cases",
+                    str(over_rows),
+                ).returncode,
+                0,
+            )
+            self.assertFalse((over_rows_artifact / "result.json").exists())
+            self.assertFalse((over_rows_artifact / "cases.json").exists())
+
+            exact_cases = [
+                {
+                    "id": f"byte_{index:04d}",
+                    "status": "PASS",
+                    "error_code": "",
+                    "source": "tests/a.sh",
+                    "context": "x",
+                }
+                for index in range(512)
+            ]
+            encoded = (
+                json.dumps(
+                    {"version": 1, "cases": exact_cases},
+                    separators=(",", ":"),
+                )
+                + "\n"
+            ).encode("utf-8")
+            self.assertLess(len(encoded), 65536)
+            remaining = 65536 - len(encoded)
+            for entry in exact_cases:
+                if remaining <= 0:
+                    break
+                add = min(255, remaining)
+                entry["context"] = "x" * (1 + add)
+                remaining -= add
+            self.assertEqual(remaining, 0)
+            exact_bytes = (
+                json.dumps(
+                    {"version": 1, "cases": exact_cases},
+                    separators=(",", ":"),
+                )
+                + "\n"
+            ).encode("utf-8")
+            self.assertEqual(len(exact_bytes), 65536)
+            bytes_artifact = private_dir(base, "exact-bytes")
+            artifact_helper.write_result(
+                str(bytes_artifact), "PASS", 0, "PASSED", exact_cases
+            )
+            self.assertEqual((bytes_artifact / "cases.json").stat().st_size, 65536)
+            over_cases = [dict(entry) for entry in exact_cases]
+            for entry in over_cases:
+                if len(entry["context"]) < 256:
+                    entry["context"] += "y"
+                    break
+            else:
+                self.fail("expected room to extend a context for over-limit case")
+            over_bytes = (
+                json.dumps(
+                    {"version": 1, "cases": over_cases},
+                    separators=(",", ":"),
+                )
+                + "\n"
+            ).encode("utf-8")
+            self.assertEqual(len(over_bytes), 65537)
+            over_bytes_artifact = private_dir(base, "over-bytes")
+            with self.assertRaises(artifact_helper.ArtifactError):
+                artifact_helper.write_result(
+                    str(over_bytes_artifact), "PASS", 0, "PASSED", over_cases
+                )
+            self.assertFalse((over_bytes_artifact / "result.json").exists())
+            self.assertFalse((over_bytes_artifact / "cases.json").exists())
 
     def test_read_result_and_emit_cases_round_trip_and_reject_tampering(self) -> None:
         with tempfile.TemporaryDirectory() as raw:
@@ -3544,7 +3890,9 @@ os.execv({real_bash!r}, [{real_bash!r}] + args)
                         self, artifact, "TEST_FAILURE", 1
                     )
                     allowed = {"MISSING_DELEGATED_CASE"}
-                    if mutation == "omit" and len(roster) == 1:
+                    if mutation == "duplicate" or (
+                        mutation == "omit" and len(roster) == 1
+                    ):
                         allowed.add("CHILD_RESULT_INVALID")
                     self.assertIn(payload["reason_code"], allowed, (mode_name, mutation))
                     cases_path = artifact / "cases.json"
@@ -3561,7 +3909,9 @@ os.execv({real_bash!r}, [{real_bash!r}] + args)
                         ),
                         (mode_name, mutation),
                     )
-                    if mutation != "omit" or len(roster) > 1:
+                    if mutation != "duplicate" and (
+                        mutation != "omit" or len(roster) > 1
+                    ):
                         self.assertTrue(
                             any(case["id"] == detail_id for case in cases),
                             (mode_name, mutation, detail_id, cases[:5]),
@@ -3574,6 +3924,122 @@ os.execv({real_bash!r}, [{real_bash!r}] + args)
                         (mode_name, mutation, result.stdout),
                     )
             self.assertEqual(list(tmp.iterdir()), [])
+
+    def test_direct_finalizers_reject_duplicate_owned_case_logs(self) -> None:
+        for relative, args in (
+            ("tests/rustfs/run-d04.sh", ["--lifecycle-smoke"]),
+            ("tests/distributed/run-publication.sh", ["--lifecycle-smoke"]),
+        ):
+            with self.subTest(runner=relative), tempfile.TemporaryDirectory() as raw:
+                base = Path(raw)
+                os.chmod(base, 0o700)
+                tmp = base / "tmp"
+                tmp.mkdir(mode=0o700)
+                runner = disposable_runner_copy(base, relative)
+                env = self.lifecycle_runner_env(base, os.environ.copy())
+                env["TMPDIR"] = str(tmp)
+                env["RUNNER_TEMP"] = str(tmp)
+                self._install_publication_stubs(base)
+                artifact = private_dir(base, "duplicate-owned-log")
+                result = subprocess.run(
+                    ["bash", str(runner), *args],
+                    cwd=base / "repo",
+                    env=dict(
+                        env,
+                        CODEGRINDER_CHECK_ARTIFACT_DIR=str(artifact),
+                    ),
+                    capture_output=True,
+                    text=True,
+                    timeout=120,
+                )
+                self.assertEqual(result.returncode, 1, result.stderr)
+                payload = assert_result_schema(
+                    self, artifact, "TEST_FAILURE", 1
+                )
+                self.assertEqual(payload["reason_code"], "CASE_EVIDENCE_INVALID")
+                cases = json.loads(
+                    (artifact / "cases.json").read_text(encoding="utf-8")
+                )["cases"]
+                self.assertEqual(
+                    [
+                        (case["id"], case["status"], case["error_code"], case["source"])
+                        for case in cases
+                    ],
+                    [
+                        (
+                            "fixture_result",
+                            "FAIL",
+                            "CASE_EVIDENCE_INVALID",
+                            relative,
+                        )
+                    ],
+                )
+                self.assertIn("owned case evidence is missing or invalid", result.stderr)
+                self.assertEqual(list(tmp.iterdir()), [])
+
+                # A prior valid result is preserved and no new cases artefact
+                # is published when finalization refuses the invalid log.
+                preserved = private_dir(base, "preserved")
+                sentinel = (
+                    b'{"version":1,"outcome":"UNKNOWN","exit_code":3,'
+                    b'"reason_code":"SENTINEL"}\n'
+                )
+                (preserved / "result.json").write_bytes(sentinel)
+                os.chmod(preserved / "result.json", 0o600)
+                repeated = subprocess.run(
+                    ["bash", str(runner), *args],
+                    cwd=base / "repo",
+                    env=dict(
+                        env,
+                        CODEGRINDER_CHECK_ARTIFACT_DIR=str(preserved),
+                    ),
+                    capture_output=True,
+                    text=True,
+                    timeout=120,
+                )
+                self.assertNotEqual(repeated.returncode, 0)
+                self.assertEqual((preserved / "result.json").read_bytes(), sentinel)
+                self.assertFalse((preserved / "cases.json").exists())
+                self.assertEqual(list(tmp.iterdir()), [])
+
+        # A prior established non-PASS outcome is retained when the owned case
+        # log is invalid.
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            os.chmod(base, 0o700)
+            tmp = base / "tmp"
+            tmp.mkdir(mode=0o700)
+            runner = disposable_runner_copy(base, "tests/rustfs/run-d04.sh")
+            env = self.lifecycle_runner_env(base, os.environ.copy())
+            env["TMPDIR"] = str(tmp)
+            env["RUNNER_TEMP"] = str(tmp)
+            artifact = private_dir(base, "prior-failure")
+            result = subprocess.run(
+                ["bash", str(runner), "--lifecycle-smoke"],
+                cwd=base / "repo",
+                env=dict(
+                    env,
+                    CODEGRINDER_CHECK_ARTIFACT_DIR=str(artifact),
+                    QA_FAIL_LIFECYCLE="1",
+                ),
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            self.assertEqual(result.returncode, 42, result.stderr)
+            payload = assert_result_schema(self, artifact, "UNKNOWN", 42)
+            self.assertNotEqual(payload["reason_code"], "CASE_EVIDENCE_INVALID")
+            cases = json.loads(
+                (artifact / "cases.json").read_text(encoding="utf-8")
+            )["cases"]
+            self.assertEqual(
+                [
+                    (case["id"], case["status"], case["error_code"])
+                    for case in cases
+                ],
+                [("fixture_result", "FAIL", "CASE_EVIDENCE_INVALID")],
+            )
+
 
 class EtcdRunnerProtocolTests(unittest.TestCase):
     lifecycle_runner_env = SyntheticRunnerProtocolTests.lifecycle_runner_env
@@ -4872,6 +5338,52 @@ class EtcdRunnerProtocolTests(unittest.TestCase):
             self.assertEqual(result.returncode, 3, result.stderr)
             payload = assert_result_schema(self, artifact, "UNKNOWN", 3)
             self.assertEqual(payload["reason_code"], "ABNORMAL_RUNNER_EXIT")
+            self.assertEqual(list(tmp.iterdir()), [])
+
+    def test_etcd_direct_finalizer_rejects_duplicate_owned_case_log(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            os.chmod(base, 0o700)
+            scratch = base / "scratch"
+            scratch.mkdir(mode=0o700)
+            tmp = base / "tmp"
+            tmp.mkdir(mode=0o700)
+            runner = disposable_runner_copy(base, "tests/etcd/run.sh")
+            env = self.etcd_runner_env(scratch, os.environ.copy())
+            env["TMPDIR"] = str(tmp)
+            artifact = private_dir(base, "duplicate-owned-log")
+            result = subprocess.run(
+                ["bash", str(runner), "--active-smoke"],
+                cwd=base / "repo",
+                env=dict(
+                    env,
+                    CODEGRINDER_CHECK_ARTIFACT_DIR=str(artifact),
+                ),
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            self.assertEqual(result.returncode, 1, result.stderr)
+            payload = assert_result_schema(self, artifact, "TEST_FAILURE", 1)
+            self.assertEqual(payload["reason_code"], "CASE_EVIDENCE_INVALID")
+            cases = json.loads(
+                (artifact / "cases.json").read_text(encoding="utf-8")
+            )["cases"]
+            self.assertEqual(
+                [
+                    (case["id"], case["status"], case["error_code"], case["source"])
+                    for case in cases
+                ],
+                [
+                    (
+                        "fixture_result",
+                        "FAIL",
+                        "CASE_EVIDENCE_INVALID",
+                        "tests/etcd/run.sh",
+                    )
+                ],
+            )
+            self.assertIn("owned case evidence is missing or invalid", result.stderr)
             self.assertEqual(list(tmp.iterdir()), [])
 
 

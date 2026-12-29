@@ -3580,18 +3580,69 @@ chmod +x "$dir/etcd" "$dir/etcdctl"
             )
             self.assertEqual(positive.returncode, 0, positive.stderr)
             payload = json.loads((art / "result.json").read_text(encoding="utf-8"))
+            self.assertEqual(
+                set(payload), {"version", "outcome", "exit_code", "reason_code"}
+            )
+            self.assertEqual(payload["version"], 1)
             self.assertEqual(payload["outcome"], "PASS")
+            self.assertEqual(payload["exit_code"], 0)
+            self.assertLessEqual((art / "result.json").stat().st_size, 16384)
             cases = json.loads((art / "cases.json").read_text(encoding="utf-8"))["cases"]
+            self.assertLessEqual((art / "cases.json").stat().st_size, 65536)
             ids = [case["id"] for case in cases]
-            self.assertEqual(ids.count("m3_t24_real_rustfs_delete_by_query_reopen_and_replay"), 3, ids)
-            self.assertEqual(ids.count("m5_t43_real_rustfs_mutation_qualification"), 3, ids)
-            self.assertEqual(ids.count("k05_crash_during_partial_ranged_download"), 10, ids)
-            self.assertEqual(ids.count("k01_crash_after_segment_before_state"), 1, ids)
+            self.assertEqual(len(ids), len(set(ids)), ids)
+            self.assertEqual(len(ids), 75, ids)
+            self.assertTrue(
+                all(case["status"] == "PASS" and case["error_code"] == "" for case in cases)
+            )
+            for index in range(1, 4):
+                self.assertEqual(
+                    ids.count(
+                        "m3_delete_by_query_"
+                        f"{index}::m3_t24_real_rustfs_delete_by_query_reopen_and_replay"
+                    ),
+                    1,
+                    ids,
+                )
+                self.assertEqual(
+                    ids.count(
+                        "m5_mutation_qualification_"
+                        f"{index}::m5_t43_real_rustfs_mutation_qualification"
+                    ),
+                    1,
+                    ids,
+                )
+            for index in range(1, 11):
+                self.assertEqual(
+                    ids.count(
+                        f"pr13_crash_k05_{index}::k05_crash_during_partial_ranged_download"
+                    ),
+                    1,
+                    ids,
+                )
+            self.assertEqual(
+                ids.count("pr13_crash_k0::k01_crash_after_segment_before_state"), 1, ids
+            )
+            for delegated_id in (
+                "d04_delegated_case",
+                "publication_delegated_case",
+                "delegated_d04_conditional",
+                "delegated_publication_authority",
+            ):
+                matches = [case for case in cases if case["id"] == delegated_id]
+                self.assertEqual(len(matches), 1, (delegated_id, cases))
+                self.assertEqual(matches[0]["status"], "PASS", (delegated_id, cases))
             calls = log.read_text(encoding="utf-8").splitlines()
             discovery = [call for call in calls if "--list --ignored" in call]
             self.assertEqual(len(discovery), len(mapping), discovery)
             # One discovery per stable selection while repeated executions are
             # each proven separately.
+            direct_runs = [
+                call
+                for call in calls
+                if "--ignored --test-threads=1" in call and "--list" not in call
+            ]
+            self.assertEqual(len(direct_runs), 32, calls)
             k05_runs = [
                 call for call in calls
                 if "--test pr13_crash_rustfs k05" in call and "--list" not in call
@@ -3602,6 +3653,11 @@ chmod +x "$dir/etcd" "$dir/etcdctl"
                 if "--test m3_delete_by_query" in call and "--list" not in call
             ]
             self.assertEqual(len(m3_runs), 3, calls)
+            m5_runs = [
+                call for call in calls
+                if "--test m5_mutation_qualification" in call and "--list" not in call
+            ]
+            self.assertEqual(len(m5_runs), 3, calls)
             self.assertEqual(list((base / "positive" / "tmp").iterdir()), [])
 
             for mode in (
@@ -3670,6 +3726,147 @@ chmod +x "$dir/etcd" "$dir/etcdctl"
             self.assertEqual(payload_mis["outcome"], "UNKNOWN")
             self.assertEqual(payload_mis["exit_code"], 7)
             self.assertEqual(payload_mis["reason_code"], "CHILD_RESULT_MISMATCH")
+
+        # A disposable duplicate invocation label is refused before the second
+        # target is discovered or executed.
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            os.chmod(base, 0o700)
+            dup_root = base / "repo"
+            dup_tests = dup_root / "tests"
+            dup_runner_dir = dup_tests / "rustfs"
+            dup_runner_dir.mkdir(parents=True)
+            (dup_tests / "qa").symlink_to(ROOT / "tests" / "qa")
+            (dup_tests / "fixture").symlink_to(ROOT / "tests" / "fixture")
+            runner_source = runner.read_text(encoding="utf-8")
+            duplicate_call = (
+                "run_direct_case pr13_proxy_rustfs proxy_rustfs \\\n"
+                "  cargo test --locked -p quervant-objectstore --features s3 \\\n"
+                "  --test pr13_proxy_rustfs -- --ignored --test-threads=1"
+            )
+            replacement = duplicate_call.replace(
+                "run_direct_case pr13_proxy_rustfs proxy_rustfs",
+                "run_direct_case pr13_s3_rustfs proxy_rustfs",
+                1,
+            )
+            self.assertIn(duplicate_call, runner_source)
+            dup_runner = dup_runner_dir / "run-ci-supervised.sh"
+            dup_runner.write_text(
+                runner_source.replace(duplicate_call, replacement, 1),
+                encoding="utf-8",
+            )
+            env_dup, art_dup, log_dup = build_harness(base / "duplicate-label")
+            result = subprocess.run(
+                ["bash", str(dup_runner)],
+                cwd=ROOT,
+                env=env_dup,
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            self.assertEqual(result.returncode, 1, result.stderr)
+            payload_dup = json.loads(
+                (art_dup / "result.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(payload_dup["outcome"], "TEST_FAILURE")
+            self.assertEqual(payload_dup["exit_code"], 1)
+            self.assertEqual(payload_dup["reason_code"], "DUPLICATE_CASE_LABEL")
+            rows = json.loads(
+                (art_dup / "cases.json").read_text(encoding="utf-8")
+            )["cases"]
+            self.assertTrue(
+                any(
+                    row["id"] == "fixture_case_identity"
+                    and row["status"] == "FAIL"
+                    and row["error_code"] == "DUPLICATE_CASE_LABEL"
+                    for row in rows
+                ),
+                rows,
+            )
+            calls_dup = log_dup.read_text(encoding="utf-8").splitlines()
+            s3_runs = [
+                call
+                for call in calls_dup
+                if "--test pr13_s3_rustfs" in call and "--list" not in call
+            ]
+            self.assertEqual(len(s3_runs), 1, calls_dup)
+            self.assertFalse(
+                any("pr13_proxy_rustfs" in call for call in calls_dup),
+                calls_dup,
+            )
+
+        # A disposable invalid owned case log fallback never publishes PASS.
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            os.chmod(base, 0o700)
+            dup_root = base / "repo"
+            dup_tests = dup_root / "tests"
+            dup_runner_dir = dup_tests / "rustfs"
+            dup_runner_dir.mkdir(parents=True)
+            (dup_tests / "qa").symlink_to(ROOT / "tests" / "qa")
+            (dup_tests / "fixture").symlink_to(ROOT / "tests" / "fixture")
+            runner_source = runner.read_text(encoding="utf-8")
+            marker = "  local case_log_valid=0\n"
+            injection = (
+                "  local case_log_valid=0\n"
+                "  if [[ -s \"$case_log\" ]]; then\n"
+                "    local duplicated_case\n"
+                "    duplicated_case=\"$(head -n 1 \"$case_log\")\"\n"
+                "    printf '%s\\n' \"$duplicated_case\" >> \"$case_log\"\n"
+                "  fi\n"
+            )
+            self.assertEqual(runner_source.count(marker), 1)
+            dup_runner = dup_runner_dir / "run-ci-supervised.sh"
+            dup_runner.write_text(
+                runner_source.replace(marker, injection, 1),
+                encoding="utf-8",
+            )
+            env_log, art_log, _log_path = build_harness(base / "duplicate-owned-log")
+            result = subprocess.run(
+                ["bash", str(dup_runner)],
+                cwd=ROOT,
+                env=env_log,
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            self.assertEqual(result.returncode, 1, result.stderr)
+            payload_log = json.loads(
+                (art_log / "result.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(
+                payload_log,
+                {
+                    "version": 1,
+                    "outcome": "TEST_FAILURE",
+                    "exit_code": 1,
+                    "reason_code": "CASE_EVIDENCE_INVALID",
+                },
+            )
+            rows_log = json.loads(
+                (art_log / "cases.json").read_text(encoding="utf-8")
+            )["cases"]
+            self.assertEqual(
+                [
+                    (
+                        row["id"],
+                        row["status"],
+                        row["error_code"],
+                        row["source"],
+                    )
+                    for row in rows_log
+                ],
+                [
+                    (
+                        "fixture_result",
+                        "FAIL",
+                        "CASE_EVIDENCE_INVALID",
+                        "tests/rustfs/run-ci-supervised.sh",
+                    )
+                ],
+            )
+            self.assertLessEqual((art_log / "cases.json").stat().st_size, 65536)
+            self.assertEqual(list((base / "duplicate-owned-log" / "tmp").iterdir()), [])
 
 
 if __name__ == "__main__":

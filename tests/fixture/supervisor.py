@@ -7935,22 +7935,66 @@ def _exec_supervisor(profile: str, command: Sequence[str]) -> int:
                     "context": admission_context,
                 }
             )
+        if staged_cases is not None:
+            staged_id_seen: set[str] = set()
+            for staged_case in staged_cases:
+                case_id = staged_case.get("id") if isinstance(staged_case, dict) else None
+                if (
+                    not isinstance(case_id, str)
+                    or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,256}", case_id)
+                    or case_id in staged_id_seen
+                ):
+                    staged_error = "invalid_cases"
+                    staged_cases = None
+                    break
+                staged_id_seen.add(case_id)
         merged_cases: list[dict[str, str]] = []
-        merged_case_ids: set[str] = set()
+        merged_case_index: dict[str, int] = {}
+        case_collision_failed = False
+        reserved_infrastructure_ids = {
+            case["id"] for case in infrastructure_cases
+        }
+
+        def bounded_child_id(original: str) -> str | None:
+            candidate = f"child.{original}"
+            if (
+                re.fullmatch(r"[A-Za-z0-9_.:-]{1,256}", candidate)
+                and candidate not in merged_case_index
+            ):
+                return candidate
+            limit = len(staged_cases or []) + len(infrastructure_cases) + 4
+            for number in range(1, limit + 1):
+                candidate = f"child.{number}.{original}"
+                if (
+                    re.fullmatch(r"[A-Za-z0-9_.:-]{1,256}", candidate)
+                    and candidate not in merged_case_index
+                ):
+                    return candidate
+            return None
+
         for staged_case in staged_cases or []:
-            case_id = staged_case.get("id")
-            if case_id in merged_case_ids:
+            original_id = staged_case["id"]
+            merged_case = staged_case
+            if (
+                original_id.startswith("fixture_")
+                or original_id in reserved_infrastructure_ids
+                or original_id in merged_case_index
+            ):
+                renamed = bounded_child_id(original_id)
+                if renamed is None:
+                    case_collision_failed = True
+                    continue
+                merged_case = dict(staged_case)
+                merged_case["id"] = renamed
+            if merged_case["id"] in merged_case_index:
+                case_collision_failed = True
                 continue
-            merged_case_ids.add(case_id)
-            merged_cases.append(staged_case)
+            merged_case_index[merged_case["id"]] = len(merged_cases)
+            merged_cases.append(merged_case)
         for extra_case in infrastructure_cases:
             case_id = extra_case["id"]
-            if case_id in merged_case_ids:
-                existing_index = next(
-                    index
-                    for index, case in enumerate(merged_cases)
-                    if case["id"] == case_id
-                )
+            existing_index = merged_case_index.get(case_id)
+            if existing_index is not None:
                 existing = merged_cases[existing_index]
                 if (
                     existing.get("status") == extra_case.get("status")
@@ -7959,17 +8003,41 @@ def _exec_supervisor(profile: str, command: Sequence[str]) -> int:
                     continue
                 merged_cases[existing_index] = extra_case
                 continue
-            merged_case_ids.add(case_id)
+            merged_case_index[case_id] = len(merged_cases)
             merged_cases.append(extra_case)
 
         def add_authoritative_case(case: dict[str, str]) -> None:
             case_id = case["id"]
-            for index, existing in enumerate(merged_cases):
-                if existing["id"] == case_id:
-                    merged_cases[index] = case
-                    return
+            existing_index = merged_case_index.get(case_id)
+            if existing_index is not None:
+                merged_cases[existing_index] = case
+                return
+            merged_case_index[case_id] = len(merged_cases)
             merged_cases.append(case)
-            merged_case_ids.add(case_id)
+
+        def environment_reason() -> str:
+            priority = [
+                "MONITOR_FAILED",
+                "ADMISSION_CLOSURE_FAILED",
+                "CLEANUP_FAILED",
+                "CREDENTIAL_SCRUB_FAILED",
+                "SESSION_CLEANUP_FAILED",
+                "DESCENDANT_CLEANUP_FAILED",
+            ]
+            if monitor_failure or any(
+                case.get("id") == "fixture_monitor"
+                for case in infrastructure_cases
+            ):
+                return "MONITOR_FAILED"
+            codes = [
+                case["error_code"]
+                for case in infrastructure_cases
+                if case.get("status") != "PASS"
+            ]
+            return next(
+                (code for code in priority if code in codes),
+                "CLEANUP_FAILED",
+            )
 
         if admission_failure is not None and child is None:
             if monitor_failure:
@@ -8009,7 +8077,47 @@ def _exec_supervisor(profile: str, command: Sequence[str]) -> int:
                 if child_status is not None and 1 <= child_status <= 123
                 else (0 if child_status == 0 else 3)
             )
-            if staged_error is not None or child_exit != child_status:
+            result_usable = bool(
+                staged_result is not None
+                and staged_error in (None, "invalid_cases")
+                and child_exit == child_status
+                and (
+                    staged_error is None
+                    or child_outcome == "PASS"
+                )
+            )
+            pass_evidence_invalid = bool(
+                result_usable
+                and child_outcome == "PASS"
+                and (
+                    staged_error == "invalid_cases"
+                    or staged_cases is None
+                    or len(staged_cases) == 0
+                    or any(
+                        case.get("status") != "PASS" or case.get("error_code")
+                        for case in staged_cases
+                    )
+                )
+            )
+            if pass_evidence_invalid:
+                add_authoritative_case(
+                    {
+                        "id": "fixture_result",
+                        "status": "FAIL",
+                        "error_code": "CHILD_EVIDENCE_INVALID",
+                        "source": "tests/fixture/supervisor.py",
+                        "context": "staged child PASS lacks valid all-PASS case evidence",
+                    }
+                )
+                if monitor_failure or infrastructure_cases or not final_budget_proof:
+                    final_outcome = "ENVIRONMENT_FAILURE"
+                    final_exit = 2
+                    final_reason = environment_reason()
+                else:
+                    final_outcome = "UNKNOWN"
+                    final_exit = 3
+                    final_reason = "CHILD_EVIDENCE_INVALID"
+            elif staged_error is not None or child_exit != child_status:
                 if (
                     child_outcome == "PASS"
                     and monitor_failure
@@ -8061,29 +8169,7 @@ def _exec_supervisor(profile: str, command: Sequence[str]) -> int:
                 if final_outcome == "PASS" and infrastructure_cases:
                     final_outcome = "ENVIRONMENT_FAILURE"
                     final_exit = 2
-                    priority = [
-                        "MONITOR_FAILED",
-                        "ADMISSION_CLOSURE_FAILED",
-                        "CLEANUP_FAILED",
-                        "CREDENTIAL_SCRUB_FAILED",
-                        "SESSION_CLEANUP_FAILED",
-                        "DESCENDANT_CLEANUP_FAILED",
-                    ]
-                    if monitor_failure or any(
-                        case.get("id") == "fixture_monitor"
-                        for case in infrastructure_cases
-                    ):
-                        final_reason = "MONITOR_FAILED"
-                    else:
-                        codes = [
-                            case["error_code"]
-                            for case in infrastructure_cases
-                            if case.get("status") != "PASS"
-                        ]
-                        final_reason = next(
-                            (code for code in priority if code in codes),
-                            "CLEANUP_FAILED",
-                        )
+                    final_reason = environment_reason()
         else:
             normalized_child_exit = (
                 child_status
@@ -8117,6 +8203,39 @@ def _exec_supervisor(profile: str, command: Sequence[str]) -> int:
                     "context": "staged child result reported an interrupted run",
                 }
             )
+        if case_collision_failed:
+            add_authoritative_case(
+                {
+                    "id": "fixture_result",
+                    "status": "FAIL",
+                    "error_code": "CASE_EVIDENCE_COLLISION",
+                    "source": "tests/fixture/supervisor.py",
+                    "context": "staged case identity could not be bounded uniquely",
+                }
+            )
+        final_ids_check: set[str] = set()
+        final_identity_invalid = False
+        for merged_case in merged_cases:
+            merged_id = merged_case.get("id")
+            if (
+                not isinstance(merged_id, str)
+                or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,256}", merged_id)
+                or merged_id in final_ids_check
+            ):
+                final_identity_invalid = True
+                break
+            final_ids_check.add(merged_id)
+        if final_identity_invalid:
+            case_collision_failed = True
+            add_authoritative_case(
+                {
+                    "id": "fixture_result",
+                    "status": "FAIL",
+                    "error_code": "CASE_EVIDENCE_COLLISION",
+                    "source": "tests/fixture/supervisor.py",
+                    "context": "final merged case identities are not unique and valid",
+                }
+            )
         if final_outcome == "PASS":
             if (
                 final_exit != 0
@@ -8126,11 +8245,39 @@ def _exec_supervisor(profile: str, command: Sequence[str]) -> int:
             ):
                 final_outcome = "ENVIRONMENT_FAILURE"
                 final_exit = 2
-                final_reason = (
-                    "MONITOR_FAILED"
-                    if monitor_failure
-                    else "CLEANUP_FAILED"
-                )
+                final_reason = environment_reason()
+            elif case_collision_failed:
+                final_outcome = "TEST_FAILURE"
+                final_exit = 1
+                final_reason = "CASE_EVIDENCE_COLLISION"
+            else:
+                final_ids: set[str] = set()
+                merged_valid = bool(merged_cases)
+                for merged_case in merged_cases:
+                    merged_id = merged_case.get("id")
+                    if (
+                        not isinstance(merged_id, str)
+                        or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,256}", merged_id)
+                        or merged_id in final_ids
+                    ):
+                        merged_valid = False
+                        break
+                    final_ids.add(merged_id)
+                    if merged_case.get("status") != "PASS" or merged_case.get("error_code"):
+                        merged_valid = False
+                if not merged_valid:
+                    add_authoritative_case(
+                        {
+                            "id": "fixture_result",
+                            "status": "FAIL",
+                            "error_code": "CHILD_EVIDENCE_INVALID",
+                            "source": "tests/fixture/supervisor.py",
+                            "context": "final merged case evidence is not all PASS and unique",
+                        }
+                    )
+                    final_outcome = "UNKNOWN"
+                    final_exit = 3
+                    final_reason = "CHILD_EVIDENCE_INVALID"
         elif final_exit < 1 or final_exit > 123:
             final_outcome = "UNKNOWN"
             final_exit = 3
