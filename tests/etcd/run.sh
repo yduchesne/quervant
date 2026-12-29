@@ -25,6 +25,10 @@ capture_filter_failed=0
 discovered_listing=""
 artifact_dir=""
 standalone_artifact_dir=""
+standalone_artifact_identity=""
+case_log_identity=""
+recovered_case_log_identity=""
+capture_file_identity=""
 work=""
 repo_root=""
 case_log_overflow=0
@@ -106,19 +110,33 @@ fixture_phase() {
   python3 "${repo_root}/tests/fixture/supervisor.py" phase \
     --capability "${QUERVANT_FIXTURE_CAPABILITY}" --label "$label"
 }
+remove_owned_temp_file() {
+  local path="$1" identity="$2"
+  [[ -n "$path" && -n "$identity" ]] || return 0
+  python3 "${repo_root}/tests/qa/run_artifact.py" remove-owned \
+    --path "$path" --identity "$identity"
+}
+remove_owned_temp_dir() {
+  local path="$1" identity="$2"
+  [[ -n "$path" && -n "$identity" ]] || return 0
+  python3 "${repo_root}/tests/qa/run_artifact.py" remove-owned-directory \
+    --path "$path" --identity "$identity"
+}
 cleanup_artifact_temp() {
-  if [[ -n "$case_log" ]]; then
-    rm -f -- "$case_log" || true
+  local status=0
+  if [[ -n "$capture_file" && -n "$capture_file_identity" ]]; then
+    remove_owned_temp_file "$capture_file" "$capture_file_identity" || status=1
   fi
-  if [[ -n "$recovered_case_log" ]]; then
-    rm -f -- "$recovered_case_log" || true
+  if [[ -n "$recovered_case_log" && -n "$recovered_case_log_identity" ]]; then
+    remove_owned_temp_file "$recovered_case_log" "$recovered_case_log_identity" || status=1
   fi
-  if [[ -n "$capture_file" ]]; then
-    rm -f -- "$capture_file" || true
+  if [[ -n "$case_log" && -n "$case_log_identity" ]]; then
+    remove_owned_temp_file "$case_log" "$case_log_identity" || status=1
   fi
-  if [[ -n "$standalone_artifact_dir" ]]; then
-    rm -rf -- "$standalone_artifact_dir" || true
+  if [[ -n "$standalone_artifact_dir" && -n "$standalone_artifact_identity" ]]; then
+    remove_owned_temp_dir "$standalone_artifact_dir" "$standalone_artifact_identity" || status=1
   fi
+  return "$status"
 }
 fixture_cleanup() {
   local cleanup_status=0
@@ -149,6 +167,9 @@ finish_exit() {
   set +e
   local cleanup_status=0
   fixture_cleanup || cleanup_status=$?
+  if [[ -n "$capture_file" && -n "$capture_file_identity" ]]; then
+    remove_owned_temp_file "$capture_file" "$capture_file_identity" || cleanup_status=1
+  fi
   local outcome="${result_outcome:-UNSET}"
   local reason="${result_reason:-UNSET}"
   local exit_code="${result_exit:-$status}"
@@ -214,12 +235,20 @@ finish_exit() {
     local recovery_code=""
     local recovery_status=0
     if [[ -n "$case_log" ]]; then
-      if ! recovered_case_log="$(umask 077 && mktemp "${TMPDIR:-/tmp}/quervant-etcd-recovered.XXXXXX")"; then
+      if recovered_case_log="$(umask 077 && mktemp "${TMPDIR:-/tmp}/quervant-etcd-recovered.XXXXXX")"; then
+        if ! chmod 600 "$recovered_case_log" \
+          || ! recovered_case_log_identity="$(python3 "${repo_root}/tests/qa/run_artifact.py" record-identity --path "$recovered_case_log")"; then
+          recovered_case_log_identity=""
+          rm -f -- "$recovered_case_log" 2>/dev/null || true
+          recovered_case_log=""
+          cleanup_status=1
+          printf 'run.sh: could not record recovered case evidence identity\n' >&2
+        fi
+      else
         recovered_case_log=""
       fi
     fi
     if [[ -n "$case_log" && -n "$recovered_case_log" ]]; then
-      chmod 600 "$recovered_case_log" || true
       local -a recovery_args=(recover-cases --file "$case_log" --output "$recovered_case_log" --source tests/etcd/run.sh)
       if [[ "$case_log_overflow" -ne 0 ]]; then
         recovery_args+=(--overflow)
@@ -245,24 +274,29 @@ finish_exit() {
       fi
     fi
   fi
-  local write_status=0
+  local -a finalize_args=(
+    finalize-result
+    --dir "$artifact_dir"
+    --outcome "$outcome"
+    --exit-code "$exit_code"
+    --reason-code "$reason"
+    --source tests/etcd/run.sh
+  )
+  if [[ -n "$standalone_artifact_dir" ]]; then
+    finalize_args+=(--standalone-dir "$standalone_artifact_dir" --standalone-identity "$standalone_artifact_identity")
+  fi
   if [[ -n "$cases_file" && -s "$cases_file" ]]; then
-    python3 "${repo_root}/tests/qa/run_artifact.py" write-result \
-      --dir "$artifact_dir" --outcome "$outcome" --exit-code "$exit_code" \
-      --reason-code "$reason" --cases "$cases_file" || write_status=$?
-  else
-    python3 "${repo_root}/tests/qa/run_artifact.py" write-result \
-      --dir "$artifact_dir" --outcome "$outcome" --exit-code "$exit_code" \
-      --reason-code "$reason" || write_status=$?
+    finalize_args+=(--cases-file "$cases_file")
   fi
-  if [[ "$write_status" -ne 0 ]]; then
-    printf 'run.sh: failed to write sanitized result artifact\n' >&2
-    if [[ "$exit_code" -eq 0 ]]; then
-      exit_code=1
-    fi
+  if [[ -n "$case_log" && -n "$case_log_identity" ]]; then
+    finalize_args+=(--owned-file "$case_log" "$case_log_identity")
   fi
-  cleanup_artifact_temp
-  exit "$exit_code"
+  if [[ -n "$recovered_case_log" && -n "$recovered_case_log_identity" ]]; then
+    finalize_args+=(--owned-file "$recovered_case_log" "$recovered_case_log_identity")
+  fi
+  local finalize_status=0
+  python3 "${repo_root}/tests/qa/run_artifact.py" "${finalize_args[@]}" || finalize_status=$?
+  exit "$finalize_status"
 }
 fixture_guarded_command() {
   if [[ "${fixture_supervised:-0}" == "1" ]]; then
@@ -580,13 +614,23 @@ main() {
     printf 'run.sh: could not create private case evidence file\n' >&2
     exit 2
   fi
-  chmod 600 "$case_log" || true
+  if ! chmod 600 "$case_log" \
+    || ! case_log_identity="$(python3 tests/qa/run_artifact.py record-identity --path "$case_log")"; then
+    printf 'run.sh: could not record private case evidence identity\n' >&2
+    rm -f -- "$case_log" 2>/dev/null || true
+    exit 2
+  fi
   if ! capture_file="$(umask 077 && mktemp "${TMPDIR:-/tmp}/quervant-etcd-capture.XXXXXX")"; then
-    rm -f -- "$case_log" || true
+    cleanup_artifact_temp || true
     printf 'run.sh: could not create private sanitized capture file\n' >&2
     exit 2
   fi
-  chmod 600 "$capture_file" || true
+  if ! chmod 600 "$capture_file" \
+    || ! capture_file_identity="$(python3 tests/qa/run_artifact.py record-identity --path "$capture_file")"; then
+    printf 'run.sh: could not record private sanitized capture identity\n' >&2
+    cleanup_artifact_temp || true
+    exit 2
+  fi
   local stage_dir="${QUERVANT_FIXTURE_STAGE_DIR:-}"
   local early_supervised=0
   if [[ -n "${QUERVANT_FIXTURE_ACTIVE:-}" && "${QUERVANT_FIXTURE_LEGACY_EXTERNAL:-0}" != "1" ]]; then
@@ -595,29 +639,35 @@ main() {
   if [[ -n "${CODEGRINDER_CHECK_ARTIFACT_DIR+x}" ]]; then
     artifact_dir="${CODEGRINDER_CHECK_ARTIFACT_DIR}"
     if [[ -z "$artifact_dir" ]]; then
-      cleanup_artifact_temp
+      cleanup_artifact_temp || true
       printf 'run.sh: CODEGRINDER_CHECK_ARTIFACT_DIR is set but empty\n' >&2
       exit 2
     fi
     if ! python3 tests/qa/run_artifact.py validate-dir "$artifact_dir"; then
-      cleanup_artifact_temp
+      cleanup_artifact_temp || true
       printf 'run.sh: CODEGRINDER_CHECK_ARTIFACT_DIR is not an owned private directory\n' >&2
       exit 2
     fi
   elif [[ "$early_supervised" == "1" && -n "$stage_dir" ]]; then
     artifact_dir="$stage_dir"
     if ! python3 tests/qa/run_artifact.py validate-dir "$artifact_dir"; then
-      cleanup_artifact_temp
+      cleanup_artifact_temp || true
       printf 'run.sh: staged artifact directory is not private\n' >&2
       exit 2
     fi
   else
     if ! standalone_artifact_dir="$(umask 077 && mktemp -d "${TMPDIR:-/tmp}/quervant-etcd-artifact.XXXXXX")"; then
-      cleanup_artifact_temp
+      cleanup_artifact_temp || true
       printf 'run.sh: could not create private standalone artifact directory\n' >&2
       exit 2
     fi
-    chmod 700 "$standalone_artifact_dir"
+    if ! chmod 700 "$standalone_artifact_dir" \
+      || ! standalone_artifact_identity="$(python3 tests/qa/run_artifact.py record-identity --directory --path "$standalone_artifact_dir")"; then
+      printf 'run.sh: could not record private standalone artifact directory identity\n' >&2
+      rmdir -- "$standalone_artifact_dir" 2>/dev/null || true
+      cleanup_artifact_temp || true
+      exit 2
+    fi
     artifact_dir="$standalone_artifact_dir"
   fi
   trap finish_exit EXIT

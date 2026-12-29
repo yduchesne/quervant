@@ -671,7 +671,7 @@ Run the real provider suite with:
 bash tests/rustfs/run-d04.sh
 ```
 
-With a complete `QUERVANT_RUSTFS_ENDPOINT`, `QUERVANT_RUSTFS_REGION`, `QUERVANT_RUSTFS_BUCKET`, `QUERVANT_RUSTFS_ACCESS_KEY` and `QUERVANT_RUSTFS_SECRET_KEY` set, the runner uses that service without owning or deleting it. A partial set is an error. Otherwise it starts the existing digest-pinned RustFS compose fixture in a unique project and removes only its own project and volume. The fixture declares no fixed `container_name`, so compose names the container within the unique project and concurrent runs cannot collide. Missing infrastructure, an unhealthy fixture or a failing Cargo test is a failure, never a passing SKIP. A fake-object-store test is not real-provider qualification.
+With `QUERVANT_FIXTURE_LEGACY_EXTERNAL=1` and a complete `QUERVANT_RUSTFS_ENDPOINT`, `QUERVANT_RUSTFS_REGION`, `QUERVANT_RUSTFS_BUCKET`, `QUERVANT_RUSTFS_ACCESS_KEY` and `QUERVANT_RUSTFS_SECRET_KEY` set, the legacy external mode uses that service without owning or deleting it; a partial set is an error. The same legacy opt-in preserves the historical owned mode that starts the digest-pinned RustFS compose fixture in a unique project and removes only its own project and volume. The current default owned mode is the D06-PRE-A0 supervised fixture described in the resource contract below: a read-only digest-pinned RustFS provider container and a capped worker container with finite tmpfs mounts, using rootless Podman locally and Docker on hosted Ubuntu, with exact owned teardown. A bounded supervised run refuses a supplied provider that lacks a verified dedicated enforced boundary before mutation, leaving the external service untouched. Missing infrastructure, an unhealthy fixture or a failing Cargo test is a failure, never a passing SKIP. A fake-object-store test is not real-provider qualification.
 
 The real-provider suite asserts provider behavior rather than adapter bookkeeping. Token-binding cases obtain and use one token through a single proxy endpoint so only the key, or the logical prefix, differs, and require a typed rejection with zero preflight conditional PUTs. Competing strict creates and competing exact-token replacements require exactly one confirmed winner and one definitive conflict in every unfaulted iteration, read the winner's literal revision bytes back authoritatively before any later write, and then require the stale original token to conflict. The separately fault-injected case remains the only place where an unresolved outcome is expected.
 
@@ -742,7 +742,7 @@ bash tests/rustfs/run-d04.sh --credential-smoke
 bash tests/rustfs/run-d04.sh --credential-boundary-smoke
 ```
 
-The five-variable all-or-none `QUERVANT_RUSTFS_*` contract, unique digest-pinned compose project, authenticated readiness wait and owned-project cleanup are unchanged. For the owned fixture the runner now draws a fresh 256-bit root secret from Python's standard `secrets` module, passes it only through the environment (never a command line or log), and discards both Compose `up` streams; a startup failure reports only a fixed credential-free error while the owned-project cleanup trap still runs. After `/health` succeeds, the runner also requires a signed request to succeed because RustFS can report liveness before storage/IAM quorum is ready. Missing infrastructure, an unhealthy fixture or either failing Cargo target is a non-zero failure, never a SKIP-success. The hosted `rustfs` job invokes `bash tests/rustfs/run-d04.sh` once, so the extended runner also extends hosted coverage without a duplicate job or trigger.
+The five-variable all-or-none `QUERVANT_RUSTFS_*` contract, authenticated readiness wait and exact owned cleanup are retained. The current default owned fixture uses the D06-PRE-A0 supervised read-only RustFS provider and capped worker containers with finite tmpfs mounts (rootless Podman locally, Docker on hosted Ubuntu), not a Compose project; the legacy external/service mode and its opt-in owned Compose project remain available only with `QUERVANT_FIXTURE_LEGACY_EXTERNAL=1`. In the owned fixture the runner draws a fresh 256-bit root secret from Python's standard `secrets` module, passes it only through the environment (never a command line or log), and keeps startup failures credential-free; the preserved legacy Compose mode also discards both Compose `up` streams and still runs its owned-project cleanup trap. After `/health` succeeds, the runner also requires a signed request to succeed because RustFS can report liveness before storage/IAM quorum is ready. Missing infrastructure, an unhealthy fixture or either failing Cargo target is a non-zero failure, never a SKIP-success. The single hosted `rustfs` job invokes one supervised `bash tests/rustfs/run-ci-supervised.sh` run that contains `bash tests/rustfs/run-d04.sh` and the combined runner, so extended coverage requires no duplicate job or trigger.
 
 The credential suite is `#[ignore]`d in ordinary Cargo runs and does not affect the objectstore all-feature line-coverage gate, which remains the ordinary service-free `cargo llvm-cov` command. Local success of R1–R7 against the pinned image qualifies this fixture configuration only: it does not assert production readiness, multi-node RustFS behavior, credential rotation, malicious valid-content uploads, destructive GC, or completion of FP-002/GC-002.
 
@@ -833,7 +833,7 @@ Real-boundary acceptance is `crates/quervant-distributed/tests/publication_etcd_
 bash tests/distributed/run-publication.sh
 ```
 
-The no-argument form is the mandatory combined entry point, and requires Rust/Cargo 1.98.1 and Linux x86_64. It installs the pinned official etcd v3.6.17 fixture into an owned temporary directory, exports `QUERVANT_D02_REAL_ETCD=1` and `QUERVANT_D03_REAL_ETCD=1`, resolves the pinned vendored `protoc` after `cargo fetch --locked`, and invokes `bash tests/rustfs/run-d04.sh --publication`. The optional `--integration-smoke` form uses the same service/toolchain checks and invokes `--publication-smoke`, which discovers every D04-I case and executes only R2. The RustFS runner retains its complete five-variable external-service contract (or its owned digest-pinned compose project), authenticated readiness, owned cleanup and existing modes. `--publication` runs the native target serially and propagates failure; a missing binary, partial environment, zero executable result or failed Cargo run is non-zero, never SKIP-success.
+The no-argument form is the mandatory combined entry point, and requires Rust/Cargo 1.98.1 and Linux x86_64. It installs the pinned official etcd v3.6.17 fixture into an owned temporary directory, exports `QUERVANT_D02_REAL_ETCD=1` and `QUERVANT_D03_REAL_ETCD=1`, resolves the pinned vendored `protoc` after `cargo fetch --locked`, and invokes `bash tests/rustfs/run-d04.sh --publication`. The optional `--integration-smoke` form uses the same service/toolchain checks and invokes `--publication-smoke`, which discovers every D04-I case and executes only R2. The RustFS runner retains its authenticated readiness, exact owned cleanup, existing modes and complete five-variable service contract; under the current D06-PRE-A0 supervised default it runs against the read-only provider and capped worker containers with finite tmpfs mounts (rootless Podman locally, Docker on hosted Ubuntu), while the legacy opt-in mode preserves the supplied external service or owned digest-pinned Compose project. `--publication` runs the native target serially and propagates failure; a missing binary, partial environment, zero executable result or failed Cargo run is non-zero, never SKIP-success.
 
 The target reuses the D04-B test-only policy builder and signed `Http` helper by module path. It creates fresh owned bucket/user/policy names and secrets with OS randomness, combines the Authority policy statements for the exact catalog cluster/index and one or two shard ordinals, verifies the attachment, and proves a positive scoped read/create. Root credentials are fixture-only for provisioning, independent QPUB/ETag and raw-etcd observations, deliberate missing/corrupt state and owned cleanup. The production operation receives only a bucket-root `S3ObjectStore` with `conditional_versioned_update` explicitly qualified; the canonical key is absolute and no shard prefix is applied. A forwarding wrapper counts versioned reads, ordinary gets, puts, strict creates, CAS and deletes and can hold, park or alter an acknowledgment only around the real call. Its one-shot pre-create pause signals arrival and waits for a bounded release before forwarding, so a parked call is never counted as a provider submission.
 
@@ -1199,13 +1199,18 @@ cargo test --locked -p quervant-distributed --lib publication_i_model_ -- --test
 
 The combined runner retains Rust/Cargo 1.98.1, Linux x86_64, the pinned etcd
 3.6.17 owned fixture, the pinned vendored `libprotoc 31.1`, the all-or-none
-five-variable `QUERVANT_RUSTFS_*` contract (or the owned digest-pinned compose
-project), fail-closed discovery of every named case, serial execution, owned
-cleanup and non-zero propagation. The full run executes the existing D04-P2/D/E
-target, the D04-G2 lib cases and then the D04-I lib cases; the smoke mode verifies
-every named D04-I case is discoverable and runs only the exact R2 test. The
-existing `rustfs` CI job still invokes the combined runner once for FULL; no new
-job, PR-branch push trigger or required-status change is introduced.
+five-variable `QUERVANT_RUSTFS_*` contract in its legacy external mode, and the
+current supervised read-only provider plus capped worker topology (rootless
+Podman locally, Docker on hosted Ubuntu, finite tmpfs mounts) with exact owned
+cleanup, fail-closed discovery of every named case, serial execution and
+non-zero propagation; `QUERVANT_FIXTURE_LEGACY_EXTERNAL=1` preserves the legacy
+supplied-service or owned digest-pinned Compose project contract. The full run
+executes the existing D04-P2/D/E target, the D04-G2 lib cases and then the D04-I
+lib cases; the smoke mode verifies every named D04-I case is discoverable and
+runs only the exact R2 test. The single hosted `rustfs` job invokes the
+supervised `run-ci-supervised.sh` wrapper once for FULL; it contains one combined
+runner invocation and adds no duplicate job, PR-branch push trigger or
+required-status change.
 
 Limits: the real cases qualify the pinned single-instance RustFS fixture and the
 exercised three-member etcd topology only. The deterministic model supplements
@@ -1849,7 +1854,16 @@ child `TEST_FAILURE`, monitor failure, cleanup failure or interruption keeps its
 outcome, reason and exit; if unpublishable PASS proof is the only cause the
 result is `UNKNOWN`/`CASE_EVIDENCE_BOUND`/3, never an inferred test failure.
 The cheap valid path retains one strict validation and one final publication
-without an extra runtime probe or child execution.  Sanitized
+without an extra runtime probe or child execution.  The four direct runners use
+the shared `tests/qa/run_artifact.py` finalizer: they record each private
+temporary file's identity when created, validate and prepare case bytes, remove
+and verify the exact owned files with no-follow single-link checks, and only then
+publish the private four-field result.  A failed removal or identity check adds
+a bounded `fixture_cleanup`/`CLEANUP_FAILED` observation and never publishes
+PASS; an independently established non-PASS outcome keeps its reason and exit.
+Standalone mode validates the exact result and cases in memory, removes the
+ephemeral private directory without writing an on-disk PASS artifact, and
+reports a safe nonzero residual diagnostic if removal fails.  Sanitized
 `fixture_interruption`, `fixture_monitor` and
 `fixture_cleanup`/session/descendant cases remain distinct without duplicate
 IDs, and a missed deadline reports only allowlisted phase and observation state

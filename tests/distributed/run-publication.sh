@@ -48,6 +48,9 @@ case_log=""
 recovered_case_log=""
 artifact_dir=""
 standalone_artifact_dir=""
+standalone_artifact_identity=""
+case_log_identity=""
+recovered_case_log_identity=""
 child_artifact_arg=""
 work=""
 case_log_overflow=0
@@ -115,16 +118,30 @@ fixture_phase() {
   python3 "${repo_root}/tests/fixture/supervisor.py" phase \
     --capability "${QUERVANT_FIXTURE_CAPABILITY}" --label "$label"
 }
+remove_owned_temp_file() {
+  local path="$1" identity="$2"
+  [[ -n "$path" && -n "$identity" ]] || return 0
+  python3 "${repo_root}/tests/qa/run_artifact.py" remove-owned \
+    --path "$path" --identity "$identity"
+}
+remove_owned_temp_dir() {
+  local path="$1" identity="$2"
+  [[ -n "$path" && -n "$identity" ]] || return 0
+  python3 "${repo_root}/tests/qa/run_artifact.py" remove-owned-directory \
+    --path "$path" --identity "$identity"
+}
 cleanup_artifact_temp() {
-  if [[ -n "$case_log" ]]; then
-    rm -f -- "$case_log" || true
+  local status=0
+  if [[ -n "$recovered_case_log" && -n "$recovered_case_log_identity" ]]; then
+    remove_owned_temp_file "$recovered_case_log" "$recovered_case_log_identity" || status=1
   fi
-  if [[ -n "$recovered_case_log" ]]; then
-    rm -f -- "$recovered_case_log" || true
+  if [[ -n "$case_log" && -n "$case_log_identity" ]]; then
+    remove_owned_temp_file "$case_log" "$case_log_identity" || status=1
   fi
-  if [[ -n "$standalone_artifact_dir" ]]; then
-    rm -rf -- "$standalone_artifact_dir" || true
+  if [[ -n "$standalone_artifact_dir" && -n "$standalone_artifact_identity" ]]; then
+    remove_owned_temp_dir "$standalone_artifact_dir" "$standalone_artifact_identity" || status=1
   fi
+  return "$status"
 }
 fixture_cleanup() {
   local cleanup_status=0
@@ -210,12 +227,19 @@ finish_exit() {
     local recovery_code=""
     local recovery_status=0
     if [[ -n "$case_log" ]]; then
-      if ! recovered_case_log="$(umask 077 && mktemp "${TMPDIR:-/tmp}/quervant-publication-recovered.XXXXXX")"; then
+      if recovered_case_log="$(umask 077 && mktemp "${TMPDIR:-/tmp}/quervant-publication-recovered.XXXXXX")"; then
+        if ! chmod 600 "$recovered_case_log" \
+          || ! recovered_case_log_identity="$(python3 tests/qa/run_artifact.py record-identity --path "$recovered_case_log")"; then
+          recovered_case_log_identity=""
+          rm -f -- "$recovered_case_log" 2>/dev/null || true
+          recovered_case_log=""
+          printf 'run-publication.sh: could not record recovered case evidence identity\n' >&2
+        fi
+      else
         recovered_case_log=""
       fi
     fi
     if [[ -n "$case_log" && -n "$recovered_case_log" ]]; then
-      chmod 600 "$recovered_case_log" || true
       local -a recovery_args=(recover-cases --file "$case_log" --output "$recovered_case_log" --source tests/distributed/run-publication.sh)
       if [[ "$case_log_overflow" -ne 0 ]]; then
         recovery_args+=(--overflow)
@@ -241,24 +265,29 @@ finish_exit() {
       fi
     fi
   fi
-  local write_status=0
+  local -a finalize_args=(
+    finalize-result
+    --dir "$artifact_dir"
+    --outcome "$outcome"
+    --exit-code "$exit_code"
+    --reason-code "$reason"
+    --source tests/distributed/run-publication.sh
+  )
+  if [[ -n "$standalone_artifact_dir" ]]; then
+    finalize_args+=(--standalone-dir "$standalone_artifact_dir" --standalone-identity "$standalone_artifact_identity")
+  fi
   if [[ -n "$cases_file" && -s "$cases_file" ]]; then
-    python3 tests/qa/run_artifact.py write-result \
-      --dir "$artifact_dir" --outcome "$outcome" --exit-code "$exit_code" \
-      --reason-code "$reason" --cases "$cases_file" || write_status=$?
-  else
-    python3 tests/qa/run_artifact.py write-result \
-      --dir "$artifact_dir" --outcome "$outcome" --exit-code "$exit_code" \
-      --reason-code "$reason" || write_status=$?
+    finalize_args+=(--cases-file "$cases_file")
   fi
-  if [[ "$write_status" -ne 0 ]]; then
-    printf 'run-publication.sh: failed to write sanitized result artifact\n' >&2
-    if [[ "$exit_code" -eq 0 ]]; then
-      exit_code=1
-    fi
+  if [[ -n "$case_log" && -n "$case_log_identity" ]]; then
+    finalize_args+=(--owned-file "$case_log" "$case_log_identity")
   fi
-  cleanup_artifact_temp
-  exit "$exit_code"
+  if [[ -n "$recovered_case_log" && -n "$recovered_case_log_identity" ]]; then
+    finalize_args+=(--owned-file "$recovered_case_log" "$recovered_case_log_identity")
+  fi
+  local finalize_status=0
+  python3 tests/qa/run_artifact.py "${finalize_args[@]}" || finalize_status=$?
+  exit "$finalize_status"
 }
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$repo_root"
@@ -298,7 +327,12 @@ if ! case_log="$(umask 077 && mktemp "${TMPDIR:-/tmp}/quervant-publication-cases
   printf 'run-publication.sh: could not create private case evidence file\n' >&2
   exit 2
 fi
-chmod 600 "$case_log" || true
+if ! chmod 600 "$case_log" \
+  || ! case_log_identity="$(python3 tests/qa/run_artifact.py record-identity --path "$case_log")"; then
+  printf 'run-publication.sh: could not record private case evidence identity\n' >&2
+  rm -f -- "$case_log" 2>/dev/null || true
+  exit 2
+fi
 stage_dir="${QUERVANT_FIXTURE_STAGE_DIR:-}"
 early_supervised=0
 if [[ -n "${QUERVANT_FIXTURE_ACTIVE:-}" && "${QUERVANT_FIXTURE_LEGACY_EXTERNAL:-0}" != "1" ]]; then
@@ -307,29 +341,35 @@ fi
 if [[ -n "${CODEGRINDER_CHECK_ARTIFACT_DIR+x}" ]]; then
   artifact_dir="${CODEGRINDER_CHECK_ARTIFACT_DIR}"
   if [[ -z "$artifact_dir" ]]; then
-    rm -f -- "$case_log" || true
+    cleanup_artifact_temp || true
     printf 'run-publication.sh: CODEGRINDER_CHECK_ARTIFACT_DIR is set but empty\n' >&2
     exit 2
   fi
   if ! python3 tests/qa/run_artifact.py validate-dir "$artifact_dir"; then
-    rm -f -- "$case_log" || true
+    cleanup_artifact_temp || true
     printf 'run-publication.sh: CODEGRINDER_CHECK_ARTIFACT_DIR is not an owned private directory\n' >&2
     exit 2
   fi
 elif [[ "$early_supervised" == "1" && -n "$stage_dir" ]]; then
   artifact_dir="$stage_dir"
   if ! python3 tests/qa/run_artifact.py validate-dir "$artifact_dir"; then
-    rm -f -- "$case_log" || true
+    cleanup_artifact_temp || true
     printf 'run-publication.sh: staged artifact directory is not private\n' >&2
     exit 2
   fi
 else
   if ! standalone_artifact_dir="$(umask 077 && mktemp -d "${TMPDIR:-/tmp}/quervant-publication-artifact.XXXXXX")"; then
-    rm -f -- "$case_log" || true
+    cleanup_artifact_temp || true
     printf 'run-publication.sh: could not create private standalone artifact directory\n' >&2
     exit 2
   fi
-  chmod 700 "$standalone_artifact_dir"
+  if ! chmod 700 "$standalone_artifact_dir" \
+    || ! standalone_artifact_identity="$(python3 tests/qa/run_artifact.py record-identity --directory --path "$standalone_artifact_dir")"; then
+    printf 'run-publication.sh: could not record private standalone artifact directory identity\n' >&2
+    rmdir -- "$standalone_artifact_dir" 2>/dev/null || true
+    cleanup_artifact_temp || true
+    exit 2
+  fi
   artifact_dir="$standalone_artifact_dir"
 fi
 trap finish_exit EXIT

@@ -5,10 +5,12 @@
 # Runs the D04-A conditional-update suite and the D04-B provider-enforced
 # credential-isolation suite against a complete externally supplied
 # QUERVANT_RUSTFS_* configuration without owning or deleting that service.
-# Otherwise starts the existing digest-pinned RustFS 1.0.7 compose fixture
-# under a unique project, exports disposable root credentials and removes only
-# its own project/volume. Missing infrastructure or a failed test is a non-zero
-# failure, never a SKIP-success.
+# Otherwise the current default owned mode uses the D06-PRE-A0 supervised
+# read-only RustFS provider and capped worker; the legacy opt-in mode
+# (QUERVANT_FIXTURE_LEGACY_EXTERNAL=1) preserves the digest-pinned RustFS 1.0.7
+# compose fixture under a unique project with only its own project/volume
+# removed. Missing infrastructure or a failed test is a non-zero failure,
+# never a SKIP-success.
 #
 # The complete run additionally executes the D04-F core external-publication
 # preparation suite, the D04-G1 durable publication metadata suite and the
@@ -333,8 +335,11 @@ result_outcome="UNSET"
 result_reason="UNSET"
 result_exit=0
 case_log=""
+case_log_identity=""
 recovered_case_log=""
+recovered_case_log_identity=""
 capture_file=""
+capture_file_identity=""
 capture_output=""
 capture_child_status=0
 capture_filter_failed=0
@@ -344,7 +349,9 @@ discovered_target_key=""
 discovered_target_listing=""
 artifact_dir=""
 standalone_artifact_dir=""
+standalone_artifact_identity=""
 readiness_config=""
+readiness_config_identity=""
 owned_project=0
 runtime=""
 project=""
@@ -429,19 +436,33 @@ pass_exit() {
   result_exit=0
   exit 0
 }
+remove_owned_temp_file() {
+  local path="$1" identity="$2"
+  [[ -n "$path" && -n "$identity" ]] || return 0
+  python3 "${REPO_ROOT}/tests/qa/run_artifact.py" remove-owned \
+    --path "$path" --identity "$identity"
+}
+remove_owned_temp_dir() {
+  local path="$1" identity="$2"
+  [[ -n "$path" && -n "$identity" ]] || return 0
+  python3 "${REPO_ROOT}/tests/qa/run_artifact.py" remove-owned-directory \
+    --path "$path" --identity "$identity"
+}
 cleanup_artifact_temp() {
-  if [[ -n "$case_log" ]]; then
-    rm -f -- "$case_log" || true
+  local status=0
+  if [[ -n "$capture_file" && -n "$capture_file_identity" ]]; then
+    remove_owned_temp_file "$capture_file" "$capture_file_identity" || status=1
   fi
-  if [[ -n "$recovered_case_log" ]]; then
-    rm -f -- "$recovered_case_log" || true
+  if [[ -n "$recovered_case_log" && -n "$recovered_case_log_identity" ]]; then
+    remove_owned_temp_file "$recovered_case_log" "$recovered_case_log_identity" || status=1
   fi
-  if [[ -n "$capture_file" ]]; then
-    rm -f -- "$capture_file" || true
+  if [[ -n "$case_log" && -n "$case_log_identity" ]]; then
+    remove_owned_temp_file "$case_log" "$case_log_identity" || status=1
   fi
-  if [[ -n "$standalone_artifact_dir" ]]; then
-    rm -rf -- "$standalone_artifact_dir" || true
+  if [[ -n "$standalone_artifact_dir" && -n "$standalone_artifact_identity" ]]; then
+    remove_owned_temp_dir "$standalone_artifact_dir" "$standalone_artifact_identity" || status=1
   fi
+  return "$status"
 }
 finish_exit() {
   local status=$?
@@ -450,6 +471,9 @@ finish_exit() {
   local cleanup_status=0
   if declare -F cleanup >/dev/null 2>&1; then
     cleanup || cleanup_status=$?
+  fi
+  if [[ -n "$capture_file" && -n "$capture_file_identity" ]]; then
+    remove_owned_temp_file "$capture_file" "$capture_file_identity" || cleanup_status=1
   fi
   local outcome="${result_outcome:-UNSET}"
   local reason="${result_reason:-UNSET}"
@@ -516,12 +540,19 @@ finish_exit() {
     local recovery_code=""
     local recovery_status=0
     if [[ -n "$case_log" ]]; then
-      if ! recovered_case_log="$(umask 077 && mktemp "${TMPDIR:-/tmp}/quervant-d04-recovered.XXXXXX")"; then
+      if recovered_case_log="$(umask 077 && mktemp "${TMPDIR:-/tmp}/quervant-d04-recovered.XXXXXX")"; then
+        if ! chmod 600 "$recovered_case_log" \
+          || ! recovered_case_log_identity="$(python3 "${REPO_ROOT}/tests/qa/run_artifact.py" record-identity --path "$recovered_case_log")"; then
+          recovered_case_log_identity=""
+          rm -f -- "$recovered_case_log" 2>/dev/null || true
+          recovered_case_log=""
+          printf '[rustfs-d04] ERROR: could not record recovered case evidence identity\n' >&2
+        fi
+      else
         recovered_case_log=""
       fi
     fi
     if [[ -n "$case_log" && -n "$recovered_case_log" ]]; then
-      chmod 600 "$recovered_case_log" || true
       local -a recovery_args=(recover-cases --file "$case_log" --output "$recovered_case_log" --source tests/rustfs/run-d04.sh)
       if [[ "$case_log_overflow" -ne 0 ]]; then
         recovery_args+=(--overflow)
@@ -547,24 +578,29 @@ finish_exit() {
       fi
     fi
   fi
-  local write_status=0
+  local -a finalize_args=(
+    finalize-result
+    --dir "$artifact_dir"
+    --outcome "$outcome"
+    --exit-code "$exit_code"
+    --reason-code "$reason"
+    --source tests/rustfs/run-d04.sh
+  )
+  if [[ -n "$standalone_artifact_dir" ]]; then
+    finalize_args+=(--standalone-dir "$standalone_artifact_dir" --standalone-identity "$standalone_artifact_identity")
+  fi
   if [[ -n "$cases_file" && -s "$cases_file" ]]; then
-    python3 "${REPO_ROOT}/tests/qa/run_artifact.py" write-result \
-      --dir "$artifact_dir" --outcome "$outcome" --exit-code "$exit_code" \
-      --reason-code "$reason" --cases "$cases_file" || write_status=$?
-  else
-    python3 "${REPO_ROOT}/tests/qa/run_artifact.py" write-result \
-      --dir "$artifact_dir" --outcome "$outcome" --exit-code "$exit_code" \
-      --reason-code "$reason" || write_status=$?
+    finalize_args+=(--cases-file "$cases_file")
   fi
-  if [[ "$write_status" -ne 0 ]]; then
-    printf '[rustfs-d04] ERROR: failed to write sanitized result artifact\n' >&2
-    if [[ "$exit_code" -eq 0 ]]; then
-      exit_code=1
-    fi
+  if [[ -n "$case_log" && -n "$case_log_identity" ]]; then
+    finalize_args+=(--owned-file "$case_log" "$case_log_identity")
   fi
-  cleanup_artifact_temp
-  exit "$exit_code"
+  if [[ -n "$recovered_case_log" && -n "$recovered_case_log_identity" ]]; then
+    finalize_args+=(--owned-file "$recovered_case_log" "$recovered_case_log_identity")
+  fi
+  local finalize_status=0
+  python3 "${REPO_ROOT}/tests/qa/run_artifact.py" "${finalize_args[@]}" || finalize_status=$?
+  exit "$finalize_status"
 }
 run_sanitized() {
   local -a pipeline_status
@@ -810,13 +846,23 @@ if ! case_log="$(umask 077 && mktemp "${TMPDIR:-/tmp}/quervant-d04-cases.XXXXXX"
   printf '[rustfs-d04] ERROR: could not create private case evidence file\n' >&2
   exit 2
 fi
-chmod 600 "$case_log" || true
+if ! chmod 600 "$case_log" \
+  || ! case_log_identity="$(python3 "${REPO_ROOT}/tests/qa/run_artifact.py" record-identity --path "$case_log")"; then
+  printf '[rustfs-d04] ERROR: could not record private case evidence identity\n' >&2
+  rm -f -- "$case_log" 2>/dev/null || true
+  exit 2
+fi
 if ! capture_file="$(umask 077 && mktemp "${TMPDIR:-/tmp}/quervant-d04-capture.XXXXXX")"; then
-  cleanup_artifact_temp
+  cleanup_artifact_temp || true
   printf '[rustfs-d04] ERROR: could not create private sanitized capture file\n' >&2
   exit 2
 fi
-chmod 600 "$capture_file" || true
+if ! chmod 600 "$capture_file" \
+  || ! capture_file_identity="$(python3 "${REPO_ROOT}/tests/qa/run_artifact.py" record-identity --path "$capture_file")"; then
+  printf '[rustfs-d04] ERROR: could not record private sanitized capture identity\n' >&2
+  cleanup_artifact_temp || true
+  exit 2
+fi
 
 mode="full"
 mode_selected=0
@@ -902,43 +948,49 @@ stage_dir="${QUERVANT_FIXTURE_STAGE_DIR:-}"
 if [[ -n "${CODEGRINDER_CHECK_ARTIFACT_DIR+x}" ]]; then
   artifact_dir="${CODEGRINDER_CHECK_ARTIFACT_DIR}"
   if [[ -z "$artifact_dir" ]]; then
-    cleanup_artifact_temp
+    cleanup_artifact_temp || true
     printf '[rustfs-d04] ERROR: CODEGRINDER_CHECK_ARTIFACT_DIR is set but empty\n' >&2
     exit 2
   fi
   if ! python3 "${REPO_ROOT}/tests/qa/run_artifact.py" validate-dir "$artifact_dir"; then
-    cleanup_artifact_temp
+    cleanup_artifact_temp || true
     printf '[rustfs-d04] ERROR: CODEGRINDER_CHECK_ARTIFACT_DIR is not an owned private directory\n' >&2
     exit 2
   fi
 elif [[ "$fixture_supervised" == "1" && -n "$child_artifact_arg" ]]; then
   artifact_dir="$child_artifact_arg"
   if ! python3 "${REPO_ROOT}/tests/qa/run_artifact.py" validate-dir "$artifact_dir"; then
-    cleanup_artifact_temp
+    cleanup_artifact_temp || true
     printf '[rustfs-d04] ERROR: --artifact-dir is not an owned private directory\n' >&2
     exit 2
   fi
 elif [[ "$fixture_supervised" == "1" && -n "$stage_dir" ]]; then
   artifact_dir="$stage_dir"
   if ! python3 "${REPO_ROOT}/tests/qa/run_artifact.py" validate-dir "$artifact_dir"; then
-    cleanup_artifact_temp
+    cleanup_artifact_temp || true
     printf '[rustfs-d04] ERROR: staged artifact directory is not private\n' >&2
     exit 2
   fi
 elif [[ -n "$child_artifact_arg" ]]; then
   artifact_dir="$child_artifact_arg"
   if ! python3 "${REPO_ROOT}/tests/qa/run_artifact.py" validate-dir "$artifact_dir"; then
-    cleanup_artifact_temp
+    cleanup_artifact_temp || true
     printf '[rustfs-d04] ERROR: --artifact-dir is not an owned private directory\n' >&2
     exit 2
   fi
 else
   if ! standalone_artifact_dir="$(umask 077 && mktemp -d "${TMPDIR:-/tmp}/quervant-d04-artifact.XXXXXX")"; then
-    cleanup_artifact_temp
+    cleanup_artifact_temp || true
     printf '[rustfs-d04] ERROR: could not create private standalone artifact directory\n' >&2
     exit 2
   fi
-  chmod 700 "$standalone_artifact_dir"
+  if ! chmod 700 "$standalone_artifact_dir" \
+    || ! standalone_artifact_identity="$(python3 "${REPO_ROOT}/tests/qa/run_artifact.py" record-identity --directory --path "$standalone_artifact_dir")"; then
+    printf '[rustfs-d04] ERROR: could not record private standalone artifact directory identity\n' >&2
+    rmdir -- "$standalone_artifact_dir" 2>/dev/null || true
+    cleanup_artifact_temp || true
+    exit 2
+  fi
   artifact_dir="$standalone_artifact_dir"
 fi
 trap finish_exit EXIT
@@ -972,8 +1024,8 @@ readiness_config=""
 
 cleanup() {
   local cleanup_status=0
-  if [[ -n "$readiness_config" ]]; then
-    rm -f "$readiness_config" || cleanup_status=1
+  if [[ -n "$readiness_config" && -n "$readiness_config_identity" ]]; then
+    remove_owned_temp_file "$readiness_config" "$readiness_config_identity" || cleanup_status=1
   fi
   if [[ "$fixture_supervised" == "1" ]]; then
     if [[ -n "$fixture_owner_token" ]]; then
@@ -1109,6 +1161,11 @@ fi
 # Credentials must never appear on a command line, so the signed readiness
 # probe reads them from a mode-0600 temporary curl config.
 readiness_config="$(umask 077 && mktemp)"
+if ! readiness_config_identity="$(python3 "${REPO_ROOT}/tests/qa/run_artifact.py" record-identity --path "$readiness_config")"; then
+  rm -f -- "$readiness_config" 2>/dev/null || true
+  readiness_config=""
+  RESULT_REASON=READINESS_CONFIG_FAILED env_fail "could not record private readiness configuration identity"
+fi
 curl_escape() {
   local value="$1"
   value="${value//\\/\\\\}"

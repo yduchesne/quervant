@@ -36,11 +36,23 @@ def private_dir(base: Path, name: str = "artifact") -> Path:
     return path
 
 
+def owned_case_unlink_fault(tag: str) -> str:
+    return (
+        f"            if \"{tag}-cases.\" in name:\n"
+        "                raise OSError(\"injected owned case unlink failure\")\n"
+        "            os.unlink(name, dir_fd=dir_fd)\n"
+    )
+
+
+OWNED_CASE_UNLINK_FAULT = owned_case_unlink_fault("quervant")
+
+
 def disposable_runner_copy(
     base: Path,
     relative: str,
     injection: str | None = None,
     cleanup_failure: bool = False,
+    helper_injection: str | None = None,
 ) -> Path:
     """Create an isolated repo view with an injected finalizer case-log edit."""
     repo = base / "repo"
@@ -59,7 +71,26 @@ def disposable_runner_copy(
     script_name = script_parts[-1]
     source_tests = ROOT / "tests"
     for entry in source_tests.iterdir():
-        if entry.name == script_subdir:
+        if helper_injection is not None and entry.name == "qa":
+            target_dir = tests_root / "qa"
+            target_dir.mkdir(mode=0o700)
+            for child in entry.iterdir():
+                if child.name != "run_artifact.py":
+                    (target_dir / child.name).symlink_to(child)
+            helper_source = (ROOT / "tests" / "qa" / "run_artifact.py").read_text(
+                encoding="utf-8"
+            )
+            helper_marker = "            os.unlink(name, dir_fd=dir_fd)\n"
+            if helper_source.count(helper_marker) != 1:
+                raise AssertionError("helper unlink marker not unique")
+            (target_dir / "run_artifact.py").write_text(
+                helper_source.replace(
+                    helper_marker, helper_injection, 1
+                ),
+                encoding="utf-8",
+            )
+            (target_dir / "run_artifact.py").chmod(0o755)
+        elif entry.name == script_subdir:
             target_dir = tests_root / entry.name
             target_dir.mkdir(mode=0o700)
             for child in entry.iterdir():
@@ -1352,6 +1383,769 @@ class RunArtifactHelperTests(unittest.TestCase):
             )
             self.assertTrue((symlink_dir / "result.json").is_symlink())
             self.assertEqual(real_result.read_bytes(), before)
+
+
+class RunArtifactFinalizerTests(unittest.TestCase):
+    @staticmethod
+    def _case_line(
+        case_id: str,
+        status: str = "PASS",
+        error_code: str = "",
+        source: str = "tests/rustfs/run-d04.sh",
+        context: str = "oracle",
+    ) -> str:
+        return "\t".join((case_id, status, error_code, source, context))
+
+    def _owned_case_file(
+        self, base: Path, name: str, lines: list[str]
+    ) -> tuple[Path, str]:
+        path = base / name
+        path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        os.chmod(path, 0o600)
+        identity = artifact_helper.record_identity(str(path))
+        return path, identity
+
+    @staticmethod
+    def _failing_case_unlink(case_path: Path):
+        real_unlink = os.unlink
+        case_name = case_path.name
+
+        def wrapper(path, *args, **kwargs):
+            if str(path) == case_name and "dir_fd" in kwargs:
+                raise OSError("injected owned case unlink failure")
+            return real_unlink(path, *args, **kwargs)
+
+        return wrapper
+
+    def test_finalizer_cheap_path_cleans_before_publication_and_counts_work(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            os.chmod(base, 0o700)
+            tmp = private_dir(base, "tmp")
+            artifact = private_dir(base, "artifact")
+            case_path, identity = self._owned_case_file(
+                tmp,
+                "quervant-d04-cases.ABC123",
+                [
+                    self._case_line("case_one"),
+                    self._case_line("case_two"),
+                ],
+            )
+            real_write = artifact_helper.write_result
+            observed: dict[str, object] = {}
+
+            def spy_write(*args, **kwargs):
+                observed["case_exists_at_publish"] = case_path.exists()
+                return real_write(*args, **kwargs)
+
+            real_read = os.read
+            read_calls: list[int] = []
+
+            def spy_read(fd, count):
+                read_calls.append(count)
+                return real_read(fd, count)
+
+            real_serialize = artifact_helper._serialize_cases_payload
+            serialize_calls = [0]
+
+            def spy_serialize(cases):
+                serialize_calls[0] += 1
+                return real_serialize(cases)
+
+            with mock.patch.object(
+                artifact_helper, "write_result", side_effect=spy_write
+            ), mock.patch.object(artifact_helper.os, "read", side_effect=spy_read),                 mock.patch.object(
+                    artifact_helper, "_serialize_cases_payload",
+                    side_effect=spy_serialize,
+                ), mock.patch.object(
+                    subprocess, "run", side_effect=AssertionError("native execution")
+                ):
+                code = artifact_helper.finalize_result(
+                    str(artifact),
+                    "PASS",
+                    0,
+                    "PASSED",
+                    "tests/rustfs/run-d04.sh",
+                    cases_path=str(case_path),
+                    owned_files=[(str(case_path), identity)],
+                )
+            self.assertEqual(code, 0)
+            self.assertFalse(observed["case_exists_at_publish"])
+            self.assertFalse(case_path.exists())
+            self.assertEqual(serialize_calls[0], 1)
+            self.assertTrue(read_calls)
+            self.assertLessEqual(max(read_calls), artifact_helper.MAX_CASE_FILE_BYTES + 1)
+            self.assertLessEqual(len(read_calls), 8)
+            assert_result_schema(self, artifact, "PASS", 0)
+            cases = json.loads(
+                (artifact / "cases.json").read_text(encoding="utf-8")
+            )["cases"]
+            self.assertEqual([case["id"] for case in cases], ["case_one", "case_two"])
+
+    def test_finalizer_cleanup_failure_and_previous_cleanup_collision(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            os.chmod(base, 0o700)
+            tmp = private_dir(base, "tmp")
+            artifact = private_dir(base, "artifact")
+            case_path, identity = self._owned_case_file(
+                tmp,
+                "quervant-etcd-cases.ABC123",
+                [self._case_line("case_one"), self._case_line("case_two")],
+            )
+            with mock.patch.object(
+                artifact_helper.os,
+                "unlink",
+                side_effect=self._failing_case_unlink(case_path),
+            ):
+                code = artifact_helper.finalize_result(
+                    str(artifact),
+                    "PASS",
+                    0,
+                    "PASSED",
+                    "tests/etcd/run.sh",
+                    cases_path=str(case_path),
+                    owned_files=[(str(case_path), identity)],
+                )
+            self.assertEqual(code, 2)
+            self.assertTrue(case_path.exists(), "residual evidence is retained")
+            payload = assert_result_schema(
+                self, artifact, "ENVIRONMENT_FAILURE", 2
+            )
+            self.assertEqual(payload["reason_code"], "CLEANUP_FAILED")
+            cases = json.loads(
+                (artifact / "cases.json").read_text(encoding="utf-8")
+            )["cases"]
+            by_id = {case["id"]: case for case in cases}
+            self.assertEqual(by_id["case_one"]["status"], "PASS")
+            self.assertEqual(by_id["fixture_cleanup"]["status"], "FAIL")
+            self.assertEqual(by_id["fixture_cleanup"]["error_code"], "CLEANUP_FAILED")
+            self.assertEqual(by_id["fixture_cleanup"]["source"], "tests/etcd/run.sh")
+            self.assertFalse((artifact / "result.json").stat().st_mode & 0o077)
+
+        # A prior established cleanup row keeps its identity; the distinct
+        # finalizer observation receives a bounded collision-free id.
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            os.chmod(base, 0o700)
+            tmp = private_dir(base, "tmp")
+            artifact = private_dir(base, "artifact")
+            case_path, identity = self._owned_case_file(
+                tmp,
+                "quervant-etcd-cases.DEF456",
+                [
+                    self._case_line("case_one"),
+                    self._case_line(
+                        "fixture_cleanup",
+                        "FAIL",
+                        "CLEANUP_FAILED",
+                        "tests/etcd/run.sh",
+                        "owned fixture cleanup or removal verification failed",
+                    ),
+                ],
+            )
+            with mock.patch.object(
+                artifact_helper.os,
+                "unlink",
+                side_effect=self._failing_case_unlink(case_path),
+            ):
+                code = artifact_helper.finalize_result(
+                    str(artifact),
+                    "ENVIRONMENT_FAILURE",
+                    2,
+                    "CLEANUP_FAILED",
+                    "tests/etcd/run.sh",
+                    cases_path=str(case_path),
+                    owned_files=[(str(case_path), identity)],
+                )
+            self.assertEqual(code, 2)
+            cases = json.loads(
+                (artifact / "cases.json").read_text(encoding="utf-8")
+            )["cases"]
+            ids = [case["id"] for case in cases]
+            self.assertEqual(len(ids), len(set(ids)))
+            earlier = next(case for case in cases if case["id"] == "fixture_cleanup")
+            self.assertEqual(
+                earlier["context"],
+                "owned fixture cleanup or removal verification failed",
+            )
+            distinct = [
+                case
+                for case in cases
+                if case["id"] != "fixture_cleanup"
+                and case["error_code"] == "CLEANUP_FAILED"
+            ]
+            self.assertEqual(len(distinct), 1, cases)
+            self.assertRegex(distinct[0]["id"], r"^[A-Za-z0-9_.:-]{1,256}$")
+
+    def test_finalizer_cleanup_preserves_prior_non_pass_outcome_and_exit(self) -> None:
+        for outcome, exit_code, reason in (
+            ("TEST_FAILURE", 1, "CASE_FAILED"),
+            ("UNKNOWN", 42, "CHILD_UNKNOWN"),
+        ):
+            with self.subTest(outcome=outcome), tempfile.TemporaryDirectory() as raw:
+                base = Path(raw)
+                os.chmod(base, 0o700)
+                tmp = private_dir(base, "tmp")
+                artifact = private_dir(base, "artifact")
+                case_path, identity = self._owned_case_file(
+                    tmp,
+                    "quervant-d04-cases.ABC",
+                    [
+                        self._case_line(
+                            "case_failed", "FAIL", "ASSERTION_FAILED", context="failure"
+                        )
+                    ],
+                )
+                with mock.patch.object(
+                    artifact_helper.os,
+                    "unlink",
+                    side_effect=self._failing_case_unlink(case_path),
+                ):
+                    code = artifact_helper.finalize_result(
+                        str(artifact),
+                        outcome,
+                        exit_code,
+                        reason,
+                        "tests/rustfs/run-d04.sh",
+                        cases_path=str(case_path),
+                        owned_files=[(str(case_path), identity)],
+                    )
+                self.assertEqual(code, exit_code)
+                payload = assert_result_schema(self, artifact, outcome, exit_code)
+                self.assertEqual(payload["reason_code"], reason)
+                cases = json.loads(
+                    (artifact / "cases.json").read_text(encoding="utf-8")
+                )["cases"]
+                by_id = {case["id"]: case for case in cases}
+                self.assertEqual(
+                    by_id["case_failed"]["error_code"], "ASSERTION_FAILED"
+                )
+                self.assertEqual(
+                    by_id["fixture_cleanup"]["error_code"], "CLEANUP_FAILED"
+                )
+
+    def test_finalizer_cleanup_fitting_at_count_and_byte_boundaries(self) -> None:
+        def rows(count: int, status_for=None) -> list[str]:
+            result: list[str] = []
+            for index in range(count):
+                status, code = ("PASS", "")
+                if status_for is not None and index == status_for:
+                    status, code = ("FAIL", "ASSERTION_FAILED")
+                result.append(
+                    self._case_line(
+                        f"case_{index:04d}",
+                        status,
+                        code,
+                        context="o",
+                    )
+                )
+            return result
+
+        # 511 PASS plus cleanup fits completely (512 rows).
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            os.chmod(base, 0o700)
+            tmp = private_dir(base, "tmp")
+            artifact = private_dir(base, "artifact")
+            case_path, identity = self._owned_case_file(
+                tmp, "quervant-d04-cases.511", rows(511)
+            )
+            with mock.patch.object(
+                artifact_helper.os,
+                "unlink",
+                side_effect=self._failing_case_unlink(case_path),
+            ):
+                code = artifact_helper.finalize_result(
+                    str(artifact),
+                    "PASS",
+                    0,
+                    "PASSED",
+                    "tests/rustfs/run-d04.sh",
+                    cases_path=str(case_path),
+                    owned_files=[(str(case_path), identity)],
+                )
+            self.assertEqual(code, 2)
+            cases = json.loads(
+                (artifact / "cases.json").read_text(encoding="utf-8")
+            )["cases"]
+            self.assertEqual(len(cases), 512)
+            self.assertEqual(len({case["id"] for case in cases}), 512)
+            ids = {case["id"] for case in cases}
+            self.assertIn("fixture_cleanup", ids)
+            self.assertNotIn("fixture_result", ids)
+
+        # 511 PASS plus one prior failure plus cleanup forces one bounded
+        # omission: cleanup and earlier failures precede PASS rows.
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            os.chmod(base, 0o700)
+            tmp = private_dir(base, "tmp")
+            artifact = private_dir(base, "artifact")
+            case_path, identity = self._owned_case_file(
+                tmp, "quervant-d04-cases.512", rows(512, status_for=17)
+            )
+            with mock.patch.object(
+                artifact_helper.os,
+                "unlink",
+                side_effect=self._failing_case_unlink(case_path),
+            ):
+                code = artifact_helper.finalize_result(
+                    str(artifact),
+                    "PASS",
+                    0,
+                    "PASSED",
+                    "tests/rustfs/run-d04.sh",
+                    cases_path=str(case_path),
+                    owned_files=[(str(case_path), identity)],
+                )
+            self.assertEqual(code, 2)
+            payload = assert_result_schema(
+                self, artifact, "ENVIRONMENT_FAILURE", 2
+            )
+            self.assertEqual(payload["reason_code"], "CLEANUP_FAILED")
+            cases = json.loads(
+                (artifact / "cases.json").read_text(encoding="utf-8")
+            )["cases"]
+            self.assertLessEqual(len(cases), 512)
+            self.assertLessEqual((artifact / "cases.json").stat().st_size, 65536)
+            by_id = {case["id"]: case for case in cases}
+            self.assertEqual(by_id["case_0017"]["error_code"], "ASSERTION_FAILED")
+            self.assertEqual(
+                by_id["fixture_cleanup"]["error_code"], "CLEANUP_FAILED"
+            )
+            self.assertEqual(
+                by_id["fixture_result"]["error_code"], "CASE_EVIDENCE_BOUND"
+            )
+            self.assertIn("omitted=2", by_id["fixture_result"]["context"])
+            self.assertEqual(len(cases), 512)
+
+        # Encoded-byte overflow caused by the cleanup row keeps cleanup and
+        # earlier failure rows before PASS rows with an explicit lower count.
+        byte_rows = []
+        for index in range(200):
+            byte_rows.append(
+                self._case_line(
+                    f"byte_case_{index:03d}",
+                    context=("x" * (1 + 255 if index < 4 else 1)),
+                )
+            )
+        # Fill to exactly 65,520 serialized bytes using validated contexts.
+        case_dicts = []
+        for line in byte_rows:
+            fields = line.split("\t")
+            case_dicts.append(
+                {
+                    "id": fields[0],
+                    "status": fields[1],
+                    "error_code": fields[2],
+                    "source": fields[3],
+                    "context": fields[4],
+                }
+            )
+        base_bytes = len(
+            (
+                json.dumps(
+                    {"version": 1, "cases": case_dicts},
+                    separators=(",", ":"),
+                )
+                + "\n"
+            ).encode("utf-8")
+        )
+        remaining = 65520 - base_bytes
+        for entry in case_dicts:
+            if remaining <= 0:
+                break
+            add = min(255 - (len(entry["context"]) - 1), remaining)
+            if add <= 0:
+                continue
+            entry["context"] = "x" * (len(entry["context"]) + add)
+            remaining -= add
+        # Use stable compact valid lines from final contexts.
+        exact_lines = [
+            self._case_line(
+                entry["id"],
+                entry["status"],
+                entry["error_code"],
+                entry["source"],
+                entry["context"],
+            )
+            for entry in case_dicts
+        ]
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            os.chmod(base, 0o700)
+            tmp = private_dir(base, "tmp")
+            artifact = private_dir(base, "artifact")
+            case_path, identity = self._owned_case_file(
+                tmp, "quervant-d04-cases.BYTES", exact_lines
+            )
+            with mock.patch.object(
+                artifact_helper.os,
+                "unlink",
+                side_effect=self._failing_case_unlink(case_path),
+            ):
+                code = artifact_helper.finalize_result(
+                    str(artifact),
+                    "PASS",
+                    0,
+                    "PASSED",
+                    "tests/rustfs/run-d04.sh",
+                    cases_path=str(case_path),
+                    owned_files=[(str(case_path), identity)],
+                )
+            self.assertEqual(code, 2)
+            self.assertLessEqual((artifact / "cases.json").stat().st_size, 65536)
+            cases = json.loads(
+                (artifact / "cases.json").read_text(encoding="utf-8")
+            )["cases"]
+            by_id = {case["id"]: case for case in cases}
+            self.assertEqual(
+                by_id["fixture_cleanup"]["error_code"], "CLEANUP_FAILED"
+            )
+            self.assertEqual(
+                by_id["fixture_result"]["error_code"], "CASE_EVIDENCE_BOUND"
+            )
+            self.assertRegex(
+                by_id["fixture_result"]["context"], r"omitted=[1-9][0-9]*"
+            )
+
+    def test_finalizer_identity_input_and_duplicate_fail_closed(self) -> None:
+        # Replaced regular file is not deleted and its rows are not used.
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            os.chmod(base, 0o700)
+            tmp = private_dir(base, "tmp")
+            artifact = private_dir(base, "artifact")
+            case_path, identity = self._owned_case_file(
+                tmp, "quervant-d04-cases.REPL", [self._case_line("original")]
+            )
+            replacement = tmp / "replacement"
+            replacement.write_text(
+                self._case_line("replacement_native") + "\n", encoding="utf-8"
+            )
+            os.chmod(replacement, 0o600)
+            os.replace(replacement, case_path)
+            code = artifact_helper.finalize_result(
+                str(artifact),
+                "PASS",
+                0,
+                "PASSED",
+                "tests/rustfs/run-d04.sh",
+                cases_path=str(case_path),
+                owned_files=[(str(case_path), identity)],
+            )
+            self.assertEqual(code, 2)
+            self.assertTrue(case_path.exists())
+            self.assertIn(
+                "replacement_native", case_path.read_text(encoding="utf-8")
+            )
+            cases = json.loads(
+                (artifact / "cases.json").read_text(encoding="utf-8")
+            )["cases"]
+            self.assertEqual(
+                [(case["id"], case["error_code"]) for case in cases],
+                [("fixture_cleanup", "CLEANUP_FAILED")],
+            )
+
+        # Symlink and hardlink substitutions fail closed and are not removed.
+        for kind in ("symlink", "hardlink"):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as raw:
+                base = Path(raw)
+                os.chmod(base, 0o700)
+                tmp = private_dir(base, "tmp")
+                artifact = private_dir(base, "artifact")
+                case_path, identity = self._owned_case_file(
+                    tmp, "quervant-d04-cases.LINK", [self._case_line("native")]
+                )
+                peer = tmp / "peer"
+                if kind == "symlink":
+                    case_path.unlink()
+                    peer.write_text(self._case_line("peer") + "\n", encoding="utf-8")
+                    os.chmod(peer, 0o600)
+                    case_path.symlink_to(peer)
+                else:
+                    os.link(case_path, peer)
+                code = artifact_helper.finalize_result(
+                    str(artifact),
+                    "PASS",
+                    0,
+                    "PASSED",
+                    "tests/rustfs/run-d04.sh",
+                    cases_path=str(case_path),
+                    owned_files=[(str(case_path), identity)],
+                )
+                self.assertEqual(code, 2)
+                self.assertTrue(os.path.lexists(case_path))
+                self.assertTrue(peer.exists())
+                self.assertFalse((tmp / "native").exists())
+
+        # Input read I/O failure removes the safely identified file, denies
+        # PASS and avoids fabricating native case proof.
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            os.chmod(base, 0o700)
+            tmp = private_dir(base, "tmp")
+            artifact = private_dir(base, "artifact")
+            case_path, identity = self._owned_case_file(
+                tmp, "quervant-d04-cases.IO", [self._case_line("native")]
+            )
+            case_inode = os.stat(case_path).st_ino
+            real_read = os.read
+            tripped = [False]
+
+            def failing_read(fd, count):
+                if not tripped[0] and os.fstat(fd).st_ino == case_inode:
+                    tripped[0] = True
+                    raise OSError("injected read failure")
+                return real_read(fd, count)
+
+            with mock.patch.object(
+                artifact_helper.os, "read", side_effect=failing_read
+            ):
+                code = artifact_helper.finalize_result(
+                    str(artifact),
+                    "PASS",
+                    0,
+                    "PASSED",
+                    "tests/rustfs/run-d04.sh",
+                    cases_path=str(case_path),
+                    owned_files=[(str(case_path), identity)],
+                )
+            self.assertEqual(code, 2)
+            self.assertFalse(case_path.exists())
+            payload = assert_result_schema(
+                self, artifact, "ENVIRONMENT_FAILURE", 2
+            )
+            self.assertEqual(payload["reason_code"], "CLEANUP_FAILED")
+            cases = json.loads(
+                (artifact / "cases.json").read_text(encoding="utf-8")
+            )["cases"]
+            self.assertEqual(
+                [(case["id"], case["error_code"]) for case in cases],
+                [("fixture_cleanup", "CLEANUP_FAILED")],
+            )
+
+        # Malformed content and oversized content deny PASS without leaking
+        # raw marker text.
+        for label, lines, expected_code in (
+            (
+                "invalid",
+                [
+                    self._case_line("native"),
+                    "malformed\tFAIL\tbad-code\ttests/x.sh\tSECRET-MARKER="
+                    "ffffffffffffffffffffffffffffffffffffffff",
+                ],
+                "CASE_EVIDENCE_INVALID",
+            ),
+            ("oversized", ["x" * 70000], "CASE_EVIDENCE_BOUND"),
+        ):
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as raw:
+                base = Path(raw)
+                os.chmod(base, 0o700)
+                tmp = private_dir(base, "tmp")
+                artifact = private_dir(base, "artifact")
+                case_path, identity = self._owned_case_file(
+                    tmp, f"quervant-d04-cases.{label}", lines
+                )
+                code = artifact_helper.finalize_result(
+                    str(artifact),
+                    "PASS",
+                    0,
+                    "PASSED",
+                    "tests/rustfs/run-d04.sh",
+                    cases_path=str(case_path),
+                    owned_files=[(str(case_path), identity)],
+                )
+                self.assertEqual(code, 1)
+                payload = assert_result_schema(
+                    self, artifact, "TEST_FAILURE", 1
+                )
+                self.assertEqual(payload["reason_code"], expected_code)
+                self.assertFalse(case_path.exists())
+                persisted = (artifact / "cases.json").read_text(encoding="utf-8")
+                self.assertNotIn("SECRET-MARKER", persisted)
+                self.assertNotIn("ffffffffffffffff", persisted)
+                cases = json.loads(persisted)["cases"]
+                self.assertEqual(
+                    [(case["id"], case["error_code"]) for case in cases],
+                    [("fixture_result", expected_code)],
+                )
+
+        # Duplicate owned paths and paths overlapping the artifact directory
+        # are refused before any removal or publication.
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            os.chmod(base, 0o700)
+            tmp = private_dir(base, "tmp")
+            artifact = private_dir(base, "artifact")
+            case_path, identity = self._owned_case_file(
+                tmp, "quervant-d04-cases.DUP", [self._case_line("native")]
+            )
+            with self.assertRaises(artifact_helper.ArtifactError):
+                artifact_helper.finalize_result(
+                    str(artifact),
+                    "PASS",
+                    0,
+                    "PASSED",
+                    "tests/rustfs/run-d04.sh",
+                    cases_path=str(case_path),
+                    owned_files=[
+                        (str(case_path), identity),
+                        (str(case_path), identity),
+                    ],
+                )
+            self.assertTrue(case_path.exists())
+            self.assertFalse((artifact / "result.json").exists())
+            inside = artifact / "owned.tmp"
+            inside.write_text("x", encoding="utf-8")
+            os.chmod(inside, 0o600)
+            inside_identity = artifact_helper.record_identity(str(inside))
+            with self.assertRaises(artifact_helper.ArtifactError):
+                artifact_helper.finalize_result(
+                    str(artifact),
+                    "TEST_FAILURE",
+                    1,
+                    "CASE_FAILED",
+                    "tests/rustfs/run-d04.sh",
+                    owned_files=[(str(inside), inside_identity)],
+                )
+            self.assertTrue(inside.exists())
+            self.assertFalse((artifact / "result.json").exists())
+
+    def test_finalizer_preserves_previous_artifact_and_standalone_contract(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            os.chmod(base, 0o700)
+            tmp = private_dir(base, "tmp")
+            artifact = private_dir(base, "artifact")
+            sentinel = (
+                b'{"version":1,"outcome":"UNKNOWN","exit_code":3,'
+                b'"reason_code":"SENTINEL"}\n'
+            )
+            (artifact / "result.json").write_bytes(sentinel)
+            os.chmod(artifact / "result.json", 0o600)
+            case_path, identity = self._owned_case_file(
+                tmp, "quervant-d04-cases.KEEP", [self._case_line("native")]
+            )
+            code = artifact_helper.finalize_result(
+                str(artifact),
+                "PASS",
+                0,
+                "PASSED",
+                "tests/rustfs/run-d04.sh",
+                cases_path=str(case_path),
+                owned_files=[(str(case_path), identity)],
+            )
+            self.assertEqual(code, 1)
+            self.assertFalse(case_path.exists())
+            self.assertEqual((artifact / "result.json").read_bytes(), sentinel)
+            self.assertFalse((artifact / "cases.json").exists())
+
+        # Standalone success validates in memory, removes files and directory,
+        # and never publishes on-disk result files.
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            os.chmod(base, 0o700)
+            tmp = private_dir(base, "tmp")
+            standalone = private_dir(base, "standalone")
+            standalone_identity = artifact_helper.record_identity(
+                str(standalone), directory=True
+            )
+            case_path, identity = self._owned_case_file(
+                tmp, "quervant-d04-cases.STAND", [self._case_line("native")]
+            )
+            with mock.patch.object(
+                artifact_helper,
+                "write_result",
+                side_effect=AssertionError("standalone must not publish"),
+            ):
+                code = artifact_helper.finalize_result(
+                    str(standalone),
+                    "PASS",
+                    0,
+                    "PASSED",
+                    "tests/rustfs/run-d04.sh",
+                    cases_path=str(case_path),
+                    owned_files=[(str(case_path), identity)],
+                    standalone_dir=str(standalone),
+                    standalone_identity=standalone_identity,
+                )
+            self.assertEqual(code, 0)
+            self.assertFalse(case_path.exists())
+            self.assertFalse(standalone.exists())
+
+        # Standalone removal failure returns nonzero, retains the private
+        # empty directory and reports a safe residual diagnostic.
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            os.chmod(base, 0o700)
+            tmp = private_dir(base, "tmp")
+            standalone = private_dir(base, "standalone")
+            standalone_identity = artifact_helper.record_identity(
+                str(standalone), directory=True
+            )
+            case_path, identity = self._owned_case_file(
+                tmp, "quervant-d04-cases.STANDFAIL", [self._case_line("native")]
+            )
+            real_rmdir = os.rmdir
+
+            def failing_rmdir(path):
+                if path == str(standalone):
+                    raise OSError("injected rmdir failure")
+                return real_rmdir(path)
+
+            with mock.patch.object(
+                artifact_helper, "write_result",
+                side_effect=AssertionError("standalone must not publish"),
+            ), mock.patch.object(artifact_helper.os, "rmdir", side_effect=failing_rmdir):
+                code = artifact_helper.finalize_result(
+                    str(standalone),
+                    "PASS",
+                    0,
+                    "PASSED",
+                    "tests/rustfs/run-d04.sh",
+                    cases_path=str(case_path),
+                    owned_files=[(str(case_path), identity)],
+                    standalone_dir=str(standalone),
+                    standalone_identity=standalone_identity,
+                )
+            self.assertEqual(code, 2)
+            self.assertFalse(case_path.exists())
+            self.assertTrue(standalone.is_dir())
+            self.assertEqual(list(standalone.iterdir()), [])
+            self.assertFalse((standalone / "result.json").exists())
+
+        # Standalone directory identity mismatch never removes the replacement.
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            os.chmod(base, 0o700)
+            tmp = private_dir(base, "tmp")
+            standalone = private_dir(base, "standalone")
+            standalone_identity = artifact_helper.record_identity(
+                str(standalone), directory=True
+            )
+            kept = base / "standalone-old"
+            standalone.rename(kept)
+            standalone.mkdir(mode=0o700)
+            os.chmod(standalone, 0o700)
+            case_path, identity = self._owned_case_file(
+                tmp, "quervant-d04-cases.STANDID", [self._case_line("native")]
+            )
+            code = artifact_helper.finalize_result(
+                str(standalone),
+                "PASS",
+                0,
+                "PASSED",
+                "tests/rustfs/run-d04.sh",
+                cases_path=str(case_path),
+                owned_files=[(str(case_path), identity)],
+                standalone_dir=str(standalone),
+                standalone_identity=standalone_identity,
+            )
+            self.assertEqual(code, 2)
+            self.assertFalse(case_path.exists())
+            self.assertTrue(standalone.is_dir())
 
 
 class SyntheticRunnerProtocolTests(unittest.TestCase):
@@ -4612,6 +5406,109 @@ os.execv({real_bash!r}, [{real_bash!r}] + args)
                         )
                     self.assertEqual(list(tmp.iterdir()), [])
 
+    def test_direct_finalizers_fail_closed_when_owned_case_unlink_fails(self) -> None:
+        for relative, args in (
+            ("tests/rustfs/run-d04.sh", ["--lifecycle-smoke"]),
+            ("tests/distributed/run-publication.sh", ["--lifecycle-smoke"]),
+        ):
+            with self.subTest(runner=relative), tempfile.TemporaryDirectory() as raw:
+                base = Path(raw)
+                os.chmod(base, 0o700)
+                tmp = base / "tmp"
+                tmp.mkdir(mode=0o700)
+                env = self.lifecycle_runner_env(base, os.environ.copy())
+                env["TMPDIR"] = str(tmp)
+                env["RUNNER_TEMP"] = str(tmp)
+                env["QA_SECRET_MARKER"] = "finalizer-secret-marker"
+                self._install_publication_stubs(base)
+                tag = (
+                    "quervant-d04"
+                    if relative == "tests/rustfs/run-d04.sh"
+                    else "quervant-publication"
+                )
+                runner = disposable_runner_copy(
+                    base,
+                    relative,
+                    injection="  local case_log_valid=0\n",
+                    helper_injection=owned_case_unlink_fault(tag),
+                )
+                artifact = private_dir(base, "artifact")
+                result = subprocess.run(
+                    ["bash", str(runner), *args],
+                    cwd=base / "repo",
+                    env=dict(
+                        env,
+                        CODEGRINDER_CHECK_ARTIFACT_DIR=str(artifact),
+                    ),
+                    capture_output=True,
+                    text=True,
+                    timeout=120,
+                )
+                self.assertEqual(result.returncode, 2, result.stderr)
+                payload = assert_result_schema(
+                    self, artifact, "ENVIRONMENT_FAILURE", 2
+                )
+                self.assertEqual(payload["reason_code"], "CLEANUP_FAILED")
+                cases = json.loads(
+                    (artifact / "cases.json").read_text(encoding="utf-8")
+                )["cases"]
+                by_id = {case["id"]: case for case in cases}
+                self.assertEqual(
+                    by_id["fixture_cleanup"]["error_code"], "CLEANUP_FAILED"
+                )
+                self.assertFalse(
+                    any(
+                        case["error_code"] in (
+                            "CASE_EVIDENCE_INVALID",
+                            "CASE_EVIDENCE_BOUND",
+                        )
+                        for case in cases
+                    ),
+                    cases,
+                )
+                native_pass = [
+                    case
+                    for case in cases
+                    if case["id"] != "fixture_cleanup"
+                    and case["status"] == "PASS"
+                ]
+                self.assertTrue(native_pass, cases)
+                persisted = result.stdout + result.stderr
+                for path in artifact.iterdir():
+                    persisted += path.read_text(encoding="utf-8")
+                self.assertNotIn("SECRET-MARKER", persisted)
+                self.assertNotIn("finalizer-secret-marker", persisted)
+                residual = [
+                    path
+                    for path in tmp.iterdir()
+                    if "-cases." in path.name
+                ]
+                self.assertEqual(len(residual), 1, list(tmp.iterdir()))
+                self.assertTrue(residual[0].is_file())
+                self.assertFalse((artifact / "result.json").stat().st_mode & 0o077)
+
+                # Successful removal control with the unmodified helper still
+                # publishes PASS and leaves the private temp directory empty.
+                positive_artifact = private_dir(base, "positive")
+                positive_tmp = private_dir(base, "positive-tmp")
+                positive_env = dict(env)
+                positive_env["TMPDIR"] = str(positive_tmp)
+                positive_env["RUNNER_TEMP"] = str(positive_tmp)
+                positive = subprocess.run(
+                    ["bash", str(ROOT / relative), *args],
+                    cwd=ROOT,
+                    env=dict(
+                        positive_env,
+                        CODEGRINDER_CHECK_ARTIFACT_DIR=str(positive_artifact),
+                    ),
+                    capture_output=True,
+                    text=True,
+                    timeout=120,
+                )
+                self.assertEqual(positive.returncode, 0, positive.stderr)
+                assert_result_schema(self, positive_artifact, "PASS", 0)
+                self.assertEqual(list(positive_tmp.iterdir()), [])
+
 class EtcdRunnerProtocolTests(unittest.TestCase):
     lifecycle_runner_env = SyntheticRunnerProtocolTests.lifecycle_runner_env
     _install_publication_stubs = SyntheticRunnerProtocolTests._install_publication_stubs
@@ -5909,6 +6806,91 @@ class EtcdRunnerProtocolTests(unittest.TestCase):
             self.assertEqual(result.returncode, 3, result.stderr)
             payload = assert_result_schema(self, artifact, "UNKNOWN", 3)
             self.assertEqual(payload["reason_code"], "ABNORMAL_RUNNER_EXIT")
+            self.assertEqual(list(tmp.iterdir()), [])
+
+    def test_etcd_direct_finalizer_fails_closed_on_case_unlink_and_positive_control(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            os.chmod(base, 0o700)
+            scratch = base / "scratch"
+            scratch.mkdir(mode=0o700)
+            tmp = base / "tmp"
+            tmp.mkdir(mode=0o700)
+            runner = disposable_runner_copy(
+                base,
+                "tests/etcd/run.sh",
+                injection="  local case_log_valid=0\n",
+                helper_injection=owned_case_unlink_fault("quervant-etcd"),
+            )
+            env = self.etcd_runner_env(scratch, os.environ.copy())
+            env["TMPDIR"] = str(tmp)
+            env["QA_RUN_SECRET_MARKER"] = "etcd-finalizer-secret"
+            artifact = private_dir(base, "artifact")
+            result = subprocess.run(
+                ["bash", str(runner), "--active-smoke"],
+                cwd=base / "repo",
+                env=dict(
+                    env,
+                    CODEGRINDER_CHECK_ARTIFACT_DIR=str(artifact),
+                ),
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            self.assertEqual(result.returncode, 2, result.stderr)
+            payload = assert_result_schema(
+                self, artifact, "ENVIRONMENT_FAILURE", 2
+            )
+            self.assertEqual(payload["reason_code"], "CLEANUP_FAILED")
+            cases = json.loads(
+                (artifact / "cases.json").read_text(encoding="utf-8")
+            )["cases"]
+            by_id = {case["id"]: case for case in cases}
+            self.assertEqual(
+                by_id["fixture_cleanup"]["error_code"], "CLEANUP_FAILED"
+            )
+            self.assertTrue(
+                any(
+                    case["id"] != "fixture_cleanup" and case["status"] == "PASS"
+                    for case in cases
+                ),
+                cases,
+            )
+            persisted = result.stdout + result.stderr
+            for path in artifact.iterdir():
+                persisted += path.read_text(encoding="utf-8")
+            self.assertNotIn("SECRET-MARKER", persisted)
+            self.assertNotIn("etcd-finalizer-secret", persisted)
+            residual = [
+                path for path in tmp.iterdir() if "-cases." in path.name
+            ]
+            self.assertEqual(len(residual), 1, list(tmp.iterdir()))
+            self.assertTrue(residual[0].is_file())
+
+        # Successful removal control with the unmodified helper.
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            os.chmod(base, 0o700)
+            scratch = base / "scratch"
+            scratch.mkdir(mode=0o700)
+            tmp = base / "tmp"
+            tmp.mkdir(mode=0o700)
+            env = self.etcd_runner_env(scratch, os.environ.copy())
+            env["TMPDIR"] = str(tmp)
+            artifact = private_dir(base, "artifact")
+            positive = subprocess.run(
+                ["bash", str(ROOT / "tests" / "etcd" / "run.sh"), "--active-smoke"],
+                cwd=ROOT,
+                env=dict(
+                    env,
+                    CODEGRINDER_CHECK_ARTIFACT_DIR=str(artifact),
+                ),
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            self.assertEqual(positive.returncode, 0, positive.stderr)
+            assert_result_schema(self, artifact, "PASS", 0)
             self.assertEqual(list(tmp.iterdir()), [])
 
     def test_etcd_direct_finalizer_rejects_duplicate_owned_case_log(self) -> None:

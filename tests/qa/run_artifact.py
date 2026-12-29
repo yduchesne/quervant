@@ -213,10 +213,7 @@ def _read_bounded_tsv(path: str, *, recovery: bool) -> tuple[bytes, bool]:
     return raw, False
 
 
-def load_cases(path: str | None) -> list[dict[str, str]] | None:
-    if path is None:
-        return None
-    raw, _overflow = _read_bounded_tsv(path, recovery=False)
+def _parse_strict_cases_bytes(raw: bytes) -> list[dict[str, str]]:
     try:
         text = raw.decode("utf-8")
     except UnicodeDecodeError as error:
@@ -237,6 +234,13 @@ def load_cases(path: str | None) -> list[dict[str, str]] | None:
     if not cases:
         raise ArtifactError("case evidence input is empty")
     return cases
+
+
+def load_cases(path: str | None) -> list[dict[str, str]] | None:
+    if path is None:
+        return None
+    raw, _overflow = _read_bounded_tsv(path, recovery=False)
+    return _parse_strict_cases_bytes(raw)
 
 
 def _context_with_original_id(context: str, original_id: str) -> str:
@@ -934,6 +938,602 @@ def filter_output_stream(
             os.close(capture_fd)
 
 
+IDENTITY_RE = re.compile(r"^([0-9]{1,20}):([0-9]{1,20})$")
+
+
+class OwnedCleanupError(ArtifactError):
+    """An owned temporary evidence identity or removal check failed."""
+
+
+class CaseInputError(ArtifactError):
+    """Owned case evidence could not be validated within its fixed bounds."""
+
+    def __init__(self, message: str, *, bound: bool = False) -> None:
+        super().__init__(message)
+        self.bound = bound
+
+
+def _split_owned_path(path: str) -> tuple[str, str]:
+    if (
+        not isinstance(path, str)
+        or not path
+        or "\x00" in path
+        or "\n" in path
+        or "\r" in path
+    ):
+        raise ArtifactError("owned temporary path is invalid")
+    parent, name = os.path.split(path)
+    if not name or name in (".", ".."):
+        raise ArtifactError("owned temporary path is invalid")
+    if not parent:
+        parent = "."
+    return parent, name
+
+
+def _parse_identity(token: str) -> tuple[int, int]:
+    if not isinstance(token, str):
+        raise ArtifactError("owned file identity is invalid")
+    match = IDENTITY_RE.fullmatch(token)
+    if match is None:
+        raise ArtifactError("owned file identity is invalid")
+    return int(match.group(1)), int(match.group(2))
+
+
+def _open_parent_dir(path: str) -> tuple[int, str]:
+    parent, name = _split_owned_path(path)
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+    try:
+        dir_fd = os.open(parent, flags)
+    except OSError as error:
+        raise OwnedCleanupError("owned temporary parent is unavailable") from error
+    return dir_fd, name
+
+
+def _validate_owned_file_stat(
+    st: os.stat_result, identity: tuple[int, int] | None
+) -> None:
+    if (
+        not stat.S_ISREG(st.st_mode)
+        or st.st_nlink != 1
+        or st.st_uid != os.geteuid()
+        or st.st_mode & 0o777 != 0o600
+    ):
+        raise OwnedCleanupError(
+            "owned temporary file is not private single-link regular data"
+        )
+    if identity is not None and (
+        int(st.st_dev) != identity[0] or int(st.st_ino) != identity[1]
+    ):
+        raise OwnedCleanupError("owned temporary file identity changed")
+
+
+def _stat_owned_file(dir_fd: int, name: str, identity: tuple[int, int] | None):
+    try:
+        st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+    except OSError as error:
+        raise OwnedCleanupError("owned temporary file is unavailable") from error
+    _validate_owned_file_stat(st, identity)
+    return st
+
+
+def record_identity(path: str, *, directory: bool = False) -> str:
+    """Validate a just-created owned path and return its stable identity."""
+    if directory:
+        try:
+            info = os.lstat(path)
+        except OSError as error:
+            raise ArtifactError("owned temporary directory is unavailable") from error
+        if (
+            stat.S_ISLNK(info.st_mode)
+            or not stat.S_ISDIR(info.st_mode)
+            or info.st_uid != os.geteuid()
+            or info.st_mode & 0o077
+        ):
+            raise ArtifactError("owned temporary directory is not private and owned")
+        flags = (
+            os.O_RDONLY
+            | getattr(os, "O_DIRECTORY", 0)
+            | getattr(os, "O_NOFOLLOW", 0)
+        )
+        try:
+            fd = os.open(path, flags)
+        except OSError as error:
+            raise ArtifactError("owned temporary directory cannot be opened safely") from error
+        try:
+            fst = os.fstat(fd)
+            if (
+                not stat.S_ISDIR(fst.st_mode)
+                or fst.st_uid != os.geteuid()
+                or fst.st_mode & 0o077
+                or fst.st_dev != info.st_dev
+                or fst.st_ino != info.st_ino
+            ):
+                raise ArtifactError("owned temporary directory identity changed")
+            return f"{fst.st_dev}:{fst.st_ino}"
+        finally:
+            os.close(fd)
+    identity = None
+    dir_fd, name = _open_parent_dir(path)
+    try:
+        st = _stat_owned_file(dir_fd, name, identity)
+        flags = (
+            os.O_RDONLY
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_NONBLOCK", 0)
+        )
+        try:
+            fd = os.open(name, flags, dir_fd=dir_fd)
+        except OSError as error:
+            raise ArtifactError("owned temporary file cannot be opened safely") from error
+        try:
+            fst = os.fstat(fd)
+            _validate_owned_file_stat(fst, None)
+            if fst.st_dev != st.st_dev or fst.st_ino != st.st_ino:
+                raise ArtifactError("owned temporary file identity changed")
+            return f"{fst.st_dev}:{fst.st_ino}"
+        finally:
+            os.close(fd)
+    finally:
+        os.close(dir_fd)
+
+
+def _verify_owned_file(path: str, identity_token: str) -> tuple[int, str, tuple[int, int]]:
+    try:
+        identity = _parse_identity(identity_token)
+    except ArtifactError as error:
+        raise OwnedCleanupError("owned temporary file identity is invalid") from error
+    dir_fd, name = _open_parent_dir(path)
+    try:
+        _stat_owned_file(dir_fd, name, identity)
+    except Exception:
+        os.close(dir_fd)
+        raise
+    return dir_fd, name, identity
+
+
+def remove_owned_file(path: str, identity_token: str) -> None:
+    """Remove one exact owned regular file and prove its absence."""
+    dir_fd, name, identity = _verify_owned_file(path, identity_token)
+    try:
+        _stat_owned_file(dir_fd, name, identity)
+        try:
+            os.unlink(name, dir_fd=dir_fd)
+        except OSError as error:
+            raise OwnedCleanupError("owned temporary file removal failed") from error
+        try:
+            os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            return
+        except OSError as error:
+            raise OwnedCleanupError(
+                "owned temporary file absence cannot be verified"
+            ) from error
+        raise OwnedCleanupError("owned temporary file remains after removal")
+    finally:
+        os.close(dir_fd)
+
+
+def remove_owned_directory(path: str, identity_token: str) -> None:
+    """Remove one exact empty owned private directory without recursion."""
+    try:
+        identity = _parse_identity(identity_token)
+    except ArtifactError as error:
+        raise OwnedCleanupError("owned directory identity is invalid") from error
+    if path in ("", "/", ".") or path.endswith("/"):
+        raise OwnedCleanupError("owned directory path is invalid")
+    try:
+        info = os.lstat(path)
+    except OSError as error:
+        raise OwnedCleanupError("owned directory is unavailable") from error
+    if (
+        stat.S_ISLNK(info.st_mode)
+        or not stat.S_ISDIR(info.st_mode)
+        or info.st_uid != os.geteuid()
+        or info.st_mode & 0o077
+    ):
+        raise OwnedCleanupError("owned directory is not private and owned")
+    if int(info.st_dev) != identity[0] or int(info.st_ino) != identity[1]:
+        raise OwnedCleanupError("owned directory identity changed")
+    try:
+        os.rmdir(path)
+    except OSError as error:
+        raise OwnedCleanupError("owned directory removal failed") from error
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        return
+    except OSError as error:
+        raise OwnedCleanupError("owned directory absence cannot be verified") from error
+    raise OwnedCleanupError("owned directory remains after removal")
+
+
+def _read_owned_cases(
+    path: str, identity_token: str
+) -> list[dict[str, str]]:
+    dir_fd, name, identity = _verify_owned_file(path, identity_token)
+    try:
+        st = _stat_owned_file(dir_fd, name, identity)
+        flags = (
+            os.O_RDONLY
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_NONBLOCK", 0)
+        )
+        try:
+            fd = os.open(name, flags, dir_fd=dir_fd)
+        except OSError as error:
+            raise OwnedCleanupError("owned case evidence cannot be opened") from error
+        try:
+            try:
+                fst = os.fstat(fd)
+            except OSError as error:
+                raise OwnedCleanupError("owned case evidence cannot be inspected") from error
+            _validate_owned_file_stat(fst, identity)
+            if fst.st_dev != st.st_dev or fst.st_ino != st.st_ino:
+                raise OwnedCleanupError("owned case evidence identity changed")
+            chunks: list[bytes] = []
+            remaining = MAX_CASE_FILE_BYTES + 1
+            while remaining > 0:
+                try:
+                    chunk = os.read(fd, remaining)
+                except OSError as error:
+                    raise OwnedCleanupError("owned case evidence cannot be read") from error
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                remaining -= len(chunk)
+            raw = b"".join(chunks)
+            try:
+                after = os.fstat(fd)
+            except OSError as error:
+                raise OwnedCleanupError("owned case evidence cannot be verified") from error
+            _validate_owned_file_stat(after, identity)
+        finally:
+            os.close(fd)
+    finally:
+        os.close(dir_fd)
+    if len(raw) > MAX_CASE_FILE_BYTES:
+        raise CaseInputError("case evidence input is too large", bound=True)
+    try:
+        return _parse_strict_cases_bytes(raw)
+    except ArtifactError as error:
+        raise CaseInputError(str(error)) from error
+
+
+def _path_within_artifact(path: str, directory: str) -> bool:
+    try:
+        artifact_path = os.path.abspath(directory)
+        candidate = os.path.abspath(path)
+        return candidate == artifact_path or candidate.startswith(
+            artifact_path + os.sep
+        )
+    except (TypeError, ValueError):
+        return False
+
+
+def _make_cleanup_case(
+    case_id: str, source: str, context: str
+) -> dict[str, str]:
+    return _validate_case(
+        "\t".join((case_id, "FAIL", "CLEANUP_FAILED", source, context))
+    )
+
+
+def _make_input_diagnostic(
+    source: str, code: str, context: str
+) -> dict[str, str]:
+    return _validate_case(
+        "\t".join(("fixture_result", "FAIL", code, source, context))
+    )
+
+
+def _fit_finalizer_cases(
+    *,
+    source: str,
+    cases: list[dict[str, str]],
+    cleanup_ids: set[str],
+) -> tuple[list[dict[str, str]], bytes, int]:
+    used_ids = {case["id"] for case in cases}
+    used_ids.add("fixture_result")
+    adjusted: list[dict[str, str]] = []
+    for case in cases:
+        if case["id"] == "fixture_result":
+            new_id = collision_free_case_id(
+                "fixture_result", used_ids, prefix="prior"
+            )
+            if new_id is None:
+                raise ArtifactError("case evidence identity could not be bounded")
+            used_ids.add(new_id)
+            replacement = dict(case)
+            replacement["id"] = new_id
+            replacement["context"] = _context_with_original_id(
+                replacement["context"], "fixture_result"
+            )
+            if case["id"] in cleanup_ids:
+                cleanup_ids = (cleanup_ids - {"fixture_result"}) | {new_id}
+            adjusted.append(replacement)
+        else:
+            adjusted.append(case)
+    cleanup_rows = [
+        case for case in adjusted if case["id"] in cleanup_ids
+    ]
+    other_failures = [
+        case
+        for case in adjusted
+        if case["id"] not in cleanup_ids and case["status"] != "PASS"
+    ]
+    pass_rows = [
+        case
+        for case in adjusted
+        if case["id"] not in cleanup_ids and case["status"] == "PASS"
+    ]
+
+    def make_diagnostic(omitted: int) -> dict[str, str]:
+        return _make_input_diagnostic(
+            source,
+            "CASE_EVIDENCE_BOUND",
+            f"case evidence incomplete; validated rows omitted={omitted}",
+        )
+
+    fitted, omitted = fit_cases_with_diagnostic(
+        make_diagnostic=make_diagnostic,
+        groups=[cleanup_rows, other_failures, pass_rows],
+        total_candidates=len(adjusted),
+    )
+    normalized, payload = prepare_cases(fitted, enforce_limits=True)
+    return normalized, payload, omitted
+
+
+def _format_failure_summary_cases(
+    cases: list[dict[str, str]],
+) -> str:
+    failing = [case for case in cases if case["status"] != "PASS"]
+    lines: list[str] = []
+    for case in failing[:MAX_FAILURE_SUMMARY]:
+        match = LINE_COLUMN_RE.search(case["context"])
+        if match is not None:
+            location = f"{case['source']}:{match.group(1)}:{match.group(2)}"
+        else:
+            location = f"{case['source']} (line/column unavailable)"
+        error_code = case["error_code"] or "NONE"
+        lines.append(
+            f"failure case={case['id']} status={case['status']} "
+            f"error_code={error_code} source={location}"
+        )
+    if len(failing) > MAX_FAILURE_SUMMARY:
+        lines.append(
+            f"failure summary truncated: "
+            f"{len(failing) - MAX_FAILURE_SUMMARY} additional non-PASS cases"
+        )
+    if not failing:
+        lines.append(
+            "failure summary: no non-PASS case recorded; child outcome retained"
+        )
+    return "\n".join(lines) + "\n"
+
+
+def _validate_source(source: str) -> str:
+    probe = _validate_case(
+        "\t".join(("probe", "PASS", "", source, "-"))
+    )
+    return probe["source"]
+
+
+def finalize_result(
+    directory: str,
+    outcome: str,
+    exit_code: int,
+    reason_code: str,
+    source: str,
+    *,
+    cases_path: str | None = None,
+    owned_files: list[tuple[str, str]] | tuple[tuple[str, str], ...] = (),
+    standalone_dir: str | None = None,
+    standalone_identity: str | None = None,
+) -> int:
+    """Validate case evidence, remove exact owned files, then publish truthfully."""
+    source = _validate_source(source)
+    try:
+        build_result(outcome, exit_code, reason_code)
+    except ArtifactError as error:
+        print(f"run_artifact.py: {error}", file=sys.stderr)
+        return 2
+
+    owned: dict[str, str] = {}
+    for raw_path, raw_identity in owned_files:
+        if raw_path in owned:
+            raise ArtifactError("duplicate owned temporary path")
+        if _path_within_artifact(raw_path, directory):
+            raise ArtifactError("owned temporary path overlaps artifact directory")
+        if standalone_dir is not None and _path_within_artifact(
+            raw_path, standalone_dir
+        ):
+            raise ArtifactError("owned temporary path overlaps standalone directory")
+        owned[raw_path] = raw_identity
+    if cases_path is not None and cases_path not in owned:
+        raise ArtifactError("case evidence input is not an explicitly owned file")
+
+    verified_owned: set[str] = set()
+    cleanup_failure_labels: list[str] = []
+    for path, identity_token in owned.items():
+        try:
+            dir_fd, name, identity = _verify_owned_file(path, identity_token)
+            os.close(dir_fd)
+            verified_owned.add(path)
+        except OwnedCleanupError:
+            cleanup_failure_labels.append("identity")
+    if cases_path is not None and cases_path not in verified_owned:
+        if "identity" not in cleanup_failure_labels:
+            cleanup_failure_labels.append("identity")
+
+    cases_list: list[dict[str, str]] | None = None
+    prepared_tuple: tuple[list[dict[str, str]], bytes] | None = None
+    input_error_code: str | None = None
+    input_error_context: str | None = None
+    evidence_bounded = False
+
+    if cases_path is not None and cases_path in verified_owned:
+        try:
+            loaded = _read_owned_cases(cases_path, owned[cases_path])
+            try:
+                prepared_tuple = prepare_cases(loaded, enforce_limits=True)
+                cases_list = prepared_tuple[0]
+            except ArtifactError:
+                cases_list = loaded
+        except CaseInputError as error:
+            input_error_code = "CASE_EVIDENCE_BOUND" if error.bound else "CASE_EVIDENCE_INVALID"
+            input_error_context = (
+                "owned case evidence exceeds its bound"
+                if error.bound
+                else "owned case evidence is missing or invalid"
+            )
+        except (OwnedCleanupError, ArtifactError):
+            cleanup_failure_labels.append("input_io")
+
+    for path in owned:
+        if path not in verified_owned:
+            continue
+        try:
+            remove_owned_file(path, owned[path])
+        except OwnedCleanupError:
+            cleanup_failure_labels.append("removal")
+
+    used_ids = {case["id"] for case in cases_list or []}
+    used_ids.add("fixture_result")
+    final_cases: list[dict[str, str]] | None = cases_list
+    cleanup_ids: set[str] = set()
+
+    if input_error_code is not None:
+        diagnostic = _make_input_diagnostic(
+            source,
+            input_error_code,
+            input_error_context or "owned case evidence is missing or invalid",
+        )
+        final_cases = [diagnostic] if final_cases is None else final_cases + [diagnostic]
+        used_ids.add("fixture_result")
+        if outcome == "PASS":
+            outcome = "TEST_FAILURE"
+            reason_code = input_error_code
+            exit_code = 1
+        evidence_bounded = input_error_code == "CASE_EVIDENCE_BOUND"
+
+    if cleanup_failure_labels:
+        if "fixture_cleanup" not in used_ids:
+            cleanup_id = "fixture_cleanup"
+        else:
+            cleanup_id = collision_free_case_id(
+                "fixture_cleanup", used_ids, prefix="finalizer"
+            )
+            if cleanup_id is None:
+                raise ArtifactError("cleanup case identity could not be bounded")
+        cleanup_row = _make_cleanup_case(
+            cleanup_id,
+            source,
+            "owned temporary evidence cleanup failed",
+        )
+        final_cases = [cleanup_row] if final_cases is None else final_cases + [cleanup_row]
+        cleanup_ids.add(cleanup_id)
+        used_ids.add(cleanup_id)
+        if outcome == "PASS":
+            outcome = "ENVIRONMENT_FAILURE"
+            reason_code = "CLEANUP_FAILED"
+            exit_code = 2
+
+    if final_cases is None and outcome == "PASS":
+        diagnostic = _make_input_diagnostic(
+            source,
+            "CASE_EVIDENCE_INVALID",
+            "owned case evidence is missing or invalid",
+        )
+        final_cases = [diagnostic]
+        outcome = "TEST_FAILURE"
+        reason_code = "CASE_EVIDENCE_INVALID"
+        exit_code = 1
+
+    if final_cases is not None and outcome == "PASS":
+        if any(
+            case["status"] != "PASS" or case["error_code"]
+            for case in final_cases
+        ):
+            first_failure = next(
+                case for case in final_cases if case["status"] != "PASS" or case["error_code"]
+            )
+            outcome = "TEST_FAILURE"
+            reason_code = first_failure["error_code"] or "CASE_EVIDENCE_INVALID"
+            exit_code = 1
+
+    if final_cases is not None:
+        try:
+            if (
+                prepared_tuple is not None
+                and final_cases is prepared_tuple[0]
+                and not cleanup_ids
+                and input_error_code is None
+                and not evidence_bounded
+            ):
+                prepared = prepared_tuple
+            else:
+                prepared = prepare_cases(final_cases, enforce_limits=True)
+            final_cases, cases_bytes = prepared
+        except ArtifactError:
+            final_cases, cases_bytes, _omitted = _fit_finalizer_cases(
+                source=source,
+                cases=final_cases,
+                cleanup_ids=cleanup_ids,
+            )
+            evidence_bounded = True
+            if outcome == "PASS":
+                outcome = "TEST_FAILURE"
+                reason_code = "CASE_EVIDENCE_BOUND"
+                exit_code = 1
+        prepared = (final_cases, cases_bytes)
+    else:
+        prepared = None
+
+    result_check = build_result(outcome, exit_code, reason_code)
+
+    if standalone_dir is not None:
+        if os.path.abspath(standalone_dir) != os.path.abspath(directory):
+            raise ArtifactError(
+                "standalone directory must match the selected artifact directory"
+            )
+        if not standalone_identity:
+            raise ArtifactError("standalone directory identity is required")
+        try:
+            remove_owned_directory(standalone_dir, standalone_identity)
+        except OwnedCleanupError:
+            print(
+                "run_artifact.py: owned standalone directory cleanup failed; residual may remain",
+                file=sys.stderr,
+            )
+            if outcome == "PASS":
+                return 2
+            return result_check["exit_code"] if isinstance(result_check["exit_code"], int) else exit_code
+        if outcome != "PASS" and final_cases is not None:
+            sys.stderr.write(_format_failure_summary_cases(final_cases))
+        return int(result_check["exit_code"])
+
+    try:
+        write_result(
+            directory,
+            outcome,
+            exit_code,
+            reason_code,
+            final_cases,
+            prepared_cases=prepared,
+        )
+    except (ArtifactError, OSError):
+        print(
+            "run_artifact.py: sanitized result artifact publication failed",
+            file=sys.stderr,
+        )
+        if exit_code == 0:
+            return 1
+        return exit_code
+    if outcome != "PASS" and final_cases is not None:
+        sys.stderr.write(_format_failure_summary_cases(final_cases))
+    return exit_code
+
+
 def _parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(prog="run_artifact.py")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -962,6 +1562,31 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     write.add_argument("--exit-code", required=True, type=int)
     write.add_argument("--reason-code", required=True)
     write.add_argument("--cases")
+    record = sub.add_parser("record-identity")
+    record.add_argument("--path", required=True)
+    record.add_argument("--directory", action="store_true")
+    remove = sub.add_parser("remove-owned")
+    remove.add_argument("--path", required=True)
+    remove.add_argument("--identity", required=True)
+    remove_dir = sub.add_parser("remove-owned-directory")
+    remove_dir.add_argument("--path", required=True)
+    remove_dir.add_argument("--identity", required=True)
+    finalize = sub.add_parser("finalize-result")
+    finalize.add_argument("--dir", required=True)
+    finalize.add_argument("--outcome", required=True)
+    finalize.add_argument("--exit-code", required=True, type=int)
+    finalize.add_argument("--reason-code", required=True)
+    finalize.add_argument("--source", required=True)
+    finalize.add_argument("--cases-file")
+    finalize.add_argument(
+        "--owned-file",
+        nargs=2,
+        action="append",
+        metavar=("PATH", "IDENTITY"),
+        default=[],
+    )
+    finalize.add_argument("--standalone-dir")
+    finalize.add_argument("--standalone-identity")
     return parser.parse_args(argv)
 
 
@@ -1018,6 +1643,29 @@ def main(argv: list[str] | None = None) -> int:
             _write_transient_private_file(args.output, lines)
             sys.stdout.write(classification + "\n")
             return 0
+        if args.command == "record-identity":
+            sys.stdout.write(
+                record_identity(args.path, directory=args.directory) + "\n"
+            )
+            return 0
+        if args.command == "remove-owned":
+            remove_owned_file(args.path, args.identity)
+            return 0
+        if args.command == "remove-owned-directory":
+            remove_owned_directory(args.path, args.identity)
+            return 0
+        if args.command == "finalize-result":
+            return finalize_result(
+                args.dir,
+                args.outcome,
+                args.exit_code,
+                args.reason_code,
+                args.source,
+                cases_path=args.cases_file,
+                owned_files=args.owned_file,
+                standalone_dir=args.standalone_dir,
+                standalone_identity=args.standalone_identity,
+            )
         cases = load_cases(args.cases)
         write_result(args.dir, args.outcome, args.exit_code, args.reason_code, cases)
         return 0

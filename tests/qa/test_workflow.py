@@ -1579,7 +1579,7 @@ class StandardWorkflowContractTests(unittest.TestCase):
         self.assertIn("run_artifact.py", rustfs)
         self.assertIn("validate-dir", rustfs)
         self.assertIn("run_artifact.py", publication)
-        self.assertIn("write-result", publication)
+        self.assertIn("finalize-result", publication)
         self.assertIn("os.link(", helper)
         self.assertIn("O_NOFOLLOW", helper)
         self.assertIn("MAX_RESULT_BYTES = 16384", helper)
@@ -4024,6 +4024,92 @@ chmod +x "$dir/etcd" "$dir/etcdctl"
             self.assertEqual(rows_over[-1]["error_code"], "CASE_EVIDENCE_BOUND")
             self.assertIn("omitted_at_least=", rows_over[-1]["context"])
             self.assertEqual(list((base / "over-env" / "tmp").iterdir()), [])
+
+        # A disposable failed owned-case unlink at the CI finalizer publishes
+        # no PASS, preserves the native PASS rows, and leaves safe cleanup
+        # evidence while the residual private file stays untouched.
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            os.chmod(base, 0o700)
+            fault_repo = base / "repo"
+            fault_tests = fault_repo / "tests"
+            fault_runner_dir = fault_tests / "rustfs"
+            fault_runner_dir.mkdir(parents=True)
+            qa_dir = fault_tests / "qa"
+            qa_dir.mkdir(mode=0o700)
+            for child in (ROOT / "tests" / "qa").iterdir():
+                if child.name == "run_artifact.py":
+                    continue
+                (qa_dir / child.name).symlink_to(child)
+            helper_source = (
+                ROOT / "tests" / "qa" / "run_artifact.py"
+            ).read_text(encoding="utf-8")
+            helper_marker = "            os.unlink(name, dir_fd=dir_fd)\n"
+            self.assertEqual(helper_source.count(helper_marker), 1)
+            helper_fault = (
+                "            if \"quervant-ci-cases.\" in name:\n"
+                "                raise OSError(\"injected owned case unlink failure\")\n"
+                "            os.unlink(name, dir_fd=dir_fd)\n"
+            )
+            (qa_dir / "run_artifact.py").write_text(
+                helper_source.replace(helper_marker, helper_fault, 1),
+                encoding="utf-8",
+            )
+            (fault_tests / "fixture").symlink_to(ROOT / "tests" / "fixture")
+            fault_runner = fault_runner_dir / "run-ci-supervised.sh"
+            fault_runner.write_text(
+                runner.read_text(encoding="utf-8"), encoding="utf-8"
+            )
+            fault_runner.chmod(0o755)
+            env_fault, art_fault, _log_fault = build_harness(
+                base / "unlink-fault-env"
+            )
+            failed = subprocess.run(
+                ["bash", str(fault_runner)],
+                cwd=ROOT,
+                env=env_fault,
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            self.assertEqual(failed.returncode, 2, failed.stderr)
+            payload_fault = json.loads(
+                (art_fault / "result.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(payload_fault["outcome"], "ENVIRONMENT_FAILURE")
+            self.assertEqual(payload_fault["exit_code"], 2)
+            self.assertEqual(payload_fault["reason_code"], "CLEANUP_FAILED")
+            rows_fault = json.loads(
+                (art_fault / "cases.json").read_text(encoding="utf-8")
+            )["cases"]
+            by_id_fault = {row["id"]: row for row in rows_fault}
+            self.assertEqual(
+                by_id_fault["fixture_cleanup"]["error_code"],
+                "CLEANUP_FAILED",
+            )
+            self.assertFalse(
+                any(
+                    row["error_code"]
+                    in ("CASE_EVIDENCE_INVALID", "CASE_EVIDENCE_BOUND")
+                    for row in rows_fault
+                ),
+                rows_fault,
+            )
+            self.assertTrue(
+                any(
+                    row["id"] != "fixture_cleanup" and row["status"] == "PASS"
+                    for row in rows_fault
+                ),
+                rows_fault,
+            )
+            residual = [
+                path
+                for path in (base / "unlink-fault-env" / "tmp").iterdir()
+                if "quervant-ci-cases." in path.name
+            ]
+            self.assertEqual(len(residual), 1)
+            self.assertTrue(residual[0].is_file())
+
 
 
 if __name__ == "__main__":
