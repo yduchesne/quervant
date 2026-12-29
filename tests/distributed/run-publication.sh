@@ -28,20 +28,60 @@
 # the D05-E R1 publication-service case. `--reader-smoke` selects the D05-C R01,
 # R05b and R07-R11 reader cases for incremental feedback.
 set -euo pipefail
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+repo_root_early="$(cd "${script_dir}/../.." && pwd)"
+if [[ "${QUERVANT_FIXTURE_LEGACY_EXTERNAL:-0}" != "1" && -z "${QUERVANT_FIXTURE_ACTIVE:-}" ]]; then
+  supplied_marker=0
+  for supplied_var in QUERVANT_RUSTFS_ENDPOINT QUERVANT_RUSTFS_REGION QUERVANT_RUSTFS_BUCKET QUERVANT_RUSTFS_ACCESS_KEY QUERVANT_RUSTFS_SECRET_KEY RUSTFS_ACCESS_KEY RUSTFS_SECRET_KEY; do
+    if [[ -n "${!supplied_var:-}" ]]; then supplied_marker=1; fi
+  done
+  exec env QUERVANT_FIXTURE_EXTERNAL_SUPPLIED="$supplied_marker" \
+    python3 "${repo_root_early}/tests/fixture/supervisor.py" exec --profile publication -- \
+    bash "${BASH_SOURCE[0]}" "$@"
+fi
+fixture_supervised=0
+fixture_parent_resources=0
 result_outcome="UNSET"
 result_reason="UNSET"
 result_exit=0
 case_log=""
+recovered_case_log=""
 artifact_dir=""
 standalone_artifact_dir=""
+standalone_artifact_identity=""
+case_log_identity=""
+recovered_case_log_identity=""
 child_artifact_arg=""
 work=""
+case_log_overflow=0
+setup_failure_code=""
+setup_cleanup_failed=0
+readonly CASE_LOG_MAX_BYTES=65536
 
 record_case() {
   local case_id="$1" status="$2" error_code="${3:-}" source="$4" context="${5:-}"
   [[ -n "$case_log" ]] || return 0
-  printf '%s\t%s\t%s\t%s\t%s\n' \
-    "$case_id" "$status" "$error_code" "$source" "$context" >> "$case_log"
+  local line existing
+  line="$(printf '%s\t%s\t%s\t%s\t%s\n' \
+    "$case_id" "$status" "$error_code" "$source" "$context")"
+  existing="$(wc -c < "$case_log" 2>/dev/null || printf '65536')"
+  if [[ "$existing" =~ ^[0-9]+$ ]] && (( existing + ${#line} > CASE_LOG_MAX_BYTES )); then
+    case_log_overflow=1
+    printf 'run-publication.sh: private case evidence exceeds its byte bound\n' >&2
+    return 0
+  fi
+  printf '%s\n' "$line" >> "$case_log"
+}
+append_case_log_text() {
+  local text="$1" existing bytes
+  existing="$(wc -c < "$case_log" 2>/dev/null || printf '65536')"
+  bytes="$(printf '%s\n' "$text" | wc -c 2>/dev/null || printf '65536')"
+  if [[ ! "$existing" =~ ^[0-9]+$ || ! "$bytes" =~ ^[0-9]+$ ]]     || (( existing + bytes > CASE_LOG_MAX_BYTES )); then
+    case_log_overflow=1
+    printf 'run-publication.sh: private case evidence exceeds its byte bound\n' >&2
+    return 1
+  fi
+  printf '%s\n' "$text" >> "$case_log"
 }
 fail() {
   printf 'run-publication.sh: %s\n' "$*" >&2
@@ -72,20 +112,85 @@ pass_exit() {
   result_exit=0
   exit 0
 }
+setup_allocation_failed() {
+  local code="$1" message="$2" status="${3:-1}"
+  setup_failure_code="$code"
+  printf 'run-publication.sh: %s\n' "$message" >&2
+  if ! [[ "$status" =~ ^[0-9]+$ ]] || [[ "$status" -lt 1 || "$status" -gt 123 ]]; then
+    result_outcome="UNSET"
+    result_reason="UNSET"
+    result_exit=0
+    exit "${status:-1}"
+  fi
+  result_outcome="ENVIRONMENT_FAILURE"
+  result_reason="$code"
+  result_exit=2
+  exit 2
+}
+setup_identity_failed() {
+  local code="$1" outcome="$2" reason="$3" exit_code="$4" message="$5"
+  setup_failure_code="$code"
+  setup_cleanup_failed=1
+  printf 'run-publication.sh: %s\n' "$message" >&2
+  result_outcome="$outcome"
+  result_reason="$reason"
+  result_exit="$exit_code"
+  exit "$exit_code"
+}
+fixture_phase() {
+  local label="$1"
+  if [[ "${fixture_supervised:-0}" != "1" ]]; then
+    return 0
+  fi
+  python3 "${repo_root}/tests/fixture/supervisor.py" phase \
+    --capability "${QUERVANT_FIXTURE_CAPABILITY}" --label "$label"
+}
+remove_owned_temp_file() {
+  local path="$1" identity="$2"
+  [[ -n "$path" && -n "$identity" ]] || return 0
+  python3 "${repo_root}/tests/qa/run_artifact.py" remove-owned \
+    --path "$path" --identity "$identity"
+}
+remove_owned_temp_dir() {
+  local path="$1" identity="$2"
+  [[ -n "$path" && -n "$identity" ]] || return 0
+  python3 "${repo_root}/tests/qa/run_artifact.py" remove-owned-directory \
+    --path "$path" --identity "$identity"
+}
 cleanup_artifact_temp() {
-  if [[ -n "$case_log" ]]; then
-    rm -f -- "$case_log" || true
+  local status=0
+  if [[ -n "$recovered_case_log" && -n "$recovered_case_log_identity" ]]; then
+    remove_owned_temp_file "$recovered_case_log" "$recovered_case_log_identity" || status=1
   fi
-  if [[ -n "$standalone_artifact_dir" ]]; then
-    rm -rf -- "$standalone_artifact_dir" || true
+  if [[ -n "$case_log" && -n "$case_log_identity" ]]; then
+    remove_owned_temp_file "$case_log" "$case_log_identity" || status=1
   fi
+  if [[ -n "$standalone_artifact_dir" && -n "$standalone_artifact_identity" ]]; then
+    remove_owned_temp_dir "$standalone_artifact_dir" "$standalone_artifact_identity" || status=1
+  fi
+  return "$status"
+}
+fixture_cleanup() {
+  local cleanup_status=0
+  if [[ -n "$work" ]]; then
+    rm -rf -- "$work" || cleanup_status=1
+  fi
+  if [[ "${fixture_supervised}" == "1" && "${fixture_parent_resources:-0}" != "1" ]]; then
+    if ! python3 "${repo_root}/tests/fixture/supervisor.py" verify-cleanup \
+      --capability "${QUERVANT_FIXTURE_CAPABILITY}"; then
+      cleanup_status=1
+    fi
+  fi
+  return "$cleanup_status"
 }
 finish_exit() {
   local status=$?
   trap - EXIT
   set +e
-  if [[ -n "$work" ]]; then
-    rm -rf -- "$work" || true
+  local cleanup_status=0
+  fixture_cleanup || cleanup_status=$?
+  if [[ "${setup_cleanup_failed:-0}" -ne 0 ]]; then
+    cleanup_status=1
   fi
   local outcome="${result_outcome:-UNSET}"
   local reason="${result_reason:-UNSET}"
@@ -116,32 +221,143 @@ finish_exit() {
     reason="ABNORMAL_RUNNER_EXIT"
     exit_code=3
   fi
-  local write_status=0
-  if [[ -s "$case_log" ]]; then
-    python3 tests/qa/run_artifact.py write-result \
-      --dir "$artifact_dir" --outcome "$outcome" --exit-code "$exit_code" \
-      --reason-code "$reason" --cases "$case_log" || write_status=$?
-  else
-    python3 tests/qa/run_artifact.py write-result \
-      --dir "$artifact_dir" --outcome "$outcome" --exit-code "$exit_code" \
-      --reason-code "$reason" || write_status=$?
-  fi
-  if [[ "$write_status" -ne 0 ]]; then
-    printf 'run-publication.sh: failed to write sanitized result artifact\n' >&2
-    if [[ "$exit_code" -eq 0 ]]; then
-      exit_code=1
+  local cleanup_row_recorded=0
+  if [[ "$cleanup_status" -ne 0 ]]; then
+    if [[ -n "$case_log" && -n "$case_log_identity" ]]; then
+      record_case "fixture_cleanup" FAIL "CLEANUP_FAILED" "tests/distributed/run-publication.sh" "owned fixture cleanup or removal verification failed"
+      cleanup_row_recorded=1
+    fi
+    printf 'run-publication.sh: owned fixture cleanup or removal verification failed\n' >&2
+    if [[ "$outcome" == "PASS" ]]; then
+      outcome="ENVIRONMENT_FAILURE"
+      reason="CLEANUP_FAILED"
+      exit_code=2
     fi
   fi
-  cleanup_artifact_temp
-  exit "$exit_code"
+  if [[ -z "$artifact_dir" ]]; then
+    if [[ "$cleanup_status" -ne 0 ]]; then
+      printf 'run-publication.sh: owned setup cleanup uncertain; residual may remain\n' >&2
+    fi
+    if [[ "$outcome" == "PASS" ]]; then
+      exit 1
+    fi
+    if [[ "$exit_code" -ge 1 && "$exit_code" -le 123 ]]; then
+      exit "$exit_code"
+    fi
+    exit 2
+  fi
+  if [[ "$case_log_overflow" -ne 0 && "$outcome" == "PASS" ]]; then
+    outcome="TEST_FAILURE"
+    reason="CASE_EVIDENCE_BOUND"
+    exit_code=1
+  fi
+  local cases_file=""
+  local case_log_valid=0
+  if [[ -n "$case_log" && -n "$case_log_identity" && -s "$case_log" ]]; then
+    if [[ "$case_log_overflow" -eq 0 ]]; then
+      if [[ "$outcome" == "PASS" ]]; then
+        if python3 tests/qa/run_artifact.py validate-cases --file "$case_log" --require-pass >/dev/null 2>&1; then
+          case_log_valid=1
+        fi
+      elif python3 tests/qa/run_artifact.py validate-cases --file "$case_log" >/dev/null 2>&1; then
+        case_log_valid=1
+      fi
+    fi
+  elif [[ -n "$case_log" && -n "$case_log_identity" && "$outcome" != "PASS" && "$case_log_overflow" -eq 0 && -e "$case_log" ]]; then
+    case_log_valid=1
+  fi
+  if [[ "$case_log_valid" -eq 1 ]]; then
+    cases_file="$case_log"
+  elif [[ -n "$setup_failure_code" || "${setup_cleanup_failed:-0}" -ne 0 ]]; then
+    cases_file=""
+  else
+    printf '%s\n' "run-publication.sh: owned case evidence is missing or invalid" >&2
+    local recovery_code=""
+    local recovery_status=0
+    if [[ -n "$case_log" && -n "$case_log_identity" ]]; then
+      if recovered_case_log="$(umask 077 && mktemp "${TMPDIR:-/tmp}/quervant-publication-recovered.XXXXXX")"; then
+        if ! chmod 600 "$recovered_case_log" \
+          || ! recovered_case_log_identity="$(python3 tests/qa/run_artifact.py record-identity --path "$recovered_case_log")"; then
+          recovered_case_log_identity=""
+          cleanup_status=1
+          setup_cleanup_failed=1
+          printf 'run-publication.sh: could not record recovered case evidence identity\n' >&2
+        fi
+      else
+        recovered_case_log=""
+      fi
+    fi
+    if [[ -n "$case_log" && -n "$case_log_identity" && -n "$recovered_case_log" && -n "$recovered_case_log_identity" ]]; then
+      local -a recovery_args=(recover-cases --file "$case_log" --output "$recovered_case_log" --source tests/distributed/run-publication.sh)
+      if [[ "$case_log_overflow" -ne 0 ]]; then
+        recovery_args+=(--overflow)
+      fi
+      recovery_code="$(python3 tests/qa/run_artifact.py "${recovery_args[@]}")" || recovery_status=$?
+    else
+      recovery_status=2
+    fi
+    if [[ "$recovery_status" -eq 0 && ( "$recovery_code" == "CASE_EVIDENCE_BOUND" || "$recovery_code" == "CASE_EVIDENCE_INVALID" ) ]]; then
+      cases_file="$recovered_case_log"
+      if [[ "$outcome" == "PASS" ]]; then
+        outcome="TEST_FAILURE"
+        reason="$recovery_code"
+        exit_code=1
+      fi
+    else
+      printf 'run-publication.sh: owned case evidence recovery failed; retaining established result\n' >&2
+      cases_file=""
+      if [[ "$outcome" == "PASS" ]]; then
+        outcome="TEST_FAILURE"
+        reason="CASE_EVIDENCE_INVALID"
+        exit_code=1
+      fi
+    fi
+  fi
+  local -a finalize_args=(
+    finalize-result
+    --dir "$artifact_dir"
+    --outcome "$outcome"
+    --exit-code "$exit_code"
+    --reason-code "$reason"
+    --source tests/distributed/run-publication.sh
+  )
+  if [[ -n "$standalone_artifact_dir" ]]; then
+    finalize_args+=(--standalone-dir "$standalone_artifact_dir" --standalone-identity "$standalone_artifact_identity")
+  fi
+  if [[ -n "$cases_file" && -s "$cases_file" ]]; then
+    finalize_args+=(--cases-file "$cases_file")
+  fi
+  if [[ -n "$case_log" && -n "$case_log_identity" ]]; then
+    finalize_args+=(--owned-file "$case_log" "$case_log_identity")
+  fi
+  if [[ -n "$recovered_case_log" && -n "$recovered_case_log_identity" ]]; then
+    finalize_args+=(--owned-file "$recovered_case_log" "$recovered_case_log_identity")
+  fi
+  if [[ -n "$setup_failure_code" ]]; then
+    finalize_args+=(--setup-failure "$setup_failure_code")
+  fi
+  if [[ "$cleanup_status" -ne 0 && "$cleanup_row_recorded" -eq 0 ]]; then
+    finalize_args+=(--cleanup-failure)
+  fi
+  local finalize_status=0
+  python3 tests/qa/run_artifact.py "${finalize_args[@]}" || finalize_status=$?
+  exit "$finalize_status"
 }
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$repo_root"
+fixture_guarded_command() {
+  if [[ "${fixture_supervised:-0}" == "1" ]]; then
+    python3 "${repo_root}/tests/fixture/supervisor.py" guarded \
+      --capability "${QUERVANT_FIXTURE_CAPABILITY}" -- "$@"
+  else
+    "$@"
+  fi
+}
 run_sanitized() {
   local -a pipeline_status
   local child_status filter_status
   set +e
-  "$@" 2>&1 | python3 tests/qa/run_artifact.py filter-output
+  fixture_guarded_command "$@" 2>&1 | python3 tests/qa/run_artifact.py filter-output
   pipeline_status=("${PIPESTATUS[@]}")
   set -e
   child_status="${pipeline_status[0]:-1}"
@@ -153,33 +369,67 @@ run_sanitized() {
     result_exit=3
     exit 3
   fi
+  if [[ "$child_status" -eq 122 ]]; then
+    RESULT_REASON=ADMISSION_CLOSED env_fail "fixture admission closed before command launch"
+  fi
   return "$child_status"
 }
 run_child_sanitized() {
   run_sanitized "$@"
 }
-if ! case_log="$(umask 077 && mktemp "${TMPDIR:-/tmp}/quervant-publication-cases.XXXXXX")"; then
-  printf 'run-publication.sh: could not create private case evidence file\n' >&2
-  exit 2
+stage_dir="${QUERVANT_FIXTURE_STAGE_DIR:-}"
+early_supervised=0
+if [[ -n "${QUERVANT_FIXTURE_ACTIVE:-}" && "${QUERVANT_FIXTURE_LEGACY_EXTERNAL:-0}" != "1" ]]; then
+  early_supervised=1
 fi
-chmod 600 "$case_log" || true
-if [[ -n "${CODEGRINDER_CHECK_ARTIFACT_DIR:-}" ]]; then
+if [[ -n "${CODEGRINDER_CHECK_ARTIFACT_DIR+x}" ]]; then
   artifact_dir="${CODEGRINDER_CHECK_ARTIFACT_DIR}"
+  if [[ -z "$artifact_dir" ]]; then
+    printf 'run-publication.sh: CODEGRINDER_CHECK_ARTIFACT_DIR is set but empty\n' >&2
+    exit 2
+  fi
   if ! python3 tests/qa/run_artifact.py validate-dir "$artifact_dir"; then
-    rm -f -- "$case_log" || true
     printf 'run-publication.sh: CODEGRINDER_CHECK_ARTIFACT_DIR is not an owned private directory\n' >&2
     exit 2
   fi
-else
-  if ! standalone_artifact_dir="$(umask 077 && mktemp -d "${TMPDIR:-/tmp}/quervant-publication-artifact.XXXXXX")"; then
-    rm -f -- "$case_log" || true
-    printf 'run-publication.sh: could not create private standalone artifact directory\n' >&2
+elif [[ "$early_supervised" == "1" && -n "$stage_dir" ]]; then
+  artifact_dir="$stage_dir"
+  if ! python3 tests/qa/run_artifact.py validate-dir "$artifact_dir"; then
+    printf 'run-publication.sh: staged artifact directory is not private\n' >&2
     exit 2
   fi
-  chmod 700 "$standalone_artifact_dir"
-  artifact_dir="$standalone_artifact_dir"
 fi
 trap finish_exit EXIT
+trap 'result_outcome="UNKNOWN"; result_reason="INTERRUPTED"; result_exit=3; exit 3' TERM INT
+if [[ -z "$artifact_dir" ]]; then
+  standalone_status=0
+  standalone_artifact_dir="$(umask 077 && mktemp -d "${TMPDIR:-/tmp}/quervant-publication-artifact.XXXXXX" 2>/dev/null)" || standalone_status=$?
+  if [[ "$standalone_status" -ne 0 || -z "$standalone_artifact_dir" ]]; then
+    standalone_artifact_dir=""
+    setup_allocation_failed "STANDALONE_SETUP_FAILED" "could not create private standalone artifact directory" "$standalone_status"
+  fi
+  if ! chmod 700 "$standalone_artifact_dir"; then
+    setup_identity_failed "STANDALONE_SETUP_FAILED" "ENVIRONMENT_FAILURE" "SETUP_PERMISSIONS_FAILED" 2 "could not secure private standalone artifact directory"
+  fi
+  if ! standalone_artifact_identity="$(python3 tests/qa/run_artifact.py record-identity --directory --path "$standalone_artifact_dir" 2>/dev/null)"; then
+    standalone_artifact_identity=""
+    setup_identity_failed "STANDALONE_SETUP_FAILED" "UNKNOWN" "SETUP_IDENTITY_FAILED" 3 "could not record private standalone artifact directory identity"
+  fi
+  artifact_dir="$standalone_artifact_dir"
+fi
+setup_status=0
+case_log="$(umask 077 && mktemp "${TMPDIR:-/tmp}/quervant-publication-cases.XXXXXX" 2>/dev/null)" || setup_status=$?
+if [[ "$setup_status" -ne 0 || -z "$case_log" ]]; then
+  case_log=""
+  setup_allocation_failed "CASE_LOG_SETUP_FAILED" "could not create private case evidence file" "$setup_status"
+fi
+if ! chmod 600 "$case_log"; then
+  setup_identity_failed "CASE_LOG_SETUP_FAILED" "ENVIRONMENT_FAILURE" "SETUP_PERMISSIONS_FAILED" 2 "could not secure private case evidence file"
+fi
+if ! case_log_identity="$(python3 tests/qa/run_artifact.py record-identity --path "$case_log" 2>/dev/null)"; then
+  case_log_identity=""
+  setup_identity_failed "CASE_LOG_IDENTITY_FAILED" "UNKNOWN" "SETUP_IDENTITY_FAILED" 3 "could not record private case evidence identity"
+fi
 
 if [ "$#" -gt 1 ]; then
   usage_fail
@@ -223,13 +473,53 @@ esac
   RESULT_REASON=UNSUPPORTED_PLATFORM env_fail "only x86_64 is qualified"
 }
 
+if [[ -n "${QUERVANT_FIXTURE_ACTIVE:-}" && "${QUERVANT_FIXTURE_LEGACY_EXTERNAL:-0}" != "1" ]]; then
+  fixture_supervised=1
+  if python3 "${repo_root}/tests/fixture/supervisor.py" has-provider \
+    --capability "${QUERVANT_FIXTURE_CAPABILITY}"; then
+    fixture_parent_resources=1
+  fi
+fi
+if [[ "$fixture_supervised" == "1" ]]; then
+  supplied_present=0
+  for supplied_var in QUERVANT_RUSTFS_ENDPOINT QUERVANT_RUSTFS_REGION QUERVANT_RUSTFS_BUCKET QUERVANT_RUSTFS_ACCESS_KEY QUERVANT_RUSTFS_SECRET_KEY RUSTFS_ACCESS_KEY RUSTFS_SECRET_KEY; do
+    if [[ -n "${!supplied_var:-}" ]]; then
+      supplied_present=1
+    fi
+  done
+  if [[ "$supplied_present" -eq 1 || "${QUERVANT_FIXTURE_EXTERNAL_SUPPLIED:-0}" == "1" ]]; then
+    if [[ "$fixture_parent_resources" -ne 1 ]] \
+      || ! python3 "${repo_root}/tests/fixture/supervisor.py" attach-provider \
+        --capability "${QUERVANT_FIXTURE_CAPABILITY}" --env-out "${QUERVANT_FIXTURE_SESSION_DIR}/attach.env"; then
+      rm -f "${QUERVANT_FIXTURE_SESSION_DIR}/attach.env"
+      RESULT_REASON=UNBOUNDED_EXTERNAL_PROVIDER env_fail "bounded run refuses a supplied provider without a verified dedicated enforced boundary"
+    fi
+    rm -f "${QUERVANT_FIXTURE_SESSION_DIR}/attach.env"
+  fi
+fi
+fixture_phase "pre-etcd-install" || {
+  RESULT_REASON=CAPACITY_UNAVAILABLE env_fail "fixture capacity check failed before etcd installation"
+}
 tmp_root="${RUNNER_TEMP:-${TMPDIR:-/tmp}}"
+setup_failure_code="WORK_SETUP_FAILED"
 work="$(mktemp -d "$tmp_root/quervant-publication.XXXXXX")"
+setup_failure_code=""
 # historical cleanup contract: trap 'rm -rf -- "$work"' EXIT (finish_exit removes it too)
 
-mkdir "$work/fixture"
+if [[ "$fixture_supervised" == "1" ]]; then
+  etcd_fixture_dir="${QUERVANT_FIXTURE_WORK_ROOT}/etcd-fixture"
+  mkdir -p "$etcd_fixture_dir"
+else
+  etcd_fixture_dir="$work/fixture"
+  mkdir "$etcd_fixture_dir"
+fi
 echo "== install pinned etcd fixture =="
-if ! install_out="$(bash tests/etcd/install-fixture.sh "$work/fixture" 2>&1)"; then
+install_status=0
+install_out="$(fixture_guarded_command bash tests/etcd/install-fixture.sh "$etcd_fixture_dir" 2>&1)" || install_status=$?
+if [[ "$install_status" -eq 122 ]]; then
+  RESULT_REASON=ADMISSION_CLOSED env_fail "fixture admission closed before etcd installation"
+fi
+if [[ "$install_status" -ne 0 ]]; then
   RESULT_REASON=ETCD_INSTALL_FAILED env_fail "pinned etcd fixture installation failed"
 fi
 printf 'pinned etcd fixture installed\n'
@@ -262,12 +552,22 @@ if [ -n "${PROTOC:-}" ] && [ "$(realpath "$PROTOC")" != "$(realpath "$expected_p
   RESULT_REASON=PROTOC_MISMATCH env_fail "ambient PROTOC is not the pinned vendored binary"
 fi
 export PROTOC="$expected_protoc"
-[ "$("$PROTOC" --version)" = "libprotoc 31.1" ] || {
+protoc_version_status=0
+protoc_version="$(fixture_guarded_command "$PROTOC" --version)" || protoc_version_status=$?
+if [[ "$protoc_version_status" -eq 122 ]]; then
+  RESULT_REASON=ADMISSION_CLOSED env_fail "fixture admission closed before protoc version"
+fi
+[ "$protoc_version" = "libprotoc 31.1" ] || {
   RESULT_REASON=PROTOC_VERSION env_fail "unexpected protoc version"
 }
 
-export QUERVANT_D02_ETCD_BIN="$etcd_bin"
-export QUERVANT_D02_ETCDCTL_BIN="$etcdctl_bin"
+if [[ "$fixture_supervised" == "1" ]]; then
+  export QUERVANT_D02_ETCD_BIN="/opt/quervant-fixture/etcd-fixture/etcd-v3.6.17-linux-amd64/etcd"
+  export QUERVANT_D02_ETCDCTL_BIN="/opt/quervant-fixture/etcd-fixture/etcd-v3.6.17-linux-amd64/etcdctl"
+else
+  export QUERVANT_D02_ETCD_BIN="$etcd_bin"
+  export QUERVANT_D02_ETCDCTL_BIN="$etcdctl_bin"
+fi
 export QUERVANT_D02_REAL_ETCD=1
 export QUERVANT_D03_REAL_ETCD=1
 export CARGO_TERM_COLOR=never
@@ -277,6 +577,9 @@ export RUST_MIN_STACK="${RUST_MIN_STACK:-33554432}"
 echo "== etcd version =="
 run_sanitized "$etcd_bin" --version || {
   RESULT_REASON=ETCD_VERSION_FAILED env_fail "etcd version command failed"
+}
+fixture_phase "pre-child" || {
+  RESULT_REASON=CAPACITY_UNAVAILABLE env_fail "fixture capacity check failed before delegated runner"
 }
 
 echo "== D04-P2/D04-I publication initialization (owned etcd + RustFS) =="
@@ -675,7 +978,7 @@ if [[ "$child_status" -ne 0 ]]; then
     exit 3
   fi
   if [[ "$child_cases_valid" -eq 1 ]]; then
-    printf '%s\n' "$child_cases_text" >> "$case_log"
+    append_case_log_text "$child_cases_text" || true
   fi
   record_case "rustfs_child_${mode}" FAIL "CHILD_EXIT_${child_status}" "tests/distributed/run-publication.sh" "delegated real-service runner failed"
   printf 'run-publication.sh: delegated RustFS child failed with status %s (outcome=%s reason=%s)\n' \
@@ -782,7 +1085,7 @@ if ! validate_delegated_roster "$mode" "${expected_roster[@]}"; then
   printf 'run-publication.sh: delegated child case roster is incomplete or unexpected\n' >&2
   exit 1
 fi
-printf '%s\n' "$child_cases_text" >> "$case_log"
+append_case_log_text "$child_cases_text" || true
 record_case "rustfs_child_${mode}" PASS "" "tests/distributed/run-publication.sh" "delegated real-service runner passed"
 case "$mode" in
   integration-smoke)

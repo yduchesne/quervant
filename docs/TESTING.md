@@ -671,7 +671,7 @@ Run the real provider suite with:
 bash tests/rustfs/run-d04.sh
 ```
 
-With a complete `QUERVANT_RUSTFS_ENDPOINT`, `QUERVANT_RUSTFS_REGION`, `QUERVANT_RUSTFS_BUCKET`, `QUERVANT_RUSTFS_ACCESS_KEY` and `QUERVANT_RUSTFS_SECRET_KEY` set, the runner uses that service without owning or deleting it. A partial set is an error. Otherwise it starts the existing digest-pinned RustFS compose fixture in a unique project and removes only its own project and volume. The fixture declares no fixed `container_name`, so compose names the container within the unique project and concurrent runs cannot collide. Missing infrastructure, an unhealthy fixture or a failing Cargo test is a failure, never a passing SKIP. A fake-object-store test is not real-provider qualification.
+With `QUERVANT_FIXTURE_LEGACY_EXTERNAL=1` and a complete `QUERVANT_RUSTFS_ENDPOINT`, `QUERVANT_RUSTFS_REGION`, `QUERVANT_RUSTFS_BUCKET`, `QUERVANT_RUSTFS_ACCESS_KEY` and `QUERVANT_RUSTFS_SECRET_KEY` set, the legacy external mode uses that service without owning or deleting it; a partial set is an error. The same legacy opt-in preserves the historical owned mode that starts the digest-pinned RustFS compose fixture in a unique project and removes only its own project and volume. The current default owned mode is the D06-PRE-A0 supervised fixture described in the resource contract below: a read-only digest-pinned RustFS provider container and a capped worker container with finite tmpfs mounts, using rootless Podman locally and Docker on hosted Ubuntu, with exact owned teardown. A bounded supervised run refuses a supplied provider that lacks a verified dedicated enforced boundary before mutation, leaving the external service untouched. Missing infrastructure, an unhealthy fixture or a failing Cargo test is a failure, never a passing SKIP. A fake-object-store test is not real-provider qualification.
 
 The real-provider suite asserts provider behavior rather than adapter bookkeeping. Token-binding cases obtain and use one token through a single proxy endpoint so only the key, or the logical prefix, differs, and require a typed rejection with zero preflight conditional PUTs. Competing strict creates and competing exact-token replacements require exactly one confirmed winner and one definitive conflict in every unfaulted iteration, read the winner's literal revision bytes back authoritatively before any later write, and then require the stale original token to conflict. The separately fault-injected case remains the only place where an unresolved outcome is expected.
 
@@ -742,7 +742,7 @@ bash tests/rustfs/run-d04.sh --credential-smoke
 bash tests/rustfs/run-d04.sh --credential-boundary-smoke
 ```
 
-The five-variable all-or-none `QUERVANT_RUSTFS_*` contract, unique digest-pinned compose project, authenticated readiness wait and owned-project cleanup are unchanged. For the owned fixture the runner now draws a fresh 256-bit root secret from Python's standard `secrets` module, passes it only through the environment (never a command line or log), and discards both Compose `up` streams; a startup failure reports only a fixed credential-free error while the owned-project cleanup trap still runs. After `/health` succeeds, the runner also requires a signed request to succeed because RustFS can report liveness before storage/IAM quorum is ready. Missing infrastructure, an unhealthy fixture or either failing Cargo target is a non-zero failure, never a SKIP-success. The hosted `rustfs` job invokes `bash tests/rustfs/run-d04.sh` once, so the extended runner also extends hosted coverage without a duplicate job or trigger.
+The five-variable all-or-none `QUERVANT_RUSTFS_*` contract, authenticated readiness wait and exact owned cleanup are retained. The current default owned fixture uses the D06-PRE-A0 supervised read-only RustFS provider and capped worker containers with finite tmpfs mounts (rootless Podman locally, Docker on hosted Ubuntu), not a Compose project; the legacy external/service mode and its opt-in owned Compose project remain available only with `QUERVANT_FIXTURE_LEGACY_EXTERNAL=1`. In the owned fixture the runner draws a fresh 256-bit root secret from Python's standard `secrets` module, passes it only through the environment (never a command line or log), and keeps startup failures credential-free; the preserved legacy Compose mode also discards both Compose `up` streams and still runs its owned-project cleanup trap. After `/health` succeeds, the runner also requires a signed request to succeed because RustFS can report liveness before storage/IAM quorum is ready. Missing infrastructure, an unhealthy fixture or either failing Cargo target is a non-zero failure, never a SKIP-success. The single hosted `rustfs` job invokes one supervised `bash tests/rustfs/run-ci-supervised.sh` run that contains `bash tests/rustfs/run-d04.sh` and the combined runner, so extended coverage requires no duplicate job or trigger.
 
 The credential suite is `#[ignore]`d in ordinary Cargo runs and does not affect the objectstore all-feature line-coverage gate, which remains the ordinary service-free `cargo llvm-cov` command. Local success of R1–R7 against the pinned image qualifies this fixture configuration only: it does not assert production readiness, multi-node RustFS behavior, credential rotation, malicious valid-content uploads, destructive GC, or completion of FP-002/GC-002.
 
@@ -833,7 +833,7 @@ Real-boundary acceptance is `crates/quervant-distributed/tests/publication_etcd_
 bash tests/distributed/run-publication.sh
 ```
 
-The no-argument form is the mandatory combined entry point, and requires Rust/Cargo 1.98.1 and Linux x86_64. It installs the pinned official etcd v3.6.17 fixture into an owned temporary directory, exports `QUERVANT_D02_REAL_ETCD=1` and `QUERVANT_D03_REAL_ETCD=1`, resolves the pinned vendored `protoc` after `cargo fetch --locked`, and invokes `bash tests/rustfs/run-d04.sh --publication`. The optional `--integration-smoke` form uses the same service/toolchain checks and invokes `--publication-smoke`, which discovers every D04-I case and executes only R2. The RustFS runner retains its complete five-variable external-service contract (or its owned digest-pinned compose project), authenticated readiness, owned cleanup and existing modes. `--publication` runs the native target serially and propagates failure; a missing binary, partial environment, zero executable result or failed Cargo run is non-zero, never SKIP-success.
+The no-argument form is the mandatory combined entry point, and requires Rust/Cargo 1.98.1 and Linux x86_64. It installs the pinned official etcd v3.6.17 fixture into an owned temporary directory, exports `QUERVANT_D02_REAL_ETCD=1` and `QUERVANT_D03_REAL_ETCD=1`, resolves the pinned vendored `protoc` after `cargo fetch --locked`, and invokes `bash tests/rustfs/run-d04.sh --publication`. The optional `--integration-smoke` form uses the same service/toolchain checks and invokes `--publication-smoke`, which discovers every D04-I case and executes only R2. The RustFS runner retains its authenticated readiness, exact owned cleanup, existing modes and complete five-variable service contract; under the current D06-PRE-A0 supervised default it runs against the read-only provider and capped worker containers with finite tmpfs mounts (rootless Podman locally, Docker on hosted Ubuntu), while the legacy opt-in mode preserves the supplied external service or owned digest-pinned Compose project. `--publication` runs the native target serially and propagates failure; a missing binary, partial environment, zero executable result or failed Cargo run is non-zero, never SKIP-success.
 
 The target reuses the D04-B test-only policy builder and signed `Http` helper by module path. It creates fresh owned bucket/user/policy names and secrets with OS randomness, combines the Authority policy statements for the exact catalog cluster/index and one or two shard ordinals, verifies the attachment, and proves a positive scoped read/create. Root credentials are fixture-only for provisioning, independent QPUB/ETag and raw-etcd observations, deliberate missing/corrupt state and owned cleanup. The production operation receives only a bucket-root `S3ObjectStore` with `conditional_versioned_update` explicitly qualified; the canonical key is absolute and no shard prefix is applied. A forwarding wrapper counts versioned reads, ordinary gets, puts, strict creates, CAS and deletes and can hold, park or alter an acknowledgment only around the real call. Its one-shot pre-create pause signals arrival and waits for a bounded release before forwarding, so a parked call is never counted as a provider submission.
 
@@ -985,7 +985,7 @@ cargo test --locked -p quervant-distributed --all-features --doc
 bash tests/distributed/run-publication.sh
 ```
 
-The combined runner installs pinned etcd 3.6.17, resolves and checks the pinned vendored `protoc` (`libprotoc 31.1`), and runs the existing D04-P2/D/E integration target and then the D04-G2 lib cases serially against the same owned RustFS service. It verifies every named G2 case is discoverable and treats a missing case, a missing prerequisite or a failed Cargo result as non-zero; it does not add a CI trigger. `tests/qa/test_workflow.py` asserts that discovery/execution contract.
+The combined runner installs pinned etcd 3.6.17, resolves and checks the pinned vendored `protoc` (`libprotoc 31.1`), and runs the existing D04-P2/D/E integration target and then the D04-G2 lib cases serially against the current supervised RustFS provider/worker fixture (or the legacy opt-in modes when `QUERVANT_FIXTURE_LEGACY_EXTERNAL=1`). It verifies every named G2 case is discoverable and treats a missing case, a missing prerequisite or a failed Cargo result as non-zero; it does not add a CI trigger. `tests/qa/test_workflow.py` asserts that discovery/execution contract.
 
 D04-G2 is not writer activation and not recovery. Local success qualifies the pinned single-instance RustFS fixture and the exercised deterministic fault switches only. It does not establish arbitrary S3 providers, multi-node RustFS, out-of-band pointer rollback resistance, compromised Authority credentials, D05 enrolment/activation, D04-H recovery barriers/state transitions or D14 retention/GC; a modelled `Recovering` pointer is test state, not a new recovery operation. The retain-all protection mode keeps every remote object, intent and history record. The affected-package coverage command remains `cargo llvm-cov --locked -p quervant-distributed --all-targets --all-features --no-cfg-coverage --fail-under-lines 85`.
 
@@ -1199,13 +1199,18 @@ cargo test --locked -p quervant-distributed --lib publication_i_model_ -- --test
 
 The combined runner retains Rust/Cargo 1.98.1, Linux x86_64, the pinned etcd
 3.6.17 owned fixture, the pinned vendored `libprotoc 31.1`, the all-or-none
-five-variable `QUERVANT_RUSTFS_*` contract (or the owned digest-pinned compose
-project), fail-closed discovery of every named case, serial execution, owned
-cleanup and non-zero propagation. The full run executes the existing D04-P2/D/E
-target, the D04-G2 lib cases and then the D04-I lib cases; the smoke mode verifies
-every named D04-I case is discoverable and runs only the exact R2 test. The
-existing `rustfs` CI job still invokes the combined runner once for FULL; no new
-job, PR-branch push trigger or required-status change is introduced.
+five-variable `QUERVANT_RUSTFS_*` contract in its legacy external mode, and the
+current supervised read-only provider plus capped worker topology (rootless
+Podman locally, Docker on hosted Ubuntu, finite tmpfs mounts) with exact owned
+cleanup, fail-closed discovery of every named case, serial execution and
+non-zero propagation; `QUERVANT_FIXTURE_LEGACY_EXTERNAL=1` preserves the legacy
+supplied-service or owned digest-pinned Compose project contract. The full run
+executes the existing D04-P2/D/E target, the D04-G2 lib cases and then the D04-I
+lib cases; the smoke mode verifies every named D04-I case is discoverable and
+runs only the exact R2 test. The single hosted `rustfs` job invokes the
+supervised `run-ci-supervised.sh` wrapper once for FULL; it contains one combined
+runner invocation and adds no duplicate job, PR-branch push trigger or
+required-status change.
 
 Limits: the real cases qualify the pinned single-instance RustFS fixture and the
 exercised three-member etcd topology only. The deterministic model supplements
@@ -1265,8 +1270,8 @@ abort or barrier release with subsequent admission.
 
 The real `publication_service_real_*` cases live in
 `crates/quervant-distributed/src/control/tests/publication_service_real.rs` and
-run under the same owned three-member etcd and pinned RustFS services as the
-D04-G2 cases. R1 publishes generation one with the original leaf, then performs
+run under the same owned three-member etcd fixture and current supervised
+pinned RustFS provider/worker fixture as the D04-G2 cases. R1 publishes generation one with the original leaf, then performs
 a real takeover: node 1/incarnation 2 is registered and durably enrolled, the
 fixture Coordinator scheduling path reassigns the writer, leadership is restored
 to the enrollment-enabled service, and the epoch-2 grant and owner are allocated
@@ -1335,8 +1340,10 @@ a newer healthy publication.
 The combined runner discovers each G01–G03 complete test name from the ignored
 Distributed lib inventory, rejects empty, missing or duplicate discovery, and
 executes each case exactly once serially with the inherited D04/D05 real cases.
-`--lifecycle-smoke` uses the same owned three-member etcd and owned-or-external
-pinned RustFS service setup but selects only the three lifecycle real cases.
+`--lifecycle-smoke` uses the same owned three-member etcd and current
+supervised read-only RustFS provider plus capped worker setup (with
+`QUERVANT_FIXTURE_LEGACY_EXTERNAL=1` preserving the legacy owned-or-external
+pinned RustFS contract) but selects only the three lifecycle real cases.
 G01 exercises a real Empty reader, production first commit, exact committed
 reopen, replacement while an old pin remains, physical Core-open/QPUB counters,
 root QPUB bytes/ETag and a fresh searchable Core document. G02 exercises an
@@ -1373,17 +1380,21 @@ are bounded to 32 lines of at most 4,096 bytes each, discard response lines for
 on a 33rd line as `CHILD_RESPONSE_OVER_BUDGET`, and parent command/refresh
 diagnostics render only an allowlisted command verb and a fixed category.
 
-Directly journaled runners use `CODEGRINDER_CHECK_ARTIFACT_DIR` when supplied:
-they validate it as an owned private directory, write sanitized per-case
-evidence to `cases.json` and an exact four-field `result.json` through a
+Directly journaled runners test `CODEGRINDER_CHECK_ARTIFACT_DIR` presence first:
+when present it must be a nonempty owned private directory and takes priority
+over staged or argument artifact paths, while an empty or unsafe present value
+fails before fixture launch without writing elsewhere. They write sanitized
+per-case evidence to `cases.json` and an exact four-field `result.json` through a
 mode-0600 temporary regular file with `fsync`, atomic no-replace link, temporary
 unlink and final single-link regular-file/schema verification. Earlier evidence
-is never overwritten. Without the variable the runners retain a private
-temporary workspace/result and remove it on exit. Synthetic QA children construct
-a private environment copy with `CODEGRINDER_CHECK_ARTIFACT_DIR` removed rather
-than forwarding the parent check's directory. The combined publication runner
-invokes its RustFS child without forwarding that variable, so the child uses its
-own private standalone output and cannot overwrite the parent result. Every
+is never overwritten. Without the variable the runners retain the existing
+nested stage/argument routing and private standalone temporary workspace/result,
+removing the standalone directory after result publication. Synthetic QA
+children construct a private environment copy with
+`CODEGRINDER_CHECK_ARTIFACT_DIR` removed rather than forwarding the parent
+check's directory. The combined publication runner invokes its RustFS child
+without forwarding that variable, so the child uses its own private delegated
+artifact directory and cannot overwrite the parent result. Every
 delegated mode, including `--integration-smoke`, requires a readable private
 child `cases.json` and compares the validated rows in one pass against that
 mode's complete expected case roster (1 integration, 1 authority, 1 authority
@@ -1582,10 +1593,43 @@ Both `tests/etcd/run.sh` and the existing RustFS/combined runners use
 output filtering, private per-case `cases.json` evidence and an atomic
 single-link mode-0600 `result.json` containing exactly `version`, `outcome`,
 `exit_code` and `reason_code`. The private case artifact is bounded to 65,536
-bytes and the result to 16,384 bytes. When `CODEGRINDER_CHECK_ARTIFACT_DIR` is
-supplied it is used as-is and earlier evidence is never overwritten; otherwise a
-private standalone directory is created and removed after the exit result is
-recorded. Successful Cargo test commands in the RustFS runner are validated in
+bytes, at most 512 rows, and the result to 16,384 bytes. TSV loading, private
+JSON reading and in-memory publication share one validator that rejects
+malformed rows and duplicate case identities rather than keeping the first.
+PASS publication requires nonempty, unique, all-PASS case evidence with empty
+error codes; `write_result` rejects PASS with absent cases before writing any
+artifact. TSV input reads stop at 65,536 bytes plus an overflow sentinel rather
+than buffering an arbitrary file, and a malformed or over-bound transient owned
+case log is never truncated before safe recovery. Each repository-owned direct
+finalizer checks its own transient log before publication and, when recovery is
+required, uses the shared bounded recovery operation to read at most the bounded
+prefix, retain valid rows with their original status, error code, source and
+sanitized context, and count malformed or incomplete rows without persisting raw
+text. Duplicate valid IDs keep the first row under its identity and each further
+valid row under a deterministic collision-free bounded recovery ID whose
+sanitized context names the original safe ID; `fixture_result` is reserved for
+the diagnostic and native collisions are avoided. Recovery always appends a
+`fixture_result` FAIL diagnostic with `CASE_EVIDENCE_INVALID` or
+`CASE_EVIDENCE_BOUND` and never certifies PASS; when caps force omission it
+keeps authoritative failure rows first in original order, then PASS rows as
+space permits, and reports the omitted count or explicit lower bound. An owned
+overflow flag is treated as incomplete even when the remaining log validates and
+appends the bound diagnostic for a prior non-PASS outcome as well. A PASS log
+with invalid or bounded evidence becomes
+`TEST_FAILURE`/`CASE_EVIDENCE_INVALID`/1 or `CASE_EVIDENCE_BOUND`/1 while an
+already established non-PASS outcome, reason and exit are preserved with the
+recovered safe evidence appended. An unreadable log or recovery execution
+failure reports a safe I/O or execution cause, retains an independently
+established non-PASS verdict and never fabricates case proof or PASS. The
+recovered output is a private transient file under the runner's bounded
+temporary area, passed to the unchanged no-replace writer and removed after
+publication; an earlier result or cases file is never overwritten. When `CODEGRINDER_CHECK_ARTIFACT_DIR` is
+supplied it is used as-is; otherwise a private standalone directory is created
+and removed after the exit result is recorded. In the supervised CI runner,
+each repeated direct invocation records its cases under the unique
+`<invocation-label>::<native-case-name>` identity, a reused invocation label is
+refused before its target executes, and the complete log remains within the
+existing row and byte bounds. Successful Cargo test commands in the RustFS runner are validated in
 one bounded pass against the exact expected roster: exactly one complete libtest
 summary whose passed count equals the unique executed `ok` identities, zero
 failed/ignored/measured cases, no failed/ignored case lines, no sanitizer
@@ -1757,3 +1801,335 @@ etcd topology. Active is an admission record, not a cross-store generation
 vector, continuing readiness guarantee, or protection against out-of-band
 metadata deletion/rollback (D14 responsibility). No vector, query fan-out,
 external activation RPC, arbitrary S3 provider or timing claim is included.
+
+## D06-PRE-A0 supervised fixture resource contract
+
+`tests/fixture/supervisor.py` is the shared standard-library test support for
+owned real fixtures.  One outer supervisor admits a checked mount inventory,
+holds a process-safe host lock keyed by the relevant filesystem identities,
+creates a private capability for nested runners, samples owned usage at phase
+boundaries and at least once per second on fixed one-second monotonic windows
+anchored at the completed startup sample, and verifies exact owned removal
+before release.  The single
+sampler arms half an interval before the effective deadline, where the read
+deadline is the earlier of the next anchor-derived scheduled completion and the
+previous valid completion plus one second; it advances the scheduled grid only
+after a completed valid sample.  A phase sample completed before the existing
+deadline may satisfy one window without shifting the anchor or excusing a
+blocked periodic read.  The owner checks overdue idle, waiting, in-flight and
+unexpectedly-dead sampler states while the child runs and during teardown; a
+late wake or missed completion records `MONITOR_DEADLINE_MISSED` once, persists
+closed admission and accounting loss in the private session state before
+signaling the child, cancels and reaps the owned child and in-flight runtime
+clients, and prevents the next case.  At its owned-child signal boundary the
+owner records one causal stop observation: a successful signal sent during an
+established monitor failure is monitor-caused cancellation, an independently
+forwarded TERM/INT is recorded separately before forwarding, and conflicting
+or unproven causes stay ambiguous.  Stage validation and process-exit matching
+still precede any child verdict.  A matching staged `UNKNOWN`/`INTERRUPTED`
+becomes `ENVIRONMENT_FAILURE` (`MONITOR_FAILED`, exit 2) only when
+monitor-caused child cancellation was recorded; an independently signaled or
+ambiguous interruption retains `UNKNOWN`/`INTERRUPTED` (exit 3), even if
+monitor loss is observed later during teardown.  Matching staged
+`TEST_FAILURE` and unrelated child `ENVIRONMENT_FAILURE` verdicts keep their
+outcome and reason while monitor or cleanup failures are appended as separate
+cases; invalid, mismatched or missing stage evidence never becomes PASS or a
+proven test failure, and monitor loss with missing stage evidence stays
+fail-closed.  A matching staged PASS is eligible only with a private nonempty
+`cases.json` whose rows are unique, all `PASS` and carry empty error codes;
+otherwise it publishes a safe `fixture_result`/`CHILD_EVIDENCE_INVALID` case
+and returns `UNKNOWN`/3 unless an independently proved monitor or cleanup
+failure retains the environment verdict, and it never PASSes.  Staged IDs are
+validated before merge: outer `fixture_*` observations stay authoritative and a
+colliding child row is retained under `child.<id>` (or the smallest bounded
+`child.<n>.<id>`) with its status, error, source and sanitized context intact;
+if no bounded identity is available, PASS is denied with a safe
+`fixture_result` collision diagnostic.  The merged set is checked for unique IDs
+and, for PASS, exclusively passing rows before publication.  Before final
+publication the supervisor computes the exact merged row count and serialized
+byte size with the writer serializer; if either fixed cap is exceeded it adds a
+`fixture_result` FAIL `CASE_EVIDENCE_BOUND` diagnostic that states the number of
+validated rows omitted, reserves room for that diagnostic and all fitting
+authoritative outer failure cases, and then retains staged non-PASS rows before
+staged PASS rows in stable order without relabelling omitted rows.  A proved
+child `TEST_FAILURE`, monitor failure, cleanup failure or interruption keeps its
+outcome, reason and exit; if unpublishable PASS proof is the only cause the
+result is `UNKNOWN`/`CASE_EVIDENCE_BOUND`/3, never an inferred test failure.
+The cheap valid path retains one strict validation and one final publication
+without an extra runtime probe or child execution.  The four direct runners use
+the shared `tests/qa/run_artifact.py` finalizer: they record each private
+temporary file's identity when created, validate and prepare case bytes, remove
+and verify the exact owned files with no-follow single-link checks, and only then
+publish the private four-field result.  A failed removal or identity check adds
+a bounded `fixture_cleanup`/`CLEANUP_FAILED` observation and never publishes
+PASS; an independently established non-PASS outcome keeps its reason and exit.
+Standalone mode validates the exact result and cases in memory, removes the
+ephemeral private directory without writing an on-disk PASS artifact, and
+reports a safe nonzero residual diagnostic if removal fails.  Sanitized
+`fixture_interruption`, `fixture_monitor` and
+`fixture_cleanup`/session/descendant cases remain distinct without duplicate
+IDs, and a missed deadline reports only allowlisted phase and observation state
+(`idle`, `waiting` or `in_flight`) context rather than paths or arbitrary
+labels.  Every producer boundary (`phase`, `start`,
+`attach-provider`, worker execution, Cargo worker dispatch and supervised shell
+commands) validates the same admission state under the short session lock and
+creates its process before releasing the lock; a process created before closure
+is in flight and is canceled and reaped, while no process may be created after
+closure.  Exact cleanup remains available through the identity-only capability
+reader after admission closes.  The owner joins the sampler and its subprocess
+proof before final classification and publication rather than relying on a
+timed join; teardown samples remain bounded by the remaining schedule deadline.
+The declared hard caps are
+provider `/data` 805,306,368 bytes, `/tmp` 33,554,432, `/logs` 16,777,216,
+`/run` 16,777,216, `/dev/shm` 16,777,216 and `/dev` at most 67,108,864 bytes;
+worker `/tmp` 2,147,483,648, `/run` 33,554,432, `/dev/shm` 67,108,864 and `/dev`
+at most 67,108,864 bytes.  Reserves of 268,435,456 bytes for bounded host
+bootstrap/output/result publication, 536,870,912 for runtime bookkeeping and
+536,870,912 for replacement, shutdown and rounding are charged with checked
+arithmetic against the inclusive 20,000,000,000-byte ceiling.  Host session
+accounting charges checked allocated blocks (`st_blocks * 512`) for the owned
+root, directories, regular files and symlinks under the private session tree,
+deduplicating owned inode identities and never following symlink targets,
+against that single 268,435,456-byte host-session aggregate; it intentionally
+has no generic per-file logical-length cap, so a sparse or transient file whose
+allocated blocks keep the aggregate within its reserve is admitted.  Each scan
+uses one directory iterator at a time with per-entry deadline checks and a
+finite 65,536 root-plus-entry visit ceiling, and stale-session enumeration uses
+the same incremental finite ceiling, failing closed with an environment error
+instead of treating an unbounded inventory as empty.  Host accounting failures
+report only safe fixed context (owned top-level area `state`, `stage`, `work`
+or `other`, checked allocated bytes, aggregate ceiling and safe reason code) and
+fail closed.  Real host test child helpers own one concurrent stderr drain with
+fixed 4 KiB reads retaining at most 64 KiB plus an overflow flag, join it within
+the five-second diagnostic deadline after every reap (abort-and-join on timeout)
+and move terminal `SelfChild` stdout into a concurrent discard drain with a
+checked outcome (`eof`, `read_error`, `timed_out`, `task_failed`,
+`missing_reader`). Only EOF is complete; every other outcome marks the stop
+result failed, stdout and stderr outcomes remain visible in bounded safe marker
+summaries and cannot turn a stop into success, and raw `wait_timeout` probes
+assert stdout EOF plus complete stderr before treating an isolated child as
+fully observed.  Separately, the pinned etcd installer retains its own 64 MiB per-file
+and 256 MiB aggregate logical transfer/extraction bounds before files enter the
+session.  The conservative
+between-sample bound is the checked sum of distinct enforced caps and reserves;
+sampled peaks are reported separately and never labeled as the true
+between-sample peak.  Memory headroom charges every distinct finite tmpfs cap,
+including runtime-created `/dev` for both provider and worker, even though `/dev`
+is marked non-writable for layout checks; same-identity aliases collapse once by
+container and mount identity, and the shared requirement is enforced with
+checked arithmetic for host and cgroup admission.
+
+Before the first child the owner resolves one immutable host write-location
+snapshot.  It queries Podman's bounded JSON `store.graphRoot` and
+`store.runRoot`, or Docker's `DockerRootDir` only with a verified classic
+storage driver; a separate image store, a Docker containerd image store without
+a verified effective root, an override that disagrees with runtime evidence, and
+missing or symlinked roots fail closed.  Effective `CARGO_HOME`, target
+directory and separate intermediate build directory are normalized from the
+inherited environment and repository Cargo configuration, conflicting overrides
+and unaudited command-level target overrides are rejected, and the chosen paths
+are exported and verified for every descendant before fetch, prebuild or case
+execution.  Session, work, lock, temporary and supplied artifact output paths
+are resolved too.  Uncreated roots require an existing real parent, are
+reserved before creation, and are identity-checked afterward.  Each distinct
+filesystem is charged the full applicable build, image, runtime-bookkeeping,
+controlled-write and host-bootstrap allowance once (aliases collapse on one
+device), and free bytes, inodes, cgroup ancestors, memory headroom, path
+identity and environment values are rechecked before image pull, prebuild,
+container creation and each case without rediscovering runtime storage.
+Runtime commands stream bounded fixed-size chunks in their own process group,
+retain at most 1 MiB per parsed stream, discard pull progress, and kill and reap
+the client on overflow, timeout, cancellation or invalid encoding with only
+fixed safe diagnostics.  Container mounts, including `/dev`, are
+measured each sample through the PID and process starttime verified at the
+lifecycle boundary and the process mount root when accessible, falling back to
+bounded concurrent `df` probes under the same remaining deadline.  Every
+declared path must yield a nonnegative checked measured value no greater than
+that mount's verified cap; missing, malformed, overflowing or over-cap readings
+fail closed as accounting loss rather than substituting a cap as measured use,
+and an identity mismatch or unreadable accounting fails closed.  Declared
+aliases collapse by verified mount identity to the conservative maximum
+observed value charged once, with inconsistent identity/layout declarations
+rejected, while provider and worker remain distinct.  The usage reader returns
+distinct measured and starting/cleaning role-reservation maps with completeness
+recorded, so a role contributes either its verified measurements or its full
+conservative reservation once, never both.  A private session-local
+observation lock fences live observations against removal: every live usage
+reader takes a shared lock before reading session state and holds it through
+the host and container probes, while every transition from active measurement
+to cleaning takes an exclusive lock and atomically persists the conservative
+cleaning state before any owned removal.  The fence acquisition is bounded by
+the sample/phase deadline and fails closed when unavailable or overdue;
+concurrent readers remain shared, and the lock order is always observation
+fence then short session-state transaction.  Owner teardown marks
+`status=cleaning` and every owned provider/worker record cleaning before
+removal; an owner-wide cleaning reader charges full declared role reservations
+even for a role already removed from the working inventory, is incomplete, and
+never probes cleaning roles or raises the measured peak.  Every newly launched provider and worker carries a private,
+non-credential `quervant.fixture.owner-token` label matching its generated
+owner token; inert startup verifies effective session, owner, role, image and
+that exact token before producer release.  Token-scoped `stop` and
+partial-start cleanup apply the same exclusive transition to only the selected
+owner records and use one three-way ownership classification (requested token,
+proven different token, or unverifiable) for selection and final proof.
+Recorded resources are removed only when state role, ID, token and freshly
+inspected runtime labels agree; unrecorded session-labeled partial starts are
+inspected for role and token before adoption, adopting only an exact match.
+Resources proven to belong to another token are preserved and excluded from
+that token's residual proof; missing, conflicting, mismatched or failed
+identity inspection or listing is uncertainty that preserves the resource and
+returns a safe non-PASS code without claiming zero residual.  Listing failures
+identify their fixed operation class (all-container, session-container,
+session-volume, all-volume, owned-container or owned-volume inventory) and a
+safe exit or status code without raw child output, credentials or environment
+values, and are recorded as sanitized cleanup failures beside the child's own
+case outcomes.  Cleanup reconciles one bounded, name-deduplicated
+volume-candidate map from selected-role saved attribution, persisted
+`cleanup_volume_debt`, fresh mounted records and current session-labeled
+detached volumes.  Saved attribution survives a missing container on retry and
+is never replaced by an empty current observation; conflicting names, kinds,
+tokens, malformed records, state-size limits or candidate overflow fail closed
+without truncating the inventory.  Both recorded containers and unrecorded
+partial starts persist exact-name, source-container, role, proven-token and
+anonymous/named debt for owned or anonymous mounts before container removal and
+refuse removal if that persistence fails; a normal no-volume removal makes no
+debt write.  Debt provenance is treated as expected identity, not deletion
+authority: a present same-name volume with a different token, external labels,
+different kind, unknown required identity or conflicting source marks the
+candidate uncertain, preserves the volume and retains the debt instead of
+deleting or clearing it.  For each present named candidate, labels are freshly
+inspected immediately before deletion; token-scoped cleanup requires exact
+session, owner and requested token, owner-wide cleanup requires exact session
+and owner, remaining session containers are inspected once for mounts of
+deletion candidates, and unknown mount attribution prevents deletion.  Named
+volumes are removed only with non-force `volume rm NAME`, so any runtime
+attachment refuses instead of forcing container removal; a nonzero removal is
+non-PASS and retains debt.  Anonymous or stale-associated detached volumes
+permit residual detection only, never explicit deletion, and require successful
+container `rm -v` plus final absence.  Other-token, external or shared volumes
+are preserved and never clear selected debt; successful fresh all-volume and
+session listings prove final absence, and a changed volume identity under the
+same name is a conflict rather than a successful retry.  Both scoped and
+owner-wide cleanup recover proven detached named debt, while a selected role
+and exact debt entry clear only after exact container and attributable-volume
+absence independent of whether its container was removed in this invocation;
+`verify_cleanup` includes unresolved saved and debt entries and never reports
+zero residual on unknown inventory.  Every failed or uncertain scoped or
+owner-wide cleanup result and every CLI `stop`/`verify-cleanup` failure
+diagnostic reports the full checked `Budget` bound for that fixture profile:
+every distinct declared finite mount cap, including the non-writable runtime
+`/dev` tmpfs for both provider and worker, plus all three declared reserves; it
+is never a writable-only subset, a hard-coded profile or zero.  Measured
+residual remains distinct from this conservative bound, CLI failures print
+`residual=unknown residual_bound=<full profile bound>` with their safe reason
+and nonzero exit, and `residual_bound=0` appears only after the relevant
+scoped or owner-wide absence proof succeeds.  An invalid profile or
+uncomputable bound fails closed as a non-PASS accounting error, and persisted
+outer cleanup state must agree with its profile budget before use.  A token
+stop merges only the selected
+roles' cleanup-owned fields, removes resolved `cleanup_volume_debt` entries by
+exact identity without overwriting another token's changes, and preserves other
+role records and concurrent state updates under short state transactions
+without holding locks across runtime I/O; an identity conflict or persistence
+failure keeps conservative accounting and returns non-PASS.  An active session
+with unresolved debt closes producer admission and fails accounting: the usage
+reader validates debt, marks admission/accounting loss, keeps conservative
+cleaning-role reservations while cleanup roles remain marked cleaning, and
+raises `MONITOR_LOST_ACCOUNTING` if debt remains without any cleaning role
+rather than reporting a healthy measured footprint.  A runtime probe refused
+only because a handled stop or non-accounting refusal closed admission returns
+conservative declared-role reservations with an incomplete snapshot instead of
+being relabeled monitor accounting loss; an accounting-loss closure still
+fails closed.
+Token-scoped completion does not require the whole session to be empty, while
+outer owner-wide `verify_cleanup` and finalization retain their session-wide
+proof and may reclaim partial starts without token labels.  Owner-wide cleanup
+rechecks that no concurrent container-state or consumed-debt change occurred
+after its established cleaning snapshot and fails closed rather than
+overwriting it.  Cleanup uses the established cleaning snapshot without a
+duplicate swallowed marker write, and any failed transition or cleanup state
+persistence is accounting loss: the
+owner stops and joins the monitor before attempting exact cleanup, preserves
+safe failure details, and forbids PASS.  Deliberate container removal
+transfers an in-flight role to its conservative reservation; cleaning roles and
+omitted `df` paths are never treated as zero.  Safety accounting charges
+measured bytes plus full reservations with checked arithmetic and retains the
+complete declared conservative peak bound, while `current` and `sampled_peak`
+are updated only from complete measured snapshots.  Complete phase and periodic
+observations share one validated monotone sampled high-water value serialized
+through the private session lock and persisted only on an increase or the first
+complete zero; malformed, negative, boolean or over-bound prior state fails
+closed, and incomplete observations read the peak without writing or promoting
+a reservation.  Teardown takes its bounded pre-cleanup sample, fences the
+cleaning transition, keeps periodic monitoring active against conservative
+cleaning state during exact owned removal, takes a bounded post-removal
+observation while session state still exists, checks deadlines and joins the
+sampler and runtime clients, then freezes the validated shared peak under the
+session lock before credential scrubbing, final absence proof, and only then
+session-directory removal.  No sample reopens removed state; a final synthetic
+proof read is permitted only after the monitor has joined and performs no live
+resource probe.  After the sampler and runtime clients join, the final
+diagnostic takes its single `sampled_peak` from that owner-held maximum.  Phase
+refusals share one fail-closed closure operation: a failed host-location or
+capacity recheck persists `admission_closed` with a safe capacity reason
+without labeling sound accounting failed or fabricating a peak; a missing
+complete peak, reader failure or persistence failure persists
+`admission_closed`, `monitor_failed` and `accounting_lost` (within the existing
+phase transaction for a missing peak), so no producer admission gap remains and
+a prior closure is never reopened.  If closure persistence itself fails, the
+phase emits only a safe code, notifies the identity-verified live owner through
+its handled stop path, cancels and reaps the owned child, and forbids PASS;
+identity-only cleanup access remains available.  An incomplete snapshot reports
+`current=unknown`, `measured_partial_current=<bytes>`,
+`reserved_bound=<bytes>` and the conservative bound; with no complete peak it
+reports `sampled_peak=unknown` and fails closed.  Failed state reads or writes,
+missed deadlines and failed freezes are accounting loss: admission closes where
+possible, owned work is canceled and reaped, exact cleanup access remains, the
+original proven test failure is preserved, and the result fails closed with
+safe `ENVIRONMENT_FAILURE` (`MONITOR_FAILED` or the applicable cleanup reason)
+rather than PASS.  The final `FIXTURE_BUDGET` is printed exactly once after
+teardown and exact inventory/host proof: `current=0 residual=0` is reported only
+when absence is proven; otherwise the result fails closed with
+`current=unknown` and `residual=unknown`, keeps the last measured partial value
+labeled as historical, and prints a separately labeled conservative residual
+bound equal to the owner's already constructed full profile `Budget.bound`
+(including non-writable runtime `/dev` caps and reserves) rather than a lower
+cleanup result or zero.  Host/build/image capacity and
+host/cgroup memory headroom are checked before expensive phases and before each
+case; an unavailable or insufficient observation fails closed.
+
+The provider is the pinned RustFS `1.0.7` digest
+`sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c` with a
+private capped tmpfs at `/data` (`/data/rustfs0` inside it), read-only root,
+no runtime log capture, no runtime socket, capped `/tmp`, `/logs`, `/run`,
+`/dev/shm` and `/dev`, disposable credentials and loopback-only exposure.  The
+test binaries, three-member etcd fixture and descendants run in a separate
+read-only unprivileged worker container with `TMPDIR`/`RUNNER_TEMP` inside its
+capped `/tmp`; checkout, the prebuilt exact target binaries, read-only runtime
+libraries and the installed pinned etcd v3.6.17 fixture are mounted read-only.
+Cargo uses a test-scoped runner that preserves libtest discovery, names,
+arguments, exit status and child-binary lookup.  Startup inspects the actual
+container configuration, image identity, mounts, limits, session/owner/role and
+owner-token label identity and network exposure inside the namespace before
+any test write and before producer release; implicit volumes, hidden tmpfs,
+writable roots, unbounded logs or unverified caps are rejected.
+
+Nested runners attach through the private capability to the live owner and its
+single reservation, and cannot create a second budget or provider.  A bounded
+run rejects a supplied provider that lacks a verified dedicated enforced
+boundary before mutation as `ENVIRONMENT_FAILURE` (`UNBOUNDED_EXTERNAL_PROVIDER`),
+leaving the external service and its resources untouched.  The legacy external
+contract remains available only when explicitly opted out of the new contract
+with `QUERVANT_FIXTURE_LEGACY_EXTERNAL=1`; it retains the five-variable
+`QUERVANT_RUSTFS_*` all-or-none interface and never tears down an external
+service.  Legacy etcd-only test stubs likewise use that explicit mode; normal
+etcd-only runs use the capped worker without RustFS.  The hosted `rustfs` job
+runs one supervised command (`tests/rustfs/run-ci-supervised.sh`) containing
+the complete ordered target list, including one D04 runner and one combined
+publication runner, with verified teardown.  Provider stop/removal/verification
+failures cannot become PASS: the original failure classification and sanitized
+per-case diagnostics are preserved, a cleanup failure case is appended, and
+stale labeled resources from a hard crash are refused on the next launch.
+`tests/qa/test_fixture_supervisor.py` supplies the T1–T6 deterministic budget,
+tmpfs, inspection, runner lifecycle, real small-fixture and result-protocol
+tests.

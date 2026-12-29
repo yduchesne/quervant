@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -75,6 +76,7 @@ def isolated_runner_env(base_env: dict | None = None, **updates: str) -> dict:
     """Construct a synthetic runner child environment without ambient artifacts."""
     env = (os.environ if base_env is None else base_env).copy()
     env.pop("CODEGRINDER_CHECK_ARTIFACT_DIR", None)
+    env["QUERVANT_FIXTURE_LEGACY_EXTERNAL"] = "1"
     env.update(updates)
     return env
 
@@ -290,13 +292,24 @@ class StandardWorkflowContractTests(unittest.TestCase):
 
     def test_rustfs_roster_is_preserved(self) -> None:
         rustfs = job_block(text(), "rustfs")
-        self.assertIn(
-            "rustfs/rustfs@sha256:"
-            "69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c",
-            rustfs,
+        script = (ROOT / "tests" / "rustfs" / "run-ci-supervised.sh").read_text(
+            encoding="utf-8"
         )
-        self.assertIn("--health-cmd \"curl -fsS http://localhost:9000/health || exit 1\"", rustfs)
-        for target in (
+        supervisor = (ROOT / "tests" / "fixture" / "supervisor.py").read_text(
+            encoding="utf-8"
+        )
+        self.assertNotIn("services:", text())
+        self.assertNotIn("services:", rustfs)
+        self.assertNotIn("--health-cmd", rustfs)
+        self.assertEqual(
+            rustfs.count("run: bash tests/rustfs/run-ci-supervised.sh"), 1
+        )
+        self.assertIn("exec --profile rustfs", script)
+        self.assertIn(
+            "69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c",
+            supervisor,
+        )
+        targets = (
             "pr13_s3_rustfs",
             "pr13_proxy_rustfs",
             "pr13_remote",
@@ -315,31 +328,175 @@ class StandardWorkflowContractTests(unittest.TestCase):
             "m5_mutation_qualification",
             "pr13_remote_proxy",
             "pr13_crash_rustfs",
+        )
+        positions = [script.index(target) for target in targets]
+        self.assertEqual(positions, sorted(positions))
+        self.assertEqual(script.count("for i in $(seq 1 3); do"), 2)
+        self.assertEqual(script.count("for i in $(seq 1 10); do"), 1)
+        self.assertIn("k0", script)
+        self.assertIn("k05", script)
+        self.assertGreaterEqual(script.count("--ignored --test-threads=1"), 18)
+
+    def test_t6_supervised_roster_triggers_and_gate_matrix(self) -> None:
+        workflow = text()
+        rustfs = job_block(workflow, "rustfs")
+        script = (ROOT / "tests" / "rustfs" / "run-ci-supervised.sh").read_text(
+            encoding="utf-8"
+        )
+        # One PR update launches exactly one full standard suite: no feature
+        # branch push trigger, one pull_request entry, one supervised rustfs
+        # invocation, and the comparative workflow only selects its own
+        # benchmark paths on pull_request.
+        self.assertIn("  push:\n    branches: [main]\n", workflow)
+        self.assertEqual(workflow.count("  pull_request:\n"), 1)
+        self.assertEqual(workflow.count("  workflow_dispatch:\n"), 1)
+        self.assertEqual(workflow.count("  schedule:\n"), 1)
+        self.assertNotIn("dev/", workflow)
+        self.assertNotIn("continue-on-error", workflow)
+        self.assertNotIn("services:", workflow)
+        self.assertEqual(
+            rustfs.count("run: bash tests/rustfs/run-ci-supervised.sh"), 1
+        )
+        self.assertIn(FULL_GUARD, rustfs)
+        # The complete real-service roster is present once in the original
+        # order inside the single supervised command.
+        ordered = (
+            "pr13_s3_rustfs",
+            "pr13_proxy_rustfs",
+            "bash tests/rustfs/run-d04.sh",
+            "bash tests/distributed/run-publication.sh",
+            "pr13_remote",
+            "pr13_oracle",
+            "pr13_oracle_geo",
+            "pr15g_a_rustfs",
+            "pr15g_b_rustfs",
+            "pr15g_c_rustfs",
+            "pr15g_d_rustfs",
+            "perf06_b1_rustfs",
+            "m1_batches",
+            "pr15i_a_rustfs",
+            "pr15i_b_rustfs",
+            "m2_patches",
+            "m3_delete_by_query",
+            "m5_mutation_qualification",
+            "pr13_remote_proxy",
+            "pr13_crash_rustfs",
+        )
+        positions = [script.index(item) for item in ordered]
+        self.assertEqual(positions, sorted(positions))
+        for item in ordered:
+            if item.startswith("bash "):
+                self.assertEqual(script.count(item), 1, item)
+            else:
+                expected_count = 2 if item == "pr13_crash_rustfs" else 1
+                self.assertEqual(script.count(f"--test {item} "), expected_count, item)
+        self.assertLess(
+            script.index("--test pr13_crash_rustfs k0 "),
+            script.index("--test pr13_crash_rustfs k05 "),
+        )
+        self.assertEqual(script.count("for i in $(seq 1 3); do"), 2)
+        self.assertEqual(script.count("for i in $(seq 1 10); do"), 1)
+        self.assertGreaterEqual(script.count("--ignored --test-threads=1"), 18)
+        # etcd-catalog remains selected as before and the required rust gate
+        # still covers both selected and omitted jobs fail-closed.
+        etcd = job_block(workflow, "etcd-catalog")
+        self.assertIn(ETCD_GUARD, etcd)
+        self.assertEqual(etcd.count("run: bash tests/etcd/run.sh"), 1)
+        rust = job_block(workflow, "rust")
+        self.assertIn(
+            "needs: [scope, workspace, etcd-catalog, rustfs, "
+            "benchmark-adapter-contract, python-benchmark-framework]",
+            rust,
+        )
+        self.assertIn("if: ${{ always() }}", rust)
+        self.assertIn("run: python3 tests/qa/check_gate.py", rust)
+
+        def gate(needs: dict) -> subprocess.CompletedProcess:
+            env = dict(os.environ, NEEDS_JSON=json.dumps(needs))
+            return subprocess.run(
+                ["python3", str(ROOT / "tests" / "qa" / "check_gate.py")],
+                cwd=ROOT,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+
+        def needs(scope: str, overrides: dict | None = None) -> dict:
+            selection = {
+                "DOCS": {},
+                "RPC": {"workspace", "etcd-catalog"},
+                "BENCHMARK": {
+                    "workspace",
+                    "benchmark-adapter-contract",
+                    "python-benchmark-framework",
+                },
+                "FULL": {
+                    "workspace",
+                    "etcd-catalog",
+                    "rustfs",
+                    "benchmark-adapter-contract",
+                    "python-benchmark-framework",
+                },
+            }[scope]
+            payload = {
+                "scope": {"result": "success", "outputs": {"scope": scope}},
+            }
+            for job in (
+                "workspace",
+                "etcd-catalog",
+                "rustfs",
+                "benchmark-adapter-contract",
+                "python-benchmark-framework",
+            ):
+                payload[job] = {
+                    "result": "success" if job in selection else "skipped",
+                    "outputs": {},
+                }
+            for job, result in (overrides or {}).items():
+                payload[job] = {"result": result, "outputs": {}}
+            return payload
+
+        for scope in ("DOCS", "RPC", "BENCHMARK", "FULL"):
+            completed = gate(needs(scope))
+            self.assertEqual(completed.returncode, 0, (scope, completed.stderr))
+            self.assertIn(f"QA_GATE_PASS scope={scope}", completed.stdout)
+        # Unknown or malformed scope falls back to fail-closed.
+        unknown = needs("FULL")
+        unknown["scope"]["outputs"]["scope"] = "UNKNOWN"
+        self.assertNotEqual(gate(unknown).returncode, 0)
+        for job in (
+            "workspace",
+            "etcd-catalog",
+            "rustfs",
+            "benchmark-adapter-contract",
+            "python-benchmark-framework",
         ):
-            self.assertIn(target, rustfs)
-        self.assertEqual(rustfs.count("for i in $(seq 1 3); do"), 2)
-        self.assertEqual(rustfs.count("for i in $(seq 1 10); do"), 1)
-        self.assertIn("k0", rustfs)
-        self.assertIn("k05", rustfs)
-        self.assertGreaterEqual(rustfs.count("--ignored --test-threads=1"), 18)
+            for result in ("failure", "cancelled", "skipped"):
+                bad = needs("FULL", {job: result})
+                self.assertNotEqual(gate(bad).returncode, 0, (job, result))
+        missing = needs("FULL")
+        missing.pop("rustfs")
+        self.assertNotEqual(gate(missing).returncode, 0)
 
     def test_d04_conditional_runner_is_required_once(self) -> None:
         rustfs = job_block(text(), "rustfs")
-        runner_step = "      - name: D04 conditional-update acceptance (real RustFS)\n        run: bash tests/rustfs/run-d04.sh\n"
-        self.assertEqual(rustfs.count(runner_step), 1)
-        self.assertEqual(rustfs.count("run-d04.sh"), 1)
-        # The new step follows the existing S3 adapter step and preserves the
-        # rest of the real-service roster and the required aggregate job.
+        script = (ROOT / "tests" / "rustfs" / "run-ci-supervised.sh").read_text(
+            encoding="utf-8"
+        )
+        self.assertEqual(rustfs.count("run: bash tests/rustfs/run-ci-supervised.sh"), 1)
+        self.assertEqual(script.count("bash tests/rustfs/run-d04.sh"), 1)
+        # The supervised command follows the S3 adapter targets and preserves
+        # the rest of the real-service roster and the required aggregate job.
         self.assertLess(
-            rustfs.index("--test pr13_proxy_rustfs"),
-            rustfs.index("run-d04.sh"),
+            script.index("--test pr13_proxy_rustfs"),
+            script.index("bash tests/rustfs/run-d04.sh"),
         )
         self.assertLess(
-            rustfs.index("run-d04.sh"),
-            rustfs.index("--test pr13_remote"),
+            script.index("bash tests/rustfs/run-d04.sh"),
+            script.index("--test pr13_remote"),
         )
         self.assertIn("run: python3 tests/qa/check_gate.py", job_block(text(), "rust"))
-
         runner = (ROOT / "tests" / "rustfs" / "run-d04.sh").read_text(encoding="utf-8")
         self.assertIn("set -euo pipefail", runner)
         self.assertIn("QUERVANT_RUSTFS_ENDPOINT", runner)
@@ -377,18 +534,22 @@ class StandardWorkflowContractTests(unittest.TestCase):
 
     def test_d04_publication_runner_is_required_once(self) -> None:
         rustfs = job_block(text(), "rustfs")
-        step = (
-            "      - name: D04-P2 publication authority initialization "
-            "(real etcd + RustFS)\n"
-            "        run: bash tests/distributed/run-publication.sh\n"
+        script = (ROOT / "tests" / "rustfs" / "run-ci-supervised.sh").read_text(
+            encoding="utf-8"
         )
-        self.assertEqual(rustfs.count(step), 1)
-        self.assertEqual(rustfs.count("tests/distributed/run-publication.sh"), 1)
+        self.assertEqual(rustfs.count("run: bash tests/rustfs/run-ci-supervised.sh"), 1)
+        self.assertEqual(script.count("bash tests/distributed/run-publication.sh"), 1)
         self.assertIn("python-version: '3.12'", rustfs)
-        # The new real-service step is inserted between the existing D04 and
-        # core remote steps, preserving the rest of the roster.
-        self.assertLess(rustfs.index("run-d04.sh"), rustfs.index("run-publication.sh"))
-        self.assertLess(rustfs.index("run-publication.sh"), rustfs.index("--test pr13_remote"))
+        # The supervised command keeps the publication step between the D04
+        # and core remote targets in the original order.
+        self.assertLess(
+            script.index("bash tests/rustfs/run-d04.sh"),
+            script.index("bash tests/distributed/run-publication.sh"),
+        )
+        self.assertLess(
+            script.index("bash tests/distributed/run-publication.sh"),
+            script.index("--test pr13_remote"),
+        )
 
         runner = (ROOT / "tests" / "distributed" / "run-publication.sh").read_text(
             encoding="utf-8"
@@ -1137,7 +1298,10 @@ class StandardWorkflowContractTests(unittest.TestCase):
         self.assertNotIn("publication_metadata_rustfs", workflow)
         self.assertEqual(workflow.count("workflow_dispatch:"), 1)
         self.assertEqual(workflow.count("pull_request:"), 1)
-        self.assertEqual(workflow.count("run-d04.sh"), 1)
+        script = (ROOT / "tests" / "rustfs" / "run-ci-supervised.sh").read_text(
+            encoding="utf-8"
+        )
+        self.assertEqual(script.count("bash tests/rustfs/run-d04.sh"), 1)
 
         with tempfile.TemporaryDirectory() as raw_scratch:
             scratch = Path(raw_scratch)
@@ -1415,11 +1579,14 @@ class StandardWorkflowContractTests(unittest.TestCase):
         self.assertIn("run_artifact.py", rustfs)
         self.assertIn("validate-dir", rustfs)
         self.assertIn("run_artifact.py", publication)
-        self.assertIn("write-result", publication)
+        self.assertIn("finalize-result", publication)
         self.assertIn("os.link(", helper)
         self.assertIn("O_NOFOLLOW", helper)
         self.assertIn("MAX_RESULT_BYTES = 16384", helper)
-        self.assertEqual(text().count("tests/distributed/run-publication.sh"), 1)
+        script = (ROOT / "tests" / "rustfs" / "run-ci-supervised.sh").read_text(
+            encoding="utf-8"
+        )
+        self.assertEqual(script.count("bash tests/distributed/run-publication.sh"), 1)
         self.assertEqual(job_names(text()), list(JOB_ORDER))
 
     def test_d05_h2_activation_evidence_runner_contract_and_failures(self) -> None:
@@ -1748,9 +1915,9 @@ class StandardWorkflowContractTests(unittest.TestCase):
             rustc.chmod(0o755)
             curl = bin_dir / "curl"
             curl.write_text(
-                "#!/usr/bin/env bash\n"
-                'out=""\nwhile [[ $# -gt 0 ]]; do if [[ "$1" == "--output" ]]; then out="$2"; shift 2; continue; fi; shift; done\n'
-                '[[ -n "$out" ]] && printf archive > "$out"\nexit 0\n',
+                f"#!{sys.executable}\n"
+                "import runpy, sys\n"
+                f"runpy.run_path({str(ROOT / 'tests' / 'qa' / 'etcd_fake_curl.py')!r}, run_name='__main__')\n",
                 encoding="utf-8",
             )
             curl.chmod(0o755)
@@ -2228,14 +2395,7 @@ fi
 exec "{sys.executable}" "$@"
 ''')
             stub("protoc", 'echo "libprotoc 31.1"\n')
-            stub("curl", r'''
-out=""
-while [[ $# -gt 0 ]]; do
-  if [[ "$1" == "--output" ]]; then out="$2"; shift 2; continue; fi
-  shift
-done
-printf 'archive' > "$out"
-''')
+            stub("curl", f'''exec "{sys.executable}" "{ROOT / 'tests' / 'qa' / 'etcd_fake_curl.py'}"''')
             stub("sha256sum", 'exit 0\n')
             stub("stat", r'''
 if [[ "$*" == *"-c %s"* ]]; then echo 25282039; else /usr/bin/stat "$@"; fi
@@ -2941,9 +3101,9 @@ chmod +x "$dir/etcd" "$dir/etcdctl"
             rustc.chmod(0o755)
             curl = bin_dir / "curl"
             curl.write_text(
-                "#!/usr/bin/env bash\n"
-                'out=""\nwhile [[ $# -gt 0 ]]; do if [[ "$1" == "--output" ]]; then out="$2"; shift 2; continue; fi; shift; done\n'
-                '[[ -n "$out" ]] && printf archive > "$out"\nexit 0\n',
+                f"#!{sys.executable}\n"
+                "import runpy, sys\n"
+                f"runpy.run_path({str(ROOT / 'tests' / 'qa' / 'etcd_fake_curl.py')!r}, run_name='__main__')\n",
                 encoding="utf-8",
             )
             curl.chmod(0o755)
@@ -3145,6 +3305,810 @@ chmod +x "$dir/etcd" "$dir/etcdctl"
             self.assertNotIn("SECRET-MARKER", persisted)
             self.assertIn("failed with status 42", failed.stderr)
             self.assertEqual(list(tmp.iterdir()), [])
+
+
+    def test_direct_ci_runner_proves_exact_native_selections(self) -> None:
+        mapping = {
+            ("quervant-objectstore", "pr13_s3_rustfs", ""): [
+                "s01_concurrent_if_absent_single_winner",
+                "s02_concurrent_if_match_single_winner",
+                "s03_read_after_write_exact_bytes",
+                "s04_exact_ranged_read",
+                "s08_existing_identical_and_different",
+                "s09_rejects_oversize_before_network",
+                "s10_unqualified_endpoint_fails_closed",
+                "s11_delete_is_idempotent",
+            ],
+            ("quervant-objectstore", "pr13_proxy_rustfs", ""): [
+                "h01_transparent_proxy_preserves_signed_cas_and_ranges",
+                "h02_truncated_ranged_response_is_a_typed_failure",
+                "h03_ranged_request_returning_200_is_rejected",
+                "h04_invalid_content_range_is_rejected",
+                "h06_transient_503_then_success",
+            ],
+            ("quervant-core", "pr13_remote", ""): [
+                "real::a3_r01_split_postings_rustfs_cold_reopen",
+                "real::rustfs_write_cold_open_query_and_restart",
+                "real::rustfs_ranged_segment_transfer_matches_whole",
+                "real::rustfs_stale_writer_cannot_overwrite_current",
+                "real::a5_r01_adaptive_postings_rustfs_cold_reopen",
+            ],
+            ("quervant-core", "pr13_oracle", ""): ["o01_o02_o03_o09_o10_real_rustfs"],
+            ("quervant-core", "pr13_oracle_geo", ""): ["o04_o05_o06_real_rustfs"],
+            ("quervant-core", "pr15g_a_rustfs", ""): [
+                "ga_i07_real_rustfs_cold_bootstrap_typed_sort_and_warm_reread"
+            ],
+            ("quervant-core", "pr15g_b_rustfs", ""): [
+                "gb_r01_real_rustfs_cold_bootstrap_selected_access",
+                "perf07a_rf01_real_rustfs_multi_hit_cold_and_warm_projection",
+                "perf07b_rf01_real_rustfs_lexical_cold_and_warm",
+                "perf07c_rf01_real_rustfs_effective_live_pit_mutations",
+                "perf07d_rf01_real_rustfs_demand_cold_and_pit",
+                "perf07e_rf01_real_rustfs_postings_detail_lifecycle",
+                "perf07f_rf01_real_rustfs_bounded_execution_lifecycle",
+                "perf07h_rf01_real_rustfs_sort_bound_lifecycle",
+            ],
+            ("quervant-core", "pr15g_c_rustfs", ""): [
+                "gc_r01_real_rustfs_cold_bootstrap_fused_query_and_warm_reuse"
+            ],
+            ("quervant-core", "pr15g_d_rustfs", ""): [
+                "gd_r01_real_rustfs_cold_bootstrap_miss_and_present"
+            ],
+            ("quervant-core", "perf06_b1_rustfs", ""): [
+                "b1_r01_cold_shared_ordinals_and_pit"
+            ],
+            ("quervant-core", "m1_batches", ""): [
+                "m1_v04_real_rustfs_batch_replay_and_generation_consistency"
+            ],
+            ("quervant-core", "pr15i_a_rustfs", ""): [
+                "r01_v3_cold_bootstrap_after_workspace_delete",
+                "r02_v3_batch_replay_after_restart",
+                "r03_v3_compaction_and_pit",
+                "r04_v3_missing_sidecar_fails_closed",
+            ],
+            ("quervant-core", "pr15i_b_rustfs", ""): [
+                "r01_v2_cold_bootstrap_after_workspace_delete",
+                "r02_v2_pit_and_compaction_across_generations",
+                "r03_withheld_segment_fails_closed",
+                "r04_failure_before_current_keeps_previous_generation",
+                "r05_uncached_reader_validates_remote_v2_segment",
+                "r06_repeated_cold_bootstrap_has_no_stale_certificate",
+            ],
+            ("quervant-core", "m2_patches", ""): [
+                "m2_v04_real_rustfs_patch_reopen_replay"
+            ],
+            ("quervant-core", "m3_delete_by_query", ""): [
+                "m3_t24_real_rustfs_delete_by_query_reopen_and_replay"
+            ],
+            ("quervant-core", "m5_mutation_qualification", ""): [
+                "m5_t43_real_rustfs_mutation_qualification"
+            ],
+            ("quervant-core", "pr13_remote_proxy", ""): [
+                "h06_segment_transient_503_is_retried",
+                "h07_persistent_503_exhausts_attempts",
+                "h10_cas_applied_response_dropped_reconciles",
+                "h11_cas_blocked_then_timeout_requires_recovery",
+                "h12_concurrent_stale_writers_one_winner",
+                "h08_nontransient_403_is_not_retried",
+                "h09_cancel_during_delayed_get_publishes_nothing",
+            ],
+            ("quervant-core", "pr13_crash_rustfs", "k0"): [
+                "k01_crash_after_segment_before_state",
+                "k02_crash_after_state_before_manifest",
+                "k03_crash_after_manifest_before_current",
+                "k04_crash_after_cas_before_ack",
+            ],
+            ("quervant-core", "pr13_crash_rustfs", "k05"): [
+                "k05_crash_during_partial_ranged_download"
+            ],
+        }
+        script_source = (ROOT / "tests" / "rustfs" / "run-ci-supervised.sh").read_text(
+            encoding="utf-8"
+        )
+        for cases in mapping.values():
+            for case in cases:
+                self.assertIn(case, script_source)
+
+        mapping_json = json.dumps({f"{pkg}|{target}|{flt}": cases for (pkg, target, flt), cases in mapping.items()})
+
+        def build_harness(base: Path) -> tuple[dict, Path, Path]:
+            base.mkdir(mode=0o700, parents=True, exist_ok=True)
+            bin_dir = base / "bin"
+            bin_dir.mkdir()
+            tmp = base / "tmp"
+            tmp.mkdir(mode=0o700)
+            real_python = subprocess.run(
+                ["python3", "-c", "import sys; print(sys.executable)"],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            ).stdout.strip()
+            real_bash = shutil.which("bash")
+            protoc = bin_dir / "protoc"
+            protoc.write_text(
+                f"#!{real_python}\n"
+                "import sys\n"
+                "if sys.argv[1:] == ['--version']:\n"
+                "    print('libprotoc 31.1')\n"
+                "raise SystemExit(0)\n",
+                encoding="utf-8",
+            )
+            protoc.chmod(0o755)
+            python_stub = bin_dir / "python3"
+            python_stub.write_text(
+                f"#!{real_python}\n"
+                "import os, sys\n"
+                "if sys.argv[1:2] == ['tests/etcd/protoc-path.py']:\n"
+                f"    print({str(protoc)!r})\n"
+                "    raise SystemExit(0)\n"
+                f"os.execv({real_python!r}, [{real_python!r}, *sys.argv[1:]])\n",
+                encoding="utf-8",
+            )
+            python_stub.chmod(0o755)
+            cargo_stub = bin_dir / "cargo"
+            cargo_stub.write_text(
+                f"#!{sys.executable}\n"
+                "import json, os, sys\n"
+                f"ROSTER = json.loads({mapping_json!r})\n"
+                "args = sys.argv[1:]\n"
+                "log = os.environ.get('QA_CARGO_LOG')\n"
+                "if log:\n"
+                "    with open(log, 'a', encoding='utf-8') as handle:\n"
+                "        handle.write(' '.join(args) + '\\n')\n"
+                "if args and args[0] == '--version':\n"
+                "    print('cargo 1.98.1 (stub)'); raise SystemExit(0)\n"
+                "if args and args[0] == 'fetch':\n"
+                "    raise SystemExit(0)\n"
+                "if '--no-run' in args:\n"
+                "    raise SystemExit(0)\n"
+                "before = args[:args.index('--')] if '--' in args else args\n"
+                "after = args[args.index('--') + 1:] if '--' in args else []\n"
+                "pkg = before[before.index('-p') + 1] if '-p' in before else ''\n"
+                "target = before[before.index('--test') + 1] if '--test' in before else ''\n"
+                "flt = ''\n"
+                "if '--test' in before:\n"
+                "    idx = before.index('--test') + 2\n"
+                "    if idx < len(before) and not before[idx].startswith('-'):\n"
+                "        flt = before[idx]\n"
+                "key = f'{pkg}|{target}|{flt}'\n"
+                "cases = list(ROSTER.get(key, []))\n"
+                "if not cases:\n"
+                "    print(f'unknown selection {key}', file=sys.stderr); raise SystemExit(64)\n"
+                "mutate = os.environ.get('QA_MUTATE_TARGET', '')\n"
+                "mode = os.environ.get('QA_MUTATE_MODE', '')\n"
+                "active = bool(mutate and mutate in (target, f'{target}:{flt}'))\n"
+                "if '--list' in after:\n"
+                "    listed = list(cases)\n"
+                "    if active and mode == 'discovery_zero': listed = []\n"
+                "    elif active and mode == 'discovery_omit': listed = listed[1:]\n"
+                "    elif active and mode == 'discovery_dup': listed = listed + [listed[0]]\n"
+                "    for name in listed:\n"
+                "        print(f'{name}: test')\n"
+                "    raise SystemExit(0)\n"
+                "if os.environ.get('QA_FAIL_TARGET') == (target if not flt else f'{target}:{flt}'):\n"
+                "    raise SystemExit(int(os.environ.get('QA_FAIL_STATUS', '42')))\n"
+                "if active and mode == 'exec_zero':\n"
+                "    print('test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out')\n"
+                "    raise SystemExit(0)\n"
+                "if active and mode == 'exec_ignored':\n"
+                "    print(f'test {cases[0]} ... ignored')\n"
+                "    print('test result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out')\n"
+                "    raise SystemExit(0)\n"
+                "executed = list(cases)\n"
+                "if active and mode == 'exec_omit': executed = executed[1:]\n"
+                "if active and mode == 'exec_dup': executed = executed + [executed[0]]\n"
+                "if active and mode == 'exec_extra': executed = executed + ['unexpected_extra_case']\n"
+                "for name in executed:\n"
+                "    print(f'test {name} ... ok')\n"
+                "if active and mode == 'exec_malformed_summary':\n"
+                "    print(f'test result: ok. {len(executed)} passed; 0 failed')\n"
+                "else:\n"
+                "    print(f'test result: ok. {len(executed)} passed; 0 failed; 0 ignored; 0 measured; 0 filtered out')\n"
+                "raise SystemExit(0)\n",
+                encoding="utf-8",
+            )
+            cargo_stub.chmod(0o755)
+            bash_stub = bin_dir / "bash"
+            bash_stub.write_text(
+                f"#!{real_python}\n"
+                "import json, os, sys\n"
+                "from pathlib import Path\n"
+                "args = sys.argv[1:]\n"
+                f"REAL_BASH = {real_bash!r}\n"
+                "if args and (args[0].endswith('tests/rustfs/run-d04.sh') or args[0].endswith('tests/distributed/run-publication.sh')):\n"
+                "    if args[0].endswith('tests/rustfs/run-d04.sh'):\n"
+                "        aux = args[args.index('--artifact-dir') + 1] if '--artifact-dir' in args else os.environ.get('QUERVANT_FIXTURE_STAGE_DIR', '')\n"
+                "        case_id = 'd04_delegated_case'\n"
+                "        source = 'tests/rustfs/run-d04.sh'\n"
+                "    else:\n"
+                "        aux = os.environ.get('QUERVANT_FIXTURE_STAGE_DIR', '')\n"
+                "        case_id = 'publication_delegated_case'\n"
+                "        source = 'tests/distributed/run-publication.sh'\n"
+                "    directory = Path(aux)\n"
+                "    mismatch = os.environ.get('QA_CHILD_MISMATCH', '')\n"
+                "    fail = os.environ.get('QA_CHILD_FAIL', '')\n"
+                "    outcome = 'PASS'; exit_code = 0; reason = 'PASSED'\n"
+                "    if mismatch == case_id:\n"
+                "        result = {'version':1,'outcome':'PASS','exit_code':0,'reason_code':'PASSED'}\n"
+                "        (directory / 'result.json').write_text(json.dumps(result,separators=(',',':'))+'\\n')\n"
+                "        os.chmod(directory / 'result.json', 0o600)\n"
+                "        raise SystemExit(7)\n"
+                "    if fail == case_id:\n"
+                "        outcome = 'UNKNOWN'; exit_code = 42; reason = 'CHILD_UNKNOWN'\n"
+                "    result = {'version':1,'outcome':outcome,'exit_code':exit_code,'reason_code':reason}\n"
+                "    rp = directory / 'result.json'\n"
+                "    rp.write_text(json.dumps(result,separators=(',',':'))+'\\n')\n"
+                "    os.chmod(rp, 0o600)\n"
+                "    cases = {'version':1,'cases':[{'id':case_id,'status':'PASS' if exit_code==0 else 'FAIL','error_code':'' if exit_code==0 else f'CHILD_EXIT_{exit_code}','source':source,'context':'oracle'}]}\n"
+                "    cp = directory / 'cases.json'\n"
+                "    cp.write_text(json.dumps(cases,separators=(',',':'))+'\\n')\n"
+                "    os.chmod(cp, 0o600)\n"
+                "    raise SystemExit(exit_code)\n"
+                "os.execv(REAL_BASH, [REAL_BASH, *args])\n",
+                encoding="utf-8",
+            )
+            bash_stub.chmod(0o755)
+            art = base / "artifact"
+            art.mkdir(mode=0o700)
+            os.chmod(art, 0o700)
+            log = base / "cargo.log"
+            env = isolated_runner_env()
+            env.pop("PROTOC", None)
+            env.update(
+                {
+                    "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+                    "TMPDIR": str(tmp),
+                    "RUNNER_TEMP": str(tmp),
+                    "CODEGRINDER_CHECK_ARTIFACT_DIR": str(art),
+                    "QA_CARGO_LOG": str(log),
+                }
+            )
+            return env, art, log
+
+        runner = ROOT / "tests" / "rustfs" / "run-ci-supervised.sh"
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            os.chmod(base, 0o700)
+            env, art, log = build_harness(base / "positive")
+            positive = subprocess.run(
+                ["bash", str(runner)],
+                cwd=ROOT,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            self.assertEqual(positive.returncode, 0, positive.stderr)
+            payload = json.loads((art / "result.json").read_text(encoding="utf-8"))
+            self.assertEqual(
+                set(payload), {"version", "outcome", "exit_code", "reason_code"}
+            )
+            self.assertEqual(payload["version"], 1)
+            self.assertEqual(payload["outcome"], "PASS")
+            self.assertEqual(payload["exit_code"], 0)
+            self.assertLessEqual((art / "result.json").stat().st_size, 16384)
+            cases = json.loads((art / "cases.json").read_text(encoding="utf-8"))["cases"]
+            self.assertLessEqual((art / "cases.json").stat().st_size, 65536)
+            ids = [case["id"] for case in cases]
+            self.assertEqual(len(ids), len(set(ids)), ids)
+            self.assertEqual(len(ids), 75, ids)
+            self.assertTrue(
+                all(case["status"] == "PASS" and case["error_code"] == "" for case in cases)
+            )
+            for index in range(1, 4):
+                self.assertEqual(
+                    ids.count(
+                        "m3_delete_by_query_"
+                        f"{index}::m3_t24_real_rustfs_delete_by_query_reopen_and_replay"
+                    ),
+                    1,
+                    ids,
+                )
+                self.assertEqual(
+                    ids.count(
+                        "m5_mutation_qualification_"
+                        f"{index}::m5_t43_real_rustfs_mutation_qualification"
+                    ),
+                    1,
+                    ids,
+                )
+            for index in range(1, 11):
+                self.assertEqual(
+                    ids.count(
+                        f"pr13_crash_k05_{index}::k05_crash_during_partial_ranged_download"
+                    ),
+                    1,
+                    ids,
+                )
+            self.assertEqual(
+                ids.count("pr13_crash_k0::k01_crash_after_segment_before_state"), 1, ids
+            )
+            for delegated_id in (
+                "d04_delegated_case",
+                "publication_delegated_case",
+                "delegated_d04_conditional",
+                "delegated_publication_authority",
+            ):
+                matches = [case for case in cases if case["id"] == delegated_id]
+                self.assertEqual(len(matches), 1, (delegated_id, cases))
+                self.assertEqual(matches[0]["status"], "PASS", (delegated_id, cases))
+            calls = log.read_text(encoding="utf-8").splitlines()
+            discovery = [call for call in calls if "--list --ignored" in call]
+            self.assertEqual(len(discovery), len(mapping), discovery)
+            # One discovery per stable selection while repeated executions are
+            # each proven separately.
+            direct_runs = [
+                call
+                for call in calls
+                if "--ignored --test-threads=1" in call and "--list" not in call
+            ]
+            self.assertEqual(len(direct_runs), 32, calls)
+            k05_runs = [
+                call for call in calls
+                if "--test pr13_crash_rustfs k05" in call and "--list" not in call
+            ]
+            self.assertEqual(len(k05_runs), 10, calls)
+            m3_runs = [
+                call for call in calls
+                if "--test m3_delete_by_query" in call and "--list" not in call
+            ]
+            self.assertEqual(len(m3_runs), 3, calls)
+            m5_runs = [
+                call for call in calls
+                if "--test m5_mutation_qualification" in call and "--list" not in call
+            ]
+            self.assertEqual(len(m5_runs), 3, calls)
+            self.assertEqual(list((base / "positive" / "tmp").iterdir()), [])
+
+            for mode in (
+                "discovery_zero",
+                "discovery_omit",
+                "discovery_dup",
+                "exec_zero",
+                "exec_omit",
+                "exec_dup",
+                "exec_ignored",
+                "exec_malformed_summary",
+                "exec_extra",
+            ):
+                with self.subTest(mode=mode):
+                    case_dir = base / mode
+                    case_dir.mkdir(mode=0o700)
+                    env_bad, art_bad, _log = build_harness(case_dir)
+                    env_bad["QA_MUTATE_TARGET"] = "pr13_s3_rustfs"
+                    env_bad["QA_MUTATE_MODE"] = mode
+                    result = subprocess.run(
+                        ["bash", str(runner)],
+                        cwd=ROOT,
+                        env=env_bad,
+                        capture_output=True,
+                        text=True,
+                        timeout=120,
+                    )
+                    self.assertEqual(result.returncode, 1, (mode, result.stderr))
+                    payload_bad = json.loads(
+                        (art_bad / "result.json").read_text(encoding="utf-8")
+                    )
+                    self.assertEqual(payload_bad["outcome"], "TEST_FAILURE", mode)
+                    self.assertEqual(payload_bad["exit_code"], 1, mode)
+                    self.assertNotEqual(payload_bad["reason_code"], "PASSED", mode)
+                    if (art_bad / "cases.json").exists():
+                        rows = json.loads(
+                            (art_bad / "cases.json").read_text(encoding="utf-8")
+                        )["cases"]
+                        self.assertFalse(
+                            any(
+                                row["id"] == "s01_concurrent_if_absent_single_winner"
+                                and row["status"] == "PASS"
+                                for row in rows
+                            ),
+                            (mode, rows),
+                        )
+
+            # A delegated child result that disagrees with its exit status is
+            # non-PASS and keeps the exit/result contract truthful.
+            mismatch_dir = base / "mismatch"
+            mismatch_dir.mkdir(mode=0o700)
+            env_mis, art_mis, _log = build_harness(mismatch_dir)
+            env_mis["QA_CHILD_MISMATCH"] = "d04_delegated_case"
+            mismatch = subprocess.run(
+                ["bash", str(runner)],
+                cwd=ROOT,
+                env=env_mis,
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            self.assertEqual(mismatch.returncode, 7, mismatch.stderr)
+            payload_mis = json.loads(
+                (art_mis / "result.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(payload_mis["outcome"], "UNKNOWN")
+            self.assertEqual(payload_mis["exit_code"], 7)
+            self.assertEqual(payload_mis["reason_code"], "CHILD_RESULT_MISMATCH")
+
+        # A disposable duplicate invocation label is refused before the second
+        # target is discovered or executed.
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            os.chmod(base, 0o700)
+            dup_root = base / "repo"
+            dup_tests = dup_root / "tests"
+            dup_runner_dir = dup_tests / "rustfs"
+            dup_runner_dir.mkdir(parents=True)
+            (dup_tests / "qa").symlink_to(ROOT / "tests" / "qa")
+            (dup_tests / "fixture").symlink_to(ROOT / "tests" / "fixture")
+            runner_source = runner.read_text(encoding="utf-8")
+            duplicate_call = (
+                "run_direct_case pr13_proxy_rustfs proxy_rustfs \\\n"
+                "  cargo test --locked -p quervant-objectstore --features s3 \\\n"
+                "  --test pr13_proxy_rustfs -- --ignored --test-threads=1"
+            )
+            replacement = duplicate_call.replace(
+                "run_direct_case pr13_proxy_rustfs proxy_rustfs",
+                "run_direct_case pr13_s3_rustfs proxy_rustfs",
+                1,
+            )
+            self.assertIn(duplicate_call, runner_source)
+            dup_runner = dup_runner_dir / "run-ci-supervised.sh"
+            dup_runner.write_text(
+                runner_source.replace(duplicate_call, replacement, 1),
+                encoding="utf-8",
+            )
+            env_dup, art_dup, log_dup = build_harness(base / "duplicate-label")
+            result = subprocess.run(
+                ["bash", str(dup_runner)],
+                cwd=ROOT,
+                env=env_dup,
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            self.assertEqual(result.returncode, 1, result.stderr)
+            payload_dup = json.loads(
+                (art_dup / "result.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(payload_dup["outcome"], "TEST_FAILURE")
+            self.assertEqual(payload_dup["exit_code"], 1)
+            self.assertEqual(payload_dup["reason_code"], "DUPLICATE_CASE_LABEL")
+            rows = json.loads(
+                (art_dup / "cases.json").read_text(encoding="utf-8")
+            )["cases"]
+            self.assertTrue(
+                any(
+                    row["id"] == "fixture_case_identity"
+                    and row["status"] == "FAIL"
+                    and row["error_code"] == "DUPLICATE_CASE_LABEL"
+                    for row in rows
+                ),
+                rows,
+            )
+            calls_dup = log_dup.read_text(encoding="utf-8").splitlines()
+            s3_runs = [
+                call
+                for call in calls_dup
+                if "--test pr13_s3_rustfs" in call and "--list" not in call
+            ]
+            self.assertEqual(len(s3_runs), 1, calls_dup)
+            self.assertFalse(
+                any("pr13_proxy_rustfs" in call for call in calls_dup),
+                calls_dup,
+            )
+
+        # A disposable invalid owned case log fallback never publishes PASS.
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            os.chmod(base, 0o700)
+            dup_root = base / "repo"
+            dup_tests = dup_root / "tests"
+            dup_runner_dir = dup_tests / "rustfs"
+            dup_runner_dir.mkdir(parents=True)
+            (dup_tests / "qa").symlink_to(ROOT / "tests" / "qa")
+            (dup_tests / "fixture").symlink_to(ROOT / "tests" / "fixture")
+            runner_source = runner.read_text(encoding="utf-8")
+            marker = "  local case_log_valid=0\n"
+            injection = (
+                "  local case_log_valid=0\n"
+                "  if [[ -s \"$case_log\" ]]; then\n"
+                "    local duplicated_case\n"
+                "    duplicated_case=\"$(head -n 1 \"$case_log\")\"\n"
+                "    printf '%s\\n' \"$duplicated_case\" >> \"$case_log\"\n"
+                "  fi\n"
+            )
+            self.assertEqual(runner_source.count(marker), 1)
+            dup_runner = dup_runner_dir / "run-ci-supervised.sh"
+            dup_runner.write_text(
+                runner_source.replace(marker, injection, 1),
+                encoding="utf-8",
+            )
+            env_log, art_log, _log_path = build_harness(base / "duplicate-owned-log")
+            result = subprocess.run(
+                ["bash", str(dup_runner)],
+                cwd=ROOT,
+                env=env_log,
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            self.assertEqual(result.returncode, 1, result.stderr)
+            payload_log = json.loads(
+                (art_log / "result.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(
+                payload_log,
+                {
+                    "version": 1,
+                    "outcome": "TEST_FAILURE",
+                    "exit_code": 1,
+                    "reason_code": "CASE_EVIDENCE_INVALID",
+                },
+            )
+            rows_log = json.loads(
+                (art_log / "cases.json").read_text(encoding="utf-8")
+            )["cases"]
+            self.assertEqual(len(rows_log), 77, rows_log)
+            ids_log = [row["id"] for row in rows_log]
+            self.assertEqual(len(ids_log), len(set(ids_log)))
+            recovered_rows = [
+                row for row in rows_log if row["id"].startswith("recovered.")
+            ]
+            self.assertEqual(len(recovered_rows), 1, rows_log)
+            self.assertEqual(recovered_rows[0]["status"], "PASS")
+            self.assertIn("original_id=", recovered_rows[0]["context"])
+            self.assertEqual(
+                (
+                    rows_log[-1]["id"],
+                    rows_log[-1]["status"],
+                    rows_log[-1]["error_code"],
+                    rows_log[-1]["source"],
+                ),
+                (
+                    "fixture_result",
+                    "FAIL",
+                    "CASE_EVIDENCE_INVALID",
+                    "tests/rustfs/run-ci-supervised.sh",
+                ),
+            )
+            self.assertLessEqual((art_log / "cases.json").stat().st_size, 65536)
+            self.assertEqual(list((base / "duplicate-owned-log" / "tmp").iterdir()), [])
+
+        # A disposable malformed row plus cleanup failure preserves the prior
+        # case rows and cleanup cause while adding the invalid diagnostic.
+        def disposable_ci_repo(case_base: Path, replace_cleanup: bool) -> Path:
+            repo = case_base / "repo"
+            tests_root = repo / "tests"
+            runner_dir = tests_root / "rustfs"
+            runner_dir.mkdir(parents=True)
+            (tests_root / "qa").symlink_to(ROOT / "tests" / "qa")
+            (tests_root / "fixture").symlink_to(ROOT / "tests" / "fixture")
+            source = runner.read_text(encoding="utf-8")
+            marker = "  local case_log_valid=0\n"
+            injection = (
+                "  local case_log_valid=0\n"
+                "  if [[ -s \"$case_log\" ]]; then\n"
+                "    printf 'malformed_ci_row\\tFAIL\\tbad-code\\t"
+                "tests/rustfs/run-ci-supervised.sh\\tSECRET-MARKER="
+                "ffffffffffffffffffffffffffffffffffff\\n' >> \"$case_log\"\n"
+                "  fi\n"
+            )
+            self.assertEqual(source.count(marker), 1)
+            source = source.replace(marker, injection, 1)
+            if replace_cleanup:
+                cleanup_line = "  fixture_cleanup || cleanup_status=$?\n"
+                self.assertEqual(source.count(cleanup_line), 1)
+                source = source.replace(
+                    cleanup_line,
+                    cleanup_line + "  cleanup_status=1\n",
+                    1,
+                )
+            target = runner_dir / "run-ci-supervised.sh"
+            target.write_text(source, encoding="utf-8")
+            return target
+
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            os.chmod(base, 0o700)
+            malformed_runner = disposable_ci_repo(base / "malformed", False)
+            env_mal, art_mal, _log_mal = build_harness(base / "malformed-env")
+            malformed = subprocess.run(
+                ["bash", str(malformed_runner)],
+                cwd=ROOT,
+                env=env_mal,
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            self.assertEqual(malformed.returncode, 1, malformed.stderr)
+            payload_mal = json.loads(
+                (art_mal / "result.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(payload_mal["outcome"], "TEST_FAILURE")
+            self.assertEqual(payload_mal["exit_code"], 1)
+            self.assertEqual(payload_mal["reason_code"], "CASE_EVIDENCE_INVALID")
+            rows_mal = json.loads(
+                (art_mal / "cases.json").read_text(encoding="utf-8")
+            )["cases"]
+            self.assertEqual(len(rows_mal), 76, rows_mal)
+            self.assertEqual(rows_mal[-1]["id"], "fixture_result")
+            self.assertEqual(rows_mal[-1]["error_code"], "CASE_EVIDENCE_INVALID")
+            self.assertIn("rejected=1", rows_mal[-1]["context"])
+            self.assertNotIn("SECRET-MARKER", malformed.stdout + malformed.stderr)
+            for path in art_mal.iterdir():
+                self.assertNotIn(
+                    "SECRET-MARKER", path.read_text(encoding="utf-8")
+                )
+            self.assertEqual(list((base / "malformed-env" / "tmp").iterdir()), [])
+
+            cleanup_runner = disposable_ci_repo(base / "cleanup", True)
+            env_clean, art_clean, _log_clean = build_harness(base / "cleanup-env")
+            cleaned = subprocess.run(
+                ["bash", str(cleanup_runner)],
+                cwd=ROOT,
+                env=env_clean,
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            self.assertEqual(cleaned.returncode, 2, cleaned.stderr)
+            payload_clean = json.loads(
+                (art_clean / "result.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(payload_clean["outcome"], "ENVIRONMENT_FAILURE")
+            self.assertEqual(payload_clean["exit_code"], 2)
+            self.assertEqual(payload_clean["reason_code"], "CLEANUP_FAILED")
+            rows_clean = json.loads(
+                (art_clean / "cases.json").read_text(encoding="utf-8")
+            )["cases"]
+            by_id_clean = {row["id"]: row for row in rows_clean}
+            self.assertEqual(
+                by_id_clean["fixture_cleanup"]["error_code"], "CLEANUP_FAILED"
+            )
+            self.assertEqual(
+                by_id_clean["fixture_result"]["error_code"],
+                "CASE_EVIDENCE_INVALID",
+            )
+            self.assertTrue(
+                any(
+                    row["status"] == "PASS" and not row["id"].startswith("fixture_")
+                    for row in rows_clean
+                ),
+                rows_clean,
+            )
+            self.assertEqual(list((base / "cleanup-env" / "tmp").iterdir()), [])
+
+        # A disposable over-bound owned log publishes BOUND with an explicit
+        # omitted lower bound instead of losing the validated rows.
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            os.chmod(base, 0o700)
+            over_repo = base / "repo"
+            tests_root = over_repo / "tests"
+            runner_dir = tests_root / "rustfs"
+            runner_dir.mkdir(parents=True)
+            (tests_root / "qa").symlink_to(ROOT / "tests" / "qa")
+            (tests_root / "fixture").symlink_to(ROOT / "tests" / "fixture")
+            source = runner.read_text(encoding="utf-8")
+            marker = "  local case_log_valid=0\n"
+            injection = (
+                "  local case_log_valid=0\n"
+                "  if [[ -s \"$case_log\" ]]; then\n"
+                "    head -c 70000 /dev/zero | tr '\\0' 'z' >> \"$case_log\"\n"
+                "    printf '\\n' >> \"$case_log\"\n"
+                "  fi\n"
+            )
+            self.assertEqual(source.count(marker), 1)
+            over_runner = runner_dir / "run-ci-supervised.sh"
+            over_runner.write_text(source.replace(marker, injection, 1), encoding="utf-8")
+            env_over, art_over, _log_over = build_harness(base / "over-env")
+            over = subprocess.run(
+                ["bash", str(over_runner)],
+                cwd=ROOT,
+                env=env_over,
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            self.assertEqual(over.returncode, 1, over.stderr)
+            payload_over = json.loads(
+                (art_over / "result.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(payload_over["outcome"], "TEST_FAILURE")
+            self.assertEqual(payload_over["exit_code"], 1)
+            self.assertEqual(payload_over["reason_code"], "CASE_EVIDENCE_BOUND")
+            rows_over = json.loads(
+                (art_over / "cases.json").read_text(encoding="utf-8")
+            )["cases"]
+            self.assertLessEqual(len(rows_over), 512)
+            self.assertLessEqual((art_over / "cases.json").stat().st_size, 65536)
+            self.assertEqual(rows_over[-1]["id"], "fixture_result")
+            self.assertEqual(rows_over[-1]["error_code"], "CASE_EVIDENCE_BOUND")
+            self.assertIn("omitted_at_least=", rows_over[-1]["context"])
+            self.assertEqual(list((base / "over-env" / "tmp").iterdir()), [])
+
+        # A disposable failed owned-case unlink at the CI finalizer publishes
+        # no PASS, preserves the native PASS rows, and leaves safe cleanup
+        # evidence while the residual private file stays untouched.
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            os.chmod(base, 0o700)
+            fault_repo = base / "repo"
+            fault_tests = fault_repo / "tests"
+            fault_runner_dir = fault_tests / "rustfs"
+            fault_runner_dir.mkdir(parents=True)
+            qa_dir = fault_tests / "qa"
+            qa_dir.mkdir(mode=0o700)
+            for child in (ROOT / "tests" / "qa").iterdir():
+                if child.name == "run_artifact.py":
+                    continue
+                (qa_dir / child.name).symlink_to(child)
+            helper_source = (
+                ROOT / "tests" / "qa" / "run_artifact.py"
+            ).read_text(encoding="utf-8")
+            helper_marker = "            os.unlink(name, dir_fd=dir_fd)\n"
+            self.assertEqual(helper_source.count(helper_marker), 1)
+            helper_fault = (
+                "            if \"quervant-ci-cases.\" in name:\n"
+                "                raise OSError(\"injected owned case unlink failure\")\n"
+                "            os.unlink(name, dir_fd=dir_fd)\n"
+            )
+            (qa_dir / "run_artifact.py").write_text(
+                helper_source.replace(helper_marker, helper_fault, 1),
+                encoding="utf-8",
+            )
+            (fault_tests / "fixture").symlink_to(ROOT / "tests" / "fixture")
+            fault_runner = fault_runner_dir / "run-ci-supervised.sh"
+            fault_runner.write_text(
+                runner.read_text(encoding="utf-8"), encoding="utf-8"
+            )
+            fault_runner.chmod(0o755)
+            env_fault, art_fault, _log_fault = build_harness(
+                base / "unlink-fault-env"
+            )
+            failed = subprocess.run(
+                ["bash", str(fault_runner)],
+                cwd=ROOT,
+                env=env_fault,
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            self.assertEqual(failed.returncode, 2, failed.stderr)
+            payload_fault = json.loads(
+                (art_fault / "result.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(payload_fault["outcome"], "ENVIRONMENT_FAILURE")
+            self.assertEqual(payload_fault["exit_code"], 2)
+            self.assertEqual(payload_fault["reason_code"], "CLEANUP_FAILED")
+            rows_fault = json.loads(
+                (art_fault / "cases.json").read_text(encoding="utf-8")
+            )["cases"]
+            by_id_fault = {row["id"]: row for row in rows_fault}
+            self.assertEqual(
+                by_id_fault["fixture_cleanup"]["error_code"],
+                "CLEANUP_FAILED",
+            )
+            self.assertFalse(
+                any(
+                    row["error_code"]
+                    in ("CASE_EVIDENCE_INVALID", "CASE_EVIDENCE_BOUND")
+                    for row in rows_fault
+                ),
+                rows_fault,
+            )
+            self.assertTrue(
+                any(
+                    row["id"] != "fixture_cleanup" and row["status"] == "PASS"
+                    for row in rows_fault
+                ),
+                rows_fault,
+            )
+            residual = [
+                path
+                for path in (base / "unlink-fault-env" / "tmp").iterdir()
+                if "quervant-ci-cases." in path.name
+            ]
+            self.assertEqual(len(residual), 1)
+            self.assertTrue(residual[0].is_file())
 
 
 

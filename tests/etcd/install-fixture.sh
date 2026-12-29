@@ -11,6 +11,9 @@ URL="https://github.com/etcd-io/etcd/releases/download/v${VERSION}/${ARCHIVE}"
 SHA256="5c6365e03d0c81f605458f3f9a115f6daaebca08d1fb42d3ab0f1a38fd30909c"
 SIZE="25282039"
 DIRNAME="etcd-v${VERSION}-linux-amd64"
+MAX_FILE_BYTES="67108864"
+MAX_AGGREGATE_BYTES="268435456"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 fail() {
   printf 'install-fixture: %s\n' "$1" >&2
@@ -28,7 +31,7 @@ esac
 [ "$(uname -s)" = "Linux" ] || fail "only Linux x86_64 is qualified"
 [ "$(uname -m)" = "x86_64" ] || fail "only Linux x86_64 is qualified"
 
-for tool in curl sha256sum tar stat id ls; do
+for tool in curl sha256sum stat id ls python3; do
   command -v "$tool" >/dev/null 2>&1 || fail "missing required tool: $tool"
 done
 
@@ -39,19 +42,31 @@ done
 [ -z "$(ls -A "$dest")" ] || fail "destination must be empty"
 
 archive="$dest/$ARCHIVE"
+published=0
+cleanup_failed_install() {
+  if [ "$published" -eq 0 ]; then
+    rm -f -- "$archive" 2>/dev/null || true
+    rm -rf -- "$dest/$DIRNAME" 2>/dev/null || true
+  fi
+}
+trap cleanup_failed_install EXIT
 
-curl --fail --location --proto '=https' \
-  --connect-timeout 10 --max-time 120 \
-  --output "$archive" "$URL" || fail "download failed"
-
-actual_size="$(stat -c %s "$archive")"
-[ "$actual_size" = "$SIZE" ] || fail "size mismatch: $actual_size != $SIZE"
-
-printf '%s  %s\n' "$SHA256" "$archive" | sha256sum --check --strict --status \
-  || fail "sha256 mismatch"
-
-tar -xzf "$archive" -C "$dest" "$DIRNAME/etcd" "$DIRNAME/etcdctl" \
-  || fail "extraction failed"
+helper="${SCRIPT_DIR}/install_fixture.py"
+if [ ! -f "$helper" ] && [ -f "$PWD/tests/etcd/install_fixture.py" ]; then
+  helper="$PWD/tests/etcd/install_fixture.py"
+fi
+python3 "$helper" \
+  --dest "$dest" \
+  --archive-name "$ARCHIVE" \
+  --dirname "$DIRNAME" \
+  --url "$URL" \
+  --sha256 "$SHA256" \
+  --size "$SIZE" \
+  --max-time 120 \
+  --max-archive-bytes "$SIZE" \
+  --max-file-bytes "$MAX_FILE_BYTES" \
+  --max-aggregate-bytes "$MAX_AGGREGATE_BYTES" \
+  || fail "bounded download or extraction failed"
 
 etcd_bin="$dest/$DIRNAME/etcd"
 etcdctl_bin="$dest/$DIRNAME/etcdctl"
@@ -70,6 +85,8 @@ etcdctl_version_output="$("$etcdctl_bin" version)" || fail "etcdctl version comm
 grep -Fxq "etcdctl version: ${VERSION}" <<< "$etcdctl_version_output" \
   || fail "unexpected etcdctl version"
 
+published=1
+trap - EXIT
 printf 'etcd_bin=%s\n' "$etcd_bin"
 printf 'etcdctl_bin=%s\n' "$etcdctl_bin"
 printf 'archive_sha256=%s\n' "$SHA256"

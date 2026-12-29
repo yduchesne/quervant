@@ -5,10 +5,12 @@
 # Runs the D04-A conditional-update suite and the D04-B provider-enforced
 # credential-isolation suite against a complete externally supplied
 # QUERVANT_RUSTFS_* configuration without owning or deleting that service.
-# Otherwise starts the existing digest-pinned RustFS 1.0.7 compose fixture
-# under a unique project, exports disposable root credentials and removes only
-# its own project/volume. Missing infrastructure or a failed test is a non-zero
-# failure, never a SKIP-success.
+# Otherwise the current default owned mode uses the D06-PRE-A0 supervised
+# read-only RustFS provider and capped worker; the legacy opt-in mode
+# (QUERVANT_FIXTURE_LEGACY_EXTERNAL=1) preserves the digest-pinned RustFS 1.0.7
+# compose fixture under a unique project with only its own project/volume
+# removed. Missing infrastructure or a failed test is a non-zero failure,
+# never a SKIP-success.
 #
 # The complete run additionally executes the D04-F core external-publication
 # preparation suite, the D04-G1 durable publication metadata suite and the
@@ -40,6 +42,15 @@ set -euo pipefail
 readonly SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 readonly REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 readonly COMPOSE_FILE="${SCRIPT_DIR}/compose.yaml"
+if [[ "${QUERVANT_FIXTURE_LEGACY_EXTERNAL:-0}" != "1" && -z "${QUERVANT_FIXTURE_ACTIVE:-}" ]]; then
+  supplied_marker=0
+  for supplied_var in QUERVANT_RUSTFS_ENDPOINT QUERVANT_RUSTFS_REGION QUERVANT_RUSTFS_BUCKET QUERVANT_RUSTFS_ACCESS_KEY QUERVANT_RUSTFS_SECRET_KEY RUSTFS_ACCESS_KEY RUSTFS_SECRET_KEY; do
+    if [[ -n "${!supplied_var:-}" ]]; then supplied_marker=1; fi
+  done
+  exec env QUERVANT_FIXTURE_EXTERNAL_SUPPLIED="$supplied_marker" \
+    python3 "${REPO_ROOT}/tests/fixture/supervisor.py" exec --profile rustfs -- \
+    bash "${BASH_SOURCE[0]}" "$@"
+fi
 readonly CONDITIONAL_TARGET="d04_conditional_rustfs"
 readonly PUBLICATION_TARGET="publication_etcd_rustfs"
 # D04-G2 real cases live inside the crate: the sealed publication caller can only
@@ -300,11 +311,35 @@ readonly IAM_FILTER="r06_iam_administration_denied"
 readonly BYPASS_FILTER="r07_bypass_routes_denied"
 
 log() { printf '[rustfs-d04] %s\n' "$*"; }
+fixture_supervised=0
+fixture_env_file=""
+fixture_owner_token=""
+fixture_provider_reused=0
+fixture_phase() {
+  local label="$1"
+  if [[ "${fixture_supervised:-0}" != "1" ]]; then
+    return 0
+  fi
+  python3 "${REPO_ROOT}/tests/fixture/supervisor.py" phase \
+    --capability "${QUERVANT_FIXTURE_CAPABILITY}" --label "$label"
+}
+fixture_guarded_command() {
+  if [[ "${fixture_supervised:-0}" == "1" ]]; then
+    python3 "${REPO_ROOT}/tests/fixture/supervisor.py" guarded \
+      --capability "${QUERVANT_FIXTURE_CAPABILITY}" -- "$@"
+  else
+    "$@"
+  fi
+}
 result_outcome="UNSET"
 result_reason="UNSET"
 result_exit=0
 case_log=""
+case_log_identity=""
+recovered_case_log=""
+recovered_case_log_identity=""
 capture_file=""
+capture_file_identity=""
 capture_output=""
 capture_child_status=0
 capture_filter_failed=0
@@ -314,16 +349,31 @@ discovered_target_key=""
 discovered_target_listing=""
 artifact_dir=""
 standalone_artifact_dir=""
+standalone_artifact_identity=""
 readiness_config=""
+readiness_config_identity=""
 owned_project=0
 runtime=""
 project=""
+case_log_overflow=0
+setup_failure_code=""
+setup_cleanup_failed=0
+readonly CASE_LOG_MAX_BYTES=65536
+readonly CAPTURE_MAX_BYTES=1048576
 
 record_case() {
   local case_id="$1" status="$2" error_code="${3:-}" source="$4" context="${5:-}"
   [[ -n "$case_log" ]] || return 0
-  printf '%s\t%s\t%s\t%s\t%s\n' \
-    "$case_id" "$status" "$error_code" "$source" "$context" >> "$case_log"
+  local line existing
+  line="$(printf '%s\t%s\t%s\t%s\t%s\n' \
+    "$case_id" "$status" "$error_code" "$source" "$context")"
+  existing="$(wc -c < "$case_log" 2>/dev/null || printf '65536')"
+  if [[ "$existing" =~ ^[0-9]+$ ]] && (( existing + ${#line} > CASE_LOG_MAX_BYTES )); then
+    case_log_overflow=1
+    printf '[rustfs-d04] ERROR: private case evidence exceeds its byte bound\n' >&2
+    return 0
+  fi
+  printf '%s\n' "$line" >> "$case_log"
 }
 result_failure() {
   local kind="$1" reason="$2" code="$3"
@@ -388,23 +438,104 @@ pass_exit() {
   result_exit=0
   exit 0
 }
-cleanup_artifact_temp() {
-  if [[ -n "$case_log" ]]; then
-    rm -f -- "$case_log" || true
+setup_allocation_failed() {
+  local code="$1" message="$2" status="${3:-1}"
+  setup_failure_code="$code"
+  printf '[rustfs-d04] ERROR: %s\n' "$message" >&2
+  if ! [[ "$status" =~ ^[0-9]+$ ]] || [[ "$status" -lt 1 || "$status" -gt 123 ]]; then
+    result_outcome="UNSET"
+    result_reason="UNSET"
+    result_exit=0
+    exit "${status:-1}"
   fi
-  if [[ -n "$capture_file" ]]; then
-    rm -f -- "$capture_file" || true
-  fi
-  if [[ -n "$standalone_artifact_dir" ]]; then
-    rm -rf -- "$standalone_artifact_dir" || true
-  fi
+  result_outcome="ENVIRONMENT_FAILURE"
+  result_reason="$code"
+  result_exit=2
+  exit 2
 }
+setup_identity_failed() {
+  local code="$1" outcome="$2" reason="$3" exit_code="$4" message="$5"
+  setup_failure_code="$code"
+  setup_cleanup_failed=1
+  printf '[rustfs-d04] ERROR: %s\n' "$message" >&2
+  result_outcome="$outcome"
+  result_reason="$reason"
+  result_exit="$exit_code"
+  exit "$exit_code"
+}
+remove_owned_temp_file() {
+  local path="$1" identity="$2"
+  [[ -n "$path" && -n "$identity" ]] || return 0
+  python3 "${REPO_ROOT}/tests/qa/run_artifact.py" remove-owned \
+    --path "$path" --identity "$identity"
+}
+remove_owned_temp_dir() {
+  local path="$1" identity="$2"
+  [[ -n "$path" && -n "$identity" ]] || return 0
+  python3 "${REPO_ROOT}/tests/qa/run_artifact.py" remove-owned-directory \
+    --path "$path" --identity "$identity"
+}
+cleanup_artifact_temp() {
+  local status=0
+  if [[ -n "$capture_file" && -n "$capture_file_identity" ]]; then
+    remove_owned_temp_file "$capture_file" "$capture_file_identity" || status=1
+  fi
+  if [[ -n "$recovered_case_log" && -n "$recovered_case_log_identity" ]]; then
+    remove_owned_temp_file "$recovered_case_log" "$recovered_case_log_identity" || status=1
+  fi
+  if [[ -n "$case_log" && -n "$case_log_identity" ]]; then
+    remove_owned_temp_file "$case_log" "$case_log_identity" || status=1
+  fi
+  if [[ -n "$standalone_artifact_dir" && -n "$standalone_artifact_identity" ]]; then
+    remove_owned_temp_dir "$standalone_artifact_dir" "$standalone_artifact_identity" || status=1
+  fi
+  return "$status"
+}
+cleanup() {
+  local cleanup_status=0
+  if [[ -n "$readiness_config" && -n "$readiness_config_identity" ]]; then
+    remove_owned_temp_file "$readiness_config" "$readiness_config_identity" || cleanup_status=1
+  fi
+  if [[ "$fixture_supervised" == "1" ]]; then
+    if [[ -n "$fixture_owner_token" ]]; then
+      if ! python3 "${REPO_ROOT}/tests/fixture/supervisor.py" stop \
+        --capability "${QUERVANT_FIXTURE_CAPABILITY}" --owner-token "$fixture_owner_token"; then
+        cleanup_status=1
+      fi
+    fi
+    if [[ -n "$fixture_env_file" ]]; then
+      rm -f "${fixture_env_file}" || cleanup_status=1
+      [[ ! -e "${fixture_env_file}" && ! -L "${fixture_env_file}" ]] || cleanup_status=1
+    fi
+    if [[ "${fixture_provider_reused:-0}" != "1" ]]; then
+      if ! python3 "${REPO_ROOT}/tests/fixture/supervisor.py" verify-cleanup \
+        --capability "${QUERVANT_FIXTURE_CAPABILITY}"; then
+        cleanup_status=1
+      fi
+    fi
+  elif [[ "$owned_project" == "1" && -n "$runtime" && -n "$project" ]]; then
+    log "stopping and removing only the owned RustFS project ${project}"
+    if ! "$runtime" compose -p "$project" -f "$COMPOSE_FILE" down -v --remove-orphans >/dev/null 2>&1; then
+      printf '[rustfs-d04] ERROR: owned RustFS fixture teardown failed\n' >&2
+      cleanup_status=1
+    fi
+  fi
+  return "$cleanup_status"
+}
+# cleanup is invoked from finish_exit (sanitized result protocol)
 finish_exit() {
   local status=$?
   trap - EXIT
   set +e
+  local cleanup_status=0
   if declare -F cleanup >/dev/null 2>&1; then
-    cleanup
+    cleanup || cleanup_status=$?
+  fi
+  if [[ -n "$capture_file" && -n "$capture_file_identity" ]]; then
+    remove_owned_temp_file "$capture_file" "$capture_file_identity" || cleanup_status=1
+  fi
+  if [[ "${setup_cleanup_failed:-0}" -ne 0 ]]; then
+    cleanup_status=1
   fi
   local outcome="${result_outcome:-UNSET}"
   local reason="${result_reason:-UNSET}"
@@ -435,30 +566,133 @@ finish_exit() {
     reason="ABNORMAL_RUNNER_EXIT"
     exit_code=3
   fi
-  local write_status=0
-  if [[ -s "$case_log" ]]; then
-    python3 "${REPO_ROOT}/tests/qa/run_artifact.py" write-result \
-      --dir "$artifact_dir" --outcome "$outcome" --exit-code "$exit_code" \
-      --reason-code "$reason" --cases "$case_log" || write_status=$?
-  else
-    python3 "${REPO_ROOT}/tests/qa/run_artifact.py" write-result \
-      --dir "$artifact_dir" --outcome "$outcome" --exit-code "$exit_code" \
-      --reason-code "$reason" || write_status=$?
-  fi
-  if [[ "$write_status" -ne 0 ]]; then
-    printf '[rustfs-d04] ERROR: failed to write sanitized result artifact\n' >&2
-    if [[ "$exit_code" -eq 0 ]]; then
-      exit_code=1
+  local cleanup_row_recorded=0
+  if [[ "$cleanup_status" -ne 0 ]]; then
+    if [[ -n "$case_log" && -n "$case_log_identity" ]]; then
+      record_case "fixture_cleanup" FAIL "CLEANUP_FAILED" "tests/rustfs/run-d04.sh" "owned fixture cleanup or removal verification failed"
+      cleanup_row_recorded=1
+    fi
+    printf '[rustfs-d04] ERROR: owned fixture cleanup or removal verification failed\n' >&2
+    if [[ "$outcome" == "PASS" ]]; then
+      outcome="ENVIRONMENT_FAILURE"
+      reason="CLEANUP_FAILED"
+      exit_code=2
     fi
   fi
-  cleanup_artifact_temp
-  exit "$exit_code"
+  if [[ -z "$artifact_dir" ]]; then
+    if [[ "$cleanup_status" -ne 0 ]]; then
+      printf '[rustfs-d04] ERROR: owned setup cleanup uncertain; residual may remain\n' >&2
+    fi
+    if [[ "$outcome" == "PASS" ]]; then
+      exit 1
+    fi
+    if [[ "$exit_code" -ge 1 && "$exit_code" -le 123 ]]; then
+      exit "$exit_code"
+    fi
+    exit 2
+  fi
+  if [[ "$case_log_overflow" -ne 0 && "$outcome" == "PASS" ]]; then
+    outcome="TEST_FAILURE"
+    reason="CASE_EVIDENCE_BOUND"
+    exit_code=1
+  fi
+  local cases_file=""
+  local case_log_valid=0
+  if [[ -n "$case_log" && -n "$case_log_identity" && -s "$case_log" ]]; then
+    if [[ "$case_log_overflow" -eq 0 ]]; then
+      if [[ "$outcome" == "PASS" ]]; then
+        if python3 "${REPO_ROOT}/tests/qa/run_artifact.py" validate-cases --file "$case_log" --require-pass >/dev/null 2>&1; then
+          case_log_valid=1
+        fi
+      elif python3 "${REPO_ROOT}/tests/qa/run_artifact.py" validate-cases --file "$case_log" >/dev/null 2>&1; then
+        case_log_valid=1
+      fi
+    fi
+  elif [[ -n "$case_log" && -n "$case_log_identity" && "$outcome" != "PASS" && "$case_log_overflow" -eq 0 && -e "$case_log" ]]; then
+    case_log_valid=1
+  fi
+  if [[ "$case_log_valid" -eq 1 ]]; then
+    cases_file="$case_log"
+  elif [[ -n "$setup_failure_code" || "${setup_cleanup_failed:-0}" -ne 0 ]]; then
+    cases_file=""
+  else
+    printf '%s\n' "[rustfs-d04] ERROR:: owned case evidence is missing or invalid" >&2
+    local recovery_code=""
+    local recovery_status=0
+    if [[ -n "$case_log" && -n "$case_log_identity" ]]; then
+      if recovered_case_log="$(umask 077 && mktemp "${TMPDIR:-/tmp}/quervant-d04-recovered.XXXXXX")"; then
+        if ! chmod 600 "$recovered_case_log" \
+          || ! recovered_case_log_identity="$(python3 "${REPO_ROOT}/tests/qa/run_artifact.py" record-identity --path "$recovered_case_log")"; then
+          recovered_case_log_identity=""
+          cleanup_status=1
+          setup_cleanup_failed=1
+          printf '[rustfs-d04] ERROR: could not record recovered case evidence identity\n' >&2
+        fi
+      else
+        recovered_case_log=""
+      fi
+    fi
+    if [[ -n "$case_log" && -n "$case_log_identity" && -n "$recovered_case_log" && -n "$recovered_case_log_identity" ]]; then
+      local -a recovery_args=(recover-cases --file "$case_log" --output "$recovered_case_log" --source tests/rustfs/run-d04.sh)
+      if [[ "$case_log_overflow" -ne 0 ]]; then
+        recovery_args+=(--overflow)
+      fi
+      recovery_code="$(python3 "${REPO_ROOT}/tests/qa/run_artifact.py" "${recovery_args[@]}")" || recovery_status=$?
+    else
+      recovery_status=2
+    fi
+    if [[ "$recovery_status" -eq 0 && ( "$recovery_code" == "CASE_EVIDENCE_BOUND" || "$recovery_code" == "CASE_EVIDENCE_INVALID" ) ]]; then
+      cases_file="$recovered_case_log"
+      if [[ "$outcome" == "PASS" ]]; then
+        outcome="TEST_FAILURE"
+        reason="$recovery_code"
+        exit_code=1
+      fi
+    else
+      printf '[rustfs-d04] ERROR:: owned case evidence recovery failed; retaining established result\n' >&2
+      cases_file=""
+      if [[ "$outcome" == "PASS" ]]; then
+        outcome="TEST_FAILURE"
+        reason="CASE_EVIDENCE_INVALID"
+        exit_code=1
+      fi
+    fi
+  fi
+  local -a finalize_args=(
+    finalize-result
+    --dir "$artifact_dir"
+    --outcome "$outcome"
+    --exit-code "$exit_code"
+    --reason-code "$reason"
+    --source tests/rustfs/run-d04.sh
+  )
+  if [[ -n "$standalone_artifact_dir" ]]; then
+    finalize_args+=(--standalone-dir "$standalone_artifact_dir" --standalone-identity "$standalone_artifact_identity")
+  fi
+  if [[ -n "$cases_file" && -s "$cases_file" ]]; then
+    finalize_args+=(--cases-file "$cases_file")
+  fi
+  if [[ -n "$case_log" && -n "$case_log_identity" ]]; then
+    finalize_args+=(--owned-file "$case_log" "$case_log_identity")
+  fi
+  if [[ -n "$recovered_case_log" && -n "$recovered_case_log_identity" ]]; then
+    finalize_args+=(--owned-file "$recovered_case_log" "$recovered_case_log_identity")
+  fi
+  if [[ -n "$setup_failure_code" ]]; then
+    finalize_args+=(--setup-failure "$setup_failure_code")
+  fi
+  if [[ "$cleanup_status" -ne 0 && "$cleanup_row_recorded" -eq 0 ]]; then
+    finalize_args+=(--cleanup-failure)
+  fi
+  local finalize_status=0
+  python3 "${REPO_ROOT}/tests/qa/run_artifact.py" "${finalize_args[@]}" || finalize_status=$?
+  exit "$finalize_status"
 }
 run_sanitized() {
   local -a pipeline_status
   local child_status filter_status
   set +e
-  "$@" 2>&1 | python3 "${REPO_ROOT}/tests/qa/run_artifact.py" filter-output
+  fixture_guarded_command "$@" 2>&1 | python3 "${REPO_ROOT}/tests/qa/run_artifact.py" filter-output
   pipeline_status=("${PIPESTATUS[@]}")
   set -e
   child_status="${pipeline_status[0]:-1}"
@@ -467,25 +701,35 @@ run_sanitized() {
     unknown_fail OUTPUT_FILTER_FAILED 3 \
       "sanitized output filter failed (status ${filter_status})"
   fi
+  if [[ "$child_status" -eq 122 ]]; then
+    RESULT_REASON=ADMISSION_CLOSED env_fail "fixture admission closed before command launch"
+  fi
   return "$child_status"
 }
 run_sanitized_capture() {
   local -a pipeline_status
   local filter_status
-  : > "$capture_file"
   set +e
-  "$@" 2>&1 | python3 "${REPO_ROOT}/tests/qa/run_artifact.py" filter-output > "$capture_file"
+  fixture_guarded_command "$@" 2>&1 | python3 "${REPO_ROOT}/tests/qa/run_artifact.py" filter-output \
+    --capture "$capture_file" --max-bytes "$CAPTURE_MAX_BYTES"
   pipeline_status=("${PIPESTATUS[@]}")
   set -e
   capture_child_status="${pipeline_status[0]:-1}"
   filter_status="${pipeline_status[1]:-1}"
-  capture_output="$(<"$capture_file")"
+  if [[ -f "$capture_file" ]]; then
+    capture_output="$(<"$capture_file")"
+  else
+    capture_output=""
+  fi
   if [[ "$filter_status" -ne 0 ]]; then
     capture_filter_failed=1
     printf '[rustfs-d04] ERROR: sanitized output filter failed (status %s)\n' "$filter_status" >&2
     return 1
   fi
   capture_filter_failed=0
+  if [[ "$capture_child_status" -eq 122 ]]; then
+    RESULT_REASON=ADMISSION_CLOSED env_fail "fixture admission closed before command launch"
+  fi
   return "$capture_child_status"
 }
 # Validate a successful sanitized Cargo test capture against the exact selected
@@ -684,18 +928,6 @@ validate_successful_test_proof() {
   fi
 }
 
-if ! case_log="$(umask 077 && mktemp "${TMPDIR:-/tmp}/quervant-d04-cases.XXXXXX")"; then
-  printf '[rustfs-d04] ERROR: could not create private case evidence file\n' >&2
-  exit 2
-fi
-chmod 600 "$case_log" || true
-if ! capture_file="$(umask 077 && mktemp "${TMPDIR:-/tmp}/quervant-d04-capture.XXXXXX")"; then
-  cleanup_artifact_temp
-  printf '[rustfs-d04] ERROR: could not create private sanitized capture file\n' >&2
-  exit 2
-fi
-chmod 600 "$capture_file" || true
-
 mode="full"
 mode_selected=0
 child_artifact_arg=""
@@ -773,32 +1005,85 @@ while [[ "$#" -gt 0 ]]; do
       ;;
   esac
 done
-if [[ -n "${CODEGRINDER_CHECK_ARTIFACT_DIR:-}" ]]; then
+if [[ -n "${QUERVANT_FIXTURE_ACTIVE:-}" && "${QUERVANT_FIXTURE_LEGACY_EXTERNAL:-0}" != "1" ]]; then
+  fixture_supervised=1
+fi
+stage_dir="${QUERVANT_FIXTURE_STAGE_DIR:-}"
+if [[ -n "${CODEGRINDER_CHECK_ARTIFACT_DIR+x}" ]]; then
   artifact_dir="${CODEGRINDER_CHECK_ARTIFACT_DIR}"
+  if [[ -z "$artifact_dir" ]]; then
+    printf '[rustfs-d04] ERROR: CODEGRINDER_CHECK_ARTIFACT_DIR is set but empty\n' >&2
+    exit 2
+  fi
   if ! python3 "${REPO_ROOT}/tests/qa/run_artifact.py" validate-dir "$artifact_dir"; then
-    cleanup_artifact_temp
     printf '[rustfs-d04] ERROR: CODEGRINDER_CHECK_ARTIFACT_DIR is not an owned private directory\n' >&2
+    exit 2
+  fi
+elif [[ "$fixture_supervised" == "1" && -n "$child_artifact_arg" ]]; then
+  artifact_dir="$child_artifact_arg"
+  if ! python3 "${REPO_ROOT}/tests/qa/run_artifact.py" validate-dir "$artifact_dir"; then
+    printf '[rustfs-d04] ERROR: --artifact-dir is not an owned private directory\n' >&2
+    exit 2
+  fi
+elif [[ "$fixture_supervised" == "1" && -n "$stage_dir" ]]; then
+  artifact_dir="$stage_dir"
+  if ! python3 "${REPO_ROOT}/tests/qa/run_artifact.py" validate-dir "$artifact_dir"; then
+    printf '[rustfs-d04] ERROR: staged artifact directory is not private\n' >&2
     exit 2
   fi
 elif [[ -n "$child_artifact_arg" ]]; then
   artifact_dir="$child_artifact_arg"
   if ! python3 "${REPO_ROOT}/tests/qa/run_artifact.py" validate-dir "$artifact_dir"; then
-    cleanup_artifact_temp
     printf '[rustfs-d04] ERROR: --artifact-dir is not an owned private directory\n' >&2
     exit 2
   fi
-else
-  if ! standalone_artifact_dir="$(umask 077 && mktemp -d "${TMPDIR:-/tmp}/quervant-d04-artifact.XXXXXX")"; then
-    cleanup_artifact_temp
-    printf '[rustfs-d04] ERROR: could not create private standalone artifact directory\n' >&2
-    exit 2
-  fi
-  chmod 700 "$standalone_artifact_dir"
-  artifact_dir="$standalone_artifact_dir"
 fi
 trap finish_exit EXIT
+trap 'result_outcome="UNKNOWN"; result_reason="INTERRUPTED"; result_exit=3; exit 3' TERM INT
+if [[ -z "$artifact_dir" ]]; then
+  standalone_status=0
+  standalone_artifact_dir="$(umask 077 && mktemp -d "${TMPDIR:-/tmp}/quervant-d04-artifact.XXXXXX" 2>/dev/null)" || standalone_status=$?
+  if [[ "$standalone_status" -ne 0 || -z "$standalone_artifact_dir" ]]; then
+    standalone_artifact_dir=""
+    setup_allocation_failed "STANDALONE_SETUP_FAILED" "could not create private standalone artifact directory" "$standalone_status"
+  fi
+  if ! chmod 700 "$standalone_artifact_dir"; then
+    setup_identity_failed "STANDALONE_SETUP_FAILED" "ENVIRONMENT_FAILURE" "SETUP_PERMISSIONS_FAILED" 2 "could not secure private standalone artifact directory"
+  fi
+  if ! standalone_artifact_identity="$(python3 "${REPO_ROOT}/tests/qa/run_artifact.py" record-identity --directory --path "$standalone_artifact_dir" 2>/dev/null)"; then
+    standalone_artifact_identity=""
+    setup_identity_failed "STANDALONE_SETUP_FAILED" "UNKNOWN" "SETUP_IDENTITY_FAILED" 3 "could not record private standalone artifact directory identity"
+  fi
+  artifact_dir="$standalone_artifact_dir"
+fi
 if [[ "$usage_error" -eq 1 ]]; then
   usage_fail "$usage_text"
+fi
+setup_status=0
+case_log="$(umask 077 && mktemp "${TMPDIR:-/tmp}/quervant-d04-cases.XXXXXX" 2>/dev/null)" || setup_status=$?
+if [[ "$setup_status" -ne 0 || -z "$case_log" ]]; then
+  case_log=""
+  setup_allocation_failed "CASE_LOG_SETUP_FAILED" "could not create private case evidence file" "$setup_status"
+fi
+if ! chmod 600 "$case_log"; then
+  setup_identity_failed "CASE_LOG_SETUP_FAILED" "ENVIRONMENT_FAILURE" "SETUP_PERMISSIONS_FAILED" 2 "could not secure private case evidence file"
+fi
+if ! case_log_identity="$(python3 "${REPO_ROOT}/tests/qa/run_artifact.py" record-identity --path "$case_log" 2>/dev/null)"; then
+  case_log_identity=""
+  setup_identity_failed "CASE_LOG_IDENTITY_FAILED" "UNKNOWN" "SETUP_IDENTITY_FAILED" 3 "could not record private case evidence identity"
+fi
+setup_status=0
+capture_file="$(umask 077 && mktemp "${TMPDIR:-/tmp}/quervant-d04-capture.XXXXXX" 2>/dev/null)" || setup_status=$?
+if [[ "$setup_status" -ne 0 || -z "$capture_file" ]]; then
+  capture_file=""
+  setup_allocation_failed "CAPTURE_SETUP_FAILED" "could not create private sanitized capture file" "$setup_status"
+fi
+if ! chmod 600 "$capture_file"; then
+  setup_identity_failed "CAPTURE_SETUP_FAILED" "ENVIRONMENT_FAILURE" "SETUP_PERMISSIONS_FAILED" 2 "could not secure private sanitized capture file"
+fi
+if ! capture_file_identity="$(python3 "${REPO_ROOT}/tests/qa/run_artifact.py" record-identity --path "$capture_file" 2>/dev/null)"; then
+  capture_file_identity=""
+  setup_identity_failed "CAPTURE_IDENTITY_FAILED" "UNKNOWN" "SETUP_IDENTITY_FAILED" 3 "could not record private sanitized capture identity"
 fi
 
 required_env=(
@@ -824,17 +1109,63 @@ runtime=""
 project=""
 readiness_config=""
 
-cleanup() {
-  if [[ -n "$readiness_config" ]]; then
-    rm -f "$readiness_config"
-  fi
-  if [[ "$owned_project" == "1" && -n "$runtime" && -n "$project" ]]; then
-    log "stopping and removing only the owned RustFS project ${project}"
-    "$runtime" compose -p "$project" -f "$COMPOSE_FILE" down -v --remove-orphans >/dev/null 2>&1 || true
-  fi
-}
-# cleanup is invoked from finish_exit (sanitized result protocol)
 
+if [[ "$fixture_supervised" == "1" ]]; then
+  if [[ "${QUERVANT_FIXTURE_EXTERNAL_SUPPLIED:-0}" == "1" && "$present" -eq 0 ]]; then
+    RESULT_REASON=UNBOUNDED_EXTERNAL_PROVIDER env_fail "bounded run refuses a supplied provider without a verified dedicated enforced boundary"
+  fi
+  if [[ "$present" -gt 0 ]]; then
+    if [[ "$present" -lt 5 ]] || ! python3 "${REPO_ROOT}/tests/fixture/supervisor.py" attach-provider \
+      --capability "${QUERVANT_FIXTURE_CAPABILITY}" --env-out "${QUERVANT_FIXTURE_SESSION_DIR}/attach.env"; then
+      rm -f "${QUERVANT_FIXTURE_SESSION_DIR}/attach.env"
+      RESULT_REASON=UNBOUNDED_EXTERNAL_PROVIDER env_fail "bounded run refuses a supplied provider without a verified dedicated enforced boundary"
+    fi
+    rm -f "${QUERVANT_FIXTURE_SESSION_DIR}/attach.env"
+  fi
+  fixture_phase "pre-prebuild" || {
+    RESULT_REASON=CAPACITY_UNAVAILABLE env_fail "fixture capacity check failed before prebuild"
+  }
+  prebuild_status=0
+  case "$mode" in
+    credential-smoke|credential-boundary-smoke)
+      run_sanitized cargo test --locked -p quervant-objectstore --features s3 --tests --no-run >/dev/null || prebuild_status=$?
+      ;;
+    core-preparation-smoke|standalone-counter-regression)
+      run_sanitized cargo test --locked -p quervant-core --all-features --tests --no-run >/dev/null || prebuild_status=$?
+      ;;
+    full)
+      run_sanitized cargo test --locked -p quervant-objectstore --features s3 --tests --no-run >/dev/null || prebuild_status=$?
+      if [[ "$prebuild_status" -eq 0 ]]; then
+        run_sanitized cargo test --locked -p quervant-core --all-features --tests --no-run >/dev/null || prebuild_status=$?
+      fi
+      if [[ "$prebuild_status" -eq 0 ]]; then
+        run_sanitized cargo test --locked -p quervant-distributed --all-features --all-targets --no-run >/dev/null || prebuild_status=$?
+      fi
+      ;;
+    *)
+      run_sanitized cargo test --locked -p quervant-distributed --all-features --all-targets --no-run >/dev/null || prebuild_status=$?
+      ;;
+  esac
+  if [[ "$prebuild_status" -ne 0 ]]; then
+    unknown_fail BUILD_FAILED "$prebuild_status" "prebuild of exact fixture target configuration failed with status ${prebuild_status}"
+  fi
+  fixture_phase "post-prebuild" || {
+    RESULT_REASON=CAPACITY_UNAVAILABLE env_fail "fixture capacity check failed after prebuild"
+  }
+  fixture_env_file="${QUERVANT_FIXTURE_SESSION_DIR}/fixture.env"
+  if ! python3 "${REPO_ROOT}/tests/fixture/supervisor.py" start \
+    --capability "${QUERVANT_FIXTURE_CAPABILITY}" --env-out "$fixture_env_file" --with-provider; then
+    RESULT_REASON=RUSTFS_FIXTURE_STARTUP_FAILED env_fail "owned RustFS fixture startup failed"
+  fi
+  # shellcheck disable=SC1090
+  set -a
+  . "$fixture_env_file"
+  set +a
+  fixture_owner_token="${QUERVANT_FIXTURE_RESOURCE_OWNER:-}"
+  fixture_provider_reused="${QUERVANT_FIXTURE_PROVIDER_REUSED:-0}"
+  export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="${REPO_ROOT}/tests/fixture/cargo-worker-runner.py"
+  log "using supervised owned RustFS fixture on ${QUERVANT_RUSTFS_ENDPOINT}"
+else
 if [[ "$present" -gt 0 && "$missing" -gt 0 ]]; then
   RESULT_REASON=PARTIAL_RUSTFS_CONFIGURATION env_fail "partial QUERVANT_RUSTFS_* configuration: supply all five variables or none"
 fi
@@ -880,30 +1211,58 @@ if [[ "$present" -eq 0 ]]; then
 else
   log "using the supplied external RustFS service without owning or deleting it"
 fi
+fi
 
 # Credentials must never appear on a command line, so the signed readiness
 # probe reads them from a mode-0600 temporary curl config.
+setup_failure_code="READINESS_CONFIG_SETUP_FAILED"
 readiness_config="$(umask 077 && mktemp)"
+setup_failure_code=""
+if ! readiness_config_identity="$(python3 "${REPO_ROOT}/tests/qa/run_artifact.py" record-identity --path "$readiness_config" 2>/dev/null)"; then
+  readiness_config_identity=""
+  setup_failure_code="READINESS_CONFIG_FAILED"
+  setup_cleanup_failed=1
+  printf '[rustfs-d04] ERROR: could not record private readiness configuration identity\n' >&2
+  result_outcome="ENVIRONMENT_FAILURE"
+  result_reason="READINESS_CONFIG_FAILED"
+  result_exit=2
+  exit 2
+fi
 curl_escape() {
   local value="$1"
   value="${value//\\/\\\\}"
   value="${value//\"/\\\"}"
   printf '%s' "$value"
 }
-printf 'silent\nshow-error\nmax-time = 5\nretry = 0\nuser = "%s"\naws-sigv4 = "%s"\nurl = "%s/"\n' \
+readiness_payload="$(printf 'silent\nshow-error\nmax-time = 5\nretry = 0\nuser = "%s"\naws-sigv4 = "%s"\nurl = "%s/"\n' \
   "$(curl_escape "${QUERVANT_RUSTFS_ACCESS_KEY}:${QUERVANT_RUSTFS_SECRET_KEY}")" \
   "$(curl_escape "aws:amz:${QUERVANT_RUSTFS_REGION}:s3")" \
-  "$(curl_escape "${QUERVANT_RUSTFS_ENDPOINT}")" > "$readiness_config"
+  "$(curl_escape "${QUERVANT_RUSTFS_ENDPOINT}")")"
+if [[ "${#readiness_payload}" -gt 4096 ]]; then
+  RESULT_REASON=READINESS_CONFIG_BOUND env_fail "fixture readiness configuration exceeds its bound"
+fi
+printf '%s' "$readiness_payload" > "$readiness_config"
 
 log "waiting for the S3 API health and authenticated readiness"
 ready=0
 for _ in $(seq 1 90); do
   # `/health` can report liveness before storage/IAM quorum is available, so an
   # authenticated request must also succeed before tests may interpret denials.
-  if curl -fsS "${QUERVANT_RUSTFS_ENDPOINT}/health" >/dev/null 2>&1 \
-    && curl --config "$readiness_config" >/dev/null 2>&1; then
-    ready=1
-    break
+  health_status=0
+  fixture_guarded_command curl -fsS "${QUERVANT_RUSTFS_ENDPOINT}/health" >/dev/null 2>&1 || health_status=$?
+  if [[ "$health_status" -eq 122 ]]; then
+    RESULT_REASON=ADMISSION_CLOSED env_fail "fixture admission closed before readiness probe"
+  fi
+  if [[ "$health_status" -eq 0 ]]; then
+    auth_status=0
+    fixture_guarded_command curl --config "$readiness_config" >/dev/null 2>&1 || auth_status=$?
+    if [[ "$auth_status" -eq 122 ]]; then
+      RESULT_REASON=ADMISSION_CLOSED env_fail "fixture admission closed before readiness probe"
+    fi
+    if [[ "$auth_status" -eq 0 ]]; then
+      ready=1
+      break
+    fi
   fi
   sleep 1
 done
@@ -927,6 +1286,9 @@ select_listed_substring() {
 
 discover_target_listing() {
   local kind="$1" target="$2"
+  fixture_phase "discover:${kind}:${target}" || {
+    RESULT_REASON=CAPACITY_UNAVAILABLE env_fail "fixture capacity check failed before discovery"
+  }
   local key="${kind}:${target}"
   if [[ "$discovered_target_key" == "$key" && -n "$discovered_target_listing" ]]; then
     captured_listing="$discovered_target_listing"
@@ -994,6 +1356,9 @@ discover_listing_or_fail() {
 run_target() {
   local target="$1"
   shift
+  fixture_phase "target:${target}" || {
+    RESULT_REASON=CAPACITY_UNAVAILABLE env_fail "fixture capacity check failed before ${target}"
+  }
   log "running ${target} serially against ${QUERVANT_RUSTFS_ENDPOINT}"
   local status=0
   run_sanitized_capture cargo test --locked -p quervant-objectstore --features s3 --test "$target" -- \
@@ -1013,6 +1378,9 @@ run_target() {
 run_core_target() {
   local target="$1"
   shift
+  fixture_phase "core:${target}" || {
+    RESULT_REASON=CAPACITY_UNAVAILABLE env_fail "fixture capacity check failed before ${target}"
+  }
   log "running core ${target} serially against ${QUERVANT_RUSTFS_ENDPOINT}"
   local status=0
   run_sanitized_capture cargo test --locked -p quervant-core --all-features --test "$target" -- \
@@ -1043,6 +1411,9 @@ require_core_case() {
 run_distributed_target() {
   local target="$1"
   shift
+  fixture_phase "distributed:${target}" || {
+    RESULT_REASON=CAPACITY_UNAVAILABLE env_fail "fixture capacity check failed before ${target}"
+  }
   # The real-provider metadata future is large; keep an explicit bounded stack
   # instead of relying on the harness default. This is a harness resource bound.
   export RUST_MIN_STACK="${RUST_MIN_STACK:-33554432}"
@@ -1078,6 +1449,9 @@ require_pinned_protoc() {
   local resolved
   log "resolving and checking the pinned vendored protoc"
   local fetch_status=0
+  fixture_phase "pre-protoc-fetch" || {
+    RESULT_REASON=CAPACITY_UNAVAILABLE env_fail "fixture capacity check failed before protoc resolution"
+  }
   if [[ -n "${PROTOC:-}" ]]; then
     if ! resolved="$(python3 tests/etcd/protoc-path.py 2>/dev/null)"; then
       RESULT_REASON=PROTOC_UNAVAILABLE env_fail "could not resolve the pinned vendored protoc"
@@ -1098,7 +1472,12 @@ require_pinned_protoc() {
     fi
     export PROTOC="$resolved"
   fi
-  if [[ "$("$PROTOC" --version 2>/dev/null)" != "libprotoc 31.1" ]]; then
+  protoc_version_status=0
+  protoc_version="$(fixture_guarded_command "$PROTOC" --version 2>/dev/null)" || protoc_version_status=$?
+  if [[ "$protoc_version_status" -eq 122 ]]; then
+    RESULT_REASON=ADMISSION_CLOSED env_fail "fixture admission closed before protoc version"
+  fi
+  if [[ "$protoc_version" != "libprotoc 31.1" ]]; then
     RESULT_REASON=PROTOC_VERSION env_fail "unexpected pinned protoc version"
   fi
 }
@@ -1171,6 +1550,9 @@ classify_exact_failed_case() {
 run_distributed_lib_exact() {
   local label="$1"
   local name="$2"
+  fixture_phase "case:${name}" || {
+    RESULT_REASON=CAPACITY_UNAVAILABLE env_fail "fixture capacity check failed before ${name}"
+  }
   local output status=0
   log "running ${label} ${name} serially"
   run_sanitized_capture cargo test --locked -p quervant-distributed --all-features --lib -- \
@@ -1197,6 +1579,9 @@ run_distributed_test_exact() {
   local label="$1"
   local target="$2"
   local name="$3"
+  fixture_phase "case:${name}" || {
+    RESULT_REASON=CAPACITY_UNAVAILABLE env_fail "fixture capacity check failed before ${name}"
+  }
   local output status=0
   log "running ${label} ${name} serially"
   run_sanitized_capture cargo test --locked -p quervant-distributed --all-features --test "$target" -- \
@@ -1225,6 +1610,9 @@ run_distributed_lib_proof() {
   local label="$1"
   local expected="$2"
   shift 2
+  fixture_phase "proof:${label}" || {
+    RESULT_REASON=CAPACITY_UNAVAILABLE env_fail "fixture capacity check failed before ${label}"
+  }
   export RUST_MIN_STACK="${RUST_MIN_STACK:-33554432}"
   log "running ${label} serially against ${QUERVANT_RUSTFS_ENDPOINT}"
   local status=0
@@ -1247,6 +1635,9 @@ run_distributed_target_proof() {
   local target="$2"
   local expected="$3"
   shift 3
+  fixture_phase "proof:${label}" || {
+    RESULT_REASON=CAPACITY_UNAVAILABLE env_fail "fixture capacity check failed before ${label}"
+  }
   export RUST_MIN_STACK="${RUST_MIN_STACK:-33554432}"
   log "running ${label} serially against ${QUERVANT_RUSTFS_ENDPOINT}"
   local status=0
@@ -1805,4 +2196,5 @@ else
   unknown_fail TARGET_COMMAND_UNKNOWN "$status" "${STANDALONE_REMOTE_TARGET} failed with status ${status}"
 fi
 log "D04 conditional-update, credential-isolation, core external-preparation, publication-metadata and standalone remote real-RustFS acceptance passed"
+log "D04_ACCEPTANCE_PASSED"
 pass_exit "D04_ACCEPTANCE_PASSED"

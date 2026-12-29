@@ -56,8 +56,8 @@ class EtcdInstallerVersionTests(unittest.TestCase):
             curl.write_text(
                 '#!/usr/bin/env python3\n'
                 'import os, shutil, sys\n'
-                'shutil.copyfile(os.environ["TEST_ETCD_ARCHIVE"], '
-                'sys.argv[sys.argv.index("--output") + 1])\n',
+                'shutil.copyfileobj(open(os.environ["TEST_ETCD_ARCHIVE"], "rb"), '
+                'sys.stdout.buffer)\n',
                 encoding="utf-8",
             )
             curl.chmod(0o755)
