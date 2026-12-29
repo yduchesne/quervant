@@ -985,7 +985,7 @@ cargo test --locked -p quervant-distributed --all-features --doc
 bash tests/distributed/run-publication.sh
 ```
 
-The combined runner installs pinned etcd 3.6.17, resolves and checks the pinned vendored `protoc` (`libprotoc 31.1`), and runs the existing D04-P2/D/E integration target and then the D04-G2 lib cases serially against the same owned RustFS service. It verifies every named G2 case is discoverable and treats a missing case, a missing prerequisite or a failed Cargo result as non-zero; it does not add a CI trigger. `tests/qa/test_workflow.py` asserts that discovery/execution contract.
+The combined runner installs pinned etcd 3.6.17, resolves and checks the pinned vendored `protoc` (`libprotoc 31.1`), and runs the existing D04-P2/D/E integration target and then the D04-G2 lib cases serially against the current supervised RustFS provider/worker fixture (or the legacy opt-in modes when `QUERVANT_FIXTURE_LEGACY_EXTERNAL=1`). It verifies every named G2 case is discoverable and treats a missing case, a missing prerequisite or a failed Cargo result as non-zero; it does not add a CI trigger. `tests/qa/test_workflow.py` asserts that discovery/execution contract.
 
 D04-G2 is not writer activation and not recovery. Local success qualifies the pinned single-instance RustFS fixture and the exercised deterministic fault switches only. It does not establish arbitrary S3 providers, multi-node RustFS, out-of-band pointer rollback resistance, compromised Authority credentials, D05 enrolment/activation, D04-H recovery barriers/state transitions or D14 retention/GC; a modelled `Recovering` pointer is test state, not a new recovery operation. The retain-all protection mode keeps every remote object, intent and history record. The affected-package coverage command remains `cargo llvm-cov --locked -p quervant-distributed --all-targets --all-features --no-cfg-coverage --fail-under-lines 85`.
 
@@ -1270,8 +1270,8 @@ abort or barrier release with subsequent admission.
 
 The real `publication_service_real_*` cases live in
 `crates/quervant-distributed/src/control/tests/publication_service_real.rs` and
-run under the same owned three-member etcd and pinned RustFS services as the
-D04-G2 cases. R1 publishes generation one with the original leaf, then performs
+run under the same owned three-member etcd fixture and current supervised
+pinned RustFS provider/worker fixture as the D04-G2 cases. R1 publishes generation one with the original leaf, then performs
 a real takeover: node 1/incarnation 2 is registered and durably enrolled, the
 fixture Coordinator scheduling path reassigns the writer, leadership is restored
 to the enrollment-enabled service, and the epoch-2 grant and owner are allocated
@@ -1340,8 +1340,10 @@ a newer healthy publication.
 The combined runner discovers each G01–G03 complete test name from the ignored
 Distributed lib inventory, rejects empty, missing or duplicate discovery, and
 executes each case exactly once serially with the inherited D04/D05 real cases.
-`--lifecycle-smoke` uses the same owned three-member etcd and owned-or-external
-pinned RustFS service setup but selects only the three lifecycle real cases.
+`--lifecycle-smoke` uses the same owned three-member etcd and current
+supervised read-only RustFS provider plus capped worker setup (with
+`QUERVANT_FIXTURE_LEGACY_EXTERNAL=1` preserving the legacy owned-or-external
+pinned RustFS contract) but selects only the three lifecycle real cases.
 G01 exercises a real Empty reader, production first commit, exact committed
 reopen, replacement while an old pin remains, physical Core-open/QPUB counters,
 root QPUB bytes/ETag and a fresh searchable Core document. G02 exercises an

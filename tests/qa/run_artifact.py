@@ -58,6 +58,25 @@ class ArtifactError(Exception):
     """A safe, non-secret artifact contract failure."""
 
 
+class PublicationError(ArtifactError):
+    """A sanitized publication failure with rollback and destination state."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        rollback_proved: bool = False,
+        destination_usable: bool = False,
+        uncertain: bool = False,
+        conflict: bool = False,
+    ) -> None:
+        super().__init__(message)
+        self.rollback_proved = rollback_proved
+        self.destination_usable = destination_usable
+        self.uncertain = uncertain
+        self.conflict = conflict
+
+
 def validate_private_dir(path: str) -> int:
     """Open and validate an owned private directory; return a directory fd."""
     try:
@@ -528,95 +547,227 @@ def build_result(outcome: str, exit_code: int, reason_code: str) -> dict[str, ob
     }
 
 
-def _write_bytes_no_replace(dir_fd: int, name: str, data: bytes) -> None:
-    if name not in ("result.json", "cases.json"):
-        raise ArtifactError("unsupported artifact name")
-    max_bytes = MAX_RESULT_BYTES if name == "result.json" else MAX_CASE_FILE_BYTES
-    if len(data) > max_bytes:
-        raise ArtifactError("artifact exceeds maximum size")
+def _artifact_identity(st: os.stat_result) -> tuple[int, int]:
+    return int(st.st_dev), int(st.st_ino)
+
+
+def _attempt_remove_exact(
+    dir_fd: int, name: str, identity: tuple[int, int]
+) -> tuple[bool, bool]:
+    """Remove one exact identity; return (proved_absent, error_occurred)."""
+    try:
+        st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return True, False
+    except OSError:
+        return False, True
+    if not stat.S_ISREG(st.st_mode) or _artifact_identity(st) != identity:
+        return False, True
+    errored = False
+    try:
+        os.unlink(name, dir_fd=dir_fd)
+    except OSError:
+        errored = True
     try:
         os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
     except FileNotFoundError:
-        pass
-    except OSError as error:
-        raise ArtifactError("artifact destination cannot be inspected") from error
-    else:
-        raise ArtifactError("artifact already exists; earlier evidence preserved")
+        return True, errored
+    except OSError:
+        return False, True
+    return False, True
 
-    temp_name = None
-    fd = None
-    try:
-        for _ in range(16):
-            candidate = f".{name}.tmp-{secrets.token_hex(8)}"
-            try:
-                fd = os.open(
-                    candidate,
-                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
-                    0o600,
-                    dir_fd=dir_fd,
-                )
-            except FileExistsError:
-                continue
-            temp_name = candidate
-            break
-        if fd is None or temp_name is None:
-            raise ArtifactError("could not create private temporary artifact")
-        view = memoryview(data)
-        while view:
-            written = os.write(fd, view)
-            if written <= 0:
-                raise ArtifactError("artifact write failed")
-            view = view[written:]
-        os.fsync(fd)
-        os.close(fd)
-        fd = None
-        os.link(
-            temp_name,
-            name,
-            src_dir_fd=dir_fd,
-            dst_dir_fd=dir_fd,
-            follow_symlinks=False,
-        )
-        os.unlink(temp_name, dir_fd=dir_fd)
-        temp_name = None
-        os.fsync(dir_fd)
-        st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+
+class _PublicationTransaction:
+    """Install cases then result and roll back only this invocation's links."""
+
+    def __init__(self, dir_fd: int) -> None:
+        self.dir_fd = dir_fd
+        self.installed: list[tuple[str, tuple[int, int]]] = []
+        self.temps: list[tuple[str, tuple[int, int]]] = []
+        self.conflict = False
+
+    def _forget_temp(self, name: str) -> None:
+        self.temps = [
+            entry for entry in self.temps if entry[0] != name
+        ]
+
+    def _verify_installed(
+        self,
+        name: str,
+        identity: tuple[int, int],
+        data: bytes,
+        max_bytes: int,
+    ) -> None:
+        try:
+            st = os.stat(name, dir_fd=self.dir_fd, follow_symlinks=False)
+        except OSError as error:
+            raise ArtifactError("installed artifact verification failed") from error
         if (
             not stat.S_ISREG(st.st_mode)
+            or _artifact_identity(st) != identity
             or st.st_nlink != 1
             or st.st_uid != os.geteuid()
             or st.st_mode & 0o777 != 0o600
             or st.st_size > max_bytes
         ):
             raise ArtifactError("installed artifact verification failed")
-        final_fd = os.open(
-            name,
-            os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0),
-            dir_fd=dir_fd,
-        )
         try:
-            fst = os.fstat(final_fd)
+            final_fd = os.open(
+                name,
+                os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0),
+                dir_fd=self.dir_fd,
+            )
+        except OSError as error:
+            raise ArtifactError("installed artifact cannot be opened") from error
+        try:
+            try:
+                fst = os.fstat(final_fd)
+            except OSError as error:
+                raise ArtifactError(
+                    "installed artifact cannot be inspected"
+                ) from error
             if (
                 not stat.S_ISREG(fst.st_mode)
+                or _artifact_identity(fst) != identity
                 or fst.st_nlink != 1
+                or fst.st_uid != os.geteuid()
+                or fst.st_mode & 0o777 != 0o600
                 or fst.st_size != len(data)
                 or fst.st_size > max_bytes
             ):
                 raise ArtifactError("installed artifact content verification failed")
-            installed = os.read(final_fd, max_bytes + 1)
+            try:
+                installed = os.read(final_fd, max_bytes + 1)
+            except OSError as error:
+                raise ArtifactError(
+                    "installed artifact cannot be read"
+                ) from error
             if installed != data:
                 raise ArtifactError("installed artifact bytes differ")
         finally:
-            os.close(final_fd)
-    finally:
-        if fd is not None:
-            os.close(fd)
-        if temp_name is not None:
             try:
-                os.unlink(temp_name, dir_fd=dir_fd)
+                os.close(final_fd)
             except OSError:
                 pass
 
+    def publish(self, name: str, data: bytes, max_bytes: int) -> None:
+        try:
+            os.stat(name, dir_fd=self.dir_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            pass
+        except OSError as error:
+            raise ArtifactError("artifact destination cannot be inspected") from error
+        else:
+            self.conflict = True
+            raise ArtifactError("artifact already exists; earlier evidence preserved")
+
+        temp_name: str | None = None
+        fd: int | None = None
+        try:
+            for _ in range(16):
+                candidate = f".{name}.tmp-{secrets.token_hex(8)}"
+                try:
+                    fd = os.open(
+                        candidate,
+                        os.O_WRONLY
+                        | os.O_CREAT
+                        | os.O_EXCL
+                        | getattr(os, "O_NOFOLLOW", 0),
+                        0o600,
+                        dir_fd=self.dir_fd,
+                    )
+                except FileExistsError:
+                    continue
+                except OSError as error:
+                    raise ArtifactError(
+                        "could not create private temporary artifact"
+                    ) from error
+                temp_name = candidate
+                break
+            if fd is None or temp_name is None:
+                raise ArtifactError("could not create private temporary artifact")
+            try:
+                fst = os.fstat(fd)
+            except OSError as error:
+                raise ArtifactError(
+                    "temporary artifact cannot be inspected"
+                ) from error
+            identity = _artifact_identity(fst)
+            self.temps.append((temp_name, identity))
+            view = memoryview(data)
+            while view:
+                try:
+                    written = os.write(fd, view)
+                except OSError as error:
+                    raise ArtifactError("artifact write failed") from error
+                if written <= 0:
+                    raise ArtifactError("artifact write failed")
+                view = view[written:]
+            try:
+                os.fsync(fd)
+            except OSError as error:
+                raise ArtifactError("artifact file sync failed") from error
+            try:
+                os.close(fd)
+            except OSError as error:
+                fd = None
+                raise ArtifactError("artifact file close failed") from error
+            fd = None
+            try:
+                os.link(
+                    temp_name,
+                    name,
+                    src_dir_fd=self.dir_fd,
+                    dst_dir_fd=self.dir_fd,
+                    follow_symlinks=False,
+                )
+            except FileExistsError as error:
+                self.conflict = True
+                raise ArtifactError(
+                    "artifact already exists; earlier evidence preserved"
+                ) from error
+            except OSError as error:
+                raise ArtifactError("artifact installation failed") from error
+            self.installed.append((name, identity))
+            proved, errored = _attempt_remove_exact(
+                self.dir_fd, temp_name, identity
+            )
+            if not proved or errored:
+                raise ArtifactError("temporary artifact link removal failed")
+            self._forget_temp(temp_name)
+            try:
+                os.fsync(self.dir_fd)
+            except OSError as error:
+                raise ArtifactError("artifact directory sync failed") from error
+            self._verify_installed(name, identity, data, max_bytes)
+        finally:
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+
+    def rollback(self) -> tuple[bool, bool]:
+        """Remove installed result then cases, prove absence and sync."""
+        if not self.installed and not self.temps:
+            return True, False
+        for name, identity in reversed(self.installed):
+            proved, _errored = _attempt_remove_exact(
+                self.dir_fd, name, identity
+            )
+            if not proved:
+                return False, True
+        for name, identity in reversed(self.temps):
+            proved, _errored = _attempt_remove_exact(
+                self.dir_fd, name, identity
+            )
+            if not proved:
+                return False, True
+        try:
+            os.fsync(self.dir_fd)
+        except OSError:
+            return False, True
+        return True, False
 
 def _read_private_file(directory: str, name: str, max_bytes: int) -> bytes:
     if name not in ("result.json", "cases.json"):
@@ -802,10 +953,35 @@ def write_result(
         except OSError as error:
             raise ArtifactError("result destination cannot be inspected") from error
         else:
-            raise ArtifactError("result already exists; earlier evidence preserved")
-        if cases_bytes is not None:
-            _write_bytes_no_replace(dir_fd, "cases.json", cases_bytes)
-        _write_bytes_no_replace(dir_fd, "result.json", result_bytes)
+            raise PublicationError(
+                "result already exists; earlier evidence preserved",
+                rollback_proved=True,
+                destination_usable=False,
+                conflict=True,
+            )
+        transaction = _PublicationTransaction(dir_fd)
+        try:
+            if cases_bytes is not None:
+                transaction.publish(
+                    "cases.json", cases_bytes, MAX_CASE_FILE_BYTES
+                )
+            transaction.publish("result.json", result_bytes, MAX_RESULT_BYTES)
+        except Exception as error:
+            proved, uncertain = transaction.rollback()
+            message = (
+                str(error)
+                if isinstance(error, ArtifactError)
+                else "sanitized result artifact publication failed"
+            )
+            raise PublicationError(
+                message,
+                rollback_proved=proved,
+                uncertain=uncertain,
+                destination_usable=bool(
+                    proved and not uncertain and not transaction.conflict
+                ),
+                conflict=transaction.conflict,
+            ) from error
     finally:
         os.close(dir_fd)
 
@@ -1329,6 +1505,8 @@ def finalize_result(
     owned_files: list[tuple[str, str]] | tuple[tuple[str, str], ...] = (),
     standalone_dir: str | None = None,
     standalone_identity: str | None = None,
+    setup_failure: str | None = None,
+    cleanup_failure: bool = False,
 ) -> int:
     """Validate case evidence, remove exact owned files, then publish truthfully."""
     source = _validate_source(source)
@@ -1337,6 +1515,14 @@ def finalize_result(
     except ArtifactError as error:
         print(f"run_artifact.py: {error}", file=sys.stderr)
         return 2
+    if setup_failure is not None:
+        if (
+            not isinstance(setup_failure, str)
+            or len(setup_failure) > 64
+            or not ERROR_CODE_RE.fullmatch(setup_failure)
+        ):
+            print("run_artifact.py: setup failure code is invalid", file=sys.stderr)
+            return 2
 
     owned: dict[str, str] = {}
     for raw_path, raw_identity in owned_files:
@@ -1364,6 +1550,8 @@ def finalize_result(
     if cases_path is not None and cases_path not in verified_owned:
         if "identity" not in cleanup_failure_labels:
             cleanup_failure_labels.append("identity")
+    if cleanup_failure and "runner" not in cleanup_failure_labels:
+        cleanup_failure_labels.append("runner")
 
     cases_list: list[dict[str, str]] | None = None
     prepared_tuple: tuple[list[dict[str, str]], bytes] | None = None
@@ -1380,12 +1568,20 @@ def finalize_result(
             except ArtifactError:
                 cases_list = loaded
         except CaseInputError as error:
-            input_error_code = "CASE_EVIDENCE_BOUND" if error.bound else "CASE_EVIDENCE_INVALID"
-            input_error_context = (
-                "owned case evidence exceeds its bound"
-                if error.bound
-                else "owned case evidence is missing or invalid"
-            )
+            if (
+                setup_failure is not None
+                and str(error) == "case evidence input is empty"
+            ):
+                cases_list = []
+            else:
+                input_error_code = (
+                    "CASE_EVIDENCE_BOUND" if error.bound else "CASE_EVIDENCE_INVALID"
+                )
+                input_error_context = (
+                    "owned case evidence exceeds its bound"
+                    if error.bound
+                    else "owned case evidence is missing or invalid"
+                )
         except (OwnedCleanupError, ArtifactError):
             cleanup_failure_labels.append("input_io")
 
@@ -1401,6 +1597,7 @@ def finalize_result(
     used_ids.add("fixture_result")
     final_cases: list[dict[str, str]] | None = cases_list
     cleanup_ids: set[str] = set()
+    priority_ids: set[str] = set()
 
     if input_error_code is not None:
         diagnostic = _make_input_diagnostic(
@@ -1415,6 +1612,36 @@ def finalize_result(
             reason_code = input_error_code
             exit_code = 1
         evidence_bounded = input_error_code == "CASE_EVIDENCE_BOUND"
+
+    if setup_failure is not None:
+        setup_id = "fixture_setup"
+        if setup_id in used_ids:
+            replacement_id = collision_free_case_id(
+                setup_id, used_ids, prefix="finalizer"
+            )
+            if replacement_id is None:
+                raise ArtifactError("setup case identity could not be bounded")
+            setup_id = replacement_id
+        setup_row = _validate_case(
+            "\t".join(
+                (
+                    setup_id,
+                    "FAIL",
+                    setup_failure,
+                    source,
+                    "owned fixture setup failed",
+                )
+            )
+        )
+        final_cases = (
+            [setup_row] if final_cases is None else final_cases + [setup_row]
+        )
+        used_ids.add(setup_id)
+        priority_ids.add(setup_id)
+        if outcome == "PASS":
+            outcome = "ENVIRONMENT_FAILURE"
+            reason_code = setup_failure
+            exit_code = 2
 
     if cleanup_failure_labels:
         if "fixture_cleanup" not in used_ids:
@@ -1467,8 +1694,10 @@ def finalize_result(
                 prepared_tuple is not None
                 and final_cases is prepared_tuple[0]
                 and not cleanup_ids
+                and not priority_ids
                 and input_error_code is None
                 and not evidence_bounded
+                and setup_failure is None
             ):
                 prepared = prepared_tuple
             else:
@@ -1478,7 +1707,7 @@ def finalize_result(
             final_cases, cases_bytes, _omitted = _fit_finalizer_cases(
                 source=source,
                 cases=final_cases,
-                cleanup_ids=cleanup_ids,
+                cleanup_ids=cleanup_ids | priority_ids,
             )
             evidence_bounded = True
             if outcome == "PASS":
@@ -1490,6 +1719,45 @@ def finalize_result(
         prepared = None
 
     result_check = build_result(outcome, exit_code, reason_code)
+
+    def fallback_publication_cases(
+        base_cases: list[dict[str, str]] | None,
+    ) -> tuple[list[dict[str, str]], bytes]:
+        used = {case["id"] for case in base_cases or []}
+        used.add("fixture_result")
+        publication_id = "fixture_publication"
+        if publication_id in used:
+            replacement_id = collision_free_case_id(
+                publication_id, used, prefix="finalizer"
+            )
+            if replacement_id is None:
+                raise ArtifactError("publication case identity could not be bounded")
+            publication_id = replacement_id
+        publication_row = _validate_case(
+            "\t".join(
+                (
+                    publication_id,
+                    "FAIL",
+                    "PUBLICATION_FAILED",
+                    source,
+                    "result artifact publication failed",
+                )
+            )
+        )
+        candidates = (
+            [publication_row]
+            if base_cases is None
+            else base_cases + [publication_row]
+        )
+        try:
+            return prepare_cases(candidates, enforce_limits=True)
+        except ArtifactError:
+            fitted, payload, _omitted = _fit_finalizer_cases(
+                source=source,
+                cases=candidates,
+                cleanup_ids=cleanup_ids | priority_ids | {publication_id},
+            )
+            return fitted, payload
 
     if standalone_dir is not None:
         if os.path.abspath(standalone_dir) != os.path.abspath(directory):
@@ -1521,6 +1789,79 @@ def finalize_result(
             final_cases,
             prepared_cases=prepared,
         )
+    except PublicationError as error:
+        if error.rollback_proved and error.destination_usable:
+            fallback_outcome = outcome
+            fallback_reason = reason_code
+            fallback_exit = exit_code
+            fallback_cases = final_cases
+            fallback_prepared = prepared
+            if outcome == "PASS":
+                fallback_outcome = "ENVIRONMENT_FAILURE"
+                fallback_reason = "PUBLICATION_FAILED"
+                fallback_exit = 2
+                try:
+                    fb_cases, fb_payload = fallback_publication_cases(
+                        final_cases
+                    )
+                except ArtifactError:
+                    print(
+                        "run_artifact.py: sanitized result artifact publication "
+                        "uncertain; fallback case evidence could not be prepared",
+                        file=sys.stderr,
+                    )
+                    return 2
+                fallback_cases = fb_cases
+                fallback_prepared = (fb_cases, fb_payload)
+            try:
+                write_result(
+                    directory,
+                    fallback_outcome,
+                    fallback_exit,
+                    fallback_reason,
+                    fallback_cases,
+                    prepared_cases=fallback_prepared,
+                )
+            except PublicationError as fallback_error:
+                if fallback_error.uncertain or not fallback_error.rollback_proved:
+                    print(
+                        "run_artifact.py: sanitized result artifact publication "
+                        "uncertain; unverified entries may remain",
+                        file=sys.stderr,
+                    )
+                else:
+                    print(
+                        "run_artifact.py: sanitized result artifact publication "
+                        "failed; fallback result unavailable",
+                        file=sys.stderr,
+                    )
+                return 2
+            except (ArtifactError, OSError):
+                print(
+                    "run_artifact.py: sanitized result artifact publication "
+                    "failed; fallback result unavailable",
+                    file=sys.stderr,
+                )
+                return 2
+            if fallback_outcome != "PASS" and fallback_cases is not None:
+                sys.stderr.write(
+                    _format_failure_summary_cases(fallback_cases)
+                )
+            return int(fallback_exit)
+        if error.uncertain or not error.rollback_proved:
+            print(
+                "run_artifact.py: sanitized result artifact publication "
+                "uncertain; unverified entries may remain",
+                file=sys.stderr,
+            )
+            return 2
+        print(
+            "run_artifact.py: sanitized result artifact publication failed",
+            file=sys.stderr,
+        )
+        if error.conflict and exit_code != 0:
+            return exit_code
+        return 1
     except (ArtifactError, OSError):
         print(
             "run_artifact.py: sanitized result artifact publication failed",
@@ -1532,7 +1873,6 @@ def finalize_result(
     if outcome != "PASS" and final_cases is not None:
         sys.stderr.write(_format_failure_summary_cases(final_cases))
     return exit_code
-
 
 def _parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(prog="run_artifact.py")
@@ -1587,6 +1927,8 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     )
     finalize.add_argument("--standalone-dir")
     finalize.add_argument("--standalone-identity")
+    finalize.add_argument("--setup-failure")
+    finalize.add_argument("--cleanup-failure", action="store_true")
     return parser.parse_args(argv)
 
 
@@ -1665,6 +2007,8 @@ def main(argv: list[str] | None = None) -> int:
                 owned_files=args.owned_file,
                 standalone_dir=args.standalone_dir,
                 standalone_identity=args.standalone_identity,
+                setup_failure=args.setup_failure,
+                cleanup_failure=args.cleanup_failure,
             )
         cases = load_cases(args.cases)
         write_result(args.dir, args.outcome, args.exit_code, args.reason_code, cases)

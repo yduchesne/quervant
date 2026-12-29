@@ -8405,20 +8405,153 @@ def _exec_supervisor(profile: str, command: Sequence[str]) -> int:
                         prepared_cases=prepared_cases,
                     )
                 except Exception as exc:
-                    if exc.__class__.__name__ == "ArtifactError":
-                        print(
-                            "fixture-supervisor: PUBLICATION_CONFLICT: "
-                            "sanitized result artifact could not be published",
-                            file=sys.stderr,
-                        )
+                    rollback_proved = bool(
+                        getattr(exc, "rollback_proved", False)
+                    )
+                    destination_usable = bool(
+                        getattr(exc, "destination_usable", False)
+                    )
+                    uncertain = bool(getattr(exc, "uncertain", False))
+                    conflict = bool(getattr(exc, "conflict", False))
+                    if (
+                        rollback_proved
+                        and destination_usable
+                        and not uncertain
+                    ):
+                        fallback_outcome = final_outcome
+                        fallback_exit = final_exit
+                        fallback_reason = final_reason
+                        fallback_cases = merged_cases or None
+                        fallback_prepared = prepared_cases
+                        preparation_ok = True
+                        if final_outcome == "PASS":
+                            fallback_outcome = "ENVIRONMENT_FAILURE"
+                            fallback_exit = 2
+                            fallback_reason = "PUBLICATION_FAILED"
+                            try:
+                                used_ids = {
+                                    case["id"] for case in merged_cases
+                                }
+                                used_ids.add("fixture_result")
+                                publication_id = "fixture_publication"
+                                if publication_id in used_ids:
+                                    publication_id = (
+                                        artifact_api.collision_free_case_id(
+                                            publication_id,
+                                            used_ids,
+                                            prefix="finalizer",
+                                        )
+                                    )
+                                    if publication_id is None:
+                                        raise artifact_api.ArtifactError(
+                                            "publication case identity could not be bounded"
+                                        )
+                                publication_row = {
+                                    "id": publication_id,
+                                    "status": "FAIL",
+                                    "error_code": "PUBLICATION_FAILED",
+                                    "source": "tests/fixture/supervisor.py",
+                                    "context": (
+                                        "sanitized result publication failed"
+                                    ),
+                                }
+                                candidates = [
+                                    publication_row,
+                                    *merged_cases,
+                                ]
+                                try:
+                                    fb_cases, fb_bytes = (
+                                        artifact_api.prepare_cases(
+                                            candidates,
+                                            enforce_limits=True,
+                                        )
+                                    )
+                                except Exception:
+                                    (
+                                        fb_cases,
+                                        fb_bytes,
+                                        _omitted,
+                                    ) = _fit_final_cases(
+                                        artifact_api,
+                                        candidates,
+                                        outer_case_ids
+                                        | {publication_id},
+                                    )
+                                fallback_cases = fb_cases
+                                fallback_prepared = (
+                                    fb_cases,
+                                    fb_bytes,
+                                )
+                            except Exception:
+                                preparation_ok = False
+                                print(
+                                    "fixture-supervisor: PUBLICATION_FAILED: "
+                                    "sanitized result artifact publication "
+                                    "uncertain; fallback case evidence could "
+                                    "not be prepared",
+                                    file=sys.stderr,
+                                )
+                                if fallback_exit == 0:
+                                    fallback_exit = 2
+                        if preparation_ok:
+                            try:
+                                artifact_api.write_result(
+                                    artifact_raw,
+                                    fallback_outcome,
+                                    fallback_exit,
+                                    fallback_reason,
+                                    fallback_cases,
+                                    prepared_cases=fallback_prepared,
+                                )
+                            except Exception:
+                                print(
+                                    "fixture-supervisor: PUBLICATION_FAILED: "
+                                    "sanitized result artifact publication "
+                                    "uncertain; fallback result unavailable",
+                                    file=sys.stderr,
+                                )
+                                if fallback_exit == 0:
+                                    fallback_exit = 2
+                            else:
+                                if (
+                                    final_outcome != fallback_outcome
+                                    or final_exit != fallback_exit
+                                ):
+                                    print(
+                                        "fixture-supervisor: RESULT: "
+                                        f"outcome={fallback_outcome} "
+                                        f"exit_code={fallback_exit} "
+                                        f"reason={fallback_reason}",
+                                        file=sys.stderr,
+                                    )
+                        final_outcome = fallback_outcome
+                        final_exit = fallback_exit
+                        final_reason = fallback_reason
                     else:
-                        print(
-                            "fixture-supervisor: PUBLICATION_FAILED: "
-                            "sanitized result artifact write failed",
-                            file=sys.stderr,
-                        )
-                    if final_exit == 0:
-                        final_exit = 2
+                        if (
+                            conflict
+                            or exc.__class__.__name__ == "ArtifactError"
+                        ):
+                            print(
+                                "fixture-supervisor: PUBLICATION_CONFLICT: "
+                                "sanitized result artifact could not be published",
+                                file=sys.stderr,
+                            )
+                        elif uncertain or not rollback_proved:
+                            print(
+                                "fixture-supervisor: PUBLICATION_FAILED: "
+                                "sanitized result artifact publication "
+                                "uncertain; unverified entries may remain",
+                                file=sys.stderr,
+                            )
+                        else:
+                            print(
+                                "fixture-supervisor: PUBLICATION_FAILED: "
+                                "sanitized result artifact write failed",
+                                file=sys.stderr,
+                            )
+                        if final_exit == 0:
+                            final_exit = 2
         if lock is not None:
             lock.release()
     return final_exit

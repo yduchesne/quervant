@@ -39,6 +39,8 @@ fixture_env_file=""
 fixture_owner_token=""
 case_log_overflow=0
 temp_cleanup_failed=0
+setup_failure_code=""
+setup_cleanup_failed=0
 declare -A DISCOVERY_DONE=()
 declare -A DIRECT_LABELS_DONE=()
 
@@ -116,6 +118,32 @@ pass_exit() {
   result_reason="${1:-PASSED}"
   result_exit=0
   exit 0
+}
+
+setup_allocation_failed() {
+  local code="$1" message="$2" status="${3:-1}"
+  setup_failure_code="$code"
+  printf 'run-ci-supervised: %s\n' "$message" >&2
+  if ! [[ "$status" =~ ^[0-9]+$ ]] || [[ "$status" -lt 1 || "$status" -gt 123 ]]; then
+    result_outcome="UNSET"
+    result_reason="UNSET"
+    result_exit=0
+    exit "${status:-1}"
+  fi
+  result_outcome="ENVIRONMENT_FAILURE"
+  result_reason="$code"
+  result_exit=2
+  exit 2
+}
+setup_identity_failed() {
+  local code="$1" outcome="$2" reason="$3" exit_code="$4" message="$5"
+  setup_failure_code="$code"
+  setup_cleanup_failed=1
+  printf 'run-ci-supervised: %s\n' "$message" >&2
+  result_outcome="$outcome"
+  result_reason="$reason"
+  result_exit="$exit_code"
+  exit "$exit_code"
 }
 
 fixture_phase() {
@@ -246,6 +274,9 @@ finish_exit() {
   if [[ -n "$capture_file" && -n "$capture_file_identity" ]]; then
     remove_owned_temp_file "$capture_file" "$capture_file_identity" || cleanup_status=1
   fi
+  if [[ "${setup_cleanup_failed:-0}" -ne 0 ]]; then
+    cleanup_status=1
+  fi
   local outcome="${result_outcome:-UNSET}"
   local reason="${result_reason:-UNSET}"
   local exit_code="${result_exit:-$status}"
@@ -275,14 +306,30 @@ finish_exit() {
     reason="ABNORMAL_RUNNER_EXIT"
     exit_code=3
   fi
+  local cleanup_row_recorded=0
   if [[ "$cleanup_status" -ne 0 || "$temp_cleanup_failed" -ne 0 ]]; then
-    record_case "fixture_cleanup" FAIL "CLEANUP_FAILED" "tests/rustfs/run-ci-supervised.sh" "owned fixture or temporary cleanup failed"
+    if [[ -n "$case_log" && -n "$case_log_identity" ]]; then
+      record_case "fixture_cleanup" FAIL "CLEANUP_FAILED" "tests/rustfs/run-ci-supervised.sh" "owned fixture or temporary cleanup failed"
+      cleanup_row_recorded=1
+    fi
     printf 'run-ci-supervised: owned fixture or temporary cleanup failed\n' >&2
     if [[ "$outcome" == "PASS" ]]; then
       outcome="ENVIRONMENT_FAILURE"
       reason="CLEANUP_FAILED"
       exit_code=2
     fi
+  fi
+  if [[ -z "$artifact_dir" ]]; then
+    if [[ "$cleanup_status" -ne 0 || "$temp_cleanup_failed" -ne 0 ]]; then
+      printf 'run-ci-supervised: owned setup cleanup uncertain; residual may remain\n' >&2
+    fi
+    if [[ "$outcome" == "PASS" ]]; then
+      exit 1
+    fi
+    if [[ "$exit_code" -ge 1 && "$exit_code" -le 123 ]]; then
+      exit "$exit_code"
+    fi
+    exit 2
   fi
   if [[ "$case_log_overflow" -ne 0 && "$outcome" == "PASS" ]]; then
     outcome="TEST_FAILURE"
@@ -291,7 +338,7 @@ finish_exit() {
   fi
   local cases_file=""
   local case_log_valid=0
-  if [[ -n "$case_log" && -s "$case_log" ]]; then
+  if [[ -n "$case_log" && -n "$case_log_identity" && -s "$case_log" ]]; then
     if [[ "$case_log_overflow" -eq 0 ]]; then
       if [[ "$outcome" == "PASS" ]]; then
         if python3 "${REPO_ROOT}/tests/qa/run_artifact.py" validate-cases --file "$case_log" --require-pass >/dev/null 2>&1; then
@@ -301,29 +348,31 @@ finish_exit() {
         case_log_valid=1
       fi
     fi
-  elif [[ "$outcome" != "PASS" && "$case_log_overflow" -eq 0 && -e "$case_log" ]]; then
+  elif [[ -n "$case_log" && -n "$case_log_identity" && "$outcome" != "PASS" && "$case_log_overflow" -eq 0 && -e "$case_log" ]]; then
     case_log_valid=1
   fi
   if [[ "$case_log_valid" -eq 1 ]]; then
     cases_file="$case_log"
+  elif [[ -n "$setup_failure_code" || "${setup_cleanup_failed:-0}" -ne 0 ]]; then
+    cases_file=""
   else
     printf '%s\n' "run-ci-supervised: owned case evidence is missing or invalid" >&2
     local recovery_code=""
     local recovery_status=0
-    if [[ -n "$case_log" ]]; then
+    if [[ -n "$case_log" && -n "$case_log_identity" ]]; then
       if recovered_case_log="$(umask 077 && mktemp "${TMPDIR:-/tmp}/quervant-ci-recovered.XXXXXX")"; then
         if ! chmod 600 "$recovered_case_log" \
           || ! recovered_case_log_identity="$(python3 "${REPO_ROOT}/tests/qa/run_artifact.py" record-identity --path "$recovered_case_log")"; then
           recovered_case_log_identity=""
-          rm -f -- "$recovered_case_log" 2>/dev/null || true
-          recovered_case_log=""
+          cleanup_status=1
+          setup_cleanup_failed=1
           printf 'run-ci-supervised: could not record recovered case evidence identity\n' >&2
         fi
       else
         recovered_case_log=""
       fi
     fi
-    if [[ -n "$case_log" && -n "$recovered_case_log" ]]; then
+    if [[ -n "$case_log" && -n "$case_log_identity" && -n "$recovered_case_log" && -n "$recovered_case_log_identity" ]]; then
       local -a recovery_args=(recover-cases --file "$case_log" --output "$recovered_case_log" --source tests/rustfs/run-ci-supervised.sh)
       if [[ "$case_log_overflow" -ne 0 ]]; then
         recovery_args+=(--overflow)
@@ -368,6 +417,12 @@ finish_exit() {
   fi
   if [[ -n "$recovered_case_log" && -n "$recovered_case_log_identity" ]]; then
     finalize_args+=(--owned-file "$recovered_case_log" "$recovered_case_log_identity")
+  fi
+  if [[ -n "$setup_failure_code" ]]; then
+    finalize_args+=(--setup-failure "$setup_failure_code")
+  fi
+  if [[ ( "$cleanup_status" -ne 0 || "$temp_cleanup_failed" -ne 0 ) && "$cleanup_row_recorded" -eq 0 ]]; then
+    finalize_args+=(--cleanup-failure)
   fi
   local finalize_status=0
   python3 "${REPO_ROOT}/tests/qa/run_artifact.py" "${finalize_args[@]}" || finalize_status=$?
@@ -789,10 +844,6 @@ run_delegated_case() {
   if [[ -e "$child_aux" || -L "$child_aux" ]]; then temp_cleanup_failed=1; fi
 }
 
-if [[ "$#" -ne 0 ]]; then
-  usage_fail
-fi
-
 stage_dir="${QUERVANT_FIXTURE_STAGE_DIR:-}"
 early_supervised=0
 if [[ -n "${QUERVANT_FIXTURE_ACTIVE:-}" && "${QUERVANT_FIXTURE_LEGACY_EXTERNAL:-0}" != "1" ]]; then
@@ -814,55 +865,66 @@ elif [[ "$early_supervised" == "1" && -n "$stage_dir" ]]; then
     printf 'run-ci-supervised: staged artifact directory is not private\n' >&2
     exit 2
   fi
-else
-  if ! standalone_artifact_dir="$(umask 077 && mktemp -d "${TMPDIR:-/tmp}/quervant-ci-artifact.XXXXXX")"; then
-    printf 'run-ci-supervised: could not create private standalone artifact directory\n' >&2
-    exit 2
-  fi
-  if ! chmod 700 "$standalone_artifact_dir" \
-    || ! standalone_artifact_identity="$(python3 "${REPO_ROOT}/tests/qa/run_artifact.py" record-identity --directory --path "$standalone_artifact_dir")"; then
-    printf 'run-ci-supervised: could not record private standalone artifact directory identity\n' >&2
-    rmdir -- "$standalone_artifact_dir" 2>/dev/null || true
-    exit 2
-  fi
-  artifact_dir="$standalone_artifact_dir"
-fi
-if ! case_log="$(umask 077 && mktemp "${TMPDIR:-/tmp}/quervant-ci-cases.XXXXXX")"; then
-  cleanup_artifact_temp || true
-  printf 'run-ci-supervised: could not create private case evidence file\n' >&2
-  exit 2
-fi
-if ! chmod 600 "$case_log" \
-  || ! case_log_identity="$(python3 "${REPO_ROOT}/tests/qa/run_artifact.py" record-identity --path "$case_log")"; then
-  printf 'run-ci-supervised: could not record private case evidence identity\n' >&2
-  rm -f -- "$case_log" 2>/dev/null || true
-  cleanup_artifact_temp || true
-  exit 2
-fi
-if ! capture_file="$(umask 077 && mktemp "${TMPDIR:-/tmp}/quervant-ci-capture.XXXXXX")"; then
-  cleanup_artifact_temp || true
-  printf 'run-ci-supervised: could not create private capture file\n' >&2
-  exit 2
-fi
-if ! chmod 600 "$capture_file" \
-  || ! capture_file_identity="$(python3 "${REPO_ROOT}/tests/qa/run_artifact.py" record-identity --path "$capture_file")"; then
-  printf 'run-ci-supervised: could not record private capture identity\n' >&2
-  cleanup_artifact_temp || true
-  exit 2
-fi
-if ! work="$(umask 077 && mktemp -d "${TMPDIR:-/tmp}/quervant-ci-work.XXXXXX")"; then
-  cleanup_artifact_temp || true
-  printf 'run-ci-supervised: could not create private work directory\n' >&2
-  exit 2
-fi
-if ! chmod 700 "$work"; then
-  rm -rf -- "$work" 2>/dev/null || true
-  cleanup_artifact_temp || true
-  printf 'run-ci-supervised: could not secure private work directory\n' >&2
-  exit 2
 fi
 trap finish_exit EXIT
 trap 'result_outcome="UNKNOWN"; result_reason="INTERRUPTED"; result_exit=3; exit 3' TERM INT
+if [[ -z "$artifact_dir" ]]; then
+  standalone_status=0
+  standalone_artifact_dir="$(umask 077 && mktemp -d "${TMPDIR:-/tmp}/quervant-ci-artifact.XXXXXX" 2>/dev/null)" || standalone_status=$?
+  if [[ "$standalone_status" -ne 0 || -z "$standalone_artifact_dir" ]]; then
+    standalone_artifact_dir=""
+    setup_allocation_failed "STANDALONE_SETUP_FAILED" "could not create private standalone artifact directory" "$standalone_status"
+  fi
+  if ! chmod 700 "$standalone_artifact_dir"; then
+    setup_identity_failed "STANDALONE_SETUP_FAILED" "ENVIRONMENT_FAILURE" "SETUP_PERMISSIONS_FAILED" 2 "could not secure private standalone artifact directory"
+  fi
+  if ! standalone_artifact_identity="$(python3 "${REPO_ROOT}/tests/qa/run_artifact.py" record-identity --directory --path "$standalone_artifact_dir" 2>/dev/null)"; then
+    standalone_artifact_identity=""
+    setup_identity_failed "STANDALONE_SETUP_FAILED" "UNKNOWN" "SETUP_IDENTITY_FAILED" 3 "could not record private standalone artifact directory identity"
+  fi
+  artifact_dir="$standalone_artifact_dir"
+fi
+if [[ "$#" -ne 0 ]]; then
+  usage_fail
+fi
+setup_status=0
+case_log="$(umask 077 && mktemp "${TMPDIR:-/tmp}/quervant-ci-cases.XXXXXX" 2>/dev/null)" || setup_status=$?
+if [[ "$setup_status" -ne 0 || -z "$case_log" ]]; then
+  case_log=""
+  setup_allocation_failed "CASE_LOG_SETUP_FAILED" "could not create private case evidence file" "$setup_status"
+fi
+if ! chmod 600 "$case_log"; then
+  setup_identity_failed "CASE_LOG_SETUP_FAILED" "ENVIRONMENT_FAILURE" "SETUP_PERMISSIONS_FAILED" 2 "could not secure private case evidence file"
+fi
+if ! case_log_identity="$(python3 "${REPO_ROOT}/tests/qa/run_artifact.py" record-identity --path "$case_log" 2>/dev/null)"; then
+  case_log_identity=""
+  setup_identity_failed "CASE_LOG_IDENTITY_FAILED" "UNKNOWN" "SETUP_IDENTITY_FAILED" 3 "could not record private case evidence identity"
+fi
+setup_status=0
+capture_file="$(umask 077 && mktemp "${TMPDIR:-/tmp}/quervant-ci-capture.XXXXXX" 2>/dev/null)" || setup_status=$?
+if [[ "$setup_status" -ne 0 || -z "$capture_file" ]]; then
+  capture_file=""
+  setup_allocation_failed "CAPTURE_SETUP_FAILED" "could not create private capture file" "$setup_status"
+fi
+if ! chmod 600 "$capture_file"; then
+  setup_identity_failed "CAPTURE_SETUP_FAILED" "ENVIRONMENT_FAILURE" "SETUP_PERMISSIONS_FAILED" 2 "could not secure private capture file"
+fi
+if ! capture_file_identity="$(python3 "${REPO_ROOT}/tests/qa/run_artifact.py" record-identity --path "$capture_file" 2>/dev/null)"; then
+  capture_file_identity=""
+  setup_identity_failed "CAPTURE_IDENTITY_FAILED" "UNKNOWN" "SETUP_IDENTITY_FAILED" 3 "could not record private capture identity"
+fi
+setup_failure_code="WORK_SETUP_FAILED"
+work="$(umask 077 && mktemp -d "${TMPDIR:-/tmp}/quervant-ci-work.XXXXXX")"
+setup_failure_code=""
+if ! chmod 700 "$work"; then
+  setup_failure_code="WORK_SETUP_FAILED"
+  setup_cleanup_failed=1
+  printf 'run-ci-supervised: could not secure private work directory\n' >&2
+  result_outcome="ENVIRONMENT_FAILURE"
+  result_reason="SETUP_PERMISSIONS_FAILED"
+  result_exit=2
+  exit 2
+fi
 
 printf '== prebuild exact supervised target configurations ==\n'
 fixture_phase "pre-prebuild" || env_fail CAPACITY_UNAVAILABLE "fixture capacity check failed before prebuild"

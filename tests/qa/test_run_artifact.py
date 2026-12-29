@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
 import re
@@ -53,6 +55,7 @@ def disposable_runner_copy(
     injection: str | None = None,
     cleanup_failure: bool = False,
     helper_injection: str | None = None,
+    helper_marker: str | None = None,
 ) -> Path:
     """Create an isolated repo view with an injected finalizer case-log edit."""
     repo = base / "repo"
@@ -80,9 +83,10 @@ def disposable_runner_copy(
             helper_source = (ROOT / "tests" / "qa" / "run_artifact.py").read_text(
                 encoding="utf-8"
             )
-            helper_marker = "            os.unlink(name, dir_fd=dir_fd)\n"
+            if helper_marker is None:
+                helper_marker = "            os.unlink(name, dir_fd=dir_fd)\n"
             if helper_source.count(helper_marker) != 1:
-                raise AssertionError("helper unlink marker not unique")
+                raise AssertionError("helper fault marker not unique")
             (target_dir / "run_artifact.py").write_text(
                 helper_source.replace(
                     helper_marker, helper_injection, 1
@@ -2146,6 +2150,634 @@ class RunArtifactFinalizerTests(unittest.TestCase):
             self.assertEqual(code, 2)
             self.assertFalse(case_path.exists())
             self.assertTrue(standalone.is_dir())
+
+
+    def test_publication_post_link_failures_roll_back_and_use_one_fallback(self) -> None:
+        for fail_kind in ("result_dir_sync", "temp_unlink"):
+            with self.subTest(fail_kind=fail_kind), tempfile.TemporaryDirectory() as raw:
+                base = Path(raw)
+                os.chmod(base, 0o700)
+                tmp = private_dir(base, "tmp")
+                artifact = private_dir(base, "artifact")
+                unrelated = artifact / "unrelated.txt"
+                unrelated.write_bytes(b"preserved-unrelated")
+                os.chmod(unrelated, 0o600)
+                unrelated_before = os.lstat(unrelated)
+                case_path, identity = self._owned_case_file(
+                    tmp,
+                    "quervant-d04-cases.FAULT",
+                    [self._case_line("case_one")],
+                )
+                real_link = os.link
+                real_fsync = os.fsync
+                real_unlink = os.unlink
+                events: list[tuple[str, object]] = []
+                result_inodes: list[tuple[int, int]] = []
+                cases_inodes: list[tuple[int, int]] = []
+                removed: list[tuple[str, tuple[int, int]]] = []
+                dir_syncs = [0]
+                temp_failed = [False]
+
+                def link_spy(src, dst, *args, **kwargs):
+                    result = real_link(src, dst, *args, **kwargs)
+                    dir_fd = kwargs.get("dst_dir_fd")
+                    st = os.stat(dst, dir_fd=dir_fd, follow_symlinks=False)
+                    inode = (st.st_dev, st.st_ino)
+                    events.append(("link", dst))
+                    if dst == "cases.json":
+                        cases_inodes.append(inode)
+                    elif dst == "result.json":
+                        result_inodes.append(inode)
+                    return result
+
+                def fsync_spy(fd):
+                    if stat.S_ISDIR(os.fstat(fd).st_mode):
+                        dir_syncs[0] += 1
+                        if (
+                            fail_kind == "result_dir_sync"
+                            and dir_syncs[0] == 2
+                        ):
+                            st = os.lstat(artifact / "result.json")
+                            self.assertEqual(
+                                (st.st_dev, st.st_ino),
+                                result_inodes[-1],
+                                "os.link must install the exact result first",
+                            )
+                            events.append(("fail_sync", (st.st_dev, st.st_ino)))
+                            raise OSError(
+                                "injected post-result-link directory sync failure"
+                            )
+                    return real_fsync(fd)
+
+                def unlink_spy(path, *args, **kwargs):
+                    if path in ("result.json", "cases.json") and "dir_fd" in kwargs:
+                        st = os.stat(
+                            path,
+                            dir_fd=kwargs["dir_fd"],
+                            follow_symlinks=False,
+                        )
+                        removed.append((path, (st.st_dev, st.st_ino)))
+                    if (
+                        fail_kind == "temp_unlink"
+                        and isinstance(path, str)
+                        and ".result.json.tmp-" in path
+                        and "dir_fd" in kwargs
+                        and not temp_failed[0]
+                    ):
+                        temp_failed[0] = True
+                        st = os.lstat(artifact / "result.json")
+                        self.assertEqual(
+                            (st.st_dev, st.st_ino),
+                            result_inodes[-1],
+                            "os.link must install the exact result first",
+                        )
+                        events.append(("fail_temp_unlink", path))
+                        raise OSError("injected temporary-link removal failure")
+                    return real_unlink(path, *args, **kwargs)
+
+                with mock.patch.object(
+                    os, "link", side_effect=link_spy
+                ), mock.patch.object(
+                    os, "fsync", side_effect=fsync_spy
+                ), mock.patch.object(
+                    os, "unlink", side_effect=unlink_spy
+                ):
+                    code = artifact_helper.finalize_result(
+                        str(artifact),
+                        "PASS",
+                        0,
+                        "PASSED",
+                        "tests/a.sh",
+                        cases_path=str(case_path),
+                        owned_files=[(str(case_path), identity)],
+                    )
+                self.assertEqual(code, 2)
+                self.assertIn(("link", "result.json"), events)
+                self.assertTrue(
+                    any(
+                        event[0]
+                        in ("fail_sync", "fail_temp_unlink")
+                        for event in events
+                    )
+                )
+                self.assertEqual(len(result_inodes), 2, "one bounded fallback")
+                self.assertEqual(len(cases_inodes), 2, "one bounded fallback")
+                payload = assert_result_schema(
+                    self, artifact, "ENVIRONMENT_FAILURE", 2
+                )
+                self.assertEqual(payload["reason_code"], "PUBLICATION_FAILED")
+                cases = json.loads(
+                    (artifact / "cases.json").read_text(encoding="utf-8")
+                )["cases"]
+                by_id = {case["id"]: case for case in cases}
+                self.assertEqual(by_id["case_one"]["status"], "PASS")
+                self.assertEqual(
+                    by_id["fixture_publication"]["error_code"],
+                    "PUBLICATION_FAILED",
+                )
+                self.assertIn(
+                    ("result.json", result_inodes[0]),
+                    removed,
+                    "the first installed result exact inode was rolled back",
+                )
+                self.assertIn(
+                    ("cases.json", cases_inodes[0]),
+                    removed,
+                    "the first installed cases exact inode was rolled back",
+                )
+                self.assertLess(
+                    removed.index(("result.json", result_inodes[0])),
+                    removed.index(("cases.json", cases_inodes[0])),
+                    "result rolls back before cases",
+                )
+                self.assertFalse(case_path.exists())
+                unrelated_after = os.lstat(unrelated)
+                self.assertEqual(unrelated.read_bytes(), b"preserved-unrelated")
+                self.assertEqual(unrelated_after.st_ino, unrelated_before.st_ino)
+                self.assertEqual(unrelated_after.st_mode, unrelated_before.st_mode)
+                self.assertEqual(
+                    sorted(path.name for path in artifact.iterdir()),
+                    ["cases.json", "result.json", "unrelated.txt"],
+                )
+
+    def test_publication_cases_failure_conflicts_rollback_uncertainty_and_api(self) -> None:
+        # Failure while installing cases rolls back and permits one fallback.
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            os.chmod(base, 0o700)
+            tmp = private_dir(base, "tmp")
+            artifact = private_dir(base, "artifact")
+            case_path, identity = self._owned_case_file(
+                tmp,
+                "quervant-d04-cases.CASES",
+                [self._case_line("case_one")],
+            )
+            real_fsync = os.fsync
+            real_link = os.link
+            dir_syncs = [0]
+            cases_links: list[int] = []
+            removed_cases: list[int] = []
+            real_unlink = os.unlink
+
+            def link_spy(src, dst, *args, **kwargs):
+                result = real_link(src, dst, *args, **kwargs)
+                if dst == "cases.json":
+                    st = os.stat(
+                        dst,
+                        dir_fd=kwargs.get("dst_dir_fd"),
+                        follow_symlinks=False,
+                    )
+                    cases_links.append(st.st_ino)
+                return result
+
+            def unlink_spy(path, *args, **kwargs):
+                if path == "cases.json" and "dir_fd" in kwargs:
+                    st = os.stat(
+                        path,
+                        dir_fd=kwargs["dir_fd"],
+                        follow_symlinks=False,
+                    )
+                    removed_cases.append(st.st_ino)
+                return real_unlink(path, *args, **kwargs)
+
+            def fsync_spy(fd):
+                if stat.S_ISDIR(os.fstat(fd).st_mode):
+                    dir_syncs[0] += 1
+                    if dir_syncs[0] == 1:
+                        raise OSError("injected cases directory sync failure")
+                return real_fsync(fd)
+
+            with mock.patch.object(
+                os, "link", side_effect=link_spy
+            ), mock.patch.object(
+                os, "fsync", side_effect=fsync_spy
+            ), mock.patch.object(
+                os, "unlink", side_effect=unlink_spy
+            ):
+                code = artifact_helper.finalize_result(
+                    str(artifact),
+                    "PASS",
+                    0,
+                    "PASSED",
+                    "tests/a.sh",
+                    cases_path=str(case_path),
+                    owned_files=[(str(case_path), identity)],
+                )
+            self.assertEqual(code, 2)
+            assert_result_schema(self, artifact, "ENVIRONMENT_FAILURE", 2)
+            self.assertEqual(len(cases_links), 2)
+            self.assertEqual(removed_cases, [cases_links[0]])
+            self.assertEqual(
+                sorted(path.name for path in artifact.iterdir()),
+                ["cases.json", "result.json"],
+            )
+
+        # A preexisting cases file is never replaced or altered.
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            os.chmod(base, 0o700)
+            tmp = private_dir(base, "tmp")
+            artifact = private_dir(base, "artifact")
+            sentinel = b'{"version":1,"cases":[]}\n'
+            (artifact / "cases.json").write_bytes(sentinel)
+            os.chmod(artifact / "cases.json", 0o600)
+            before = os.lstat(artifact / "cases.json")
+            unrelated = artifact / "unrelated.txt"
+            unrelated.write_bytes(b"untouched")
+            os.chmod(unrelated, 0o600)
+            case_path, identity = self._owned_case_file(
+                tmp,
+                "quervant-d04-cases.CONFLICT",
+                [self._case_line("case_one")],
+            )
+            code = artifact_helper.finalize_result(
+                str(artifact),
+                "PASS",
+                0,
+                "PASSED",
+                "tests/a.sh",
+                cases_path=str(case_path),
+                owned_files=[(str(case_path), identity)],
+            )
+            self.assertEqual(code, 1)
+            self.assertFalse((artifact / "result.json").exists())
+            self.assertEqual((artifact / "cases.json").read_bytes(), sentinel)
+            after = os.lstat(artifact / "cases.json")
+            self.assertEqual(after.st_ino, before.st_ino)
+            self.assertEqual(after.st_mode, before.st_mode)
+            self.assertEqual(after.st_mtime_ns, before.st_mtime_ns)
+            self.assertEqual(unrelated.read_bytes(), b"untouched")
+            self.assertFalse(case_path.exists())
+
+        # Changed result identity (symlink) prevents rollback and is preserved.
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            os.chmod(base, 0o700)
+            tmp = private_dir(base, "tmp")
+            artifact = private_dir(base, "artifact")
+            target = base / "replacement-target"
+            target.write_bytes(b"replacement-sentinel")
+            os.chmod(target, 0o600)
+            case_path, identity = self._owned_case_file(
+                tmp,
+                "quervant-d04-cases.REPLACED",
+                [self._case_line("case_one")],
+            )
+            real_fsync = os.fsync
+            dir_syncs = [0]
+
+            def fsync_replace(fd):
+                if stat.S_ISDIR(os.fstat(fd).st_mode):
+                    dir_syncs[0] += 1
+                    if dir_syncs[0] == 2:
+                        (artifact / "result.json").unlink()
+                        (artifact / "result.json").symlink_to(target)
+                        raise OSError("injected sync after replacement")
+                return real_fsync(fd)
+
+            stderr = io.StringIO()
+            with mock.patch.object(
+                os, "fsync", side_effect=fsync_replace
+            ), contextlib.redirect_stderr(stderr):
+                code = artifact_helper.finalize_result(
+                    str(artifact),
+                    "PASS",
+                    0,
+                    "PASSED",
+                    "tests/a.sh",
+                    cases_path=str(case_path),
+                    owned_files=[(str(case_path), identity)],
+                )
+            self.assertEqual(code, 2)
+            self.assertIn(
+                "uncertain; unverified entries may remain", stderr.getvalue()
+            )
+            self.assertTrue((artifact / "result.json").is_symlink())
+            self.assertEqual(
+                os.readlink(artifact / "result.json"), str(target)
+            )
+            self.assertEqual(target.read_bytes(), b"replacement-sentinel")
+            self.assertTrue((artifact / "cases.json").exists())
+            self.assertFalse(case_path.exists())
+
+        # Persistent rollback failure preserves unproved installed evidence and
+        # reports uncertainty without attempting a fallback overwrite.
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            os.chmod(base, 0o700)
+            tmp = private_dir(base, "tmp")
+            artifact = private_dir(base, "artifact")
+            case_path, identity = self._owned_case_file(
+                tmp,
+                "quervant-d04-cases.ROLLBACK",
+                [self._case_line("case_one")],
+            )
+            real_fsync = os.fsync
+            real_unlink = os.unlink
+            real_link = os.link
+            dir_syncs = [0]
+            result_links = [0]
+
+            def link_spy(src, dst, *args, **kwargs):
+                if dst == "result.json":
+                    result_links[0] += 1
+                return real_link(src, dst, *args, **kwargs)
+
+            def fsync_spy(fd):
+                if stat.S_ISDIR(os.fstat(fd).st_mode):
+                    dir_syncs[0] += 1
+                    if dir_syncs[0] == 2:
+                        raise OSError("injected sync failure")
+                return real_fsync(fd)
+
+            def unlink_spy(path, *args, **kwargs):
+                if path == "result.json" and "dir_fd" in kwargs:
+                    raise OSError("persistent installed result unlink failure")
+                return real_unlink(path, *args, **kwargs)
+
+            stderr = io.StringIO()
+            with mock.patch.object(
+                os, "link", side_effect=link_spy
+            ), mock.patch.object(
+                os, "fsync", side_effect=fsync_spy
+            ), mock.patch.object(
+                os, "unlink", side_effect=unlink_spy
+            ), contextlib.redirect_stderr(stderr):
+                code = artifact_helper.finalize_result(
+                    str(artifact),
+                    "PASS",
+                    0,
+                    "PASSED",
+                    "tests/a.sh",
+                    cases_path=str(case_path),
+                    owned_files=[(str(case_path), identity)],
+                )
+            self.assertEqual(code, 2)
+            self.assertIn(
+                "uncertain; unverified entries may remain", stderr.getvalue()
+            )
+            self.assertEqual(result_links[0], 1)
+            assert_result_schema(self, artifact, "PASS", 0)
+            cases = json.loads(
+                (artifact / "cases.json").read_text(encoding="utf-8")
+            )["cases"]
+            self.assertEqual([case["id"] for case in cases], ["case_one"])
+            self.assertFalse(case_path.exists())
+
+        # Direct write_result rolls back fully and exposes structured state.
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            os.chmod(base, 0o700)
+            artifact = private_dir(base, "artifact")
+            real_fsync = os.fsync
+            dir_syncs = [0]
+
+            def fsync_spy(fd):
+                if stat.S_ISDIR(os.fstat(fd).st_mode):
+                    dir_syncs[0] += 1
+                    if dir_syncs[0] == 2:
+                        raise OSError("injected direct writer sync failure")
+                return real_fsync(fd)
+
+            cases = [
+                {
+                    "id": "case_one",
+                    "status": "PASS",
+                    "error_code": "",
+                    "source": "tests/a.sh",
+                    "context": "ok",
+                }
+            ]
+            with mock.patch.object(
+                os, "fsync", side_effect=fsync_spy
+            ), self.assertRaises(artifact_helper.PublicationError) as caught:
+                artifact_helper.write_result(
+                    str(artifact), "PASS", 0, "PASSED", cases
+                )
+            error = caught.exception
+            self.assertTrue(error.rollback_proved)
+            self.assertTrue(error.destination_usable)
+            self.assertFalse(error.uncertain)
+            self.assertFalse(error.conflict)
+            self.assertEqual(list(artifact.iterdir()), [])
+            artifact_helper.write_result(
+                str(artifact), "TEST_FAILURE", 1, "FALLBACK", None
+            )
+            assert_result_schema(self, artifact, "TEST_FAILURE", 1)
+
+        # A prior established TEST_FAILURE keeps its cause and cases through
+        # the bounded post-link fallback.
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            os.chmod(base, 0o700)
+            tmp = private_dir(base, "tmp")
+            artifact = private_dir(base, "artifact")
+            case_path, identity = self._owned_case_file(
+                tmp,
+                "quervant-d04-cases.PRIOR",
+                [
+                    self._case_line(
+                        "case_failed",
+                        "FAIL",
+                        "CASE_FAILED",
+                        context="failure line 7 column 3",
+                    )
+                ],
+            )
+            real_fsync = os.fsync
+            dir_syncs = [0]
+
+            def fsync_spy(fd):
+                if stat.S_ISDIR(os.fstat(fd).st_mode):
+                    dir_syncs[0] += 1
+                    if dir_syncs[0] == 2:
+                        raise OSError("injected post-result sync failure")
+                return real_fsync(fd)
+
+            with mock.patch.object(os, "fsync", side_effect=fsync_spy):
+                code = artifact_helper.finalize_result(
+                    str(artifact),
+                    "TEST_FAILURE",
+                    1,
+                    "CASE_FAILED",
+                    "tests/a.sh",
+                    cases_path=str(case_path),
+                    owned_files=[(str(case_path), identity)],
+                )
+            self.assertEqual(code, 1)
+            payload = assert_result_schema(
+                self, artifact, "TEST_FAILURE", 1
+            )
+            self.assertEqual(payload["reason_code"], "CASE_FAILED")
+            cases = json.loads(
+                (artifact / "cases.json").read_text(encoding="utf-8")
+            )["cases"]
+            self.assertEqual(
+                [(case["id"], case["error_code"]) for case in cases],
+                [("case_failed", "CASE_FAILED")],
+            )
+
+    def test_finalizer_setup_and_cleanup_observation_inputs(self) -> None:
+        # Failed case-log creation still records a safe fixture_setup row.
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            os.chmod(base, 0o700)
+            artifact = private_dir(base, "artifact")
+            code = artifact_helper.finalize_result(
+                str(artifact),
+                "PASS",
+                0,
+                "PASSED",
+                "tests/a.sh",
+                setup_failure="CASE_LOG_SETUP_FAILED",
+            )
+            self.assertEqual(code, 2)
+            payload = assert_result_schema(
+                self, artifact, "ENVIRONMENT_FAILURE", 2
+            )
+            self.assertEqual(payload["reason_code"], "CASE_LOG_SETUP_FAILED")
+            cases = json.loads(
+                (artifact / "cases.json").read_text(encoding="utf-8")
+            )["cases"]
+            self.assertEqual(
+                [(case["id"], case["status"], case["error_code"]) for case in cases],
+                [("fixture_setup", "FAIL", "CASE_LOG_SETUP_FAILED")],
+            )
+
+        # A valid case log retains its earlier rows and prior established
+        # failure while appending the setup observation.
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            os.chmod(base, 0o700)
+            tmp = private_dir(base, "tmp")
+            artifact = private_dir(base, "artifact")
+            case_path, identity = self._owned_case_file(
+                tmp,
+                "quervant-d04-cases.SETUP",
+                [
+                    self._case_line("case_one"),
+                    self._case_line(
+                        "case_failed", "FAIL", "ASSERTION_FAILED"
+                    ),
+                ],
+            )
+            code = artifact_helper.finalize_result(
+                str(artifact),
+                "TEST_FAILURE",
+                1,
+                "ASSERTION_FAILED",
+                "tests/a.sh",
+                cases_path=str(case_path),
+                owned_files=[(str(case_path), identity)],
+                setup_failure="CAPTURE_SETUP_FAILED",
+            )
+            self.assertEqual(code, 1)
+            payload = assert_result_schema(
+                self, artifact, "TEST_FAILURE", 1
+            )
+            self.assertEqual(payload["reason_code"], "ASSERTION_FAILED")
+            cases = json.loads(
+                (artifact / "cases.json").read_text(encoding="utf-8")
+            )["cases"]
+            by_id = {case["id"]: case for case in cases}
+            self.assertEqual(by_id["case_one"]["status"], "PASS")
+            self.assertEqual(
+                by_id["case_failed"]["error_code"], "ASSERTION_FAILED"
+            )
+            self.assertEqual(
+                by_id["fixture_setup"]["error_code"], "CAPTURE_SETUP_FAILED"
+            )
+            self.assertFalse(case_path.exists())
+
+        # Empty newly-created case evidence plus setup and cleanup failures
+        # produces distinct bounded observations without a bogus input row.
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            os.chmod(base, 0o700)
+            tmp = private_dir(base, "tmp")
+            artifact = private_dir(base, "artifact")
+            case_path, identity = self._owned_case_file(
+                tmp, "quervant-d04-cases.EMPTY", []
+            )
+            code = artifact_helper.finalize_result(
+                str(artifact),
+                "PASS",
+                0,
+                "PASSED",
+                "tests/a.sh",
+                cases_path=str(case_path),
+                owned_files=[(str(case_path), identity)],
+                setup_failure="CASE_LOG_SETUP_FAILED",
+                cleanup_failure=True,
+            )
+            self.assertEqual(code, 2)
+            payload = assert_result_schema(
+                self, artifact, "ENVIRONMENT_FAILURE", 2
+            )
+            self.assertEqual(payload["reason_code"], "CASE_LOG_SETUP_FAILED")
+            cases = json.loads(
+                (artifact / "cases.json").read_text(encoding="utf-8")
+            )["cases"]
+            by_id = {case["id"]: case for case in cases}
+            self.assertEqual(
+                by_id["fixture_setup"]["error_code"],
+                "CASE_LOG_SETUP_FAILED",
+            )
+            self.assertEqual(
+                by_id["fixture_cleanup"]["error_code"], "CLEANUP_FAILED"
+            )
+            self.assertNotIn("fixture_result", by_id)
+            self.assertEqual(len(by_id), len(cases))
+
+        # At the count cap, setup and cleanup rows are retained before PASS
+        # rows and omissions are reported by the reserved fixture_result row.
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            os.chmod(base, 0o700)
+            tmp = private_dir(base, "tmp")
+            artifact = private_dir(base, "artifact")
+            lines = [
+                self._case_line(f"case_{index:04d}", context="o")
+                for index in range(511)
+            ]
+            case_path, identity = self._owned_case_file(
+                tmp, "quervant-d04-cases.CAP", lines
+            )
+            code = artifact_helper.finalize_result(
+                str(artifact),
+                "PASS",
+                0,
+                "PASSED",
+                "tests/a.sh",
+                cases_path=str(case_path),
+                owned_files=[(str(case_path), identity)],
+                setup_failure="CAPTURE_SETUP_FAILED",
+                cleanup_failure=True,
+            )
+            self.assertEqual(code, 2)
+            payload = assert_result_schema(
+                self, artifact, "ENVIRONMENT_FAILURE", 2
+            )
+            self.assertEqual(payload["reason_code"], "CAPTURE_SETUP_FAILED")
+            cases = json.loads(
+                (artifact / "cases.json").read_text(encoding="utf-8")
+            )["cases"]
+            self.assertLessEqual(len(cases), 512)
+            self.assertLessEqual(
+                (artifact / "cases.json").stat().st_size, 65536
+            )
+            by_id = {case["id"]: case for case in cases}
+            self.assertEqual(len(by_id), len(cases))
+            self.assertIn("fixture_setup", by_id)
+            self.assertIn("fixture_cleanup", by_id)
+            self.assertIn("fixture_result", by_id)
+            self.assertEqual(
+                by_id["fixture_result"]["error_code"],
+                "CASE_EVIDENCE_BOUND",
+            )
+            self.assertRegex(
+                by_id["fixture_result"]["context"], r"omitted=2"
+            )
 
 
 class SyntheticRunnerProtocolTests(unittest.TestCase):
@@ -5508,6 +6140,336 @@ os.execv({real_bash!r}, [{real_bash!r}] + args)
                 self.assertEqual(positive.returncode, 0, positive.stderr)
                 assert_result_schema(self, positive_artifact, "PASS", 0)
                 self.assertEqual(list(positive_tmp.iterdir()), [])
+
+    def test_direct_runners_early_setup_failures_finalize_safely(self) -> None:
+        real_mktemp = shutil.which("mktemp")
+        self.assertIsNotNone(real_mktemp)
+        runner_specs = (
+            (
+                "etcd",
+                "tests/etcd/run.sh",
+                ["--active-smoke"],
+                "quervant-etcd-cases.",
+                "quervant-etcd-capture.",
+                "tests/etcd/run.sh",
+            ),
+            (
+                "publication",
+                "tests/distributed/run-publication.sh",
+                ["--lifecycle-smoke"],
+                "quervant-publication-cases.",
+                "quervant-publication.",
+                "tests/distributed/run-publication.sh",
+            ),
+            (
+                "d04",
+                "tests/rustfs/run-d04.sh",
+                ["--lifecycle-smoke"],
+                "quervant-d04-cases.",
+                "quervant-d04-capture.",
+                "tests/rustfs/run-d04.sh",
+            ),
+            (
+                "ci",
+                "tests/rustfs/run-ci-supervised.sh",
+                [],
+                "quervant-ci-cases.",
+                "quervant-ci-capture.",
+                "tests/rustfs/run-ci-supervised.sh",
+            ),
+        )
+        for (
+            name,
+            relative,
+            args,
+            cases_pattern,
+            second_pattern,
+            source,
+        ) in runner_specs:
+            for scenario in ("case_mktemp", "second_mktemp", "identity"):
+                with self.subTest(runner=name, scenario=scenario), tempfile.TemporaryDirectory() as raw:
+                    base = Path(raw)
+                    os.chmod(base, 0o700)
+                    tmp = private_dir(base, "tmp")
+                    scratch = private_dir(base, "scratch")
+                    artifact = private_dir(base, "artifact")
+                    unrelated = artifact / "unrelated.txt"
+                    unrelated.write_bytes(b"unrelated-preserved")
+                    os.chmod(unrelated, 0o600)
+                    env = self.lifecycle_runner_env(scratch, os.environ.copy())
+                    fail_bin = private_dir(base, "fail-bin")
+                    if scenario == "case_mktemp":
+                        pattern = cases_pattern
+                    elif scenario == "second_mktemp":
+                        pattern = second_pattern
+                    else:
+                        pattern = cases_pattern
+                    if scenario in ("case_mktemp", "second_mktemp"):
+                        stub = fail_bin / "mktemp"
+                        stub.write_text(
+                            "#!/usr/bin/env bash\n"
+                            f'if [[ "$*" == *"{pattern}"* ]]; then exit 1; fi\n'
+                            f'exec "{real_mktemp}" "$@"\n',
+                            encoding="utf-8",
+                        )
+                    else:
+                        stub = fail_bin / "python3"
+                        stub.write_text(
+                            "#!/usr/bin/env bash\n"
+                            f'if [[ " $* " == *" record-identity "* && " $* " == *"{pattern}"* ]]; then exit 1; fi\n'
+                            f'exec "{sys.executable}" "$@"\n',
+                            encoding="utf-8",
+                        )
+                    stub.chmod(0o755)
+                    env["PATH"] = f"{fail_bin}{os.pathsep}{env['PATH']}"
+                    env["TMPDIR"] = str(tmp)
+                    env["RUNNER_TEMP"] = str(tmp)
+                    env["CODEGRINDER_CHECK_ARTIFACT_DIR"] = str(artifact)
+                    result = subprocess.run(
+                        ["bash", str(ROOT / relative), *args],
+                        cwd=ROOT,
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                        timeout=60,
+                    )
+                    if scenario == "case_mktemp":
+                        expected = (
+                            "ENVIRONMENT_FAILURE",
+                            2,
+                            "CASE_LOG_SETUP_FAILED",
+                            "CASE_LOG_SETUP_FAILED",
+                        )
+                    elif scenario == "second_mktemp":
+                        if name == "publication":
+                            expected = (
+                                "UNKNOWN",
+                                1,
+                                "UNCLASSIFIED_FAILURE",
+                                "WORK_SETUP_FAILED",
+                            )
+                        else:
+                            expected = (
+                                "ENVIRONMENT_FAILURE",
+                                2,
+                                "CAPTURE_SETUP_FAILED",
+                                "CAPTURE_SETUP_FAILED",
+                            )
+                    else:
+                        expected = (
+                            "UNKNOWN",
+                            3,
+                            "SETUP_IDENTITY_FAILED",
+                            "CASE_LOG_IDENTITY_FAILED",
+                        )
+                    outcome, exit_code, reason, setup_code = expected
+                    self.assertEqual(
+                        result.returncode, exit_code, (name, scenario, result.stderr)
+                    )
+                    payload = assert_result_schema(
+                        self, artifact, outcome, exit_code
+                    )
+                    self.assertEqual(payload["reason_code"], reason)
+                    cases = json.loads(
+                        (artifact / "cases.json").read_text(encoding="utf-8")
+                    )["cases"]
+                    by_id = {case["id"]: case for case in cases}
+                    self.assertEqual(len(by_id), len(cases))
+                    self.assertEqual(
+                        (
+                            by_id["fixture_setup"]["status"],
+                            by_id["fixture_setup"]["error_code"],
+                            by_id["fixture_setup"]["source"],
+                        ),
+                        ("FAIL", setup_code, source),
+                    )
+                    if scenario == "identity":
+                        self.assertEqual(
+                            by_id["fixture_cleanup"]["error_code"],
+                            "CLEANUP_FAILED",
+                        )
+                        residual = list(tmp.iterdir())
+                        self.assertEqual(len(residual), 1, residual)
+                        self.assertIn(cases_pattern, residual[0].name)
+                        st = os.lstat(residual[0])
+                        self.assertTrue(stat.S_ISREG(st.st_mode))
+                        self.assertEqual(st.st_mode & 0o777, 0o600)
+                        self.assertEqual(st.st_nlink, 1)
+                    else:
+                        self.assertEqual(list(tmp.iterdir()), [], name)
+                        self.assertNotIn("fixture_cleanup", by_id)
+                    self.assertEqual(
+                        unrelated.read_bytes(), b"unrelated-preserved"
+                    )
+                    self.assertEqual(
+                        sorted(path.name for path in artifact.iterdir()),
+                        ["cases.json", "result.json", "unrelated.txt"],
+                    )
+                    for path in artifact.iterdir():
+                        persisted = result.stdout + result.stderr
+                        persisted += path.read_text(encoding="utf-8")
+                        self.assertNotIn("SECRET-MARKER", persisted)
+                    cargo_log = Path(env["QA_CARGO_LOG"])
+                    if cargo_log.exists():
+                        log_lines = cargo_log.read_text(
+                            encoding="utf-8"
+                        ).splitlines()
+                        self.assertFalse(
+                            any(
+                                " test " in line
+                                or line.startswith("test ")
+                                or "fetch" in line
+                                for line in log_lines
+                            ),
+                            (name, scenario, log_lines),
+                        )
+
+
+    def test_direct_runners_standalone_setup_identity_and_removal_failures(self) -> None:
+        real_mktemp = shutil.which("mktemp")
+        self.assertIsNotNone(real_mktemp)
+        runner_specs = (
+            (
+                "etcd",
+                "tests/etcd/run.sh",
+                ["--bogus"],
+                "quervant-etcd-artifact.",
+            ),
+            (
+                "publication",
+                "tests/distributed/run-publication.sh",
+                ["--bogus"],
+                "quervant-publication-artifact.",
+            ),
+            (
+                "d04",
+                "tests/rustfs/run-d04.sh",
+                ["--bogus"],
+                "quervant-d04-artifact.",
+            ),
+            (
+                "ci",
+                "tests/rustfs/run-ci-supervised.sh",
+                ["--bogus"],
+                "quervant-ci-artifact.",
+            ),
+        )
+        for name, relative, args, standalone_pattern in runner_specs:
+            # Standalone directory creation failure: trap is already installed,
+            # no supplied destination exists, and no temp/residual is created.
+            with self.subTest(runner=name, scenario="standalone_create"), tempfile.TemporaryDirectory() as raw:
+                base = Path(raw)
+                os.chmod(base, 0o700)
+                tmp = private_dir(base, "tmp")
+                scratch = private_dir(base, "scratch")
+                fail_bin = private_dir(base, "fail-bin")
+                stub = fail_bin / "mktemp"
+                stub.write_text(
+                    "#!/usr/bin/env bash\n"
+                    f'if [[ "$*" == *"{standalone_pattern}"* ]]; then exit 1; fi\n'
+                    f'exec "{real_mktemp}" "$@"\n',
+                    encoding="utf-8",
+                )
+                stub.chmod(0o755)
+                env = self.lifecycle_runner_env(scratch, os.environ.copy())
+                env["PATH"] = f"{fail_bin}{os.pathsep}{env['PATH']}"
+                env["TMPDIR"] = str(tmp)
+                env["RUNNER_TEMP"] = str(tmp)
+                env.pop("CODEGRINDER_CHECK_ARTIFACT_DIR", None)
+                result = subprocess.run(
+                    ["bash", str(ROOT / relative), *args],
+                    cwd=ROOT,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=60,
+                )
+                self.assertEqual(result.returncode, 2, (name, result.stderr))
+                self.assertEqual(list(tmp.iterdir()), [], name)
+                self.assertIn("standalone", result.stderr)
+
+            # Standalone identity failure leaves the allocated directory
+            # untouched as cleanup uncertainty and publishes no PASS result.
+            with self.subTest(runner=name, scenario="standalone_identity"), tempfile.TemporaryDirectory() as raw:
+                base = Path(raw)
+                os.chmod(base, 0o700)
+                tmp = private_dir(base, "tmp")
+                scratch = private_dir(base, "scratch")
+                fail_bin = private_dir(base, "fail-bin")
+                stub = fail_bin / "python3"
+                stub.write_text(
+                    "#!/usr/bin/env bash\n"
+                    f'if [[ " $* " == *" record-identity "* && " $* " == *" --directory "* && " $* " == *"{standalone_pattern}"* ]]; then exit 1; fi\n'
+                    f'exec "{sys.executable}" "$@"\n',
+                    encoding="utf-8",
+                )
+                stub.chmod(0o755)
+                env = self.lifecycle_runner_env(scratch, os.environ.copy())
+                env["PATH"] = f"{fail_bin}{os.pathsep}{env['PATH']}"
+                env["TMPDIR"] = str(tmp)
+                env["RUNNER_TEMP"] = str(tmp)
+                env.pop("CODEGRINDER_CHECK_ARTIFACT_DIR", None)
+                result = subprocess.run(
+                    ["bash", str(ROOT / relative), *args],
+                    cwd=ROOT,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=60,
+                )
+                self.assertEqual(result.returncode, 3, (name, result.stderr))
+                self.assertIn(
+                    "owned setup cleanup uncertain; residual may remain",
+                    result.stderr,
+                )
+                residual = list(tmp.iterdir())
+                self.assertEqual(len(residual), 1, residual)
+                self.assertTrue(residual[0].is_dir())
+                self.assertIn(standalone_pattern, residual[0].name)
+                self.assertEqual(os.lstat(residual[0]).st_mode & 0o777, 0o700)
+                self.assertEqual(list(residual[0].iterdir()), [])
+
+        # Standalone directory removal failure preserves the residual and
+        # returns nonzero without any published PASS artifact.
+        for name, relative, args, standalone_pattern in runner_specs:
+            with self.subTest(runner=name, scenario="standalone_remove"), tempfile.TemporaryDirectory() as raw:
+                base = Path(raw)
+                os.chmod(base, 0o700)
+                tmp = private_dir(base, "tmp")
+                scratch = private_dir(base, "scratch")
+                runner = disposable_runner_copy(
+                    base,
+                    relative,
+                    injection="  local case_log_valid=0\n",
+                    helper_marker="        os.rmdir(path)\n",
+                    helper_injection=(
+                        "        raise OSError(\"injected standalone directory removal failure\")\n"
+                    ),
+                )
+                env = self.lifecycle_runner_env(scratch, os.environ.copy())
+                env["TMPDIR"] = str(tmp)
+                env["RUNNER_TEMP"] = str(tmp)
+                env.pop("CODEGRINDER_CHECK_ARTIFACT_DIR", None)
+                result = subprocess.run(
+                    ["bash", str(runner), *args],
+                    cwd=base / "repo",
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=60,
+                )
+                self.assertNotEqual(result.returncode, 0, (name, result.stderr))
+                self.assertIn(
+                    "owned standalone directory cleanup failed; residual may remain",
+                    result.stderr,
+                )
+                residual = [
+                    path for path in tmp.iterdir() if path.is_dir()
+                ]
+                self.assertEqual(len(residual), 1, list(tmp.iterdir()))
+                self.assertIn(standalone_pattern, residual[0].name)
+                self.assertFalse((residual[0] / "result.json").exists())
+
 
 class EtcdRunnerProtocolTests(unittest.TestCase):
     lifecycle_runner_env = SyntheticRunnerProtocolTests.lifecycle_runner_env

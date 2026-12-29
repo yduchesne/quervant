@@ -12486,3 +12486,228 @@ sys.exit({int(result["exit_code"])})
                 by_id["fixture_result"]["error_code"], "CASE_EVIDENCE_BOUND"
             )
             self.assertIn("MONITOR_FAILED", stderr)
+
+class B14Review19PublicationAndRunnerTests(unittest.TestCase):
+    def _asset_result(self, art: Path, proc_exit: int, outcome: str, exit_code: int) -> dict:
+        result_path = art / "result.json"
+        info = os.lstat(result_path)
+        self.assertTrue(stat.S_ISREG(info.st_mode))
+        self.assertEqual(info.st_mode & 0o777, 0o600)
+        self.assertEqual(info.st_nlink, 1)
+        self.assertLessEqual(info.st_size, 16384)
+        payload = read_result(art)
+        self.assertEqual(
+            set(payload), {"version", "outcome", "exit_code", "reason_code"}
+        )
+        self.assertEqual(payload["version"], 1)
+        self.assertEqual(payload["outcome"], outcome)
+        self.assertEqual(payload["exit_code"], exit_code)
+        self.assertEqual(payload["exit_code"], proc_exit)
+        return payload
+
+    def _fault_loader(self, mode: str):
+        original_loader = supervisor._load_artifact_module
+        state = {
+            "dir_syncs": [0],
+            "temp_failed": [False],
+            "result_links": [0],
+        }
+
+        def loader():
+            api = original_loader()
+            real_write = api.write_result
+            real_fsync = api.os.fsync
+            real_unlink = api.os.unlink
+
+            def faulty_write(
+                directory,
+                outcome,
+                exit_code,
+                reason_code,
+                cases,
+                *,
+                prepared_cases=None,
+            ):
+                def fsync_spy(fd):
+                    if stat.S_ISDIR(api.os.fstat(fd).st_mode):
+                        state["dir_syncs"][0] += 1
+                        if state["dir_syncs"][0] == 2:
+                            raise OSError(
+                                "injected supervisor post-result-link sync failure"
+                            )
+                    return real_fsync(fd)
+
+                def unlink_spy(path, *args, **kwargs):
+                    if (
+                        mode == "rollback_uncertain"
+                        and path == "result.json"
+                        and "dir_fd" in kwargs
+                    ):
+                        raise OSError(
+                            "persistent installed result unlink failure"
+                        )
+                    if (
+                        mode == "temp_unlink"
+                        and isinstance(path, str)
+                        and ".result.json.tmp-" in path
+                        and "dir_fd" in kwargs
+                        and not state["temp_failed"][0]
+                    ):
+                        state["temp_failed"][0] = True
+                        raise OSError(
+                            "injected supervisor temporary-link failure"
+                        )
+                    return real_unlink(path, *args, **kwargs)
+
+                api.os.fsync = fsync_spy
+                api.os.unlink = unlink_spy
+                try:
+                    return real_write(
+                        directory,
+                        outcome,
+                        exit_code,
+                        reason_code,
+                        cases,
+                        prepared_cases=prepared_cases,
+                    )
+                finally:
+                    api.os.fsync = real_fsync
+                    api.os.unlink = real_unlink
+
+            api.write_result = faulty_write
+            return api
+
+        return loader
+
+    def test_final_supervisor_publication_failure_rolls_back_and_falls_back(self) -> None:
+        for mode, child_result, child_cases, expected in (
+            (
+                "fallback_pass",
+                {
+                    "version": 1,
+                    "outcome": "PASS",
+                    "exit_code": 0,
+                    "reason_code": "PASSED",
+                },
+                [{"id": "case_one", "status": "PASS", "error_code": "", "source": "tests/a.sh", "context": "ok"}],
+                ("ENVIRONMENT_FAILURE", 2, "PUBLICATION_FAILED"),
+            ),
+            (
+                "fallback_prior_failure",
+                {
+                    "version": 1,
+                    "outcome": "TEST_FAILURE",
+                    "exit_code": 1,
+                    "reason_code": "CASE_FAILED",
+                },
+                [{"id": "case_failed", "status": "FAIL", "error_code": "CASE_FAILED", "source": "tests/a.sh", "context": "failed"}],
+                ("TEST_FAILURE", 1, "CASE_FAILED"),
+            ),
+        ):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as raw:
+                base = Path(raw)
+                os.chmod(base, 0o700)
+                child = write_child_script(
+                    base / "child.py",
+                    """import json, os, sys
+from pathlib import Path
+stage = Path(os.environ["QUERVANT_FIXTURE_STAGE_DIR"])
+result = os.environ["CHILD_RESULT_JSON"]
+cases = os.environ["CHILD_CASES_JSON"]
+result_path = stage / "result.json"
+result_path.write_text(result + "\\n", encoding="utf-8")
+os.chmod(result_path, 0o600)
+cases_path = stage / "cases.json"
+cases_path.write_text(cases + "\\n", encoding="utf-8")
+os.chmod(cases_path, 0o600)
+sys.exit(json.loads(result)["exit_code"])
+""",
+                )
+                result_json = json.dumps(
+                    child_result, separators=(",", ":")
+                )
+                cases_json = json.dumps(
+                    {"version": 1, "cases": child_cases},
+                    separators=(",", ":"),
+                )
+                with mock.patch.object(
+                    supervisor,
+                    "_load_artifact_module",
+                    side_effect=self._fault_loader("one_shot"),
+                ):
+                    rc, art, _env, stderr = _run_inprocess_supervisor(
+                        base,
+                        [sys.executable, str(child)],
+                        extra_env={
+                            "CHILD_RESULT_JSON": result_json,
+                            "CHILD_CASES_JSON": cases_json,
+                        },
+                    )
+                outcome, exit_code, reason = expected
+                self.assertEqual(rc, exit_code, stderr)
+                payload = self._asset_result(art, rc, outcome, exit_code)
+                self.assertEqual(payload["reason_code"], reason)
+                cases = json.loads(
+                    (art / "cases.json").read_text(encoding="utf-8")
+                )["cases"]
+                by_id = {case["id"]: case for case in cases}
+                if outcome == "ENVIRONMENT_FAILURE":
+                    self.assertEqual(by_id["case_one"]["status"], "PASS")
+                    self.assertEqual(
+                        by_id["fixture_publication"]["error_code"],
+                        "PUBLICATION_FAILED",
+                    )
+                    self.assertIn(
+                        "RESULT: outcome=ENVIRONMENT_FAILURE exit_code=2 "
+                        "reason=PUBLICATION_FAILED",
+                        stderr,
+                    )
+                    self.assertNotIn("outcome=PASS", stderr)
+                else:
+                    self.assertEqual(
+                        [(case["id"], case["error_code"]) for case in cases],
+                        [("case_failed", "CASE_FAILED")],
+                    )
+                    self.assertNotIn("fixture_publication", by_id)
+
+    def test_final_supervisor_publication_uncertain_preserves_entries(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            os.chmod(base, 0o700)
+            child = write_child_script(
+                base / "child.py",
+                """import os, sys
+sys.path.insert(0, os.environ["ROOT_QA"])
+from test_fixup_oracles import write_staged_pass
+write_staged_pass(os.environ["QUERVANT_FIXTURE_STAGE_DIR"], [("case_one", "PASS")])
+""",
+            )
+            with mock.patch.object(
+                supervisor,
+                "_load_artifact_module",
+                side_effect=self._fault_loader("rollback_uncertain"),
+            ):
+                rc, art, _env, stderr = _run_inprocess_supervisor(
+                    base,
+                    [sys.executable, str(child)],
+                    extra_env={"ROOT_QA": str(ROOT / "tests" / "qa")},
+                )
+            self.assertEqual(rc, 2, stderr)
+            self.assertIn(
+                "publication uncertain; unverified entries may remain", stderr
+            )
+            # Unproved invocation-installed entries are preserved untouched,
+            # so the contradictory readable PASS is reported as uncertain and
+            # never asserted to match the nonzero process exit.
+            payload = read_result(art)
+            self.assertEqual(payload["outcome"], "PASS")
+            self.assertEqual(payload["exit_code"], 0)
+            self.assertEqual(payload["reason_code"], "PASSED")
+            cases = json.loads(
+                (art / "cases.json").read_text(encoding="utf-8")
+            )["cases"]
+            self.assertEqual(
+                [(case["id"], case["status"]) for case in cases],
+                [("case_one", "PASS")],
+            )
+            self.assertNotIn("fixture_publication", {case["id"] for case in cases})
