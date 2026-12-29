@@ -124,11 +124,19 @@ PROFILES = ("etcd", "rustfs", "publication")
 class FixtureError(Exception):
     """A fail-closed fixture error with a safe reason code."""
 
-    def __init__(self, reason: str, message: str, *, exit_code: int = 2) -> None:
+    def __init__(
+        self,
+        reason: str,
+        message: str,
+        *,
+        exit_code: int = 2,
+        context: str | None = None,
+    ) -> None:
         super().__init__(message)
         self.reason = reason
         self.message = message
         self.exit_code = exit_code
+        self.context = context
 
 
 class BudgetError(FixtureError):
@@ -3378,6 +3386,64 @@ def _container_usage(
     return parsed
 
 
+HOST_ACCOUNTING_AREAS = ("state", "stage", "work", "other")
+HOST_STATE_NAMES = frozenset(
+    {
+        "state",
+        "session.json",
+        "capability.json",
+        "state.lock",
+        OBSERVATION_FENCE_NAME,
+        *CREDENTIAL_FILE_NAMES,
+    }
+)
+
+
+def _host_accounting_error(
+    reason: str,
+    message: str,
+    *,
+    area: str,
+    allocated: int,
+) -> FixtureError:
+    safe_area = area if area in HOST_ACCOUNTING_AREAS else "other"
+    safe_allocated = (
+        allocated
+        if isinstance(allocated, int) and not isinstance(allocated, bool) and allocated >= 0
+        else 0
+    )
+    safe_reason = (
+        reason if re.fullmatch(r"[A-Z][A-Z0-9_]{0,79}", reason) else "MONITOR_LOST_ACCOUNTING"
+    )
+    context = (
+        f"area={safe_area} allocated={safe_allocated} "
+        f"ceiling={HOST_BOOTSTRAP_AGGREGATE_LIMIT} reason={safe_reason}"
+    )
+    return FixtureError(
+        reason,
+        f"{message} ({context})",
+        context=context,
+    )
+
+
+def _host_entry_area(
+    name: str,
+    parent_area: str,
+    *,
+    parent_is_root: bool,
+    is_dir: bool,
+) -> str:
+    if not parent_is_root:
+        return parent_area
+    if name in ("state", "stage", "work"):
+        return name
+    if name in HOST_STATE_NAMES:
+        return "state"
+    if is_dir:
+        return "other"
+    return "state"
+
+
 def _host_tree_usage(
     root: Path,
     *,
@@ -3385,56 +3451,153 @@ def _host_tree_usage(
 ) -> int:
     total = 0
     seen: set[tuple[int, int]] = set()
-    if not root.exists():
+    try:
+        root_info = os.lstat(root)
+    except FileNotFoundError:
         return 0
-    stack = [root]
+    except OSError as exc:
+        raise _host_accounting_error(
+            "MONITOR_LOST_ACCOUNTING",
+            "host workspace accounting is unavailable",
+            area="state",
+            allocated=total,
+        ) from exc
+    if stat.S_ISLNK(root_info.st_mode) or not stat.S_ISDIR(root_info.st_mode):
+        raise _host_accounting_error(
+            "MONITOR_LOST_ACCOUNTING",
+            "host workspace root is not a regular directory",
+            area="state",
+            allocated=total,
+        )
+    root_uid = getattr(root_info, "st_uid", None)
+    if (
+        isinstance(root_uid, int)
+        and not isinstance(root_uid, bool)
+        and root_uid not in (0, os.geteuid())
+    ):
+        raise _host_accounting_error(
+            "MONITOR_LOST_ACCOUNTING",
+            "host workspace root is not owned by the current user",
+            area="state",
+            allocated=total,
+        )
+    stack: list[tuple[Path, str, bool]] = [(root, "state", True)]
     while stack:
         if deadline is not None and time.monotonic() > deadline:
-            raise FixtureError(
+            raise _host_accounting_error(
                 "MONITOR_DEADLINE_MISSED",
                 "host workspace accounting exceeded its deadline",
+                area=stack[-1][1],
+                allocated=total,
             )
-        current = stack.pop()
+        current, current_area, current_is_root = stack.pop()
         try:
             entries = list(os.scandir(current))
         except FileNotFoundError:
             continue
         except OSError as exc:
-            raise FixtureError("MONITOR_LOST_ACCOUNTING", "host workspace accounting is unavailable") from exc
+            raise _host_accounting_error(
+                "MONITOR_LOST_ACCOUNTING",
+                "host workspace accounting is unavailable",
+                area=current_area,
+                allocated=total,
+            ) from exc
         for entry in entries:
             if deadline is not None and time.monotonic() > deadline:
-                raise FixtureError(
+                raise _host_accounting_error(
                     "MONITOR_DEADLINE_MISSED",
                     "host workspace accounting exceeded its deadline",
+                    area=current_area,
+                    allocated=total,
                 )
+            entry_name = Path(entry.path).name
+            entry_area = _host_entry_area(
+                entry_name,
+                current_area,
+                parent_is_root=current_is_root,
+                is_dir=False,
+            )
             try:
                 st = entry.stat(follow_symlinks=False)
             except FileNotFoundError:
                 continue
             except OSError as exc:
-                raise FixtureError(
-                    "MONITOR_LOST_ACCOUNTING", "host workspace accounting is unavailable"
+                raise _host_accounting_error(
+                    "MONITOR_LOST_ACCOUNTING",
+                    "host workspace accounting is unavailable",
+                    area=entry_area,
+                    allocated=total,
                 ) from exc
+            entry_area = _host_entry_area(
+                entry_name,
+                current_area,
+                parent_is_root=current_is_root,
+                is_dir=stat.S_ISDIR(st.st_mode),
+            )
+            entry_uid = getattr(st, "st_uid", None)
+            if (
+                isinstance(entry_uid, int)
+                and not isinstance(entry_uid, bool)
+                and entry_uid not in (0, os.geteuid())
+            ):
+                raise _host_accounting_error(
+                    "MONITOR_LOST_ACCOUNTING",
+                    "host workspace entry is not owned by the current user",
+                    area=entry_area,
+                    allocated=total,
+                )
             if stat.S_ISDIR(st.st_mode):
-                stack.append(Path(entry.path))
+                stack.append((Path(entry.path), entry_area, False))
                 continue
             if stat.S_ISLNK(st.st_mode):
                 continue
+            if not stat.S_ISREG(st.st_mode):
+                raise _host_accounting_error(
+                    "MONITOR_LOST_ACCOUNTING",
+                    "host workspace contains an unaccountable file type",
+                    area=entry_area,
+                    allocated=total,
+                )
+            blocks = getattr(st, "st_blocks", None)
+            if (
+                not isinstance(blocks, int)
+                or isinstance(blocks, bool)
+                or blocks < 0
+            ):
+                raise _host_accounting_error(
+                    "MONITOR_LOST_ACCOUNTING",
+                    "host workspace allocation metadata is invalid",
+                    area=entry_area,
+                    allocated=total,
+                )
+            allocated = blocks * 512
+            if allocated > MAX_CHECKED_BYTES:
+                raise _host_accounting_error(
+                    "MONITOR_LOST_ACCOUNTING",
+                    "host workspace allocated-byte accounting overflowed",
+                    area=entry_area,
+                    allocated=total,
+                )
             key = (st.st_dev, st.st_ino)
             if key in seen:
                 continue
             seen.add(key)
-            total = checked_add([total, st.st_blocks * 512])
-            if st.st_size > HOST_BOOTSTRAP_FILE_LIMIT:
-                raise FixtureError(
+            try:
+                total = checked_add([total, allocated])
+            except BudgetError as exc:
+                raise _host_accounting_error(
+                    "MONITOR_LOST_ACCOUNTING",
+                    "host workspace allocated-byte accounting overflowed",
+                    area=entry_area,
+                    allocated=total,
+                ) from exc
+            if total > HOST_BOOTSTRAP_AGGREGATE_LIMIT:
+                raise _host_accounting_error(
                     "HOST_OUTPUT_BOUND",
-                    "host-controlled file exceeds its declared bound",
+                    "host-controlled aggregate output exceeds its reserve",
+                    area=entry_area,
+                    allocated=total,
                 )
-    if total > HOST_BOOTSTRAP_AGGREGATE_LIMIT:
-        raise FixtureError(
-            "HOST_OUTPUT_BOUND",
-            "host-controlled aggregate output exceeds its reserve",
-        )
     return total
 
 
@@ -7379,24 +7542,42 @@ def _exec_supervisor(profile: str, command: Sequence[str]) -> int:
             peak_snapshot = monitor.sampled_peak
         if monitor_failure:
             first = monitor_failure[0]
+            underlying_reason = _safe_failure_reason(first, "MONITOR_FAILED")
             detail = (
                 f"{first.reason}: {first.message}"
                 if isinstance(first, FixtureError)
                 else f"{type(first).__name__}: {first}"
             )
             print(f"fixture-supervisor: MONITOR_FAILED: {detail}", file=sys.stderr)
-            if not any(
-                case["id"] == "fixture_monitor" for case in infrastructure_cases
-            ):
+            safe_context = getattr(first, "context", None)
+            if not isinstance(safe_context, str) or not safe_context:
+                safe_context = (
+                    "fixture monitor lost accounting "
+                    f"reason={underlying_reason}"
+                )
+            safe_context = safe_context[:256]
+            existing_monitor_case = next(
+                (
+                    case
+                    for case in infrastructure_cases
+                    if case.get("id") == "fixture_monitor"
+                ),
+                None,
+            )
+            if existing_monitor_case is None:
                 infrastructure_cases.append(
                     {
                         "id": "fixture_monitor",
                         "status": "FAIL",
-                        "error_code": "MONITOR_FAILED",
+                        "error_code": underlying_reason,
                         "source": "tests/fixture/supervisor.py",
-                        "context": "fixture monitor lost accounting",
+                        "context": safe_context,
                     }
                 )
+            else:
+                existing_monitor_case["error_code"] = underlying_reason
+                existing_monitor_case["source"] = "tests/fixture/supervisor.py"
+                existing_monitor_case["context"] = safe_context
         if admission_closure["failed"]:
             print(
                 "fixture-supervisor: ADMISSION_CLOSURE_FAILED: "
@@ -7528,13 +7709,18 @@ def _exec_supervisor(profile: str, command: Sequence[str]) -> int:
                 merged_cases.append(extra_case)
 
         if admission_failure is not None and child is None:
-            final_outcome = "ENVIRONMENT_FAILURE"
-            final_exit = 2 if admission_failure.exit_code == 2 else admission_failure.exit_code
-            final_reason = admission_failure.reason
-            if final_exit < 1 or final_exit > 123:
-                final_outcome = "UNKNOWN"
-                final_exit = 3
-                final_reason = "ABNORMAL_SUPERVISOR_EXIT"
+            if monitor_failure:
+                final_outcome = "ENVIRONMENT_FAILURE"
+                final_exit = 2
+                final_reason = "MONITOR_FAILED"
+            else:
+                final_outcome = "ENVIRONMENT_FAILURE"
+                final_exit = 2 if admission_failure.exit_code == 2 else admission_failure.exit_code
+                final_reason = admission_failure.reason
+                if final_exit < 1 or final_exit > 123:
+                    final_outcome = "UNKNOWN"
+                    final_exit = 3
+                    final_reason = "ABNORMAL_SUPERVISOR_EXIT"
         elif unexpected_failure and child is None:
             final_outcome = "UNKNOWN"
             final_exit = 3
@@ -7592,15 +7778,21 @@ def _exec_supervisor(profile: str, command: Sequence[str]) -> int:
                         "SESSION_CLEANUP_FAILED",
                         "DESCENDANT_CLEANUP_FAILED",
                     ]
-                    codes = [
-                        case["error_code"]
+                    if monitor_failure or any(
+                        case.get("id") == "fixture_monitor"
                         for case in infrastructure_cases
-                        if case.get("status") != "PASS"
-                    ]
-                    final_reason = next(
-                        (code for code in priority if code in codes),
-                        "CLEANUP_FAILED",
-                    )
+                    ):
+                        final_reason = "MONITOR_FAILED"
+                    else:
+                        codes = [
+                            case["error_code"]
+                            for case in infrastructure_cases
+                            if case.get("status") != "PASS"
+                        ]
+                        final_reason = next(
+                            (code for code in priority if code in codes),
+                            "CLEANUP_FAILED",
+                        )
         else:
             normalized_child_exit = (
                 child_status

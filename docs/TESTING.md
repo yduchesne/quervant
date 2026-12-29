@@ -1793,7 +1793,18 @@ worker `/tmp` 2,147,483,648, `/run` 33,554,432, `/dev/shm` 67,108,864 and `/dev`
 at most 67,108,864 bytes.  Reserves of 268,435,456 bytes for bounded host
 bootstrap/output/result publication, 536,870,912 for runtime bookkeeping and
 536,870,912 for replacement, shutdown and rounding are charged with checked
-arithmetic against the inclusive 20,000,000,000-byte ceiling.  The conservative
+arithmetic against the inclusive 20,000,000,000-byte ceiling.  Host session
+accounting charges checked allocated blocks (`st_blocks * 512`) for regular
+files under the private session tree, deduplicating hardlink identities and
+skipping symlinks without following them, against that single 268,435,456-byte
+host-session aggregate; it intentionally has no generic per-file logical-length
+cap, so a sparse or transient file whose allocated blocks keep the aggregate
+within its reserve is admitted.  Host accounting failures report only safe
+fixed context (owned top-level area `state`, `stage`, `work` or `other`,
+checked allocated bytes, aggregate ceiling and safe reason code) and fail
+closed.  Separately, the pinned etcd installer retains its own 64 MiB per-file
+and 256 MiB aggregate logical transfer/extraction bounds before files enter the
+session.  The conservative
 between-sample bound is the checked sum of distinct enforced caps and reserves;
 sampled peaks are reported separately and never labeled as the true
 between-sample peak.  Memory headroom charges every distinct finite tmpfs cap,

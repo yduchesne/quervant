@@ -257,6 +257,10 @@ const MAX_CAPTURE_FRAMES: usize = 2 * super::test_support::MAX_CAPTURE_ATTEMPTS;
 const CHILD_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const CHILD_STDERR_TIMEOUT: Duration = Duration::from_secs(5);
 const CHILD_REAP_TIMEOUT: Duration = Duration::from_secs(5);
+const CHILD_SIGNAL_READY_TIMEOUT: Duration = Duration::from_secs(5);
+const CHILD_SIGNAL_READY_POLL: Duration = Duration::from_millis(20);
+const CHILD_GRACEFUL_STOP_TIMEOUT: Duration = Duration::from_secs(20);
+const CHILD_SIGTERM_BIT: u64 = 1 << (15 - 1);
 
 const ALLOWED_DIAGNOSTIC_MARKERS: &[&str] = &[
     "HOST_CONTROL_FATAL",
@@ -621,6 +625,88 @@ async fn kill_and_reap(child: &mut Child, label: &str) -> std::process::ExitStat
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SignalMaskInspection {
+    Unavailable,
+    Malformed,
+}
+
+fn parse_caught_signal_mask(text: &str) -> Result<u64, SignalMaskInspection> {
+    let mut found = None;
+    for line in text.lines() {
+        let Some(rest) = line.strip_prefix("SigCgt:") else {
+            continue;
+        };
+        if found.is_some() {
+            return Err(SignalMaskInspection::Malformed);
+        }
+        let value = rest.trim();
+        if value.is_empty()
+            || value.len() > 16
+            || !value.bytes().all(|byte| byte.is_ascii_hexdigit())
+        {
+            return Err(SignalMaskInspection::Malformed);
+        }
+        let mask = u64::from_str_radix(value, 16).map_err(|_| SignalMaskInspection::Malformed)?;
+        found = Some(mask);
+    }
+    found.ok_or(SignalMaskInspection::Malformed)
+}
+
+fn inspect_caught_signal_mask(pid: u32) -> Result<u64, SignalMaskInspection> {
+    let text = std::fs::read_to_string(format!("/proc/{pid}/status"))
+        .map_err(|_| SignalMaskInspection::Unavailable)?;
+    parse_caught_signal_mask(&text)
+}
+
+fn describe_exit_status(status: std::process::ExitStatus) -> String {
+    if let Some(code) = status.code() {
+        return format!("exit_code={code}");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        if let Some(signal) = status.signal() {
+            return format!("signal={signal}");
+        }
+    }
+    "status=unknown".to_owned()
+}
+
+#[derive(Debug)]
+struct HostStopResult {
+    status: std::process::ExitStatus,
+    reason: &'static str,
+    readiness: &'static str,
+    signal_sent: bool,
+    failed: bool,
+}
+
+impl HostStopResult {
+    fn success(&self) -> bool {
+        !self.failed && self.status.success()
+    }
+
+    fn safe_summary(&self) -> String {
+        format!(
+            "reason={} {} signal_sent={} readiness={}",
+            self.reason,
+            describe_exit_status(self.status),
+            self.signal_sent,
+            self.readiness
+        )
+    }
+}
+
+enum SignalReadinessWait {
+    Ready,
+    Exited(std::process::ExitStatus),
+    Failed {
+        readiness: &'static str,
+        reason: &'static str,
+    },
+}
+
 struct HostChild {
     child: Child,
     stderr: Option<ChildStderr>,
@@ -666,32 +752,147 @@ impl HostChild {
         kill_and_reap(&mut self.child, "host child").await
     }
 
-    async fn stop_graceful(mut self) -> std::process::ExitStatus {
-        let pid = self.pid();
-        let _ = rustix::process::kill_process(
-            rustix::process::Pid::from_raw(pid as i32).expect("valid pid"),
-            rustix::process::Signal::TERM,
-        );
-        if let Some(status) = self.wait_timeout(Duration::from_secs(20)).await {
-            return status;
+    async fn wait_for_sigterm_handler(&mut self, pid: u32) -> SignalReadinessWait {
+        let deadline = tokio::time::Instant::now() + CHILD_SIGNAL_READY_TIMEOUT;
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(status)) => return SignalReadinessWait::Exited(status),
+                Ok(None) => {}
+                Err(_) => {
+                    return SignalReadinessWait::Failed {
+                        readiness: "unavailable",
+                        reason: "child_status_inspection_failed",
+                    };
+                }
+            }
+            match inspect_caught_signal_mask(pid) {
+                Ok(mask) if mask & CHILD_SIGTERM_BIT != 0 => {
+                    return SignalReadinessWait::Ready;
+                }
+                Ok(_) => {}
+                Err(SignalMaskInspection::Unavailable) => {
+                    return match self.child.try_wait() {
+                        Ok(Some(status)) => SignalReadinessWait::Exited(status),
+                        _ => SignalReadinessWait::Failed {
+                            readiness: "unavailable",
+                            reason: "signal_inspection_unavailable",
+                        },
+                    };
+                }
+                Err(SignalMaskInspection::Malformed) => {
+                    return match self.child.try_wait() {
+                        Ok(Some(status)) => SignalReadinessWait::Exited(status),
+                        _ => SignalReadinessWait::Failed {
+                            readiness: "malformed",
+                            reason: "signal_inspection_malformed",
+                        },
+                    };
+                }
+            }
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return match self.child.try_wait() {
+                    Ok(Some(status)) => SignalReadinessWait::Exited(status),
+                    _ => SignalReadinessWait::Failed {
+                        readiness: "timed_out",
+                        reason: "signal_handler_not_ready",
+                    },
+                };
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            tokio::time::sleep(CHILD_SIGNAL_READY_POLL.min(remaining)).await;
         }
-        kill_and_reap(&mut self.child, "host child graceful stop").await
     }
 
-    async fn stop_graceful_with_stderr(mut self) -> (std::process::ExitStatus, ChildDiagnostics) {
+    async fn stop_graceful_result(&mut self) -> HostStopResult {
         let pid = self.pid();
-        let _ = rustix::process::kill_process(
+        match self.wait_for_sigterm_handler(pid).await {
+            SignalReadinessWait::Ready => {}
+            SignalReadinessWait::Exited(status) => {
+                return HostStopResult {
+                    status,
+                    reason: "exited_before_signal",
+                    readiness: "exited",
+                    signal_sent: false,
+                    failed: false,
+                };
+            }
+            SignalReadinessWait::Failed { readiness, reason } => {
+                let status = kill_and_reap(&mut self.child, "host child readiness failure").await;
+                return HostStopResult {
+                    status,
+                    reason,
+                    readiness,
+                    signal_sent: false,
+                    failed: true,
+                };
+            }
+        }
+        let sent = rustix::process::kill_process(
             rustix::process::Pid::from_raw(pid as i32).expect("valid pid"),
             rustix::process::Signal::TERM,
         );
-        let status = if let Some(status) = self.wait_timeout(Duration::from_secs(20)).await {
-            status
-        } else {
-            kill_and_reap(&mut self.child, "host child graceful stop").await
-        };
-        let stderr = self.read_stderr().await;
-        (status, stderr)
+        if sent.is_err() {
+            return match self.child.try_wait() {
+                Ok(Some(status)) => HostStopResult {
+                    status,
+                    reason: "exited_before_signal",
+                    readiness: "ready",
+                    signal_sent: false,
+                    failed: false,
+                },
+                _ => {
+                    let status =
+                        kill_and_reap(&mut self.child, "host child signal send failure").await;
+                    HostStopResult {
+                        status,
+                        reason: "signal_send_failed",
+                        readiness: "send_failed",
+                        signal_sent: false,
+                        failed: true,
+                    }
+                }
+            };
+        }
+        if let Some(status) = self.wait_timeout(CHILD_GRACEFUL_STOP_TIMEOUT).await {
+            return HostStopResult {
+                status,
+                reason: "stopped_after_term",
+                readiness: "ready",
+                signal_sent: true,
+                failed: false,
+            };
+        }
+        let status = kill_and_reap(&mut self.child, "host child graceful stop").await;
+        HostStopResult {
+            status,
+            reason: "graceful_wait_timed_out",
+            readiness: "ready",
+            signal_sent: true,
+            failed: true,
+        }
     }
+
+    async fn stop_graceful(mut self) -> HostStopResult {
+        self.stop_graceful_result().await
+    }
+
+    async fn stop_graceful_with_stderr(mut self) -> (HostStopResult, ChildDiagnostics) {
+        let result = self.stop_graceful_result().await;
+        let stderr = self.read_stderr().await;
+        (result, stderr)
+    }
+}
+
+async fn stop_host_child_gracefully(child: HostChild, context: &str) -> HostStopResult {
+    let (stop, diagnostics) = child.stop_graceful_with_stderr().await;
+    assert!(
+        stop.success(),
+        "{context}: child shutdown failed: {}; stderr={}",
+        stop.safe_summary(),
+        diagnostics.safe_summary()
+    );
+    stop
 }
 
 struct SelfChild {
@@ -7996,11 +8197,7 @@ async fn setup_activation_single_node(label: &str, commit_second: bool) -> Activ
     resign_fixture_coordinator(&mut coord, "resign parent before child coordinator").await;
     let coord_child = HostChild::spawn(&coord_bin, &coord_config);
     wait_leader(&rig, CoordinatorId::new(1).unwrap()).await;
-    let status = coord_child.stop_graceful().await;
-    assert!(
-        status.success(),
-        "activation coordinator child shutdown failed"
-    );
+    let _ = stop_host_child_gracefully(coord_child, "activation coordinator child shutdown").await;
     ActivationRealRig {
         rig,
         node_child,
@@ -8015,8 +8212,7 @@ async fn setup_activation_single_node(label: &str, commit_second: bool) -> Activ
 }
 
 async fn stop_activation_node_and_finish(rig: ActivationRealRig) {
-    let status = rig.node_child.stop_graceful().await;
-    assert!(status.success(), "activation node child shutdown failed");
+    let _ = stop_host_child_gracefully(rig.node_child, "activation node child shutdown").await;
     rig.rig.finish().await;
 }
 
@@ -12160,4 +12356,262 @@ async fn self_child_bounded_io_post_exit_pipe_open_and_oversized_reader() {
     assert_eq!(diagnostics.bytes, MAX_SELF_CHILD_STDERR_BYTES);
     assert!(diagnostics.text.len() <= MAX_SELF_CHILD_STDERR_BYTES);
     assert!(diagnostics.safe_summary().contains("status=exceeded_cap"));
+}
+
+#[cfg(unix)]
+fn caught_signal_mask_for_test(pid: u32) -> Option<u64> {
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("SigCgt:") {
+            return u64::from_str_radix(rest.trim(), 16).ok();
+        }
+    }
+    None
+}
+
+#[cfg(unix)]
+async fn wait_for_test_path(path: &Path, limit: Duration, context: &str) {
+    let deadline = tokio::time::Instant::now() + limit;
+    while !path.exists() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for {context}: {}",
+            path.display()
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[cfg(unix)]
+async fn wait_for_test_zombie(pid: u32, limit: Duration) {
+    let deadline = tokio::time::Instant::now() + limit;
+    loop {
+        let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
+        if status.lines().any(|line| {
+            line.strip_prefix("State:")
+                .is_some_and(|state| state.trim_start().starts_with('Z'))
+        }) {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for child {pid} to become a zombie"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn host_child_stop_waits_for_signal_handler_readiness() {
+    const TERM_BIT: u64 = 1 << (15 - 1);
+    let dir = temp_dir("host-child-delayed-handler");
+    let ready = dir.path().join("ready");
+    let release = dir.path().join("release");
+    let installed = dir.path().join("installed");
+    let script = dir.path().join("delayed-handler.sh");
+    let source = format!(
+        "#!/bin/sh\nprintf 'ready\\n' > '{}'\nwhile [ ! -e '{}' ]; do sleep 0.01; done\ntrap 'exit 0' TERM\nprintf 'installed\\n' > '{}'\nwhile :; do sleep 0.05; done\n",
+        ready.display(),
+        release.display(),
+        installed.display()
+    );
+    write_private(&script, source.as_bytes());
+    let child = HostChild::spawn(Path::new("/bin/sh"), &script);
+    let pid = child.pid();
+    wait_for_test_path(&ready, Duration::from_secs(5), "delayed handler readiness").await;
+    let mask = caught_signal_mask_for_test(pid).expect("child SigCgt");
+    assert_eq!(
+        mask & TERM_BIT,
+        0,
+        "controlled child must not catch SIGTERM before the release barrier"
+    );
+    let mut stop_task = tokio::spawn(async move { child.stop_graceful().await });
+    match tokio::time::timeout(Duration::from_millis(200), &mut stop_task).await {
+        Err(_) => {}
+        Ok(joined) => {
+            let stop = joined.expect("delayed handler stop task joins");
+            panic!("host child stop returned before delayed SIGTERM handler installed: {stop:?}");
+        }
+    }
+    let mask = caught_signal_mask_for_test(pid).expect("child SigCgt while waiting");
+    assert_eq!(
+        mask & TERM_BIT,
+        0,
+        "controlled child must stay pre-handler until the test releases it"
+    );
+    std::fs::write(&release, b"release\n").expect("release delayed handler child");
+    let stop = tokio::time::timeout(Duration::from_secs(5), &mut stop_task)
+        .await
+        .expect("delayed handler stop exceeded outer guard")
+        .expect("delayed handler stop task joins");
+    assert!(
+        stop.success(),
+        "repaired stop must wait for handler readiness and stop cleanly: {}",
+        stop.safe_summary()
+    );
+    let summary = stop.safe_summary();
+    assert!(
+        summary.contains("reason=stopped_after_term")
+            && summary.contains("exit_code=0")
+            && summary.contains("signal_sent=true")
+            && summary.contains("readiness=ready"),
+        "unexpected clean stop summary: {summary}"
+    );
+    assert!(
+        installed.exists(),
+        "child must have installed its SIGTERM handler before stopping"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn host_child_stop_reports_already_exited_and_never_ready() {
+    let dir = temp_dir("host-child-exited-never-ready");
+    let exited_script = dir.path().join("exit-seven.sh");
+    write_private(&exited_script, b"#!/bin/sh\nexit 7\n");
+    let child = HostChild::spawn(Path::new("/bin/sh"), &exited_script);
+    let pid = child.pid();
+    wait_for_test_zombie(pid, Duration::from_secs(5)).await;
+    let stop = tokio::time::timeout(Duration::from_secs(2), child.stop_graceful())
+        .await
+        .expect("already-exited stop exceeded outer guard");
+    assert!(
+        !stop.success(),
+        "already-exited nonzero child must not be reported successful: {}",
+        stop.safe_summary()
+    );
+    let summary = stop.safe_summary();
+    assert!(
+        summary.contains("reason=exited_before_signal")
+            && summary.contains("exit_code=7")
+            && summary.contains("signal_sent=false")
+            && summary.contains("readiness=exited"),
+        "unexpected already-exited failure summary: {summary}"
+    );
+
+    let clean_script = dir.path().join("exit-zero.sh");
+    write_private(&clean_script, b"#!/bin/sh\nexit 0\n");
+    let child = HostChild::spawn(Path::new("/bin/sh"), &clean_script);
+    let pid = child.pid();
+    wait_for_test_zombie(pid, Duration::from_secs(5)).await;
+    let stop = tokio::time::timeout(Duration::from_secs(2), child.stop_graceful())
+        .await
+        .expect("already-exited clean stop exceeded outer guard");
+    assert!(
+        stop.success(),
+        "already-exited clean child preserves its successful status: {}",
+        stop.safe_summary()
+    );
+    let summary = stop.safe_summary();
+    assert!(
+        summary.contains("reason=exited_before_signal")
+            && summary.contains("exit_code=0")
+            && summary.contains("signal_sent=false")
+            && summary.contains("readiness=exited"),
+        "unexpected clean already-exited summary: {summary}"
+    );
+
+    let ready = dir.path().join("never-ready");
+    let never_script = dir.path().join("never-ready.sh");
+    let source = format!(
+        "#!/bin/sh\nprintf 'ready\\n' > '{}'\nwhile :; do sleep 0.05; done\n",
+        ready.display()
+    );
+    write_private(&never_script, source.as_bytes());
+    let child = HostChild::spawn(Path::new("/bin/sh"), &never_script);
+    let pid = child.pid();
+    wait_for_test_path(&ready, Duration::from_secs(5), "never-ready child start").await;
+    let stop = tokio::time::timeout(Duration::from_secs(10), child.stop_graceful())
+        .await
+        .expect("never-ready stop exceeded outer guard");
+    assert!(
+        !stop.success(),
+        "child that never installs a SIGTERM handler must fail the stop: {}",
+        stop.safe_summary()
+    );
+    let summary = stop.safe_summary();
+    assert!(
+        summary.contains("reason=signal_handler_not_ready")
+            && summary.contains("signal_sent=false")
+            && summary.contains("readiness=timed_out")
+            && summary.contains("signal=9"),
+        "unexpected never-ready failure summary: {summary}"
+    );
+    assert!(
+        !Path::new(&format!("/proc/{pid}/status")).exists(),
+        "failed readiness stop must reap the owned child"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn host_child_signal_mask_inspection_rejects_missing_and_malformed_values() {
+    assert_eq!(
+        parse_caught_signal_mask("Name:\tchild\nSigCgt:\t0000000180014a03\n"),
+        Ok(0x0000_0001_8001_4a03)
+    );
+    assert_eq!(
+        parse_caught_signal_mask("Name:\tchild\n"),
+        Err(SignalMaskInspection::Malformed)
+    );
+    assert_eq!(
+        parse_caught_signal_mask("SigCgt:\t0000000180014a03\nSigCgt:\t0000000180014a03\n"),
+        Err(SignalMaskInspection::Malformed)
+    );
+    assert_eq!(
+        parse_caught_signal_mask("SigCgt:\tnot-hex\n"),
+        Err(SignalMaskInspection::Malformed)
+    );
+    assert_eq!(
+        parse_caught_signal_mask("SigCgt:\t10000000000000000\n"),
+        Err(SignalMaskInspection::Malformed)
+    );
+    assert_eq!(
+        parse_caught_signal_mask("SigCgt:\t\n"),
+        Err(SignalMaskInspection::Malformed)
+    );
+    assert_eq!(
+        inspect_caught_signal_mask(u32::MAX),
+        Err(SignalMaskInspection::Unavailable)
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn host_child_stop_failure_diagnostics_are_bounded_and_marked_only() {
+    let dir = temp_dir("host-child-safe-diagnostics");
+    let script = dir.path().join("failing-stop.sh");
+    write_private(
+        &script,
+        b"#!/bin/sh\nprintf 'HOST_CONTROL_FATAL\\nSECRET_SHOULD_NOT_LEAK\\n' >&2\nexit 1\n",
+    );
+    let child = HostChild::spawn(Path::new("/bin/sh"), &script);
+    let pid = child.pid();
+    wait_for_test_zombie(pid, Duration::from_secs(5)).await;
+    let joined = tokio::spawn(async move {
+        stop_host_child_gracefully(child, "controlled stop failure").await;
+    })
+    .await;
+    let error = joined.expect_err("nonzero child stop must fail the helper assertion");
+    let panic = error.into_panic();
+    let message = panic
+        .downcast_ref::<String>()
+        .cloned()
+        .or_else(|| panic.downcast_ref::<&str>().map(|text| (*text).to_owned()))
+        .expect("panic message");
+    assert!(
+        message.contains("controlled stop failure")
+            && message.contains("reason=exited_before_signal")
+            && message.contains("exit_code=1")
+            && message.contains("signal_sent=false")
+            && message.contains("readiness=exited")
+            && message.contains("stderr=status=complete")
+            && message.contains("HOST_CONTROL_FATAL"),
+        "missing safe stop diagnostics: {message}"
+    );
+    assert!(
+        !message.contains("SECRET_SHOULD_NOT_LEAK"),
+        "raw non-marker child stderr leaked into failure: {message}"
+    );
 }
