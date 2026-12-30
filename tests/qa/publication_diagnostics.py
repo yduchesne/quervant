@@ -1,4 +1,4 @@
-"""Bounded, advisory observations for one failed exact Cargo invocation.
+"""Bounded, advisory observations for one failed Cargo invocation.
 
 No observation participates in proof, case selection, outcome or retry decisions.
 Only this module converts untrusted, private test observations to retained data.
@@ -11,6 +11,7 @@ import json
 import os
 import sys
 
+from rust_diagnostics import valid_failure
 from run_artifact import (
     ArtifactError, CASE_ID_RE, MAX_RESULT_BYTES, _read_private_file,
     _write_bytes_no_replace, read_cases, validate_private_dir,
@@ -118,6 +119,24 @@ def observations(directory):
     return events
 
 
+def invocation(directory, selected):
+    """A broad invocation must identify one failure before attributing it."""
+    events = observations(directory)
+    try:
+        raw = _read_private_file(directory, "failure.json", MAX_RESULT_BYTES)
+    except ArtifactError:
+        # Older writers may have only typed events. Never infer a panic.
+        require(selected)
+        return selected, events
+    summary = json.loads(raw, object_pairs_hook=unique_fields)
+    require(type(summary) is dict and summary.keys() == {"failed", "multiple", "detail"})
+    failed = summary["failed"]
+    require(failed is None or (type(failed) is str and CASE_ID_RE.fullmatch(failed)))
+    require(summary["multiple"] is False and valid_failure(summary["detail"]))
+    require((selected and failed in (None, selected)) or (not selected and failed))
+    return selected or failed, {"failure": summary["detail"], **events}
+
+
 def resources():
     result = {}
     for label, path in (("tmp", os.environ.get("TMPDIR") or "/tmp"), ("repo", ".")):
@@ -150,7 +169,10 @@ def retain(directory, report):
     for key, value in report["resources"].items():
         require(key in RESOURCE_FIELDS and number(value))
     for kind, fields in report["observations"].items():
-        check_event(kind, fields)
+        if kind == "failure":
+            require(valid_failure(fields))
+        else:
+            check_event(kind, fields)
     data = json.dumps(report, separators=(",", ":")).encode("ascii") + b"\n"
     fd = validate_private_dir(directory)
     try:
@@ -173,9 +195,10 @@ def main():
     parser.add_argument("--status", type=int)
     args = parser.parse_args()
     if args.case is not None:
-        report = {"version": 1, "case": args.case, "elapsed_s": args.elapsed,
+        case, events = invocation(args.dir, args.case)
+        report = {"version": 1, "case": case, "elapsed_s": args.elapsed,
                   "exit_code": args.status, "resources": resources(),
-                  "observations": observations(args.dir)}
+                  "observations": events}
     else:
         raw = _read_private_file(args.dir, "diagnostics.json", MAX_RESULT_BYTES)
         report = json.loads(raw, object_pairs_hook=unique_fields)
