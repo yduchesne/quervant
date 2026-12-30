@@ -1507,7 +1507,11 @@ async fn snapshot_after_timeout(node: &mut SelfChild, assignment: Assignment) {
         assignment.incarnation().get(),
         assignment.assignment_revision().get(),
     );
-    for (id, frame) in [(82001, "STAT"), (82002, "HOSTOBS"), (82003, status.as_str())] {
+    for (id, frame) in [
+        (82001, "STAT"),
+        (82002, "HOSTOBS"),
+        (82003, status.as_str()),
+    ] {
         let command = frame.split('\t').next().unwrap_or_default();
         let issue = |reason: &str| {
             record(json!({"kind": "child", "command": command, "issue": reason}));

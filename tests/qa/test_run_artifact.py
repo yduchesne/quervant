@@ -1412,6 +1412,59 @@ class SyntheticRunnerProtocolTests(unittest.TestCase):
                     self.assertEqual(payload["reason_code"], "UNCLASSIFIED_FAILURE")
                 self.assertEqual(list(tmp.iterdir()), [], "private temp cleaned")
 
+    def test_private_writer_and_commit_summaries_survive_both_boundaries(self):
+        snapshots = {
+            "host::tests_real::integration_i::integration_i_real_r06_outages_cancellation_cleanup": [
+                dict(kind="probe", phase="restored_committed", attempts=13, elapsed_ms=35020,
+                     last="unavailable", last_error="grpc_status", domain=7, grpc=14,
+                     errors=3, unavailable=10),
+                dict(kind="transport", lookups=13, calls=10, attempts=3, connects=1,
+                     cached=1, permits_free=10, control_bytes=6312),
+                dict(kind="service", observed=10, predispatch=0, writer_opens=1,
+                     qpub_reads=2, evidence=1, admission_closed=0, cleanup_pending=1, unsettled=1),
+                dict(kind="host", paused=0, gated=0, views=20, views_done=18,
+                     control_connects=4, dials=2, reconciles=19, reconciles_done=18,
+                     cycles=20, reports=20),
+                dict(kind="writer", state="OPENING", target="COMMITTED", operation=5, generation=3),
+            ],
+            "control::tests::publication_g2_real::active_real_publication_recovery_barrier": [
+                dict(kind="prepare", document="beta", cause="io", operation="write", io="timeout"),
+            ],
+        }
+        for case, events in snapshots.items():
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as raw:
+                base = Path(raw)
+                source = private_dir(base, "source")
+                child = private_dir(base, "child")
+                parent = private_dir(base, "parent")
+                observations = source / "observations.jsonl"
+                observations.write_text("".join(json.dumps(e) + "\n" for e in events))
+                observations.chmod(0o600)
+                cases = child / "cases.json"
+                cases.write_text(json.dumps({"version": 1, "cases": [{
+                    "id": case, "status": "FAIL", "error_code": "EXIT_101",
+                    "source": "tests/rustfs/run-d04.sh", "context": "exact",
+                }]}))
+                cases.chmod(0o600)
+                for first, second, extra in (
+                    (source, child, ["--case", case, "--elapsed", "45", "--status", "101"]),
+                    (child, parent, []),
+                ):
+                    result = subprocess.run(
+                        [sys.executable, str(HELPER.with_name("publication_diagnostics.py")),
+                         "--dir", str(first), "--destination", str(second), *extra],
+                        capture_output=True, text=True, timeout=10,
+                    )
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertFalse(result.stdout)
+                    self.assertLess(len(result.stderr), 1500)
+                    report = json.loads((second / "diagnostics.json").read_text())
+                    self.assertEqual(report["case"], case)
+                    for event in events:
+                        self.assertEqual(report["observations"][event["kind"]],
+                                         {k: v for k, v in event.items() if k != "kind"})
+                    self.assertIn(json.dumps(report, separators=(",", ":")), result.stderr)
+
     def test_diagnostics_relay_revalidates_private_data_before_emitting(self):
         with tempfile.TemporaryDirectory() as raw:
             base = Path(raw)
