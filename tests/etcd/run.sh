@@ -12,6 +12,7 @@ result_exit=0
 case_log=""
 capture_file=""
 capture_output=""
+observation_dir=""
 capture_child_status=0
 capture_filter_failed=0
 discovered_listing=""
@@ -80,6 +81,9 @@ pass_exit() {
   exit 0
 }
 cleanup_artifact_temp() {
+  if [[ -n "$observation_dir" ]]; then
+    rm -rf -- "$observation_dir" || true
+  fi
   if [[ -n "$case_log" ]]; then
     rm -f -- "$case_log" || true
   fi
@@ -165,7 +169,7 @@ run_sanitized_capture() {
   local filter_status
   : > "$capture_file"
   set +e
-  "$@" 2>&1 | python3 "${repo_root}/tests/qa/run_artifact.py" filter-output > "$capture_file"
+  "$@" 2>&1 | python3 "${repo_root}/tests/qa/run_artifact.py" filter-output --failure-dir "$observation_dir" > "$capture_file"
   pipeline_status=("${PIPESTATUS[@]}")
   set -e
   capture_child_status="${pipeline_status[0]:-1}"
@@ -258,7 +262,7 @@ run_exact_selected() {
   local -a cmd=(cargo test --locked -p quervant-distributed "$@" "$name")
   cmd+=(-- --ignored --exact --test-threads=1)
   local output status=0 passed failed ignored
-  run_sanitized_capture "${cmd[@]}" || status=$?
+  capture_test "$repo_root" "$name" "${cmd[@]}" || status=$?
   output="$capture_output"
   printf '%s\n' "$output"
   if [[ "$capture_filter_failed" -ne 0 ]]; then
@@ -363,7 +367,7 @@ run_broad_target() {
   shift 2
   local -a cmd=(cargo test --locked -p quervant-distributed "$@")
   local output status=0
-  run_sanitized_capture "${cmd[@]}" || status=$?
+  capture_test "$repo_root" "" "${cmd[@]}" || status=$?
   output="$capture_output"
   printf '%s\n' "$output"
   local expected_count ok_count failed_count ignored_count summary_passed summary_failed summary_ignored
@@ -432,6 +436,7 @@ run_broad_target() {
 main() {
   repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
   cd "$repo_root"
+  source "$repo_root/tests/qa/cargo-diagnostics.sh"
 
   if ! case_log="$(umask 077 && mktemp "${TMPDIR:-/tmp}/quervant-etcd-cases.XXXXXX")"; then
     printf 'run.sh: could not create private case evidence file\n' >&2

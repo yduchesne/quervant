@@ -306,6 +306,7 @@ result_exit=0
 case_log=""
 capture_file=""
 observation_dir=""
+source "${REPO_ROOT}/tests/qa/cargo-diagnostics.sh"
 capture_output=""
 capture_child_status=0
 capture_filter_failed=0
@@ -478,7 +479,7 @@ run_sanitized_capture() {
   local filter_status
   : > "$capture_file"
   set +e
-  "$@" 2>&1 | python3 "${REPO_ROOT}/tests/qa/run_artifact.py" filter-output > "$capture_file"
+  "$@" 2>&1 | python3 "${REPO_ROOT}/tests/qa/run_artifact.py" filter-output --failure-dir "$observation_dir" > "$capture_file"
   pipeline_status=("${PIPESTATUS[@]}")
   set -e
   capture_child_status="${pipeline_status[0]:-1}"
@@ -1000,7 +1001,7 @@ run_target() {
   shift
   log "running ${target} serially against ${QUERVANT_RUSTFS_ENDPOINT}"
   local status=0
-  run_sanitized_capture cargo test --locked -p quervant-objectstore --features s3 --test "$target" -- \
+  capture_test "$REPO_ROOT" "" cargo test --locked -p quervant-objectstore --features s3 --test "$target" -- \
     --ignored --test-threads=1 "$@" || status=$?
   if [[ -n "$capture_output" ]]; then
     printf '%s\n' "$capture_output"
@@ -1019,7 +1020,7 @@ run_core_target() {
   shift
   log "running core ${target} serially against ${QUERVANT_RUSTFS_ENDPOINT}"
   local status=0
-  run_sanitized_capture cargo test --locked -p quervant-core --all-features --test "$target" -- \
+  capture_test "$REPO_ROOT" "" cargo test --locked -p quervant-core --all-features --test "$target" -- \
     --ignored --test-threads=1 "$@" || status=$?
   if [[ -n "$capture_output" ]]; then
     printf '%s\n' "$capture_output"
@@ -1052,7 +1053,7 @@ run_distributed_target() {
   export RUST_MIN_STACK="${RUST_MIN_STACK:-33554432}"
   log "running distributed ${target} serially against ${QUERVANT_RUSTFS_ENDPOINT}"
   local status=0
-  run_sanitized_capture cargo test --locked -p quervant-distributed --all-features --test "$target" -- \
+  capture_test "$REPO_ROOT" "" cargo test --locked -p quervant-distributed --all-features --test "$target" -- \
     --ignored --test-threads=1 "$@" || status=$?
   if [[ -n "$capture_output" ]]; then
     printf '%s\n' "$capture_output"
@@ -1169,31 +1170,6 @@ classify_exact_failed_case() {
   test_fail TEST_CASE_FAILED "${label} ${failed_name} failed with status ${status}"
 }
 
-# Isolate each exact invocation. Diagnostics cannot affect the Cargo status,
-# the sanitized proof stream or the existing failure classifier.
-capture_exact() {
-  local selected="$1" started="$SECONDS" status=0
-  shift
-  if observation_dir="$(umask 077 && mktemp -d "${TMPDIR:-/tmp}/quervant-observe.XXXXXX")" \
-    && (umask 077 && : > "$observation_dir/observations.jsonl"); then
-    QUERVANT_TEST_OBSERVATIONS="$observation_dir/observations.jsonl" \
-      run_sanitized_capture "$@" || status=$?
-    if [[ "$status" -ne 0 && "$capture_filter_failed" -eq 0 ]]; then
-      python3 "${REPO_ROOT}/tests/qa/publication_diagnostics.py" \
-        --dir "$observation_dir" --destination "$artifact_dir" --case "$selected" \
-        --elapsed "$((SECONDS - started))" --status "$status" || true
-    fi
-  else
-    printf 'publication diagnostics unavailable\n' >&2
-    QUERVANT_TEST_OBSERVATIONS="" run_sanitized_capture "$@" || status=$?
-  fi
-  if [[ -n "$observation_dir" ]]; then
-    rm -rf -- "$observation_dir" || true
-    observation_dir=""
-  fi
-  return "$status"
-}
-
 # Execute one discovered ignored crate-internal case exactly once and require
 # the sanitized Cargo output to prove that exact identity executed once with one
 # passed, zero failed, zero ignored and zero measured cases.
@@ -1202,7 +1178,7 @@ run_distributed_lib_exact() {
   local name="$2"
   local output status=0
   log "running ${label} ${name} serially"
-  capture_exact "$name" cargo test --locked -p quervant-distributed --all-features --lib -- \
+  capture_test "$REPO_ROOT" "$name" cargo test --locked -p quervant-distributed --all-features --lib -- \
     --ignored --test-threads=1 --exact "$name" || status=$?
   output="$capture_output"
   printf '%s\n' "$output"
@@ -1228,7 +1204,7 @@ run_distributed_test_exact() {
   local name="$3"
   local output status=0
   log "running ${label} ${name} serially"
-  capture_exact "$name" cargo test --locked -p quervant-distributed --all-features --test "$target" -- \
+  capture_test "$REPO_ROOT" "$name" cargo test --locked -p quervant-distributed --all-features --test "$target" -- \
     --ignored --test-threads=1 --exact "$name" || status=$?
   output="$capture_output"
   printf '%s\n' "$output"

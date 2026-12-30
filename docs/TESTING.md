@@ -1603,9 +1603,11 @@ exit remains `UNKNOWN` unless an independent prerequisite failure establishes
 
 ## Publication failure diagnostics
 
-Start with the failed check’s `result.json` and `cases.json`. For a nonzero
-exact distributed Cargo invocation, the RustFS runner also tries to create
-`diagnostics.json` in the same private directory. The combined publication
+Start with the failed check’s `result.json` and `cases.json`. The RustFS
+and etcd runners also try to create `diagnostics.json` in that private
+directory for failed Cargo tests. Exact tests use the selected identity.
+Broad targets require a single observed failing case. Conflicting case
+identities prevent attribution. The combined publication
 runner validates the report against the single failed child case before
 copying it out of the temporary fixture and emitting a bounded summary on
 stderr. This makes the original observations available to the planner in a
@@ -1617,6 +1619,30 @@ Version 1 records the selected case, **Cargo** exit code (which can differ
 from the classified runner exit), elapsed seconds and available memory,
 disk and inode snapshots where available. Resource numbers are sampled at
 failure and cannot establish peak consumption or rule out an earlier outage.
+
+Read `observations.failure` first. The shared filter observes the live
+libtest stream for every test family, including cases without custom
+instrumentation. It retains only bounded categories and coordinates.
+
+- `kind` distinguishes assertions, failed unwraps and other panics.
+  `no_panic` means no panic header was observed. `multiple_panics` omits
+  location and value attribution. `process` can identify a compile error
+  or a signal reported by Cargo. A signal alone cannot establish its cause.
+- When present, inspect `source` at `line` and `column` in the failed
+  candidate. The filter handles crate-local Rust `#[path]` module names.
+  It reduces a single run of parent components within the crate and checks
+  both the source directory and destination file without following symlinks.
+  Absolute, escaping or unresolved module paths cannot supply a location.
+- `left`, `right` and `variant` provide allowlisted discriminants when
+  recognized. Numbers are reduced to zero or nonzero. Unrecognized
+  comparison values become `other`. Inspect the assertion for the meaning
+  of each operand. The filter never copies the message or Debug payload.
+
+The normal exact-test classifier still needs a matching failed case and a
+unique safe panic location. Diagnostic fields grant no permission to
+classify, skip, retry or pass a check. A broad target failure stays
+unclassified even when the report contains a panic location. Existing
+test-specific observations supplement the generic evidence.
 
 | Observation | How to interpret it |
 | --- | --- |
@@ -1633,7 +1659,7 @@ discards successful-case observations and validates field names, bounded
 integers and fixed tokens before persistence and again on relay. The optional
 report uses the same private single-link, no-replace installation as the
 result and is limited to 16 KiB. Missing or rejected diagnostics cannot
-change an outcome. Raw errors, credentials, paths, service frames, object
+change an outcome. Raw errors, credentials, host paths, service frames, object
 keys and panic bodies stay out of the report. A killed runner or a failure
 before a test starts may leave no observations.
 
