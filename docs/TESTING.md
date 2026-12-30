@@ -1813,7 +1813,18 @@ infer provider capacity from the client host. Host `MemAvailable` and every
 explicitly mapped cgroup v2 `memory.max`/`memory.current` value are read in the
 same probe; a verified `max` cgroup is interpreted through the known host
 availability, never through an invented unlimited capacity, and an unverified
-unlimited value is refused.
+unlimited value is refused. Only a proven true cgroup v2 root (`/`) may lack
+both root memory files: when both root reads are `FileNotFoundError`, a fresh
+streaming `/proc/self/mountinfo` proof requires exactly one `cgroup2` mount at
+`/sys/fs/cgroup` with mount root `/`, a non-symlink directory at that exact path
+with inode 1, and a matching directory device identity unchanged before and
+after the proof. That root marker is transient with absent limit and current
+values (never a fabricated current reading), and admission uses the already
+checked host `MemAvailable` as the root headroom. Non-root paths, partial or
+malformed root files, permission or other I/O errors, unreadable, ambiguous or
+changed proof, and unverified observations still refuse as `UNKNOWN_CGROUP`
+without reservation rows. The proof is scanned at most once for `/` per
+observation and never once per child cgroup.
 
 Admission requires a caller-supplied, canonical, owned, non-symlink private
 coordination directory (no group/other access) on a trusted local filesystem;
@@ -1884,11 +1895,13 @@ runs. Old handles after deletion receive `OWNER_INVALID` without a tombstone
 table. Corrupt or ambiguous ledger rows are kept intact and fail closed with
 `LEDGER_CORRUPT`; interrupted or aborted transactions recover without partial
 rows. `validate_plan()`/`calculate_envelope()` cover the pure model, while the
-disposable-ledger QA cases in `tests/qa/test_fixture_budget.py` cover I1-I5 and
-review-1 F1-F6, including exact/one-byte boundaries, verified and rejected
-aliases, cgroup fallback, cross-process serialization, nested child envelopes,
-outstanding identity continuity, failed and interrupted release, process exit,
-bounded row materialization and transaction recovery.
+disposable-ledger QA cases in `tests/qa/test_fixture_budget.py` cover I1-I5,
+review-1 F1-F6 and review-3 F1, including exact/one-byte boundaries, verified and
+rejected aliases, ordinary and verified true-root cgroup admission and refusal
+paths, proof failure and scan counts, injected-marker refusal, cgroup fallback,
+cross-process serialization, nested child envelopes, outstanding identity
+continuity, failed and interrupted release, process exit, bounded row
+materialization and transaction recovery.
 
 ```sh
 python3 -m unittest discover -s tests/qa -p 'test_fixture_budget.py' -v

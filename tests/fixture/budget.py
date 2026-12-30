@@ -634,6 +634,7 @@ class CgroupObservation:
     current_bytes: int | None
     unlimited_verified: bool = False
     failure: str | None = None
+    true_root_verified: bool = False
 
 
 @dataclass(frozen=True)
@@ -712,6 +713,74 @@ def _path_fstype(path: Path) -> str | None:
     if match is None:
         return None
     return match[2]
+
+
+def _cgroup_root_identity(path: Path) -> tuple[int, int, int] | None:
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return None
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+        return None
+    return info.st_dev, info.st_ino, info.st_mode
+
+
+def _verify_true_cgroup2_root() -> bool:
+    """Stream one mountinfo proof that /sys/fs/cgroup is the cgroup v2 root."""
+
+    root = Path("/sys/fs/cgroup")
+    before = _cgroup_root_identity(root)
+    if before is None or before[1] != 1:
+        return False
+    matched = 0
+    root_device: int | None = None
+    try:
+        with open("/proc/self/mountinfo", encoding="utf-8") as handle:
+            for line in handle:
+                raw = line.rstrip("\n")
+                if not raw:
+                    return False
+                left, separator, right = raw.partition(" - ")
+                if not separator:
+                    return False
+                left_fields = left.split()
+                right_fields = right.split()
+                if len(left_fields) < 5 or not right_fields:
+                    return False
+                try:
+                    int(left_fields[0], 10)
+                    int(left_fields[1], 10)
+                except ValueError:
+                    return False
+                major_text, device_separator, minor_text = left_fields[2].partition(":")
+                if (
+                    not device_separator
+                    or not major_text
+                    or not minor_text
+                    or not major_text.isascii()
+                    or not major_text.isdigit()
+                    or not minor_text.isascii()
+                    or not minor_text.isdigit()
+                ):
+                    return False
+                mount_root = _unescape_mount(left_fields[3])
+                mount_point = _unescape_mount(left_fields[4])
+                if mount_point != "/sys/fs/cgroup":
+                    continue
+                matched += 1
+                if matched > 1:
+                    return False
+                if right_fields[0] != "cgroup2" or mount_root != "/":
+                    return False
+                root_device = os.makedev(int(major_text, 10), int(minor_text, 10))
+    except (OSError, ValueError, OverflowError):
+        return False
+    if matched != 1 or root_device is None:
+        return False
+    after = _cgroup_root_identity(root)
+    if after is None or after != before or after[1] != 1:
+        return False
+    return after[0] == root_device
 
 
 def _plan_requested_paths(summary: PlanSummary) -> list[str]:
@@ -891,11 +960,45 @@ class RealHostReader:
         root = Path("/sys/fs/cgroup")
         relative = path.lstrip("/")
         directory = root if not relative else root / relative
+
+        def unreadable() -> CgroupObservation:
+            return CgroupObservation(
+                path=path,
+                limit_bytes=None,
+                current_bytes=None,
+                unlimited_verified=False,
+                failure="unreadable_limit",
+            )
+
         try:
             limit_text = (directory / "memory.max").read_text(encoding="utf-8").strip()
+        except FileNotFoundError:
+            limit_text = None
+        except (OSError, ValueError):
+            return unreadable()
+        try:
             current_text = (
                 (directory / "memory.current").read_text(encoding="utf-8").strip()
             )
+        except FileNotFoundError:
+            current_text = None
+        except (OSError, ValueError):
+            return unreadable()
+
+        if limit_text is None and current_text is None:
+            if path == "/" and _verify_true_cgroup2_root():
+                return CgroupObservation(
+                    path=path,
+                    limit_bytes=None,
+                    current_bytes=None,
+                    unlimited_verified=False,
+                    true_root_verified=True,
+                )
+            return unreadable()
+        if limit_text is None or current_text is None:
+            return unreadable()
+
+        try:
             current = int(current_text)
             if current < 0 or current > U64_MAX:
                 raise ValueError
@@ -915,14 +1018,8 @@ class RealHostReader:
                 current_bytes=current,
                 unlimited_verified=False,
             )
-        except (OSError, ValueError):
-            return CgroupObservation(
-                path=path,
-                limit_bytes=None,
-                current_bytes=None,
-                unlimited_verified=False,
-                failure="unreadable_limit",
-            )
+        except ValueError:
+            return unreadable()
 
 
 @dataclass(frozen=True, repr=False)
@@ -2341,6 +2438,19 @@ class FixtureBudgetLedger:
                 cgroup = observed_cgroups[path]
                 if cgroup.failure is not None:
                     raise AdmissionError("UNKNOWN_CGROUP", cgroup.failure)
+                if cgroup.true_root_verified:
+                    if (
+                        path != "/"
+                        or cgroup.limit_bytes is not None
+                        or cgroup.current_bytes is not None
+                        or cgroup.unlimited_verified
+                    ):
+                        raise AdmissionError(
+                            "UNKNOWN_CGROUP",
+                            "contradictory true-root cgroup observation",
+                        )
+                    cgroup_headroom[path] = host_mem
+                    continue
                 current = _observation_u64(
                     cgroup.current_bytes, "UNKNOWN_CGROUP", "cgroup current"
                 )

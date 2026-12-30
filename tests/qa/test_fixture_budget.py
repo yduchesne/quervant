@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import sqlite3
@@ -11,8 +12,10 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -268,6 +271,48 @@ class BrokenVerifier:
         raise RuntimeError("proof unavailable")
 
 
+class AcceptVerifier:
+    def verify(self, context: b.ReleaseProofContext) -> bool:
+        return True
+
+
+ROOT_CGROUP = "/sys/fs/cgroup"
+ROOT_DEVICE_MAJOR = 0
+ROOT_DEVICE_MINOR = 25
+ROOT_DEVICE = os.makedev(ROOT_DEVICE_MAJOR, ROOT_DEVICE_MINOR)
+
+
+def cgroup_stat(
+    *,
+    device: int = ROOT_DEVICE,
+    inode: int = 1,
+    mode: int = stat.S_IFDIR | 0o755,
+) -> SimpleNamespace:
+    return SimpleNamespace(st_mode=mode, st_ino=inode, st_dev=device)
+
+
+def mountinfo_line(
+    mount_point: str = ROOT_CGROUP,
+    *,
+    mount_root: str = "/",
+    fstype: str = "cgroup2",
+    device: str = f"{ROOT_DEVICE_MAJOR}:{ROOT_DEVICE_MINOR}",
+    mount_id: int = 122,
+    parent_id: int = 113,
+    source: str = "cgroup2",
+) -> str:
+    return (
+        f"{mount_id} {parent_id} {device} {mount_root} {mount_point} "
+        f"rw,nosuid,nodev,noexec,relatime - {fstype} {source} rw\n"
+    )
+
+
+DEFAULT_MOUNTINFO = (
+    "82 67 8:48 / / rw,relatime shared:1 - ext4 /dev/sdd rw\n"
+    + mountinfo_line()
+)
+
+
 class FixtureBudgetTest(unittest.TestCase):
     def setUp(self) -> None:
         self._temp = tempfile.TemporaryDirectory()
@@ -338,6 +383,87 @@ class FixtureBudgetTest(unittest.TestCase):
             }
         finally:
             connection.close()
+
+    def real_plan(
+        self, name: str, *, target_paths: tuple[str, ...] = ("/",)
+    ) -> tuple[b.FixturePlan, Path]:
+        backing = self.base / f"real-backing-{name}"
+        backing.mkdir(mode=0o700, exist_ok=True)
+        plan = make_plan(
+            allocations=[
+                replace(item, backing_path=str(backing))
+                for item in default_allocations()
+            ],
+            competing=[
+                replace(item, backing_path=str(backing))
+                for item in default_competing()
+            ],
+            target=b.TargetScope(f"real-target-{name}", target_paths),
+        )
+        return plan, backing
+
+    @contextmanager
+    def controlled_real_host(
+        self,
+        *,
+        cgroup_files: dict[str, object] | None = None,
+        mountinfo: str | None = None,
+        mountinfo_error: BaseException | None = None,
+        root_stats: object | list[object] | None = None,
+        host_mem: int = 58,
+        disk_bytes: int = 167,
+    ):
+        reader = b.RealHostReader()
+        files = dict(cgroup_files or {})
+        root_calls = {"mountinfo": 0, "lstat": 0}
+        real_open = open
+        real_lstat = os.lstat
+        if root_stats is None:
+            stats = [cgroup_stat()]
+        elif isinstance(root_stats, list):
+            stats = list(root_stats)
+        else:
+            stats = [root_stats]
+        self.assertGreaterEqual(len(stats), 1)
+        info_text = DEFAULT_MOUNTINFO if mountinfo is None else mountinfo
+
+        def controlled_open(file, *args, **kwargs):
+            if str(file) == "/proc/self/mountinfo":
+                root_calls["mountinfo"] += 1
+                if mountinfo_error is not None:
+                    raise mountinfo_error
+                return io.StringIO(info_text)
+            return real_open(file, *args, **kwargs)
+
+        def controlled_read_text(self_path, *args, **kwargs):
+            key = str(self_path)
+            if key not in files:
+                raise FileNotFoundError(key)
+            value = files[key]
+            if isinstance(value, BaseException):
+                raise value
+            return value
+
+        def controlled_lstat(path, *args, **kwargs):
+            if str(path) == ROOT_CGROUP:
+                index = root_calls["lstat"]
+                root_calls["lstat"] += 1
+                return stats[min(index, len(stats) - 1)]
+            return real_lstat(path, *args, **kwargs)
+
+        with (
+            mock.patch.object(reader, "_host_memory_available", return_value=host_mem),
+            mock.patch.object(Path, "read_text", controlled_read_text),
+            mock.patch("builtins.open", controlled_open),
+            mock.patch.object(b.os, "lstat", controlled_lstat),
+            mock.patch.object(b, "_mount_entries", return_value=[(1, "/", "ext4")]),
+            mock.patch.object(
+                b.os,
+                "statvfs",
+                return_value=SimpleNamespace(f_bavail=disk_bytes, f_frsize=1),
+            ),
+        ):
+            yield reader, root_calls
 
     def owner_rows(self, ledger: b.FixtureBudgetLedger) -> list[tuple]:
         connection = sqlite3.connect(str(ledger.database_path))
@@ -3337,6 +3463,481 @@ con.close()
             2,
         )
         self.assertIsNone(b._find_mount([], "/a"))
+
+    # Review 3 F1: verified true cgroup2 root -----------------------------
+    def test_r3f1_true_root_admission_boundaries_reopen_and_release(self) -> None:
+        # Root-only mapping, both root memory files absent, exact host headroom
+        # 40 + 10 + 5 + 3 = 58 bytes and disk 100 + 60 + 7 = 167 bytes.
+        plan, _ = self.real_plan("root-only", target_paths=("/",))
+        coord = self.new_coord("r3f1-root-only")
+        with self.controlled_real_host(
+            cgroup_files={},
+            host_mem=58,
+            disk_bytes=167,
+        ) as (reader, calls):
+            ledger = self.make_ledger(reader, coord=coord)
+            owner = ledger.admit(plan)
+            self.assertEqual(self.row_counts(ledger), (1, 12, 3))
+            self.assertEqual(calls["mountinfo"], 1)
+            self.assertEqual(calls["lstat"], 2)
+        reopened = self.make_ledger(
+            default_reader(), coord=coord, bootstrap=False
+        )
+        self.assertEqual(self.row_counts(reopened), (1, 12, 3))
+        seal = reopened.seal(owner)
+        self.assert_error(
+            "RELEASE_PROOF_FAILED",
+            reopened.release,
+            owner,
+            seal,
+            RejectVerifier(),
+        )
+        self.assertEqual(self.row_counts(reopened), (1, 12, 3))
+        reopened.release(owner, seal, AcceptVerifier())
+        self.assertEqual(self.all_row_counts(reopened), {
+            "owners": 0,
+            "charges": 0,
+            "owner_aliases": 0,
+            "competing_charges": 0,
+            "child_portions": 0,
+        })
+
+        # Root-plus-child: finite child headroom 100 - 42 = 58 is exact.
+        plan, _ = self.real_plan(
+            "root-child-exact", target_paths=("/", "/fixture")
+        )
+        child_files = {
+            f"{ROOT_CGROUP}/fixture/memory.max": "100",
+            f"{ROOT_CGROUP}/fixture/memory.current": "42",
+        }
+        with self.controlled_real_host(
+            cgroup_files=child_files,
+            host_mem=1000,
+            disk_bytes=167,
+        ) as (reader, calls):
+            ledger = self.make_ledger(
+                reader, coord=self.new_coord("r3f1-child-exact")
+            )
+            ledger.admit(plan)
+            self.assertEqual(self.row_counts(ledger), (1, 12, 3))
+            self.assertEqual(calls["mountinfo"], 1)
+
+        # Root-plus-child: host exact at root over child headroom includes both.
+        plan, _ = self.real_plan(
+            "root-child-host-exact", target_paths=("/", "/fixture")
+        )
+        child_files = {
+            f"{ROOT_CGROUP}/fixture/memory.max": "1000",
+            f"{ROOT_CGROUP}/fixture/memory.current": "7",
+        }
+        with self.controlled_real_host(
+            cgroup_files=child_files,
+            host_mem=58,
+            disk_bytes=167,
+        ) as (reader, calls):
+            ledger = self.make_ledger(
+                reader, coord=self.new_coord("r3f1-host-exact")
+            )
+            ledger.admit(plan)
+            self.assertEqual(self.row_counts(ledger), (1, 12, 3))
+            self.assertEqual(calls["mountinfo"], 1)
+
+        # Host one-byte shortfall is refused after the root proof scan.
+        plan, _ = self.real_plan(
+            "host-short", target_paths=("/", "/fixture")
+        )
+        with self.controlled_real_host(
+            cgroup_files=child_files,
+            host_mem=57,
+            disk_bytes=167,
+        ) as (reader, calls):
+            ledger = self.make_ledger(reader, coord=self.new_coord("r3f1-host-short"))
+            self.assert_error("MEMORY_HEADROOM", ledger.admit, plan)
+            self.assertEqual(self.row_counts(ledger), (0, 0, 0))
+            self.assertEqual(calls["mountinfo"], 1)
+
+        # Finite child headroom 100 - 43 = 57 is one byte short.
+        plan, _ = self.real_plan(
+            "child-short", target_paths=("/", "/fixture")
+        )
+        short_child_files = {
+            f"{ROOT_CGROUP}/fixture/memory.max": "100",
+            f"{ROOT_CGROUP}/fixture/memory.current": "43",
+        }
+        with self.controlled_real_host(
+            cgroup_files=short_child_files,
+            host_mem=1000,
+            disk_bytes=167,
+        ) as (reader, calls):
+            ledger = self.make_ledger(reader, coord=self.new_coord("r3f1-child-short"))
+            self.assert_error("CGROUP_HEADROOM", ledger.admit, plan)
+            self.assertEqual(self.row_counts(ledger), (0, 0, 0))
+            self.assertEqual(calls["mountinfo"], 1)
+
+        # Verified non-root max with current falls back to validated host memory.
+        plan, _ = self.real_plan(
+            "child-max", target_paths=("/", "/fixture")
+        )
+        max_child_files = {
+            f"{ROOT_CGROUP}/fixture/memory.max": "max",
+            f"{ROOT_CGROUP}/fixture/memory.current": "7",
+        }
+        with self.controlled_real_host(
+            cgroup_files=max_child_files,
+            host_mem=58,
+            disk_bytes=167,
+        ) as (reader, calls):
+            ledger = self.make_ledger(reader, coord=self.new_coord("r3f1-child-max"))
+            ledger.admit(plan)
+            self.assertEqual(self.row_counts(ledger), (1, 12, 3))
+            self.assertEqual(calls["mountinfo"], 1)
+
+        # Present root files retain ordinary finite parsing and no proof scan.
+        plan, _ = self.real_plan("root-present", target_paths=("/",))
+        present_root_files = {
+            f"{ROOT_CGROUP}/memory.max": "100",
+            f"{ROOT_CGROUP}/memory.current": "42",
+        }
+        with self.controlled_real_host(
+            cgroup_files=present_root_files,
+            host_mem=1000,
+            disk_bytes=167,
+        ) as (reader, calls):
+            ledger = self.make_ledger(
+                reader, coord=self.new_coord("r3f1-root-present")
+            )
+            ledger.admit(plan)
+            self.assertEqual(self.row_counts(ledger), (1, 12, 3))
+            self.assertEqual(calls["mountinfo"], 0)
+
+        # Cheap zero-category plan still admits through the verified root path.
+        cheap_plan = make_plan(
+            [
+                alloc("setup", b.SETUP, "setup-id", 4, str(self.base / "real-backing-root-only")),
+                alloc("etcd-0", b.ETCD_MEMBERS, "etcd-0-id", 1, str(self.base / "real-backing-root-only")),
+                alloc("etcd-1", b.ETCD_MEMBERS, "etcd-1-id", 1, str(self.base / "real-backing-root-only")),
+                alloc("etcd-2", b.ETCD_MEMBERS, "etcd-2-id", 1, str(self.base / "real-backing-root-only")),
+                alloc("provider-data", b.PROVIDER_DATA, "provider-data-id", 2, str(self.base / "real-backing-root-only")),
+                alloc("provider-writable", b.PROVIDER_WRITABLE_LAYERS, "provider-writable-id", 0, str(self.base / "real-backing-root-only"), "immutable"),
+                alloc("workspaces", b.WORKSPACES, "workspace-id", 1, str(self.base / "real-backing-root-only")),
+                alloc("scratch", b.SCRATCH, "scratch-id", 0, str(self.base / "real-backing-root-only"), "no scratch"),
+                alloc("diagnostics", b.DIAGNOSTICS, "diagnostics-id", 0, str(self.base / "real-backing-root-only"), "disabled"),
+                alloc("overlap", b.OVERLAP, "overlap-id", 0, str(self.base / "real-backing-root-only"), "none"),
+                alloc("retry", b.RETRY_RETENTION, "retry-id", 0, str(self.base / "real-backing-root-only"), "none"),
+                alloc("cleanup", b.CLEANUP, "cleanup-id", 0, str(self.base / "real-backing-root-only"), "nothing"),
+            ],
+            zero_competing(str(self.base / "real-backing-root-only")),
+            disk_margin=1,
+            memory_margin=1,
+            target=b.TargetScope("real-target-cheap", ("/",)),
+        )
+        with self.controlled_real_host(
+            cgroup_files={},
+            host_mem=56,
+            disk_bytes=11,
+        ) as (reader, calls):
+            ledger = self.make_ledger(reader, coord=self.new_coord("r3f1-cheap"))
+            ledger.admit(cheap_plan)
+            self.assertEqual(self.row_counts(ledger), (1, 12, 3))
+            self.assertEqual(calls["mountinfo"], 1)
+
+    def test_r3f1_true_root_proof_and_cgroup_refusals(self) -> None:
+        child_ok = {
+            f"{ROOT_CGROUP}/fixture/memory.max": "1000",
+            f"{ROOT_CGROUP}/fixture/memory.current": "0",
+        }
+
+        def refuse(
+            name: str,
+            expected: str,
+            *,
+            files: dict[str, object] | None = None,
+            **control,
+        ) -> dict[str, int]:
+            plan, _ = self.real_plan(name, target_paths=("/", "/fixture"))
+            selected_files = dict(child_ok)
+            selected_files.update(files or {})
+            with self.controlled_real_host(
+                cgroup_files=selected_files,
+                host_mem=control.pop("host_mem", 1000),
+                disk_bytes=control.pop("disk_bytes", 167),
+                **control,
+            ) as (reader, calls):
+                ledger = self.make_ledger(
+                    reader, coord=self.new_coord(f"r3f1-{name}")
+                )
+                self.assert_error(expected, ledger.admit, plan)
+                self.assertEqual(self.row_counts(ledger), (0, 0, 0))
+                self.assertEqual(
+                    self.all_row_counts(ledger),
+                    {
+                        "owners": 0,
+                        "charges": 0,
+                        "owner_aliases": 0,
+                        "competing_charges": 0,
+                        "child_portions": 0,
+                    },
+                )
+                return calls
+
+        root_missing = {
+            f"{ROOT_CGROUP}/memory.max": FileNotFoundError("max"),
+            f"{ROOT_CGROUP}/memory.current": FileNotFoundError("current"),
+        }
+        # Proof failures: wrong fs type, mount root, mountpoint, inode, device,
+        # duplicate mountpoint, unreadable/malformed mountinfo and changed dir.
+        calls = refuse(
+            "wrong-fs",
+            "UNKNOWN_CGROUP",
+            files=root_missing,
+            mountinfo=mountinfo_line(fstype="ext4", source="/dev/sda"),
+        )
+        self.assertEqual(calls["mountinfo"], 1)
+        refuse(
+            "wrong-mount-root",
+            "UNKNOWN_CGROUP",
+            files=root_missing,
+            mountinfo=mountinfo_line(mount_root="/fixture"),
+        )
+        refuse(
+            "wrong-mountpoint",
+            "UNKNOWN_CGROUP",
+            files=root_missing,
+            mountinfo=mountinfo_line(mount_point="/sys/fs/cgroup/child"),
+        )
+        calls = refuse(
+            "wrong-inode",
+            "UNKNOWN_CGROUP",
+            files=root_missing,
+            root_stats=cgroup_stat(inode=2),
+        )
+        self.assertEqual(calls["mountinfo"], 0)
+        refuse(
+            "wrong-device",
+            "UNKNOWN_CGROUP",
+            files=root_missing,
+            root_stats=cgroup_stat(device=os.makedev(0, 26)),
+        )
+        refuse(
+            "symlink-root",
+            "UNKNOWN_CGROUP",
+            files=root_missing,
+            root_stats=cgroup_stat(mode=stat.S_IFLNK | 0o777),
+        )
+        duplicate_info = DEFAULT_MOUNTINFO + mountinfo_line(mount_id=123)
+        refuse(
+            "duplicate-entry",
+            "UNKNOWN_CGROUP",
+            files=root_missing,
+            mountinfo=duplicate_info,
+        )
+        refuse(
+            "unreadable-mountinfo",
+            "UNKNOWN_CGROUP",
+            files=root_missing,
+            mountinfo_error=PermissionError("mountinfo"),
+        )
+        refuse(
+            "malformed-mountinfo",
+            "UNKNOWN_CGROUP",
+            files=root_missing,
+            mountinfo="malformed line without separator\n",
+        )
+        calls = refuse(
+            "changing-root-identity",
+            "UNKNOWN_CGROUP",
+            files=root_missing,
+            root_stats=[cgroup_stat(), cgroup_stat(inode=2)],
+        )
+        self.assertEqual(calls["mountinfo"], 1)
+
+        # Partial, malformed and permission-denied root files never invoke proof.
+        partial_max = {
+            f"{ROOT_CGROUP}/memory.max": "1000",
+            f"{ROOT_CGROUP}/memory.current": FileNotFoundError("current"),
+        }
+        calls = refuse(
+            "partial-root-max",
+            "UNKNOWN_CGROUP",
+            files=partial_max,
+        )
+        self.assertEqual(calls["mountinfo"], 0)
+        partial_current = {
+            f"{ROOT_CGROUP}/memory.max": FileNotFoundError("max"),
+            f"{ROOT_CGROUP}/memory.current": "0",
+        }
+        calls = refuse(
+            "partial-root-current",
+            "UNKNOWN_CGROUP",
+            files=partial_current,
+        )
+        self.assertEqual(calls["mountinfo"], 0)
+        malformed_root = {
+            f"{ROOT_CGROUP}/memory.max": "not-a-limit",
+            f"{ROOT_CGROUP}/memory.current": "0",
+        }
+        calls = refuse(
+            "malformed-root",
+            "UNKNOWN_CGROUP",
+            files=malformed_root,
+        )
+        self.assertEqual(calls["mountinfo"], 0)
+        denied_limit = {
+            f"{ROOT_CGROUP}/memory.max": PermissionError("max"),
+            f"{ROOT_CGROUP}/memory.current": FileNotFoundError("current"),
+        }
+        calls = refuse(
+            "denied-root-limit",
+            "UNKNOWN_CGROUP",
+            files=denied_limit,
+        )
+        self.assertEqual(calls["mountinfo"], 0)
+        denied_current = {
+            f"{ROOT_CGROUP}/memory.max": FileNotFoundError("max"),
+            f"{ROOT_CGROUP}/memory.current": PermissionError("current"),
+        }
+        calls = refuse(
+            "denied-root-current",
+            "UNKNOWN_CGROUP",
+            files=denied_current,
+        )
+        self.assertEqual(calls["mountinfo"], 0)
+
+        # Missing or malformed non-root readings stay unreadable with no child
+        # proof scan beyond the single root proof.
+        calls = refuse(
+            "missing-child-current",
+            "UNKNOWN_CGROUP",
+            files={
+                f"{ROOT_CGROUP}/fixture/memory.max": "1000",
+                f"{ROOT_CGROUP}/fixture/memory.current": FileNotFoundError("c"),
+            },
+        )
+        self.assertEqual(calls["mountinfo"], 1)
+        calls = refuse(
+            "missing-child-both",
+            "UNKNOWN_CGROUP",
+            files={
+                f"{ROOT_CGROUP}/fixture/memory.max": FileNotFoundError("m"),
+                f"{ROOT_CGROUP}/fixture/memory.current": FileNotFoundError("c"),
+            },
+        )
+        self.assertEqual(calls["mountinfo"], 1)
+        calls = refuse(
+            "malformed-child",
+            "UNKNOWN_CGROUP",
+            files={
+                f"{ROOT_CGROUP}/fixture/memory.max": "bad",
+                f"{ROOT_CGROUP}/fixture/memory.current": "0",
+            },
+        )
+        self.assertEqual(calls["mountinfo"], 1)
+        refuse(
+            "child-used-short",
+            "CGROUP_HEADROOM",
+            files={
+                f"{ROOT_CGROUP}/fixture/memory.max": "100",
+                f"{ROOT_CGROUP}/fixture/memory.current": "43",
+            },
+        )
+
+    def test_r3f1_injected_root_marker_and_proof_scan_counts(self) -> None:
+        legacy_positional = b.CgroupObservation("/", 58, 0, False, None)
+        self.assertFalse(legacy_positional.true_root_verified)
+
+        plan = make_plan()
+        base_obs = make_observation(b.validate_plan(plan))
+
+        def injected_refusal(name: str, cgroups: tuple[b.CgroupObservation, ...]) -> None:
+            observation = b.HostObservation(
+                base_obs.target_label,
+                base_obs.paths,
+                base_obs.host_mem_available,
+                cgroups,
+            )
+            ledger = self.make_ledger(
+                FakeReader(lambda summary, extra: observation),
+                coord=self.new_coord(f"r3f1-injected-{name}"),
+            )
+            self.assert_error("UNKNOWN_CGROUP", ledger.admit, plan)
+            self.assertEqual(self.row_counts(ledger), (0, 0, 0))
+
+        normal_child = b.CgroupObservation("/fixture", 1000, 0, False)
+        # Old unlimited_verified=True with absent root current is not the marker.
+        injected_refusal(
+            "legacy-unlimited",
+            (
+                b.CgroupObservation("/", None, None, True, None),
+                normal_child,
+            ),
+        )
+        # Root marker on a non-root path is contradictory.
+        normal_root = b.CgroupObservation("/", 1000, 0, False)
+        injected_refusal(
+            "non-root-marker",
+            (
+                normal_root,
+                b.CgroupObservation("/fixture", None, None, False, None, True),
+            ),
+        )
+        # Contradictory root marked observations all refuse.
+        for index, contradictory in enumerate(
+            (
+                b.CgroupObservation("/", 100, None, False, None, True),
+                b.CgroupObservation("/", None, 0, False, None, True),
+                b.CgroupObservation("/", None, None, True, None, True),
+                b.CgroupObservation("/", None, None, False, "unreadable_limit", True),
+            )
+        ):
+            injected_refusal(f"contradictory-{index}", (contradictory, normal_child))
+
+        # Multi-child observation: exactly one root proof scan when root files
+        # are absent, and no scan when root files are present.
+        multi_target = ("/", "/fixture", "/fixture/a", "/fixture/a/b")
+        multi_plan, _ = self.real_plan("multi-child", target_paths=multi_target)
+        multi_summary = b.validate_plan(multi_plan)
+        child_files = {
+            f"{ROOT_CGROUP}{path}/memory.max": "1000"
+            for path in multi_target
+            if path != "/"
+        }
+        child_files.update(
+            {
+                f"{ROOT_CGROUP}{path}/memory.current": "0"
+                for path in multi_target
+                if path != "/"
+            }
+        )
+        with self.controlled_real_host(
+            cgroup_files=child_files,
+            host_mem=1000,
+            disk_bytes=1000,
+        ) as (reader, calls):
+            first = reader.observe(multi_summary, ())
+            self.assertEqual(len(first.cgroups), 4)
+            self.assertTrue(first.cgroups[0].true_root_verified)
+            self.assertIsNone(first.cgroups[0].limit_bytes)
+            self.assertIsNone(first.cgroups[0].current_bytes)
+            self.assertIsNone(first.cgroups[0].failure)
+            for child in first.cgroups[1:]:
+                self.assertFalse(child.true_root_verified)
+            self.assertEqual(calls["mountinfo"], 1)
+            second = reader.observe(multi_summary, ())
+            self.assertTrue(second.cgroups[0].true_root_verified)
+            self.assertEqual(calls["mountinfo"], 2)
+
+        present_files = dict(child_files)
+        present_files[f"{ROOT_CGROUP}/memory.max"] = "1000"
+        present_files[f"{ROOT_CGROUP}/memory.current"] = "0"
+        with self.controlled_real_host(
+            cgroup_files=present_files,
+            host_mem=1000,
+            disk_bytes=1000,
+        ) as (reader, calls):
+            observed = reader.observe(multi_summary, ())
+            self.assertEqual(len(observed.cgroups), 4)
+            self.assertFalse(observed.cgroups[0].true_root_verified)
+            self.assertEqual(calls["mountinfo"], 0)
 
 
 if __name__ == "__main__":
