@@ -1832,9 +1832,9 @@ result protocols are unchanged.
 `tests/fixture/budget.py` defines immutable `Allocation`,
 `CompetingReservation`, `FixturePortion`, `TargetScope` and `FixturePlan`
 records; host observation records `FilesystemIdentity` (including directory
-device, inode, mount ID and mount point), `PathObservation`,
-`CgroupObservation` and `HostObservation`; and the typed `AdmissionError` with
-stable non-secret codes. `validate_plan()` requires one explicit nonnegative
+device, inode, mount ID, mount point and validated filesystem type),
+`PathObservation`, `CgroupObservation` and `HostObservation`; and the typed
+`AdmissionError` with stable non-secret codes. `validate_plan()` requires one explicit nonnegative
 byte limit for every I1 category (`setup`, exactly three `etcd_members`,
 `provider_data`, `provider_writable_layers`, `workspaces`, `scratch`,
 `diagnostics`, `overlap`, `retry_retention` and `cleanup`), a non-empty
@@ -1871,13 +1871,15 @@ records.
 
 `RealHostReader` is the default probe and can be replaced only for deterministic
 QA through the `HostReader` protocol. Each planned backing reference is resolved
-to its real path, mount identity, `st_dev` and directory `st_ino`, and available
-bytes are computed with checked `f_bavail * f_frsize`. Missing paths, unreadable
-mount data, overlays without a verified host backing, unbound remote
-filesystems, changed identities, missing observations, inconsistent alias
-capacities and unknown values are refused without a reservation write. Remote
-provider allocations must name an explicit local host backing path rather than
-infer provider capacity from the client host. Host `MemAvailable` and every
+to its real path, mount identity, filesystem type, `st_dev` and directory
+`st_ino`, and available bytes are computed with checked `f_bavail * f_frsize`.
+Missing paths, unreadable mount data, overlays without a verified host backing,
+unbound remote filesystems, unknown/untrusted filesystem types, changed
+identities or filesystem types, missing observations, inconsistent alias
+capacities or filesystem types on a shared device and unknown values are
+refused without a reservation write. Remote provider allocations must name an
+explicit local host backing path rather than infer provider capacity from the
+client host. Host `MemAvailable` and every
 explicitly mapped cgroup v2 `memory.max`/`memory.current` value are read in the
 same probe; a verified `max` cgroup is interpreted through the known host
 availability, never through an invented unlimited capacity, and an unverified
@@ -1923,10 +1925,12 @@ record. Missing, duplicated, oversized, malformed, unreadable, duplicate-ID,
 device-mismatched, path-inconsistent or otherwise unavailable evidence fails
 closed as `MOUNT_UNREADABLE` for backing admission and as
 `LEDGER_FS_UNTRUSTED` for coordination validation/bootstrap before any anchor
-or database file is created. Overlay, unbound remote, unknown and changed
-before/after or outstanding identities keep their existing
-`UNRESOLVED_OVERLAY`, `EXTERNAL_BOUND_REQUIRED`, `UNKNOWN_CAPACITY` and
-`IDENTITY_CHANGED` refusals without reservation rows. Because Linux may reuse a
+or database file is created. Overlay, unbound remote, unknown or inconsistent
+filesystem types, changed before/after or outstanding identities and aliases
+that disagree on a shared device's filesystem type or free space keep their
+existing `UNRESOLVED_OVERLAY`, `EXTERNAL_BOUND_REQUIRED`, `UNKNOWN_CAPACITY`,
+`IDENTITY_CHANGED` and `INCONSISTENT_CAPACITY` refusals without reservation
+rows. Both before and after snapshots validate the type and must agree. Because Linux may reuse a
 mount ID after unmount, each admission still takes two fresh snapshots and
 compares all observed identities rather than caching a mount ID; bootstrap and
 ordinary constructor validation each take one fresh snapshot for the
@@ -1936,19 +1940,25 @@ and `/proc/self/fdinfo`; absence or inconsistency fails closed with no textual
 or prefix-only fallback.
 
 Admission requires a caller-supplied, canonical, owned, non-symlink private
-coordination directory (no group/other access) on a trusted local filesystem;
-a coordination path under `CODEGRINDER_CHECK_ARTIFACT_DIR` fails closed. First
-use is explicit through `FixtureBudgetLedger.bootstrap()`, which refuses an
-already established directory, creates a private regular anchor with exclusive
-creation and directory sync, creates and initializes the private
-`budget-ledger.sqlite3` database with SQLite `FULL` durability, and binds an
-unpredictable anchor identity plus the database file identity before syncing
-the directory. Ordinary `FixtureBudgetLedger(...)` opens only an established
-anchored database with SQLite `mode=rw` (never creating an empty replacement),
-revalidates the anchor and file identity around connection setup, and validates
-the bound metadata on every open. Missing, partial, mismatched, symlinked,
-replaced or old unanchored ledgers fail closed without recreating, deleting or
-migrating state. `FixtureBudgetLedger.admit()` uses one SQLite `BEGIN IMMEDIATE`
+coordination directory (no group/other access) on a verified durable local
+filesystem from the coordination-only allowlist `ext2`, `ext3`, `ext4`, `xfs`,
+`btrfs`, `zfs` and `f2fs`; a coordination path under
+`CODEGRINDER_CHECK_ARTIFACT_DIR` fails closed. Volatile `tmpfs`/`ramfs`,
+`overlay`, remote, unknown or unreadable visible coordination filesystems
+return `LEDGER_FS_UNTRUSTED` before any anchor or database file is created or
+opened, for both `bootstrap()` and ordinary construction; established rows are
+left intact. The broader backing mount policy still admits `tmpfs` and `ramfs`
+only with adequate declared memory growth. First use is explicit through
+`FixtureBudgetLedger.bootstrap()`, which refuses an already established
+directory, creates a private regular anchor with exclusive creation and
+directory sync, creates and initializes the private `budget-ledger.sqlite3`
+database with SQLite `FULL` durability, and binds an unpredictable anchor
+identity plus the database file identity before syncing the directory. Ordinary
+`FixtureBudgetLedger(...)` opens only an established anchored database with
+SQLite `mode=rw` (never creating an empty replacement), revalidates the anchor
+and file identity around connection setup, and validates the bound metadata on
+every open. Missing, partial, mismatched, symlinked, replaced or old unanchored
+ledgers fail closed without recreating, deleting or migrating state. `FixtureBudgetLedger.admit()` uses one SQLite `BEGIN IMMEDIATE`
 transaction with full synchronous commits and a finite busy timeout. Inside
 that transaction it validates current ledger state, reads outstanding charges
 and all persisted alias/competing identities, performs exactly one fresh host
@@ -1959,9 +1969,24 @@ charges, verified alias identities and competing reservations atomically.
 Nested subreservations perform one ledger transaction and no host reprobe.
 
 Every persisted byte and identity value uses canonical eight-byte big-endian
-BLOB encoding. Reads reject legacy integer/text storage, malformed lengths and
-arithmetic overflow as typed `LEDGER_CORRUPT`/`OVERFLOW` refusals, and use
-checked Python arithmetic rather than SQLite numeric `SUM`.
+BLOB encoding, and ledger schema version 3 persists each alias and competing
+charge's validated filesystem type plus the root owner's declared
+`tmpfs_growth_bytes` as a canonical u64 BLOB (child rows carry no independent
+growth charge). Reads reject legacy integer/text storage, malformed lengths,
+unknown or conflicting alias/device types, a root growth below its unique
+persisted memory-backed fixture and competing charges, a root memory total below
+its declared growth, unexpected child growth and arithmetic overflow as typed
+`LEDGER_CORRUPT`/`OVERFLOW` refusals, and use checked Python arithmetic rather
+than SQLite numeric `SUM`. Existing version-2 databases and metadata fail closed
+as `LEDGER_CORRUPT` without type guessing, migration, deletion or rebootstrap.
+
+After alias proof and before headroom or insertion, admission computes the
+minimum memory-backed growth by checked addition over each unique fixture
+allocation ID and each distinct competing reservation whose observed backing
+type is `tmpfs` or `ramfs`, across all devices. A declared `tmpfs_growth_bytes`
+below that minimum returns `TMPFS_GROWTH_UNDERDECLARED` without writing rows or
+silently increasing the plan; a larger declaration remains subject to the
+ordinary host and cgroup headroom and margin checks.
 
 Per filesystem, admission requires
 
@@ -1993,8 +2018,9 @@ charge.
 
 Owner states are `active -> sealed`. Sealing is transactional and stops all new
 nested charges. Release first requires a verifier tied to the sealed owner and
-revision and receives the root resources with all original alias identities,
-competing charges with their original identities, and all child envelopes. A
+revision and receives the root resources with all original alias identities
+(including their persisted filesystem types), competing charges with their
+original identities and types, and all child envelopes. A
 rejecting, unavailable or stale proof retains every charge and child row, and
 no PID- or time-based expiry exists. Only after a successful revalidated proof
 does one transaction delete child rows deepest-first, aliases, fixture and
@@ -2005,14 +2031,17 @@ table. Corrupt or ambiguous ledger rows are kept intact and fail closed with
 `LEDGER_CORRUPT`; interrupted or aborted transactions recover without partial
 rows. `validate_plan()`/`calculate_envelope()` cover the pure model, while the
 disposable-ledger QA cases in `tests/qa/test_fixture_budget.py` cover I1-I5,
-review-1 F1-F6, review-3 F1 and review-4 F1/F2, including exact/one-byte
-boundaries, verified and rejected aliases, ordinary and verified true-root
-cgroup admission and refusal paths, complete and truncated mountinfo records
-for both the root proof and backing/coordination probes, proof failure and scan
-counts, injected-marker refusal, cgroup fallback, cross-process serialization,
-nested child envelopes and direct package exports, outstanding identity
-continuity, failed and interrupted release, process exit, bounded row
-materialization and transaction recovery.
+review-1 F1-F6, review-3 F1, review-4 F1/F2 and review-9 F1/F2, including
+exact/one-byte boundaries, verified and rejected aliases, ordinary and verified
+true-root cgroup admission and refusal paths, complete and truncated mountinfo
+records for both the root proof and backing/coordination probes, visible
+durable/volatile coordination selection before file creation, proof failure and
+scan counts, injected-marker refusal, cgroup fallback, cross-process
+serialization, nested child envelopes and direct package exports, outstanding
+identity and filesystem-type continuity, tmpfs/ramfs growth refusal and exact
+headroom, mixed devices, alias uniqueness, persisted type/growth validation and
+schema-2 fail-closed behavior, failed and interrupted release, process exit,
+bounded row materialization and transaction recovery.
 
 ```sh
 python3 -m unittest discover -s tests/qa -p 'test_fixture_budget.py' -v

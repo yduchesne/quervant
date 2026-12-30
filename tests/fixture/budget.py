@@ -29,7 +29,7 @@ U64_MAX = (1 << 64) - 1
 FIXTURE_CAP_BYTES = 20_000_000_000
 LEDGER_FILENAME = "budget-ledger.sqlite3"
 LEDGER_ANCHOR_FILENAME = "budget-ledger.anchor"
-LEDGER_SCHEMA_VERSION = "2"
+LEDGER_SCHEMA_VERSION = "3"
 
 SETUP = "setup"
 ETCD_MEMBERS = "etcd_members"
@@ -55,6 +55,19 @@ REQUIRED_CATEGORIES = (
     CLEANUP,
 )
 COMPETING_KINDS = ("build", "image", "cache")
+COORDINATION_FSTYPES = frozenset(
+    {
+        "ext2",
+        "ext3",
+        "ext4",
+        "xfs",
+        "btrfs",
+        "zfs",
+        "f2fs",
+    }
+)
+MEMORY_FSTYPES = frozenset({"tmpfs", "ramfs"})
+BACKING_FSTYPES = COORDINATION_FSTYPES | MEMORY_FSTYPES
 LOCAL_FSTYPES = frozenset(
     {
         "ext2",
@@ -121,6 +134,18 @@ def _checked_mul(left: int, right: int, label: str) -> int:
     if result > U64_MAX:
         raise AdmissionError("OVERFLOW", label)
     return result
+
+
+def _memory_backed_growth(charges: Sequence[tuple[str, int]]) -> int:
+    growth = 0
+    for fstype, byte_count in charges:
+        if fstype in MEMORY_FSTYPES:
+            growth = _checked_add(growth, byte_count, "memory-backed growth")
+    return growth
+
+
+def _valid_persisted_fstype(value: Any) -> bool:
+    return isinstance(value, str) and value in BACKING_FSTYPES
 
 
 def _nonempty_string(value: Any, label: str, code: str = "INVALID_PLAN") -> str:
@@ -465,6 +490,7 @@ class FilesystemIdentity:
     mount_id: int
     mount_point: str
     inode: int
+    fstype: str
 
 
 @dataclass(frozen=True)
@@ -477,6 +503,7 @@ class ObservedBacking:
     inode: int
     mount_id: int
     mount_point: str
+    fstype: str
 
 
 def _validate_identity_fields(
@@ -503,6 +530,10 @@ def _validate_identity_fields(
         or not isinstance(identity.mount_id, int)
         or identity.mount_id < 0
         or identity.mount_id > U64_MAX
+        or not isinstance(identity.fstype, str)
+        or not identity.fstype
+        or "\x00" in identity.fstype
+        or identity.fstype.strip() != identity.fstype
     ):
         raise AdmissionError(code, f"invalid {label} filesystem identity")
     return identity
@@ -892,6 +923,7 @@ def _identity_from_mount(
         mount_id=record.mount_id,
         mount_point=record.mount_point,
         inode=observed.inode,
+        fstype=record.fstype,
     )
 
 
@@ -1307,6 +1339,7 @@ _SCHEMA_STATEMENTS = (
         revision INTEGER NOT NULL,
         caller_key TEXT,
         fixture_total_bytes BLOB,
+        tmpfs_growth_bytes BLOB,
         memory_demand_bytes BLOB NOT NULL,
         sealed_revision INTEGER
     )
@@ -1340,6 +1373,7 @@ _SCHEMA_STATEMENTS = (
         inode BLOB NOT NULL,
         mount_id BLOB NOT NULL,
         mount_point TEXT NOT NULL,
+        fstype TEXT NOT NULL,
         PRIMARY KEY(owner_id, allocation_id, backing_path)
     )
     """,
@@ -1357,6 +1391,7 @@ _SCHEMA_STATEMENTS = (
         inode BLOB NOT NULL,
         mount_id BLOB NOT NULL,
         mount_point TEXT NOT NULL,
+        fstype TEXT NOT NULL,
         UNIQUE(owner_id, kind),
         UNIQUE(owner_id, reservation_id)
     )
@@ -1445,8 +1480,11 @@ def _validate_coordination_dir(directory: str | os.PathLike[str]) -> Path:
     fstype = _path_fstype(path)
     if fstype is None:
         raise AdmissionError("LEDGER_FS_UNTRUSTED", "coordination filesystem unknown")
-    if fstype in REJECTED_FSTYPES or fstype not in LOCAL_FSTYPES:
-        raise AdmissionError("LEDGER_FS_UNTRUSTED", f"coordination filesystem {fstype} is not trusted local")
+    if fstype not in COORDINATION_FSTYPES:
+        raise AdmissionError(
+            "LEDGER_FS_UNTRUSTED",
+            f"coordination filesystem {fstype} is not trusted durable local",
+        )
     return path
 
 
@@ -1672,6 +1710,7 @@ class _OwnerRow:
     revision: int
     caller_key: str | None
     fixture_total: int | None
+    tmpfs_growth: int | None
     memory_bytes: int
     sealed_revision: int | None
 
@@ -1697,6 +1736,7 @@ class _AliasRow:
     inode: int
     mount_id: int
     mount_point: str
+    fstype: str
 
 
 @dataclass(frozen=True)
@@ -1711,6 +1751,7 @@ class _CompetingRow:
     inode: int
     mount_id: int
     mount_point: str
+    fstype: str
 
 
 @dataclass(frozen=True)
@@ -1982,8 +2023,8 @@ class FixtureBudgetLedger:
         capabilities: set[str] = set()
         for row in connection.execute(
             "SELECT id, root_id, parent_id, capability, state, revision, "
-            "caller_key, fixture_total_bytes, memory_demand_bytes, "
-            "sealed_revision FROM owners ORDER BY id"
+            "caller_key, fixture_total_bytes, tmpfs_growth_bytes, "
+            "memory_demand_bytes, sealed_revision FROM owners ORDER BY id"
         ):
             (
                 owner_id,
@@ -1994,6 +2035,7 @@ class FixtureBudgetLedger:
                 revision,
                 caller_key,
                 fixture_total_blob,
+                tmpfs_growth_blob,
                 memory_blob,
                 sealed_revision,
             ) = row
@@ -2014,7 +2056,14 @@ class FixtureBudgetLedger:
                     raise AdmissionError("LEDGER_CORRUPT", "root owner has caller key")
                 if fixture_total_blob is None:
                     raise AdmissionError("LEDGER_CORRUPT", "root totals missing")
+                if tmpfs_growth_blob is None:
+                    raise AdmissionError("LEDGER_CORRUPT", "root growth missing")
                 fixture_total = _decode_u64(fixture_total_blob, "root fixture total")
+                tmpfs_growth = _decode_u64(tmpfs_growth_blob, "root tmpfs growth")
+                if memory_bytes < tmpfs_growth:
+                    raise AdmissionError(
+                        "LEDGER_CORRUPT", "root memory below declared growth"
+                    )
                 if state == "active" and sealed_revision is not None:
                     raise AdmissionError("LEDGER_CORRUPT", "active owner sealed")
                 if state == "sealed" and (
@@ -2033,6 +2082,7 @@ class FixtureBudgetLedger:
                     revision,
                     None,
                     fixture_total,
+                    tmpfs_growth,
                     memory_bytes,
                     sealed_revision,
                 )
@@ -2050,6 +2100,8 @@ class FixtureBudgetLedger:
                     raise AdmissionError("LEDGER_CORRUPT", "bad child caller key")
                 if fixture_total_blob is not None:
                     raise AdmissionError("LEDGER_CORRUPT", "child has root total")
+                if tmpfs_growth_blob is not None:
+                    raise AdmissionError("LEDGER_CORRUPT", "child has root growth")
                 if state != "active" or revision != 0 or sealed_revision is not None:
                     raise AdmissionError("LEDGER_CORRUPT", "bad child state")
                 owners[owner_id] = _OwnerRow(
@@ -2060,6 +2112,7 @@ class FixtureBudgetLedger:
                     state,
                     revision,
                     caller_key,
+                    None,
                     None,
                     memory_bytes,
                     None,
@@ -2119,9 +2172,11 @@ class FixtureBudgetLedger:
 
         aliases: dict[int, dict[str, dict[str, _AliasRow]]] = {}
         alias_proofs: dict[tuple[int, str], tuple[int, int]] = {}
+        alias_fstypes: dict[tuple[int, str], str] = {}
+        device_fstypes: dict[int, str] = {}
         for row in connection.execute(
             "SELECT owner_id, allocation_id, backing_path, real_path, device, "
-            "inode, mount_id, mount_point FROM owner_aliases "
+            "inode, mount_id, mount_point, fstype FROM owner_aliases "
             "ORDER BY owner_id, allocation_id, backing_path"
         ):
             (
@@ -2133,6 +2188,7 @@ class FixtureBudgetLedger:
                 inode_blob,
                 mount_id_blob,
                 mount_point,
+                fstype,
             ) = row
             owner = owners.get(owner_id)
             if owner is None or owner.root_id is not None or owner.parent_id is not None:
@@ -2155,12 +2211,24 @@ class FixtureBudgetLedger:
                 mount_point,
                 "alias",
             )
+            if not _valid_persisted_fstype(fstype):
+                raise AdmissionError("LEDGER_CORRUPT", "bad alias filesystem type")
             proof_key = (owner_id, allocation_id)
             proof = (device, inode)
             previous_proof = alias_proofs.get(proof_key)
             if previous_proof is not None and previous_proof != proof:
                 raise AdmissionError("LEDGER_CORRUPT", "alias identity mismatch")
             alias_proofs[proof_key] = proof
+            previous_alias_type = alias_fstypes.get(proof_key)
+            if previous_alias_type is not None and previous_alias_type != fstype:
+                raise AdmissionError("LEDGER_CORRUPT", "conflicting alias types")
+            alias_fstypes[proof_key] = fstype
+            previous_device_type = device_fstypes.get(device)
+            if previous_device_type is not None and previous_device_type != fstype:
+                raise AdmissionError(
+                    "LEDGER_CORRUPT", "conflicting device filesystem types"
+                )
+            device_fstypes[device] = fstype
             owner_aliases = aliases.setdefault(owner_id, {})
             allocation_aliases = owner_aliases.setdefault(allocation_id, {})
             if backing_path in allocation_aliases:
@@ -2174,6 +2242,7 @@ class FixtureBudgetLedger:
                 inode,
                 mount_id,
                 parsed_mount,
+                fstype,
             )
         for owner_id, owner in owners.items():
             if owner.root_id is not None:
@@ -2190,7 +2259,8 @@ class FixtureBudgetLedger:
         competing: dict[int, list[_CompetingRow]] = {}
         for row in connection.execute(
             "SELECT owner_id, kind, reservation_id, bytes, backing_path, real_path, "
-            "device, inode, mount_id, mount_point FROM competing_charges ORDER BY id"
+            "device, inode, mount_id, mount_point, fstype "
+            "FROM competing_charges ORDER BY id"
         ):
             (
                 owner_id,
@@ -2203,6 +2273,7 @@ class FixtureBudgetLedger:
                 inode_blob,
                 mount_id_blob,
                 mount_point,
+                fstype,
             ) = row
             owner = owners.get(owner_id)
             if owner is None or owner.root_id is not None or owner.parent_id is not None:
@@ -2226,6 +2297,16 @@ class FixtureBudgetLedger:
                 mount_point,
                 "competing",
             )
+            if not _valid_persisted_fstype(fstype):
+                raise AdmissionError(
+                    "LEDGER_CORRUPT", "bad competing filesystem type"
+                )
+            previous_device_type = device_fstypes.get(device)
+            if previous_device_type is not None and previous_device_type != fstype:
+                raise AdmissionError(
+                    "LEDGER_CORRUPT", "conflicting device filesystem types"
+                )
+            device_fstypes[device] = fstype
             byte_count = _decode_u64(bytes_blob, "competing bytes")
             owner_competing = competing.setdefault(owner_id, [])
             for existing in owner_competing:
@@ -2243,8 +2324,39 @@ class FixtureBudgetLedger:
                     inode,
                     mount_id,
                     parsed_mount,
+                    fstype,
                 )
             )
+
+        for owner_id, owner in owners.items():
+            if owner.root_id is not None:
+                continue
+            persisted_growth_charges: list[tuple[str, int]] = []
+            for charge in charges.get(owner_id, {}).values():
+                canonical_alias = aliases.get(owner_id, {}).get(
+                    charge.allocation_id, {}
+                ).get(charge.backing_path)
+                if canonical_alias is None:
+                    raise AdmissionError(
+                        "LEDGER_CORRUPT", "charge canonical alias missing"
+                    )
+                persisted_growth_charges.append(
+                    (canonical_alias.fstype, charge.bytes)
+                )
+            for competing_row in competing.get(owner_id, []):
+                persisted_growth_charges.append(
+                    (competing_row.fstype, competing_row.bytes)
+                )
+            try:
+                minimum_growth = _memory_backed_growth(persisted_growth_charges)
+            except AdmissionError:
+                raise AdmissionError(
+                    "LEDGER_CORRUPT", "persisted growth overflow"
+                ) from None
+            if owner.tmpfs_growth is None or owner.tmpfs_growth < minimum_growth:
+                raise AdmissionError(
+                    "LEDGER_CORRUPT", "root growth below memory-backed charges"
+                )
 
         portions: dict[int, dict[str, _PortionRow]] = {}
         for row in connection.execute(
@@ -2457,6 +2569,7 @@ class FixtureBudgetLedger:
 
         observed_identities: dict[str, FilesystemIdentity] = {}
         device_available: dict[int, int] = {}
+        device_fstype: dict[int, str] = {}
         for path in requested:
             path_observation = observed_paths[path]
             if path_observation.failure is not None:
@@ -2470,11 +2583,27 @@ class FixtureBudgetLedger:
                 after, FilesystemIdentity
             ):
                 raise AdmissionError("UNKNOWN_CAPACITY", "missing filesystem identity")
+            if before.fstype != after.fstype:
+                raise AdmissionError(
+                    "IDENTITY_CHANGED", "filesystem type changed between snapshots"
+                )
             if before != after:
                 raise AdmissionError("IDENTITY_CHANGED", "filesystem identity changed")
             validated = _validate_identity_fields(
                 before, path, "UNKNOWN_CAPACITY"
             )
+            _validate_identity_fields(after, path, "UNKNOWN_CAPACITY")
+            fstype = validated.fstype
+            if fstype == "overlay":
+                raise AdmissionError("UNRESOLVED_OVERLAY", "overlay filesystem")
+            if fstype in REJECTED_FSTYPES:
+                raise AdmissionError(
+                    "EXTERNAL_BOUND_REQUIRED", "unbound remote filesystem"
+                )
+            if fstype not in BACKING_FSTYPES:
+                raise AdmissionError(
+                    "UNKNOWN_CAPACITY", f"unknown filesystem type {fstype}"
+                )
             blocks_available = _observation_u64(
                 path_observation.blocks_available, "UNKNOWN_CAPACITY", "blocks_available"
             )
@@ -2490,7 +2619,13 @@ class FixtureBudgetLedger:
                 raise AdmissionError(
                     "INCONSISTENT_CAPACITY", "aliases disagree on filesystem capacity"
                 )
+            previous_type = device_fstype.get(device)
+            if previous_type is not None and previous_type != fstype:
+                raise AdmissionError(
+                    "INCONSISTENT_CAPACITY", "aliases disagree on filesystem type"
+                )
             device_available[device] = available
+            device_fstype[device] = fstype
             observed_identities[path] = validated
         return observed_identities, device_available
 
@@ -2543,6 +2678,7 @@ class FixtureBudgetLedger:
                                     alias.mount_id,
                                     alias.mount_point,
                                     alias.inode,
+                                    alias.fstype,
                                 ),
                             )
                         )
@@ -2557,6 +2693,7 @@ class FixtureBudgetLedger:
                                 competing.mount_id,
                                 competing.mount_point,
                                 competing.inode,
+                                competing.fstype,
                             ),
                         )
                     )
@@ -2590,6 +2727,27 @@ class FixtureBudgetLedger:
                         f"outstanding path {path} identity changed",
                     )
             envelope = calculate_envelope(summary, observed_identities)
+            required_memory_growth = _memory_backed_growth(
+                [
+                    (
+                        observed_identities[allocation.backing_path].fstype,
+                        allocation.bytes,
+                    )
+                    for allocation in summary.allocations
+                ]
+                + [
+                    (
+                        observed_identities[reservation.backing_path].fstype,
+                        reservation.bytes,
+                    )
+                    for reservation in summary.competing_storage
+                ]
+            )
+            if summary.tmpfs_growth_bytes < required_memory_growth:
+                raise AdmissionError(
+                    "TMPFS_GROWTH_UNDERDECLARED",
+                    "tmpfs growth is below memory-backed fixture and competing charges",
+                )
 
             host_mem = _observation_u64(
                 observation.host_mem_available, "UNKNOWN_MEMORY", "host memory"
@@ -2708,11 +2866,13 @@ class FixtureBudgetLedger:
             capability = self._new_capability(forbidden)
             connection.execute(
                 "INSERT INTO owners(root_id, parent_id, capability, state, revision, "
-                "caller_key, fixture_total_bytes, memory_demand_bytes, sealed_revision) "
-                "VALUES(NULL, NULL, ?, 'active', 0, NULL, ?, ?, NULL)",
+                "caller_key, fixture_total_bytes, tmpfs_growth_bytes, "
+                "memory_demand_bytes, sealed_revision) "
+                "VALUES(NULL, NULL, ?, 'active', 0, NULL, ?, ?, ?, NULL)",
                 (
                     capability,
                     _encode_u64(summary.fixture_total_bytes, "fixture total"),
+                    _encode_u64(summary.tmpfs_growth_bytes, "tmpfs growth"),
                     _encode_u64(summary.host_memory_bytes, "memory demand"),
                 ),
             )
@@ -2740,8 +2900,8 @@ class FixtureBudgetLedger:
                 identity = observed_identities[reference.backing_path]
                 connection.execute(
                     "INSERT INTO owner_aliases(owner_id, allocation_id, backing_path, "
-                    "real_path, device, inode, mount_id, mount_point) "
-                    "VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
+                    "real_path, device, inode, mount_id, mount_point, fstype) "
+                    "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         owner_id,
                         reference.allocation_id,
@@ -2751,14 +2911,16 @@ class FixtureBudgetLedger:
                         _encode_u64(identity.inode, "inode"),
                         _encode_u64(identity.mount_id, "mount id"),
                         identity.mount_point,
+                        identity.fstype,
                     ),
                 )
             for reservation in summary.competing_storage:
                 identity = observed_identities[reservation.backing_path]
                 connection.execute(
                     "INSERT INTO competing_charges(owner_id, kind, reservation_id, "
-                    "bytes, backing_path, real_path, device, inode, mount_id, mount_point) "
-                    "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    "bytes, backing_path, real_path, device, inode, mount_id, "
+                    "mount_point, fstype) "
+                    "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         owner_id,
                         reservation.kind,
@@ -2770,6 +2932,7 @@ class FixtureBudgetLedger:
                         _encode_u64(identity.inode, "inode"),
                         _encode_u64(identity.mount_id, "mount id"),
                         identity.mount_point,
+                        identity.fstype,
                     ),
                 )
             connection.execute("COMMIT")
@@ -2949,8 +3112,9 @@ class FixtureBudgetLedger:
             child_capability = self._new_capability(forbidden)
             connection.execute(
                 "INSERT INTO owners(root_id, parent_id, capability, state, revision, "
-                "caller_key, fixture_total_bytes, memory_demand_bytes, sealed_revision) "
-                "VALUES(?, ?, ?, 'active', 0, ?, NULL, ?, NULL)",
+                "caller_key, fixture_total_bytes, tmpfs_growth_bytes, "
+                "memory_demand_bytes, sealed_revision) "
+                "VALUES(?, ?, ?, 'active', 0, ?, NULL, NULL, ?, NULL)",
                 (
                     root_id,
                     parent_id,
@@ -3092,6 +3256,7 @@ class FixtureBudgetLedger:
                     alias.inode,
                     alias.mount_id,
                     alias.mount_point,
+                    alias.fstype,
                 )
                 for alias in sorted(
                     alias_map.values(), key=lambda item: item.backing_path
@@ -3124,6 +3289,7 @@ class FixtureBudgetLedger:
                     item.inode,
                     item.mount_id,
                     item.mount_point,
+                    item.fstype,
                 ),
             )
             for item in competing_rows

@@ -116,8 +116,9 @@ def identity(
     inode: int = 100,
     mount_id: int = 10,
     mount_point: str = "/",
+    fstype: str = "ext4",
 ) -> b.FilesystemIdentity:
-    return b.FilesystemIdentity(path, device, mount_id, mount_point, inode)
+    return b.FilesystemIdentity(path, device, mount_id, mount_point, inode, fstype)
 
 
 def portion(
@@ -158,6 +159,7 @@ def make_observation(
     mount_id_for_path: dict[str, int] | None = None,
     inode_for_path: dict[str, int] | None = None,
     real_path_for_path: dict[str, str] | None = None,
+    fstype_for_path: dict[str, str] | None = None,
     failure_for_path: dict[str, str] | None = None,
     before_for_path: dict[str, b.FilesystemIdentity] | None = None,
     after_for_path: dict[str, b.FilesystemIdentity] | None = None,
@@ -178,6 +180,7 @@ def make_observation(
     mount_id_for_path = mount_id_for_path or {}
     inode_for_path = inode_for_path or {}
     real_path_for_path = real_path_for_path or {}
+    fstype_for_path = fstype_for_path or {}
     failure_for_path = failure_for_path or {}
     before_for_path = before_for_path or {}
     after_for_path = after_for_path or {}
@@ -197,6 +200,7 @@ def make_observation(
             device=device,
             inode=inode_for_path.get(path, 100),
             mount_id=mount_id_for_path.get(path, 10),
+            fstype=fstype_for_path.get(path, "ext4"),
         )
         before = before_for_path.get(path, default_identity)
         after = after_for_path.get(path, before)
@@ -1256,7 +1260,7 @@ class Reader:
             if path not in seen:
                 seen.add(path)
                 paths.append(path)
-        ident = b.FilesystemIdentity('/real/back/a', 1, 10, '/', 1)
+        ident = b.FilesystemIdentity('/real/back/a', 1, 10, '/', 1, 'ext4')
         observations = tuple(
             b.PathObservation(p, ident, ident, 150, 1) for p in paths
         )
@@ -1639,7 +1643,7 @@ class Reader:
             if path not in seen:
                 seen.add(path)
                 paths.append(path)
-        ident = b.FilesystemIdentity('/real/back/a', 1, 10, '/', 1)
+        ident = b.FilesystemIdentity('/real/back/a', 1, 10, '/', 1, 'ext4')
         return b.HostObservation(
             summary.target.process_label,
             tuple(b.PathObservation(p, ident, ident, 107, 1) for p in paths),
@@ -5196,6 +5200,7 @@ con.close()
                     10 + index,
                     "/",
                     index + 1,
+                    "ext4",
                 )
                 for index, directory in enumerate(dirs)
             }
@@ -5237,6 +5242,935 @@ con.close()
             )
             self.assertEqual(calls["directory_opens"], calls["directory_closes"])
             self.assertEqual(calls["fdinfo_opens"], calls["fdinfo_closes"])
+
+    # Review 9 F1: durable coordination filesystems ------------------------
+    def test_r9f1_coordination_requires_durable_local_filesystem(self) -> None:
+        device = os.stat(self.base).st_dev
+        present = {
+            f"{ROOT_CGROUP}/memory.max": "1000",
+            f"{ROOT_CGROUP}/memory.current": "0",
+        }
+        zero_counts = {
+            "owners": 0,
+            "charges": 0,
+            "owner_aliases": 0,
+            "competing_charges": 0,
+            "child_portions": 0,
+        }
+
+        for index, fstype in enumerate(
+            ("tmpfs", "ramfs", "overlay", "nfs", "unknownfs")
+        ):
+            with self.subTest(case="refuse-" + fstype):
+                coord = self.new_coord(f"r9f1-refuse-{index}")
+                info = backing_mount_line(
+                    device, mount_id=1, mount_point="/", fstype=fstype
+                )
+                with self.controlled_real_host(
+                    mountinfo=info,
+                    physical_mountinfo=True,
+                    mount_id=1,
+                ) as (reader, calls):
+                    self.assertEqual(b._path_fstype(coord), fstype)
+                    self.assert_error(
+                        "LEDGER_FS_UNTRUSTED",
+                        b.FixtureBudgetLedger.bootstrap,
+                        coord,
+                        reader=reader,
+                    )
+                    self.assertFalse((coord / b.LEDGER_ANCHOR_FILENAME).exists())
+                    self.assertFalse((coord / b.LEDGER_FILENAME).exists())
+                    self.assertEqual(list(coord.iterdir()), [])
+                    self.assert_error(
+                        "LEDGER_FS_UNTRUSTED",
+                        b.FixtureBudgetLedger,
+                        coord,
+                        reader=reader,
+                    )
+                    self.assertEqual(list(coord.iterdir()), [])
+                    self.assertEqual(calls["directory_opens"], calls["directory_closes"])
+                    self.assertEqual(calls["fdinfo_opens"], calls["fdinfo_closes"])
+
+        # A covered trusted record must not hide the visible volatile mount.
+        stacked_coord = self.new_coord("r9f1-stacked")
+        stacked_info = backing_mount_line(
+            device, mount_id=10, mount_point="/", fstype="ext4"
+        ) + backing_mount_line(device, mount_id=11, mount_point="/", fstype="tmpfs")
+        with self.controlled_real_host(
+            mountinfo=stacked_info,
+            physical_mountinfo=True,
+            mount_id=10,
+            mount_id_for_path={str(stacked_coord): 11},
+        ) as (reader, calls):
+            self.assertEqual(b._path_fstype(stacked_coord), "tmpfs")
+            self.assert_error(
+                "LEDGER_FS_UNTRUSTED",
+                b.FixtureBudgetLedger.bootstrap,
+                stacked_coord,
+                reader=reader,
+            )
+            self.assertFalse((stacked_coord / b.LEDGER_ANCHOR_FILENAME).exists())
+            self.assertFalse((stacked_coord / b.LEDGER_FILENAME).exists())
+            self.assertEqual(list(stacked_coord.iterdir()), [])
+            self.assertEqual(calls["directory_opens"], calls["directory_closes"])
+            self.assertEqual(calls["fdinfo_opens"], calls["fdinfo_closes"])
+
+        # Visible ext4 bootstraps, admits, reopens, refuses a changed visible
+        # coordination type without touching rows, and retains proof release.
+        plan, _ = self.real_plan("r9f1-ok", target_paths=("/",))
+        coord = self.new_coord("r9f1-ok-coord")
+        ext4_info = backing_mount_line(
+            device, mount_id=1, mount_point="/", fstype="ext4"
+        )
+        with self.controlled_real_host(
+            cgroup_files=present,
+            mountinfo=ext4_info,
+            host_mem=58,
+            disk_bytes=167,
+            physical_mountinfo=True,
+            mount_id=1,
+        ) as (reader, calls):
+            ledger = self.make_ledger(reader, coord=coord)
+            owner = ledger.admit(plan)
+            self.assertEqual(self.row_counts(ledger), (1, 12, 3))
+            reopened = self.make_ledger(reader, coord=coord, bootstrap=False)
+            self.assertEqual(self.row_counts(reopened), (1, 12, 3))
+            self.assertEqual(self.owner_rows(reopened), self.owner_rows(ledger))
+            self.assertEqual(calls["directory_opens"], calls["directory_closes"])
+            self.assertEqual(calls["fdinfo_opens"], calls["fdinfo_closes"])
+
+        changed_info = backing_mount_line(
+            device, mount_id=10, mount_point="/", fstype="ext4"
+        ) + backing_mount_line(
+            device, mount_id=11, mount_point="/", fstype="tmpfs"
+        )
+        before_rows = self.owner_rows(ledger)
+        before_counts = self.all_row_counts(ledger)
+        with self.controlled_real_host(
+            cgroup_files=present,
+            mountinfo=changed_info,
+            host_mem=58,
+            disk_bytes=167,
+            physical_mountinfo=True,
+            mount_id=10,
+            mount_id_for_path={str(coord): 11},
+        ) as (reader, calls):
+            self.assert_error(
+                "LEDGER_FS_UNTRUSTED",
+                b.FixtureBudgetLedger,
+                coord,
+                reader=reader,
+            )
+            self.assertEqual(self.owner_rows(ledger), before_rows)
+            self.assertEqual(self.all_row_counts(ledger), before_counts)
+            self.assertEqual(calls["directory_opens"], calls["directory_closes"])
+            self.assertEqual(calls["fdinfo_opens"], calls["fdinfo_closes"])
+
+        # Restoring the visible trusted type retains the original charge until
+        # proof release, after which the directory is reusable.
+        with self.controlled_real_host(
+            cgroup_files=present,
+            mountinfo=ext4_info,
+            host_mem=58,
+            disk_bytes=167,
+            physical_mountinfo=True,
+            mount_id=1,
+        ) as (reader, calls):
+            reopened = self.make_ledger(reader, coord=coord, bootstrap=False)
+            seal = reopened.seal(owner)
+            self.assert_error(
+                "RELEASE_PROOF_FAILED",
+                reopened.release,
+                owner,
+                seal,
+                RejectVerifier(),
+            )
+            self.assertEqual(self.all_row_counts(reopened), before_counts)
+            reopened.release(owner, seal, AcceptVerifier())
+            self.assertEqual(self.all_row_counts(reopened), zero_counts)
+            reused = reopened.admit(plan)
+            self.assertEqual(self.row_counts(reopened), (1, 12, 3))
+            self.assertNotEqual(reused.owner_id, owner.owner_id)
+            self.assertEqual(calls["directory_opens"], calls["directory_closes"])
+            self.assertEqual(calls["fdinfo_opens"], calls["fdinfo_closes"])
+
+    # Review 9 F2: tmpfs and ramfs memory-backed growth accounting ---------
+    def test_r9f2_tmpfs_declared_growth_covers_memory_backed_charges(self) -> None:
+        device = os.stat(self.base).st_dev
+        zero_counts = {
+            "owners": 0,
+            "charges": 0,
+            "owner_aliases": 0,
+            "competing_charges": 0,
+            "child_portions": 0,
+        }
+
+        def run_case(
+            name: str,
+            growth: int,
+            *,
+            host_mem: int,
+            limit: int,
+            expected: str | None,
+        ):
+            coord = self.new_coord(f"r9f2-{name}-coord")
+            backing = self.base / f"r9f2-{name}-backing"
+            backing.mkdir(mode=0o700)
+            plan = make_plan(
+                [
+                    replace(item, backing_path=str(backing))
+                    for item in default_allocations()
+                ],
+                [
+                    replace(item, backing_path=str(backing))
+                    for item in default_competing()
+                ],
+                process_memory=40,
+                buffer_memory=10,
+                tmpfs_growth=growth,
+                disk_margin=7,
+                memory_margin=3,
+                target=b.TargetScope(f"r9f2-{name}", ("/",)),
+            )
+            info = backing_mount_line(
+                device, mount_id=10, mount_point="/", fstype="ext4"
+            ) + backing_mount_line(
+                device,
+                mount_id=11,
+                mount_point=str(backing),
+                fstype="tmpfs",
+            )
+            files = {
+                f"{ROOT_CGROUP}/memory.max": str(limit),
+                f"{ROOT_CGROUP}/memory.current": "0",
+            }
+            with self.controlled_real_host(
+                cgroup_files=files,
+                mountinfo=info,
+                host_mem=host_mem,
+                disk_bytes=167,
+                physical_mountinfo=True,
+                mount_id=10,
+                mount_id_for_path={str(coord): 10, str(backing): 11},
+            ) as (reader, calls):
+                ledger = self.make_ledger(reader, coord=coord)
+                if expected is not None:
+                    self.assert_error(expected, ledger.admit, plan)
+                    self.assertEqual(self.all_row_counts(ledger), zero_counts)
+                    return None
+                reservation = ledger.admit(plan)
+                self.assertEqual(self.row_counts(ledger), (1, 12, 3))
+                reopened = self.make_ledger(reader, coord=coord, bootstrap=False)
+                self.assertEqual(self.row_counts(reopened), (1, 12, 3))
+                connection = sqlite3.connect(str(reopened.database_path))
+                try:
+                    stored_growth = connection.execute(
+                        "SELECT tmpfs_growth_bytes FROM owners WHERE id = ?",
+                        (reservation.owner_id,),
+                    ).fetchone()[0]
+                    self.assertEqual(decode_u64(stored_growth), growth)
+                    alias_types = {
+                        row[0]
+                        for row in connection.execute(
+                            "SELECT fstype FROM owner_aliases"
+                        )
+                    }
+                    competing_types = {
+                        row[0]
+                        for row in connection.execute(
+                            "SELECT fstype FROM competing_charges"
+                        )
+                    }
+                finally:
+                    connection.close()
+                self.assertEqual(alias_types, {"tmpfs"})
+                self.assertEqual(competing_types, {"tmpfs"})
+                self.assertEqual(calls["directory_opens"], calls["directory_closes"])
+                self.assertEqual(calls["fdinfo_opens"], calls["fdinfo_closes"])
+                return reopened, reservation
+
+        # 100 fixture bytes + 60 competing bytes on tmpfs require 160 growth.
+        run_case(
+            "under-zero",
+            0,
+            host_mem=1000,
+            limit=1000,
+            expected="TMPFS_GROWTH_UNDERDECLARED",
+        )
+        run_case(
+            "under-159",
+            159,
+            host_mem=1000,
+            limit=1000,
+            expected="TMPFS_GROWTH_UNDERDECLARED",
+        )
+        # 40 + 10 + 160 + 3 = 213 is exact host and cgroup headroom.
+        run_case("exact", 160, host_mem=213, limit=213, expected=None)
+        run_case(
+            "host-212",
+            160,
+            host_mem=212,
+            limit=1000,
+            expected="MEMORY_HEADROOM",
+        )
+        run_case(
+            "cgroup-212",
+            160,
+            host_mem=213,
+            limit=212,
+            expected="CGROUP_HEADROOM",
+        )
+
+
+    def test_r9f2_memory_growth_arithmetic_devices_aliases_and_edges(self) -> None:
+        zero_counts = {
+            "owners": 0,
+            "charges": 0,
+            "owner_aliases": 0,
+            "competing_charges": 0,
+            "child_portions": 0,
+        }
+        target = b.TargetScope("r9f2-arithmetic", ("/",))
+
+        def reader(**options) -> FakeReader:
+            return FakeReader(
+                lambda summary, extra: make_observation(
+                    summary, extra, **options
+                )
+            )
+
+        def check_case(
+            name: str,
+            bad_plan: b.FixturePlan,
+            good_plan: b.FixturePlan,
+            *,
+            expected: str = "TMPFS_GROWTH_UNDERDECLARED",
+            observation_options: dict,
+            expected_counts: tuple[int, int, int] = (1, 12, 3),
+            alias_count: int = 12,
+        ) -> None:
+            bad_reader = reader(**observation_options)
+            bad_ledger = self.make_ledger(
+                bad_reader, coord=self.new_coord(f"r9f2-arith-{name}-bad")
+            )
+            self.assert_error(expected, bad_ledger.admit, bad_plan)
+            self.assertEqual(self.all_row_counts(bad_ledger), zero_counts)
+            self.assertEqual(len(bad_reader.calls), 1)
+
+            good_reader = reader(**observation_options)
+            good_ledger = self.make_ledger(
+                good_reader, coord=self.new_coord(f"r9f2-arith-{name}-good")
+            )
+            good_ledger.admit(good_plan)
+            self.assertEqual(self.row_counts(good_ledger), expected_counts)
+            self.assertEqual(
+                self.all_row_counts(good_ledger)["owner_aliases"], alias_count
+            )
+
+        # Fixture-only memory-backed charges: 100 bytes on tmpfs.
+        fixture_plan = make_plan(
+            [replace(item, backing_path=A) for item in default_allocations()],
+            zero_competing(A),
+            tmpfs_growth=100,
+            target=target,
+        )
+        check_case(
+            "fixture-only",
+            replace(fixture_plan, tmpfs_growth_bytes=99),
+            fixture_plan,
+            observation_options={
+                "fstype_for_path": {A: "tmpfs"},
+                "blocks_for_path": {A: 1000},
+                "block_size_for_path": {A: 1},
+                "host_mem": 1000,
+                "cgroup_limit": 1000,
+            },
+        )
+
+        # Competing-only memory-backed charges: 10 + 20 + 30 = 60 bytes.
+        competing_plan = make_plan(
+            default_allocations(),
+            default_competing(B),
+            tmpfs_growth=60,
+            target=target,
+        )
+        check_case(
+            "competing-only",
+            replace(competing_plan, tmpfs_growth_bytes=59),
+            competing_plan,
+            observation_options={
+                "fstype_for_path": {A: "ext4", B: "tmpfs"},
+                "device_for_path": {A: 1, B: 2},
+                "blocks_for_path": {A: 1000, B: 1000},
+                "block_size_for_path": {A: 1, B: 1},
+                "host_mem": 1000,
+                "cgroup_limit": 1000,
+            },
+        )
+
+        # ramfs uses the same memory-backed growth rule.
+        ramfs_plan = make_plan(
+            [replace(item, backing_path=A) for item in default_allocations()],
+            zero_competing(A),
+            tmpfs_growth=100,
+            target=target,
+        )
+        check_case(
+            "ramfs",
+            replace(ramfs_plan, tmpfs_growth_bytes=99),
+            ramfs_plan,
+            observation_options={
+                "fstype_for_path": {A: "ramfs"},
+                "blocks_for_path": {A: 1000},
+                "block_size_for_path": {A: 1},
+                "host_mem": 1000,
+                "cgroup_limit": 1000,
+            },
+        )
+
+        # Mixed devices: 10 fixture bytes + 60 competing bytes on tmpfs B,
+        # while 90 fixture bytes reside on disk-backed A.
+        mixed_plan = make_plan(
+            [
+                replace(
+                    item,
+                    backing_path=(B if item.allocation_id == "setup" else A),
+                )
+                for item in default_allocations()
+            ],
+            default_competing(B),
+            tmpfs_growth=70,
+            target=target,
+        )
+        check_case(
+            "mixed-devices",
+            replace(mixed_plan, tmpfs_growth_bytes=69),
+            mixed_plan,
+            observation_options={
+                "fstype_for_path": {A: "ext4", B: "tmpfs"},
+                "device_for_path": {A: 1, B: 2},
+                "blocks_for_path": {A: 1000, B: 1000},
+                "block_size_for_path": {A: 1, B: 1},
+                "host_mem": 1000,
+                "cgroup_limit": 1000,
+            },
+        )
+
+        # A same-ID alias on tmpfs is charged once: the 10-byte setup
+        # allocation appears at both A and B but still needs only 100 total.
+        base = default_allocations()
+        alias_plan = make_plan(
+            [*base, replace(base[0], backing_path=B)],
+            zero_competing(A),
+            tmpfs_growth=100,
+            target=target,
+        )
+        check_case(
+            "same-id-alias",
+            replace(alias_plan, tmpfs_growth_bytes=99),
+            alias_plan,
+            observation_options={
+                "fstype_for_path": {A: "tmpfs", B: "tmpfs"},
+                "device_for_path": {A: 1, B: 1},
+                "inode_for_path": {A: 100, B: 100},
+                "blocks_for_path": {A: 1000, B: 1000},
+                "block_size_for_path": {A: 1, B: 1},
+                "host_mem": 1000,
+                "cgroup_limit": 1000,
+            },
+            alias_count=13,
+        )
+
+        # Zero-byte allocations and competing reservations need zero growth.
+        cheap_allocations = [
+            alloc("setup", b.SETUP, "setup-id", 0, A, "none"),
+            alloc("etcd-0", b.ETCD_MEMBERS, "etcd-0-id", 0, A, "none"),
+            alloc("etcd-1", b.ETCD_MEMBERS, "etcd-1-id", 0, A, "none"),
+            alloc("etcd-2", b.ETCD_MEMBERS, "etcd-2-id", 0, A, "none"),
+            alloc("provider-data", b.PROVIDER_DATA, "provider-data-id", 0, A, "none"),
+            alloc(
+                "provider-writable",
+                b.PROVIDER_WRITABLE_LAYERS,
+                "provider-writable-id",
+                0,
+                A,
+                "none",
+            ),
+            alloc("workspaces", b.WORKSPACES, "workspace-id", 0, A, "none"),
+            alloc("scratch", b.SCRATCH, "scratch-id", 0, A, "none"),
+            alloc("diagnostics", b.DIAGNOSTICS, "diagnostics-id", 0, A, "none"),
+            alloc("overlap", b.OVERLAP, "overlap-id", 0, A, "none"),
+            alloc("retry", b.RETRY_RETENTION, "retry-id", 0, A, "none"),
+            alloc("cleanup", b.CLEANUP, "cleanup-id", 0, A, "none"),
+        ]
+        cheap_plan = make_plan(
+            cheap_allocations,
+            zero_competing(A),
+            process_memory=0,
+            buffer_memory=0,
+            tmpfs_growth=0,
+            disk_margin=1,
+            memory_margin=1,
+            target=target,
+        )
+        cheap_ledger = self.make_ledger(
+            reader(
+                fstype_for_path={A: "tmpfs"},
+                blocks_for_path={A: 1},
+                block_size_for_path={A: 1},
+                host_mem=1,
+                cgroup_limit=1,
+                cgroup_current=0,
+            ),
+            coord=self.new_coord("r9f2-arith-zero"),
+        )
+        cheap_ledger.admit(cheap_plan)
+        self.assertEqual(self.row_counts(cheap_ledger), (1, 12, 3))
+
+        # Checked u64 addition overflow across memory-backed fixture and
+        # competing charges refuses without rows; a near-u64 pair admits.
+        overflow_competing = [
+            b.CompetingReservation("build", "build-id", b.U64_MAX - 50, A),
+            b.CompetingReservation("image", "image-id", 0, A),
+            b.CompetingReservation("cache", "cache-id", 0, A),
+        ]
+        overflow_plan = make_plan(
+            default_allocations(),
+            overflow_competing,
+            process_memory=0,
+            buffer_memory=0,
+            tmpfs_growth=b.U64_MAX,
+            disk_margin=1,
+            memory_margin=1,
+            target=target,
+        )
+        overflow_ledger = self.make_ledger(
+            reader(
+                fstype_for_path={A: "tmpfs"},
+                blocks_for_path={A: b.U64_MAX},
+                block_size_for_path={A: 1},
+                host_mem=b.U64_MAX,
+                cgroup_limit=b.U64_MAX,
+                cgroup_current=0,
+            ),
+            coord=self.new_coord("r9f2-arith-overflow"),
+        )
+        self.assert_error("OVERFLOW", overflow_ledger.admit, overflow_plan)
+        self.assertEqual(self.all_row_counts(overflow_ledger), zero_counts)
+
+        near_max_competing = [
+            b.CompetingReservation("build", "build-id", b.U64_MAX - 200, A),
+            b.CompetingReservation("image", "image-id", 0, A),
+            b.CompetingReservation("cache", "cache-id", 0, A),
+        ]
+        near_max_growth = b.U64_MAX - 100
+        near_max_plan = make_plan(
+            default_allocations(),
+            near_max_competing,
+            process_memory=0,
+            buffer_memory=0,
+            tmpfs_growth=near_max_growth,
+            disk_margin=7,
+            memory_margin=1,
+            target=target,
+        )
+        near_max_ledger = self.make_ledger(
+            reader(
+                fstype_for_path={A: "tmpfs"},
+                blocks_for_path={A: b.U64_MAX},
+                block_size_for_path={A: 1},
+                host_mem=b.U64_MAX,
+                cgroup_limit=b.U64_MAX,
+                cgroup_current=0,
+            ),
+            coord=self.new_coord("r9f2-arith-near-max"),
+        )
+        near_max_ledger.admit(near_max_plan)
+        self.assertEqual(self.row_counts(near_max_ledger), (1, 12, 3))
+        connection = sqlite3.connect(str(near_max_ledger.database_path))
+        try:
+            stored_growth = connection.execute(
+                "SELECT tmpfs_growth_bytes FROM owners WHERE root_id IS NULL"
+            ).fetchone()[0]
+        finally:
+            connection.close()
+        self.assertEqual(decode_u64(stored_growth), near_max_growth)
+
+    def test_r9f2_type_inconsistency_and_outstanding_identity_closure(self) -> None:
+        zero_counts = {
+            "owners": 0,
+            "charges": 0,
+            "owner_aliases": 0,
+            "competing_charges": 0,
+            "child_portions": 0,
+        }
+        target = b.TargetScope("r9f2-types", ("/",))
+
+        for label, fstype, expected in (
+            ("unknown", "mysteryfs", "UNKNOWN_CAPACITY"),
+            ("overlay", "overlay", "UNRESOLVED_OVERLAY"),
+            ("remote", "nfs", "EXTERNAL_BOUND_REQUIRED"),
+        ):
+            bad_reader = default_reader(
+                fstype_for_path={A: fstype},
+                blocks_for_path={A: 1000},
+                block_size_for_path={A: 1},
+                host_mem=1000,
+                cgroup_limit=1000,
+            )
+            bad = self.make_ledger(
+                bad_reader, coord=self.new_coord(f"r9f2-type-{label}")
+            )
+            self.assert_error(expected, bad.admit, make_plan(target=target))
+            self.assertEqual(self.all_row_counts(bad), zero_counts)
+            positive = self.make_ledger(
+                default_reader(
+                    blocks_for_path={A: 1000},
+                    block_size_for_path={A: 1},
+                    host_mem=1000,
+                    cgroup_limit=1000,
+                ),
+                coord=self.new_coord(f"r9f2-type-{label}-positive"),
+            )
+            positive.admit(make_plan(target=target))
+            self.assertEqual(self.row_counts(positive), (1, 12, 3))
+
+        # Before/after snapshot filesystem-type change refuses without rows.
+        before = identity("/real" + A, device=1, inode=100, mount_id=10, fstype="ext4")
+        after = identity("/real" + A, device=1, inode=100, mount_id=10, fstype="tmpfs")
+        changing_reader = FakeReader(
+            lambda summary, extra: make_observation(
+                summary,
+                extra,
+                before_for_path={A: before},
+                after_for_path={A: after},
+                blocks_for_path={A: 1000},
+                block_size_for_path={A: 1},
+                host_mem=1000,
+                cgroup_limit=1000,
+            )
+        )
+        changing = self.make_ledger(
+            changing_reader, coord=self.new_coord("r9f2-before-after-type")
+        )
+        self.assert_error("IDENTITY_CHANGED", changing.admit, make_plan(target=target))
+        self.assertEqual(self.all_row_counts(changing), zero_counts)
+        matching = self.make_ledger(
+            FakeReader(
+                lambda summary, extra: make_observation(
+                    summary,
+                    extra,
+                    before_for_path={A: before},
+                    after_for_path={A: before},
+                    blocks_for_path={A: 1000},
+                    block_size_for_path={A: 1},
+                    host_mem=1000,
+                    cgroup_limit=1000,
+                )
+            ),
+            coord=self.new_coord("r9f2-before-after-type-positive"),
+        )
+        matching.admit(make_plan(target=target))
+        self.assertEqual(self.row_counts(matching), (1, 12, 3))
+
+        # Paths sharing a device must agree on both type and free space.
+        alias_allocations = [
+            replace(item, backing_path=(A if index % 2 == 0 else B))
+            for index, item in enumerate(default_allocations())
+        ]
+        alias_plan = make_plan(
+            alias_allocations,
+            [replace(item, backing_path=B) for item in default_competing()],
+            target=target,
+        )
+        disagreement = self.make_ledger(
+            default_reader(
+                device_for_path={A: 1, B: 1},
+                fstype_for_path={A: "ext4", B: "tmpfs"},
+                blocks_for_path={A: 1000, B: 1000},
+                block_size_for_path={A: 1, B: 1},
+                host_mem=1000,
+                cgroup_limit=1000,
+            ),
+            coord=self.new_coord("r9f2-device-type-disagreement"),
+        )
+        self.assert_error("INCONSISTENT_CAPACITY", disagreement.admit, alias_plan)
+        self.assertEqual(self.all_row_counts(disagreement), zero_counts)
+        agreeing = self.make_ledger(
+            default_reader(
+                device_for_path={A: 1, B: 1},
+                fstype_for_path={A: "ext4", B: "ext4"},
+                blocks_for_path={A: 1000, B: 1000},
+                block_size_for_path={A: 1, B: 1},
+                host_mem=1000,
+                cgroup_limit=1000,
+            ),
+            coord=self.new_coord("r9f2-device-type-agreement"),
+        )
+        agreeing.admit(alias_plan)
+        self.assertEqual(self.row_counts(agreeing), (1, 12, 3))
+
+        # An outstanding persisted tmpfs owner rejects a later ext4 observation
+        # before remapping charges; restoring tmpfs still admits normally.
+        tmpfs_plan = make_plan(
+            competing=zero_competing(A),
+            target=target,
+            tmpfs_growth=100,
+        )
+        tmpfs_options = {
+            "fstype_for_path": {A: "tmpfs"},
+            "blocks_for_path": {A: 1000},
+            "block_size_for_path": {A: 1},
+            "host_mem": 1000,
+            "cgroup_limit": 1000,
+        }
+        switch = SwitchReader(default_reader(**tmpfs_options))
+        coord = self.new_coord("r9f2-outstanding-type")
+        ledger = self.make_ledger(switch, coord=coord)
+        owner = ledger.admit(tmpfs_plan)
+        baseline_counts = self.all_row_counts(ledger)
+        baseline_owners = self.owner_rows(ledger)
+        baseline_charges = self.charge_rows(ledger)
+        self.assertEqual(baseline_counts["owners"], 1)
+        switch.reader = default_reader(
+            fstype_for_path={A: "ext4"},
+            blocks_for_path={A: 1000},
+            block_size_for_path={A: 1},
+            host_mem=1000,
+            cgroup_limit=1000,
+        )
+        self.assert_error("IDENTITY_CHANGED", ledger.admit, tmpfs_plan)
+        self.assertEqual(self.all_row_counts(ledger), baseline_counts)
+        self.assertEqual(self.owner_rows(ledger), baseline_owners)
+        self.assertEqual(self.charge_rows(ledger), baseline_charges)
+        self.assertEqual(baseline_owners[0][4], "active")
+        switch.reader = default_reader(**tmpfs_options)
+        second = ledger.admit(tmpfs_plan)
+        self.assertNotEqual(second.owner_id, owner.owner_id)
+        self.assertEqual(self.row_counts(ledger), (2, 24, 6))
+
+    def test_r9f2_persisted_type_growth_release_and_corruption(self) -> None:
+        zero_counts = {
+            "owners": 0,
+            "charges": 0,
+            "owner_aliases": 0,
+            "competing_charges": 0,
+            "child_portions": 0,
+        }
+        target = b.TargetScope("r9f2-persisted", ("/",))
+        plan = make_plan(
+            [replace(item, backing_path=A) for item in default_allocations()],
+            default_competing(A),
+            process_memory=40,
+            buffer_memory=10,
+            tmpfs_growth=180,
+            memory_margin=3,
+            target=target,
+        )
+        options = {
+            "fstype_for_path": {A: "tmpfs"},
+            "blocks_for_path": {A: 1000},
+            "block_size_for_path": {A: 1},
+            "host_mem": 1000,
+            "cgroup_limit": 1000,
+            "cgroup_current": 0,
+        }
+
+        coord = self.new_coord("r9f2-persisted-ok")
+        reader = default_reader(**options)
+        ledger = self.make_ledger(reader, coord=coord)
+        owner = ledger.admit(plan)
+        self.assertEqual(self.row_counts(ledger), (1, 12, 3))
+        reopened = self.make_ledger(reader, coord=coord, bootstrap=False)
+        self.assertEqual(self.row_counts(reopened), (1, 12, 3))
+        connection = sqlite3.connect(str(reopened.database_path))
+        try:
+            stored_growth = connection.execute(
+                "SELECT tmpfs_growth_bytes FROM owners WHERE id = ?",
+                (owner.owner_id,),
+            ).fetchone()[0]
+            alias_types = {
+                row[0] for row in connection.execute("SELECT fstype FROM owner_aliases")
+            }
+            competing_types = {
+                row[0]
+                for row in connection.execute("SELECT fstype FROM competing_charges")
+            }
+        finally:
+            connection.close()
+        self.assertEqual(decode_u64(stored_growth), 180)
+        self.assertEqual(alias_types, {"tmpfs"})
+        self.assertEqual(competing_types, {"tmpfs"})
+
+        seal = reopened.seal(owner)
+        baseline_counts = self.all_row_counts(reopened)
+        self.assert_error(
+            "RELEASE_PROOF_FAILED",
+            reopened.release,
+            owner,
+            seal,
+            RejectVerifier(),
+        )
+        self.assertEqual(self.all_row_counts(reopened), baseline_counts)
+
+        class CaptureVerifier:
+            def verify(self, context: b.ReleaseProofContext) -> bool:
+                self.context = context
+                return True
+
+        capture = CaptureVerifier()
+        reopened.release(owner, seal, capture)
+        assert capture.context is not None
+        self.assertTrue(capture.context.resources)
+        for resource in capture.context.resources:
+            self.assertTrue(resource.aliases)
+            self.assertEqual({alias.fstype for alias in resource.aliases}, {"tmpfs"})
+        self.assertTrue(capture.context.competing)
+        self.assertEqual(
+            {item.identity.fstype for item in capture.context.competing}, {"tmpfs"}
+        )
+        self.assertEqual(self.all_row_counts(reopened), zero_counts)
+
+        def corruption_case(
+            name: str,
+            statements: tuple[str, ...],
+            *,
+            with_child: bool = False,
+        ) -> None:
+            case_coord = self.new_coord(f"r9f2-corrupt-{name}")
+            case_reader = default_reader(**options)
+            case_ledger = self.make_ledger(case_reader, coord=case_coord)
+            case_owner = case_ledger.admit(plan)
+            if with_child:
+                case_ledger.subreserve(
+                    case_owner,
+                    caller_key="corrupt-child",
+                    portions=(portion("setup", 1, identity_value="setup-volume"),),
+                    memory_bytes=1,
+                )
+            raw = sqlite3.connect(str(case_ledger.database_path))
+            try:
+                for statement in statements:
+                    raw.execute(statement)
+                raw.commit()
+            finally:
+                raw.close()
+            before_counts = self.all_row_counts(case_ledger)
+            self.assert_error(
+                "LEDGER_CORRUPT", b.FixtureBudgetLedger, case_coord, reader=case_reader
+            )
+            self.assert_error("LEDGER_CORRUPT", case_ledger.admit, plan)
+            self.assertEqual(self.all_row_counts(case_ledger), before_counts)
+            self.assert_error(
+                "LEDGER_ALREADY_EXISTS",
+                b.FixtureBudgetLedger.bootstrap,
+                case_coord,
+                reader=case_reader,
+            )
+            self.assertEqual(self.all_row_counts(case_ledger), before_counts)
+            # Paired valid ledger still admits the same plan.
+            positive = self.make_ledger(
+                default_reader(**options),
+                coord=self.new_coord(f"r9f2-corrupt-{name}-positive"),
+            )
+            positive.admit(plan)
+            self.assertEqual(self.row_counts(positive), (1, 12, 3))
+
+        encode = lambda value: "X'" + b._encode_u64(value).hex() + "'"
+        corruption_case(
+            "alias-unknown-type",
+            ("UPDATE owner_aliases SET fstype = 'mysteryfs' "
+             "WHERE allocation_id = 'setup'",),
+        )
+        corruption_case(
+            "alias-empty-type",
+            ("UPDATE owner_aliases SET fstype = '' WHERE allocation_id = 'setup'",),
+        )
+        corruption_case(
+            "alias-device-conflict",
+            ("UPDATE owner_aliases SET fstype = 'ext4' "
+             "WHERE allocation_id = 'setup'",),
+        )
+        corruption_case(
+            "competing-unknown-type",
+            ("UPDATE competing_charges SET fstype = 'nfs' WHERE kind = 'build'",),
+        )
+        corruption_case(
+            "competing-device-conflict",
+            ("UPDATE competing_charges SET fstype = 'ext4' WHERE kind = 'build'",),
+        )
+        corruption_case(
+            "growth-malformed",
+            ("UPDATE owners SET tmpfs_growth_bytes = X'0001' "
+             "WHERE root_id IS NULL",),
+        )
+        corruption_case(
+            "growth-missing",
+            ("UPDATE owners SET tmpfs_growth_bytes = NULL WHERE root_id IS NULL",),
+        )
+        corruption_case(
+            "growth-below-persisted",
+            (
+                "UPDATE owners SET tmpfs_growth_bytes = "
+                + encode(159)
+                + " WHERE root_id IS NULL",
+            ),
+        )
+        corruption_case(
+            "memory-below-growth",
+            (
+                "UPDATE owners SET memory_demand_bytes = "
+                + encode(179)
+                + " WHERE root_id IS NULL",
+            ),
+        )
+        corruption_case(
+            "child-independent-growth",
+            (
+                "UPDATE owners SET tmpfs_growth_bytes = "
+                + encode(1)
+                + " WHERE parent_id IS NOT NULL",
+            ),
+            with_child=True,
+        )
+        corruption_case(
+            "schema-2-metadata",
+            ("UPDATE meta SET value = '2' WHERE key = 'schema_version'",),
+        )
+        # Inspect the schema-2 metadata case directly to prove it was not
+        # silently migrated or deleted.
+        raw_coord = self.new_coord("r9f2-schema-2-inspect")
+        raw_ledger = self.make_ledger(
+            default_reader(**options), coord=raw_coord
+        )
+        raw_ledger.admit(plan)
+        raw = sqlite3.connect(str(raw_ledger.database_path))
+        try:
+            raw.execute("UPDATE meta SET value = '2' WHERE key = 'schema_version'")
+            raw.commit()
+        finally:
+            raw.close()
+        before_bytes_files = {
+            item.name for item in raw_coord.iterdir()
+        }
+        self.assert_error(
+            "LEDGER_CORRUPT",
+            b.FixtureBudgetLedger,
+            raw_coord,
+            reader=default_reader(**options),
+        )
+        self.assert_error("LEDGER_CORRUPT", raw_ledger.admit, plan)
+        self.assertEqual({item.name for item in raw_coord.iterdir()}, before_bytes_files)
+        raw = sqlite3.connect(str(raw_ledger.database_path))
+        try:
+            schema_value = raw.execute(
+                "SELECT value FROM meta WHERE key = 'schema_version'"
+            ).fetchone()[0]
+            owner_count = raw.execute("SELECT COUNT(*) FROM owners").fetchone()[0]
+        finally:
+            raw.close()
+        self.assertEqual(schema_value, "2")
+        self.assertEqual(owner_count, 1)
 
 
 if __name__ == "__main__":
