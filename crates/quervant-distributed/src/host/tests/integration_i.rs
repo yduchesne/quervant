@@ -1440,30 +1440,210 @@ async fn wait_probe_reader(
     }
 }
 
+struct WriterDiagnostics<'a> {
+    phase: &'static str,
+    node: &'a mut SelfChild,
+    proxy: &'a control_proxy::Proxy,
+}
+
+fn writer_snapshot(command: &str, reply: &str) -> Option<serde_json::Value> {
+    use serde_json::json;
+
+    let fields: Vec<_> = reply.trim_end().split('\t').collect();
+    if fields.get(2) != Some(&command) || fields.get(3) != Some(&"OK") {
+        return None;
+    }
+    let number = |i: usize| fields.get(i)?.parse::<u64>().ok();
+    match command {
+        "STAT" if fields.len() == 37 => Some(json!({
+            "kind": "service", "observed": number(35)?, "predispatch": number(36)?,
+            "writer_opens": number(25)?, "qpub_reads": number(26)?, "evidence": number(27)?,
+            "admission_closed": number(31)?, "cleanup_pending": number(32)?,
+            "unsettled": number(6)?,
+        })),
+        "HOSTOBS" if fields.len() == 15 => Some(json!({
+            "kind": "host", "paused": number(4)?, "gated": number(5)?,
+            "views": number(6)?, "views_done": number(7)?,
+            "control_connects": number(8)?, "dials": number(9)?,
+            "reconciles": number(10)?, "reconciles_done": number(11)?,
+            "cycles": number(13)?, "reports": number(14)?,
+        })),
+        "STATUS" if fields.len() == 7 => {
+            let state = fields[4];
+            if !matches!(
+                state,
+                "READY" | "EMPTY" | "OPENING" | "DRAINING" | "RELEASED" | "UNAVAILABLE"
+            ) {
+                return None;
+            }
+            let (target, generation) = match fields[6] {
+                "NONE" => ("NONE", 0),
+                "EMPTY" => ("EMPTY", 0),
+                token => {
+                    let generation = token.strip_prefix("COMMITTED:")?.parse::<u64>().ok()?;
+                    ("COMMITTED", generation)
+                }
+            };
+            Some(json!({
+                "kind": "writer", "state": state, "operation": number(5)?,
+                "target": target, "generation": generation,
+            }))
+        }
+        _ => None,
+    }
+}
+
+// These read-only frames share a single budget AFTER the failed wait. Neither
+// a missing child nor a late recovery can change the original assertion.
+async fn snapshot_after_timeout(node: &mut SelfChild, assignment: Assignment) {
+    use crate::test_diagnostics::record;
+    use serde_json::json;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let status = format!(
+        "STATUS\twriter\t{}\t{}\t{}\t{}",
+        assignment.shard().shard(),
+        assignment.node_id().get(),
+        assignment.incarnation().get(),
+        assignment.assignment_revision().get(),
+    );
+    for (id, frame) in [(82001, "STAT"), (82002, "HOSTOBS"), (82003, status.as_str())] {
+        let command = frame.split('\t').next().unwrap_or_default();
+        let issue = |reason: &str| {
+            record(json!({"kind": "child", "command": command, "issue": reason}));
+        };
+        let line = format!("{id}\t{frame}");
+        if node.send_line_at(&line, deadline).await.is_err() {
+            issue("send_failed");
+            break;
+        }
+        let prefix = format!("QVI\t{id}\t");
+        let Ok(reply) = node.next_prefixed_line_result_at(&prefix, deadline).await else {
+            issue("missing_reply");
+            break;
+        };
+        if let Some(event) = writer_snapshot(command, &reply) {
+            record(event);
+        } else {
+            issue("invalid_reply");
+        }
+    }
+}
+
+#[test]
+fn writer_snapshot_requires_known_states_and_numeric_fields() {
+    let snapshot = writer_snapshot("STATUS", "QVI\t1\tSTATUS\tOK\tOPENING\t2\tCOMMITTED:3");
+    assert_eq!(
+        snapshot,
+        Some(serde_json::json!({
+            "kind": "writer", "state": "OPENING", "operation": 2,
+            "target": "COMMITTED", "generation": 3,
+        }))
+    );
+    for line in [
+        "QVI\t1\tSTATUS\tOK\tprivate\t2\tNONE",
+        "QVI\t1\tSTATUS\tOK\tEMPTY\tprivate\tNONE",
+        "QVI\t1\tSTATUS\tOK\tEMPTY\t2\tCOMMITTED:private",
+        "QVI\t1\tSTATUS\tERR",
+    ] {
+        assert!(writer_snapshot("STATUS", line).is_none());
+    }
+}
+
 async fn wait_probe_writer(
     rig: &ParentRig,
     transport: &Arc<LifecycleTransport>,
     assignment: Assignment,
     predicate: impl Fn(&crate::control::lifecycle::LifecycleResult) -> bool,
     label: &str,
+    diagnostics: Option<WriterDiagnostics<'_>>,
 ) -> crate::control::lifecycle::LifecycleResult {
+    use crate::control::lifecycle::LifecycleResult as Probe;
+    use crate::rpc::client::{CallError, TransportFailure};
+    use crate::test_diagnostics::record;
+    use serde_json::json;
+
     let cancel = CancellationToken::new();
     let request =
         crate::control::lifecycle::LifecycleRequest::new(rig.cluster().native(), assignment, None)
             .expect("writer request");
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(35);
+    let lookups = transport.lookup_count();
+    let calls = transport.call_count();
+    let connects = transport.connect_count();
+    let attempts = transport.connect_attempt_count();
+    let traffic = |d: &WriterDiagnostics<'_>| {
+        d.proxy
+            .client_bytes_forwarded()
+            .saturating_add(d.proxy.server_bytes_forwarded())
+    };
+    let before = diagnostics.as_ref().map_or(0, traffic);
+    let (mut probes, mut unavailable, mut errors) = (0_u32, 0_u32, 0_u32);
+    let (mut last_error, mut domain, mut grpc) = ("none", 0, 0);
+    let start = tokio::time::Instant::now();
+    let deadline = start + Duration::from_secs(35);
     loop {
-        let result = transport
+        let raw = transport
             .observe_writer(&request, Duration::from_secs(5), &cancel)
-            .await
-            .unwrap_or(crate::control::lifecycle::LifecycleResult::Unavailable);
+            .await;
+        probes += 1;
+        let last = match &raw {
+            Ok(Probe::Unavailable) => {
+                unavailable += 1;
+                "unavailable"
+            }
+            Ok(Probe::WriterEmpty(_)) => "writer_empty",
+            Ok(Probe::WriterCommitted(_)) => "writer_committed",
+            Ok(Probe::ReaderEmpty(_)) => "reader_empty",
+            Ok(Probe::ReaderCommitted(_)) => "reader_committed",
+            Ok(Probe::Released { .. }) => "released",
+            Err(error) => {
+                errors += 1;
+                domain = error.domain_code().as_u32();
+                grpc = 0;
+                last_error = match error {
+                    CallError::LocalValidation(_) => "local",
+                    CallError::Remote(_) => "remote",
+                    CallError::ProtocolViolation(_) => "protocol",
+                    CallError::Transport(failure) => match failure {
+                        TransportFailure::Connect => "connect",
+                        TransportFailure::TlsOrConnect => "tls_or_connect",
+                        TransportFailure::Deadline => "deadline",
+                        TransportFailure::Closed => "closed",
+                        TransportFailure::Status(code) => {
+                            grpc = *code as i32;
+                            "grpc_status"
+                        }
+                    },
+                };
+                "call_error"
+            }
+        };
+        let result = raw.unwrap_or(Probe::Unavailable);
         if predicate(&result) {
             return result;
         }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "{label}: last writer probe {result:?}"
-        );
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            let phase = diagnostics.as_ref().map_or("other_writer", |d| d.phase);
+            record(json!({
+                "kind": "probe", "phase": phase, "last": last, "attempts": probes,
+                "unavailable": unavailable, "elapsed_ms": now.duration_since(start).as_millis(),
+                "errors": errors, "last_error": last_error, "domain": domain, "grpc": grpc,
+            }));
+            record(json!({
+                "kind": "transport", "cached": transport.cached_channels(),
+                "permits_free": transport.available_calls(),
+                "lookups": transport.lookup_count().saturating_sub(lookups),
+                "calls": transport.call_count().saturating_sub(calls),
+                "attempts": transport.connect_attempt_count().saturating_sub(attempts),
+                "connects": transport.connect_count().saturating_sub(connects),
+                "control_bytes": diagnostics.as_ref().map(|d| traffic(d).saturating_sub(before)),
+            }));
+            if let Some(context) = diagnostics {
+                snapshot_after_timeout(context.node, assignment).await;
+            }
+            panic!("{label}: last writer probe {result:?}");
+        }
         tokio::time::sleep(Duration::from_millis(150)).await;
     }
 }
@@ -2177,6 +2357,7 @@ async fn wait_empty_handles(
                 )
             },
             "integration empty writer probe",
+            None,
         )
         .await;
     }
@@ -2897,6 +3078,7 @@ async fn integration_i_real_r02_pinned_reader_replacement_and_capacity() {
             )
         },
         "r02 node1 writer empty probe",
+        None,
     )
     .await;
     wait_reader_report_shard(
@@ -3778,6 +3960,7 @@ async fn run_r03_interleaving(label: &str, drop_ack: bool) {
             )
         },
         "r03 initial writer",
+        None,
     )
     .await;
     if let Some(reader) = reader_old {
@@ -4004,6 +4187,7 @@ async fn run_r03_interleaving(label: &str, drop_ack: bool) {
             )
         },
         "r03 successor writer ready",
+        None,
     )
     .await;
     let successor =
@@ -4646,6 +4830,7 @@ async fn integration_i_real_r04_failover_node_loss_restart() {
             )
         },
         "r04 restarted writer probe",
+        None,
     )
     .await;
     wait_shard_handles(
@@ -4977,6 +5162,7 @@ async fn integration_i_real_r05_stale_reports_assignment_and_recovery() {
             )
         },
         "r05 initial writer empty",
+        None,
     )
     .await;
 
@@ -5492,6 +5678,7 @@ async fn integration_i_real_r05_stale_reports_assignment_and_recovery() {
             )
         },
         "r05 recovered writer ready",
+        None,
     )
     .await;
     let recovered =
@@ -5656,6 +5843,11 @@ async fn integration_i_real_r06_outages_cancellation_cleanup() {
             )
         },
         "r06 initial writer empty",
+        Some(WriterDiagnostics {
+            phase: "initial_empty",
+            node: &mut node_host,
+            proxy: &etcd_proxy,
+        }),
     )
     .await;
     ensure_coordinator_leader(&mut coord).await;
@@ -6253,6 +6445,11 @@ async fn integration_i_real_r06_outages_cancellation_cleanup() {
             )
         },
         "r06 writer recovered after control outage",
+        Some(WriterDiagnostics {
+            phase: "restored_committed",
+            node: &mut node_host,
+            proxy: &etcd_proxy,
+        }),
     )
     .await;
     let g4 = integration_confirmed_mutate(&mut node_host, 103, writer0, "r06-g4", "delta").await;

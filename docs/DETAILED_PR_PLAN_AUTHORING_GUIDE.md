@@ -418,6 +418,12 @@ The plan author MUST include a gate schedule (table or equivalent) that supplies
 | **Invalidation / rerun policy** | Which changes or failures require repeating this gate, its dependent gates or the whole acceptance matrix. |
 | **Outcome and disposition** | PASS/FAIL/BLOCKED/NOT APPLICABLE rules, required evidence and the next authorized action. |
 
+For new or changed real-service gates, identify which observations from the
+original failure will distinguish competing causes. Specify the phase,
+expected and last observed state, typed errors and relevant service counters.
+Include a failure-path test for sanitization, bounded retention through cleanup
+and unchanged classification. See [publication diagnostics](TESTING.md#publication-failure-diagnostics).
+
 Assign gates explicitly to local focused/package, hosted broad, selected real-service, full milestone or N/A. State the owning policy/gate for each acceptance claim, CI routing and the existing conservative `FULL` fallback and required aggregate check, manifest/lock impact, real-service dependencies and conservative fallback. Explain distinct feature regimes and equivalent coverage substitution. CI owns broad workspace regression; do not duplicate it locally solely because CI runs it. Path selection never waives owning-plan real-boundary acceptance.
 
 Use a **two-stage validation cadence** in the generated implementation sequence:
