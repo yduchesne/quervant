@@ -31,6 +31,16 @@ SCHEMAS = {
     },
     "lease": counters("before after"),
     "shutdown": counters("success complete"),
+    "activation": {"phase": ("cleanup", "arrival_error", "completion_error", "revocation_verified")},
+    "host_exit": {
+        **counters("code signal forced bytes"),
+        "capture": ("complete", "timed_out", "exceeded_cap", "io_error"),
+        "marker": ("none", "HOST_CONTROL_FATAL", "HOST_ROOT_LOCK_BUSY", "HOST_ROOT_LOCK_FAILED",
+                   "HOST_TASK_FAILED", "HOST_SERVER_FAILED", "HOST_INVALID_CONFIG",
+                   "HOST_ENVIRONMENT_REJECTED", "HOST_LISTENER_BIND", "HOST_STORE_CONFIG",
+                   "HOST_TLS_CONFIG", "HOST_UNSAFE_FILE", "HOST_CONFIG_UNAVAILABLE",
+                   "HOST_INVALID_ARGUMENTS"),
+    },
     "prepare": {
         "document": ("alpha", "beta", "gamma", "other"),
         "cause": ("not_found", "exists", "corrupt", "integrity", "length", "limit",

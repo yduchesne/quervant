@@ -1412,8 +1412,13 @@ class SyntheticRunnerProtocolTests(unittest.TestCase):
                     self.assertEqual(payload["reason_code"], "UNCLASSIFIED_FAILURE")
                 self.assertEqual(list(tmp.iterdir()), [], "private temp cleaned")
 
-    def test_private_writer_and_commit_summaries_survive_both_boundaries(self):
+    def test_private_failure_summaries_survive_both_boundaries(self):
         snapshots = {
+            "host::tests_real::activation_transition_real_r5_revocation_blocks_activation": [
+                dict(kind="host_exit", code=1, signal=0, forced=0, capture="complete",
+                     bytes=33, marker="HOST_CONTROL_FATAL"),
+                dict(kind="activation", phase="revocation_verified"),
+            ],
             "host::tests_real::integration_i::integration_i_real_r06_outages_cancellation_cleanup": [
                 dict(kind="probe", phase="restored_committed", attempts=13, elapsed_ms=35020,
                      last="unavailable", last_error="grpc_status", domain=7, grpc=14,

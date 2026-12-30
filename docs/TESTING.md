@@ -1623,6 +1623,7 @@ failure and cannot establish peak consumption or rule out an earlier outage.
 | `probe` | Distinguishes the initial empty writer wait from recovery after restoring control traffic. Compare the last actual response with the last call error, domain and gRPC codes. Only a call error increments `errors`. A successful unavailable reply increments `unavailable`. |
 | `transport` | Lookup, RPC, connect and control proxy byte deltas during the wait, plus final cached channels and free permits. A null byte count means no proxy was attached. |
 | `service`, `host`, `writer`, `child` | After the R06 deadline, read-only child snapshots share two seconds. Check admission, cleanup, dispatch, reconciliation and installed writer state. Missing replies have a fixed reason. These observations can lag the failed probe. |
+| `host_exit`, `activation` | On failed host shutdown, inspect the exit code or signal, forced termination flag, stderr capture status and first allowlisted marker. R5 distinguishes error cleanup at gate arrival or completion from shutdown after revocation assertions passed. |
 | `prepare` | Identifies the test document stage and typed commit error, including storage operation and I/O category where available. |
 | `bootstrap`, `lease`, `shutdown` | Last slow-bootstrap checkpoint, observed lease TTLs and whether the dirty child exited successfully and stderr collection completed. |
 

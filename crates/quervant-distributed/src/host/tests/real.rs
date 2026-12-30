@@ -547,6 +547,23 @@ impl ChildDiagnostics {
         )
     }
 
+    fn exit_observation(
+        &self,
+        status: std::process::ExitStatus,
+        forced: bool,
+    ) -> serde_json::Value {
+        #[cfg(unix)]
+        let signal = std::os::unix::process::ExitStatusExt::signal(&status);
+        #[cfg(not(unix))]
+        let signal = None::<i32>;
+        serde_json::json!({
+            "kind": "host_exit", "code": status.code().unwrap_or_default(),
+            "signal": signal.unwrap_or_default(), "forced": u8::from(forced),
+            "capture": self.outcome.to_string(), "bytes": self.bytes,
+            "marker": self.markers().first().copied().unwrap_or("none"),
+        })
+    }
+
     fn require_complete(&self, context: &str) -> &str {
         assert!(
             self.complete(),
@@ -555,6 +572,26 @@ impl ChildDiagnostics {
         );
         &self.text
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn host_exit_observation_keeps_signal_and_known_marker_only() {
+    use std::os::unix::process::ExitStatusExt;
+
+    let diagnostics = ChildDiagnostics {
+        text: "private detail HOST_CONTROL_FATAL".to_owned(),
+        outcome: DiagnosticOutcome::Complete,
+        bytes: 33,
+    };
+    let status = std::process::ExitStatus::from_raw(9);
+    assert_eq!(
+        diagnostics.exit_observation(status, true),
+        serde_json::json!({
+            "kind": "host_exit", "code": 0, "signal": 9, "forced": 1,
+            "capture": "complete", "bytes": 33, "marker": "HOST_CONTROL_FATAL",
+        })
+    );
 }
 
 async fn collect_child_diagnostics<R: AsyncRead + Unpin>(
@@ -672,10 +709,17 @@ impl HostChild {
             rustix::process::Pid::from_raw(pid as i32).expect("valid pid"),
             rustix::process::Signal::TERM,
         );
-        if let Some(status) = self.wait_timeout(Duration::from_secs(20)).await {
-            return status;
+        let waited = self.wait_timeout(Duration::from_secs(20)).await;
+        let status = match waited {
+            Some(status) => status,
+            None => kill_and_reap(&mut self.child, "host child graceful stop").await,
+        };
+        if !status.success() {
+            let diagnostics = self.read_stderr().await;
+            let event = diagnostics.exit_observation(status, waited.is_none());
+            crate::test_diagnostics::record(event);
         }
-        kill_and_reap(&mut self.child, "host child graceful stop").await
+        status
     }
 
     async fn stop_graceful_with_stderr(mut self) -> (std::process::ExitStatus, ChildDiagnostics) {
@@ -8037,7 +8081,16 @@ async fn setup_activation_single_node(label: &str, commit_second: bool) -> Activ
 }
 
 async fn stop_activation_node_and_finish(rig: ActivationRealRig) {
+    finish_activation_at(rig, "cleanup").await;
+}
+
+async fn finish_activation_at(rig: ActivationRealRig, phase: &'static str) {
     let status = rig.node_child.stop_graceful().await;
+    if !status.success() {
+        crate::test_diagnostics::record(serde_json::json!({
+            "kind": "activation", "phase": phase,
+        }));
+    }
     assert!(status.success(), "activation node child shutdown failed");
     rig.rig.finish().await;
 }
@@ -10114,7 +10167,7 @@ async fn activation_transition_real_r5_revocation_blocks_activation() {
     .await
     {
         drop(future);
-        stop_activation_node_and_finish(activation).await;
+        finish_activation_at(activation, "arrival_error").await;
         panic!("{error}");
     }
     let cluster_bytes = *cid().as_bytes();
@@ -10209,7 +10262,7 @@ async fn activation_transition_real_r5_revocation_blocks_activation() {
     {
         Ok(result) => result,
         Err(error) => {
-            stop_activation_node_and_finish(activation).await;
+            finish_activation_at(activation, "completion_error").await;
             panic!("{error}");
         }
     };
@@ -10222,7 +10275,7 @@ async fn activation_transition_real_r5_revocation_blocks_activation() {
     let after = activation.rig.raw(b"/quervant/v1/").await;
     assert_catalog_unchanged(&before, &after, activation_operation());
     assert_activation_qpub_unchanged(&activation.rig, &qpub_before);
-    stop_activation_node_and_finish(activation).await;
+    finish_activation_at(activation, "revocation_verified").await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
