@@ -318,6 +318,20 @@ def mountinfo_line(
     )
 
 
+def backing_mount_line(
+    device: int,
+    *,
+    mount_id: int = 1,
+    mount_point: str = "/",
+    fstype: str = "ext4",
+    mount_root: str = "/",
+) -> str:
+    return (
+        f"{mount_id} 67 {os.major(device)}:{os.minor(device)} {mount_root} "
+        f"{mount_point} rw,relatime shared:1 - {fstype} /dev/sdd rw\n"
+    )
+
+
 DEFAULT_MOUNTINFO = (
     "82 67 8:48 / / rw,relatime shared:1 - ext4 /dev/sdd rw\n"
     + mountinfo_line()
@@ -424,12 +438,28 @@ class FixtureBudgetTest(unittest.TestCase):
         host_mem: int = 58,
         disk_bytes: int = 167,
         physical_mountinfo: bool = False,
+        mount_id: int = 1,
+        mount_id_for_path: dict[str, int] | None = None,
+        fdinfo_for_path: dict[str, object] | None = None,
     ):
         reader = b.RealHostReader()
         files = dict(cgroup_files or {})
-        root_calls = {"mountinfo": 0, "lstat": 0}
+        calls = {
+            "mountinfo": 0,
+            "lstat": 0,
+            "fdinfo": 0,
+            "fdinfo_opens": 0,
+            "fdinfo_closes": 0,
+            "directory_lookups": 0,
+            "directory_opens": 0,
+            "directory_closes": 0,
+            "fstatvfs": 0,
+            "fdinfo_by_path": {},
+        }
         real_open = open
         real_lstat = os.lstat
+        real_os_open = os.open
+        real_os_close = os.close
         if root_stats is None:
             stats = [cgroup_stat()]
         elif isinstance(root_stats, list):
@@ -437,14 +467,104 @@ class FixtureBudgetTest(unittest.TestCase):
         else:
             stats = [root_stats]
         self.assertGreaterEqual(len(stats), 1)
-        info_text = DEFAULT_MOUNTINFO if mountinfo is None else mountinfo
+        base_device = os.stat(self.base).st_dev
+        if mountinfo is None:
+            info_text = (
+                backing_mount_line(base_device, mount_id=mount_id)
+                + mountinfo_line()
+            )
+        else:
+            info_text = mountinfo
+        mount_ids = dict(mount_id_for_path or {})
+        fdinfo_overrides = dict(fdinfo_for_path or {})
+        opened_directory_paths: dict[int, str] = {}
+
+        def selected_mount_id(path: str) -> int:
+            if path in mount_ids:
+                return mount_ids[path]
+            real = os.path.realpath(path)
+            if real in mount_ids:
+                return mount_ids[real]
+            return mount_id
+
+        def mount_entries_override() -> dict[int, b._MountRecord]:
+            major = os.major(base_device)
+            minor = os.minor(base_device)
+            ids = {mount_id, *mount_ids.values()}
+            return {
+                selected: b._MountRecord(selected, major, minor, "/", "/", "ext4")
+                for selected in ids
+            }
+
+        class TrackingHandle:
+            def __init__(self, inner, counter_key: str):
+                self._inner = inner
+                self._counter_key = counter_key
+                self._closed = False
+
+            def read(self, size: int = -1):
+                return self._inner.read(size)
+
+            def __enter__(self):
+                return self
+
+            def close(self) -> None:
+                if not self._closed:
+                    self._closed = True
+                    calls[self._counter_key] += 1
+                self._inner.close()
+
+            def __exit__(self, *_args):
+                self.close()
+                return False
 
         def controlled_open(file, *args, **kwargs):
-            if str(file) == "/proc/self/mountinfo":
-                root_calls["mountinfo"] += 1
+            key = str(file)
+            if key == "/proc/self/mountinfo":
+                calls["mountinfo"] += 1
                 if mountinfo_error is not None:
                     raise mountinfo_error
                 return io.StringIO(info_text)
+            if key.startswith("/proc/self/fdinfo/"):
+                calls["fdinfo"] += 1
+                try:
+                    target_fd = int(key.rsplit("/", 1)[1])
+                except ValueError:
+                    raise OSError("malformed fdinfo path") from None
+                opened_path = opened_directory_paths.get(target_fd)
+                if opened_path is None:
+                    raise FileNotFoundError(key)
+                calls["directory_lookups"] += 1
+                path_key = opened_path
+                calls["fdinfo_by_path"][path_key] = (
+                    calls["fdinfo_by_path"].get(path_key, 0) + 1
+                )
+                override = None
+                if path_key in fdinfo_overrides:
+                    override = fdinfo_overrides[path_key]
+                elif os.path.realpath(path_key) in fdinfo_overrides:
+                    override = fdinfo_overrides[os.path.realpath(path_key)]
+                if override is None:
+                    selected = selected_mount_id(path_key)
+                    payload: object = (
+                        f"pos:\t0\nflags:\t0\nmnt_id:\t{selected}\nino:\t1\n"
+                    )
+                else:
+                    payload = override
+                if isinstance(payload, BaseException):
+                    raise payload
+                mode = kwargs.get("mode")
+                if mode is None and args:
+                    mode = args[0]
+                binary = isinstance(mode, str) and "b" in mode
+                if isinstance(payload, bytes):
+                    if not binary:
+                        payload = payload.decode("ascii")
+                elif isinstance(payload, str) and binary:
+                    payload = payload.encode("ascii")
+                inner = io.BytesIO(payload) if binary else io.StringIO(payload)
+                calls["fdinfo_opens"] += 1
+                return TrackingHandle(inner, "fdinfo_closes")
             return real_open(file, *args, **kwargs)
 
         def controlled_read_text(self_path, *args, **kwargs):
@@ -458,29 +578,47 @@ class FixtureBudgetTest(unittest.TestCase):
 
         def controlled_lstat(path, *args, **kwargs):
             if str(path) == ROOT_CGROUP:
-                index = root_calls["lstat"]
-                root_calls["lstat"] += 1
+                index = calls["lstat"]
+                calls["lstat"] += 1
                 return stats[min(index, len(stats) - 1)]
             return real_lstat(path, *args, **kwargs)
 
-        with (
+        def controlled_os_open(path, flags, *args, **kwargs):
+            fd = real_os_open(path, flags, *args, **kwargs)
+            if flags & getattr(os, "O_DIRECTORY", 0):
+                opened_directory_paths[fd] = str(path)
+                calls["directory_opens"] += 1
+            return fd
+
+        def controlled_os_close(fd):
+            if fd in opened_directory_paths:
+                del opened_directory_paths[fd]
+                calls["directory_closes"] += 1
+            return real_os_close(fd)
+
+        def controlled_fstatvfs(fd):
+            calls["fstatvfs"] += 1
+            return SimpleNamespace(f_bavail=disk_bytes, f_frsize=1)
+
+        patches = [
             mock.patch.object(reader, "_host_memory_available", return_value=host_mem),
             mock.patch.object(Path, "read_text", controlled_read_text),
             mock.patch("builtins.open", controlled_open),
             mock.patch.object(b.os, "lstat", controlled_lstat),
-            mock.patch.object(
-                b.os,
-                "statvfs",
-                return_value=SimpleNamespace(f_bavail=disk_bytes, f_frsize=1),
-            ),
-        ):
-            if physical_mountinfo:
-                yield reader, root_calls
+            mock.patch.object(b.os, "open", controlled_os_open),
+            mock.patch.object(b.os, "close", controlled_os_close),
+            mock.patch.object(b.os, "fstatvfs", controlled_fstatvfs),
+        ]
+        if not physical_mountinfo:
+            patches.append(
+                mock.patch.object(b, "_mount_entries", side_effect=mount_entries_override)
+            )
+        with patches[0], patches[1], patches[2], patches[3], patches[4], patches[5], patches[6]:
+            if len(patches) == 8:
+                with patches[7]:
+                    yield reader, calls
             else:
-                with mock.patch.object(
-                    b, "_mount_entries", return_value=[(1, "/", "ext4")]
-                ):
-                    yield reader, root_calls
+                yield reader, calls
 
     def owner_rows(self, ledger: b.FixtureBudgetLedger) -> list[tuple]:
         connection = sqlite3.connect(str(ledger.database_path))
@@ -3475,11 +3613,11 @@ con.close()
             with self.assertRaises(OSError):
                 b._mount_entries()
         self.assertEqual(b._unescape_mount("a\\040b\\134c"), "a b\\c")
-        self.assertEqual(
-            b._find_mount([(1, "/", "ext4"), (2, "/a/b", "xfs")], "/a/b/c")[0],
-            2,
-        )
-        self.assertIsNone(b._find_mount([], "/a"))
+        self.assertTrue(b._mount_contains_path("/", "/a/b"))
+        self.assertTrue(b._mount_contains_path("/a/b", "/a/b"))
+        self.assertTrue(b._mount_contains_path("/a/b", "/a/b/c"))
+        self.assertFalse(b._mount_contains_path("/a/b", "/a/bc"))
+        self.assertFalse(b._mount_contains_path("/a/b", "/a"))
 
     # Review 3 F1: verified true cgroup2 root -----------------------------
     def test_r3f1_true_root_admission_boundaries_reopen_and_release(self) -> None:
@@ -4464,6 +4602,641 @@ con.close()
                 "child_portions": 0,
             },
         )
+
+
+    # Review 5 F1: visible mount selection by opened-directory mount ID ----
+    def test_r5f1_stacked_visible_mount_backing_and_coordination(self) -> None:
+        device = os.stat(self.base).st_dev
+        trusted_id = 10
+        visible_id = 11
+        other_trusted = 20
+        other_visible = 21
+        present = {
+            f"{ROOT_CGROUP}/memory.max": "1000",
+            f"{ROOT_CGROUP}/memory.current": "0",
+        }
+
+        def stacked(
+            first_id: int, first_type: str, second_id: int, second_type: str
+        ) -> str:
+            return (
+                backing_mount_line(device, mount_id=first_id, fstype=first_type)
+                + backing_mount_line(
+                    device, mount_id=second_id, fstype=second_type
+                )
+            )
+
+        coord = self.new_coord("r5-stacked-leader")
+        backing = self.base / "r5-stacked-backing"
+        backing.mkdir(mode=0o700)
+        competing = self.base / "r5-stacked-competing"
+        competing.mkdir(mode=0o700)
+        fresh_backing = self.base / "r5-stacked-fresh-backing"
+        fresh_backing.mkdir(mode=0o700)
+        fresh_competing = self.base / "r5-stacked-fresh-competing"
+        fresh_competing.mkdir(mode=0o700)
+
+        plan = make_plan(
+            [
+                replace(item, backing_path=str(backing))
+                for item in default_allocations()
+            ],
+            [
+                replace(item, backing_path=str(competing))
+                for item in default_competing()
+            ],
+            target=b.TargetScope("r5-stacked", ("/",)),
+        )
+        fresh_plan = make_plan(
+            [
+                replace(item, backing_path=str(fresh_backing))
+                for item in default_allocations()
+            ],
+            [
+                replace(item, backing_path=str(fresh_competing))
+                for item in default_competing()
+            ],
+            target=b.TargetScope("r5-stacked-fresh", ("/",)),
+        )
+        switch = SwitchReader()
+        with self.controlled_real_host(
+            cgroup_files=present,
+            mountinfo=backing_mount_line(
+                device, mount_id=trusted_id, fstype="ext4"
+            ),
+            host_mem=1000,
+            disk_bytes=1000,
+            physical_mountinfo=True,
+            mount_id=trusted_id,
+        ) as (reader, calls):
+            switch.reader = reader
+            ledger = self.make_ledger(switch, coord=coord)
+            owner = ledger.admit(plan)
+            ledger.subreserve(
+                owner,
+                caller_key="stacked-child",
+                portions=(
+                    b.FixturePortion(
+                        "setup", "setup-volume", str(backing), 1
+                    ),
+                ),
+                memory_bytes=1,
+            )
+            baseline_counts = self.all_row_counts(ledger)
+            baseline_owners = self.owner_rows(ledger)
+            baseline_charges = self.charge_rows(ledger)
+            self.assertEqual(baseline_counts["owners"], 2)
+            self.assertEqual(baseline_counts["charges"], 12)
+            self.assertEqual(baseline_counts["owner_aliases"], 12)
+            self.assertEqual(baseline_counts["competing_charges"], 3)
+            self.assertEqual(baseline_counts["child_portions"], 1)
+            self.assertGreater(calls["fdinfo"], 0)
+            self.assertEqual(calls["directory_opens"], calls["directory_closes"])
+            self.assertEqual(calls["fdinfo_opens"], calls["fdinfo_closes"])
+
+        refusal_cases = (
+            (
+                "visible-overlay-backing",
+                plan,
+                stacked(trusted_id, "ext4", visible_id, "overlay"),
+                {
+                    str(backing): visible_id,
+                    str(competing): trusted_id,
+                },
+                "UNRESOLVED_OVERLAY",
+            ),
+            (
+                "visible-remote-competing",
+                plan,
+                stacked(trusted_id, "ext4", visible_id, "nfs"),
+                {
+                    str(backing): trusted_id,
+                    str(competing): visible_id,
+                },
+                "EXTERNAL_BOUND_REQUIRED",
+            ),
+            (
+                "visible-overlay-outstanding",
+                fresh_plan,
+                stacked(trusted_id, "ext4", visible_id, "overlay"),
+                {
+                    str(fresh_backing): trusted_id,
+                    str(fresh_competing): trusted_id,
+                    str(backing): visible_id,
+                    str(competing): visible_id,
+                },
+                "UNRESOLVED_OVERLAY",
+            ),
+        )
+        for name, selected_plan, info_text, id_map, expected in refusal_cases:
+            with self.subTest(case=name):
+                with self.controlled_real_host(
+                    cgroup_files=present,
+                    mountinfo=info_text,
+                    host_mem=1000,
+                    disk_bytes=1000,
+                    physical_mountinfo=True,
+                    mount_id=trusted_id,
+                    mount_id_for_path=id_map,
+                ) as (bad_reader, bad_calls):
+                    switch.reader = bad_reader
+                    self.assert_error(expected, ledger.admit, selected_plan)
+                    self.assertEqual(self.all_row_counts(ledger), baseline_counts)
+                    self.assertEqual(self.owner_rows(ledger), baseline_owners)
+                    self.assertEqual(self.charge_rows(ledger), baseline_charges)
+                    self.assertGreater(bad_calls["fdinfo"], 0)
+                    self.assertEqual(
+                        bad_calls["directory_opens"], bad_calls["directory_closes"]
+                    )
+                    self.assertEqual(
+                        bad_calls["fdinfo_opens"], bad_calls["fdinfo_closes"]
+                    )
+
+        # An outstanding path whose visible mount ID changes is refused with
+        # IDENTITY_CHANGED while fresh requested paths are trusted and valid.
+        with self.controlled_real_host(
+            cgroup_files=present,
+            mountinfo=stacked(trusted_id, "ext4", visible_id, "ext4"),
+            host_mem=1000,
+            disk_bytes=1000,
+            physical_mountinfo=True,
+            mount_id=trusted_id,
+            mount_id_for_path={
+                str(fresh_backing): trusted_id,
+                str(fresh_competing): trusted_id,
+                str(backing): visible_id,
+                str(competing): visible_id,
+            },
+        ) as (changed_reader, changed_calls):
+            switch.reader = changed_reader
+            self.assert_error("IDENTITY_CHANGED", ledger.admit, fresh_plan)
+            self.assertEqual(self.all_row_counts(ledger), baseline_counts)
+            self.assertEqual(self.owner_rows(ledger), baseline_owners)
+            self.assertEqual(self.charge_rows(ledger), baseline_charges)
+            self.assertGreater(changed_calls["fdinfo"], 0)
+            self.assertEqual(
+                changed_calls["directory_opens"],
+                changed_calls["directory_closes"],
+            )
+            self.assertEqual(
+                changed_calls["fdinfo_opens"], changed_calls["fdinfo_closes"]
+            )
+
+        zero_counts = {
+            "owners": 0,
+            "charges": 0,
+            "owner_aliases": 0,
+            "competing_charges": 0,
+            "child_portions": 0,
+        }
+        with self.controlled_real_host(
+            cgroup_files=present,
+            mountinfo=backing_mount_line(
+                device, mount_id=trusted_id, fstype="ext4"
+            ),
+            host_mem=1000,
+            disk_bytes=1000,
+            physical_mountinfo=True,
+            mount_id=trusted_id,
+        ) as (restored_reader, restored_calls):
+            switch.reader = restored_reader
+            restored = restored_reader._observe_paths((str(backing), str(competing)))
+            self.assertEqual([item.failure for item in restored], [None, None])
+            seal = ledger.seal(owner)
+            self.assert_error(
+                "RELEASE_PROOF_FAILED",
+                ledger.release,
+                owner,
+                seal,
+                RejectVerifier(),
+            )
+            self.assertEqual(self.all_row_counts(ledger), baseline_counts)
+            ledger.release(owner, seal, AcceptVerifier())
+            self.assertEqual(self.all_row_counts(ledger), zero_counts)
+            self.assertEqual(restored_calls["directory_opens"], restored_calls["directory_closes"])
+
+        # Coordination refuses when the first covered record is trusted but
+        # the visible second record is untrusted, before any ledger file.
+        bad_coord = self.new_coord("r5-stacked-bad-coord")
+        with self.controlled_real_host(
+            cgroup_files=present,
+            mountinfo=stacked(trusted_id, "ext4", visible_id, "nfs"),
+            host_mem=1000,
+            disk_bytes=1000,
+            physical_mountinfo=True,
+            mount_id=trusted_id,
+            mount_id_for_path={str(bad_coord): visible_id},
+        ) as (bad_coord_reader, bad_coord_calls):
+            self.assertEqual(b._path_fstype(bad_coord), "nfs")
+            self.assert_error(
+                "LEDGER_FS_UNTRUSTED",
+                b.FixtureBudgetLedger.bootstrap,
+                bad_coord,
+                reader=bad_coord_reader,
+            )
+            self.assertFalse((bad_coord / b.LEDGER_ANCHOR_FILENAME).exists())
+            self.assertFalse((bad_coord / b.LEDGER_FILENAME).exists())
+            self.assertEqual(list(bad_coord.iterdir()), [])
+            self.assertGreater(bad_coord_calls["fdinfo"], 0)
+            self.assertEqual(
+                bad_coord_calls["directory_opens"],
+                bad_coord_calls["directory_closes"],
+            )
+            self.assertEqual(
+                bad_coord_calls["fdinfo_opens"], bad_coord_calls["fdinfo_closes"]
+            )
+
+        # The converse stack order: covered untrusted first, visible trusted
+        # second bootstraps, admits, persists the visible mount ID and reopens.
+        good_coord = self.new_coord("r5-stacked-good-coord")
+        good_backing = self.base / "r5-stacked-good-backing"
+        good_backing.mkdir(mode=0o700)
+        good_plan = make_plan(
+            [
+                replace(item, backing_path=str(good_backing))
+                for item in default_allocations()
+            ],
+            [
+                replace(item, backing_path=str(good_backing))
+                for item in default_competing()
+            ],
+            target=b.TargetScope("r5-stacked-good", ("/",)),
+        )
+        with self.controlled_real_host(
+            cgroup_files=present,
+            mountinfo=stacked(other_trusted, "nfs", other_visible, "ext4"),
+            host_mem=1000,
+            disk_bytes=1000,
+            physical_mountinfo=True,
+            mount_id=other_trusted,
+            mount_id_for_path={
+                str(good_coord): other_visible,
+                str(good_backing): other_visible,
+            },
+        ) as (good_reader, good_calls):
+            self.assertEqual(b._path_fstype(good_coord), "ext4")
+            good_ledger = b.FixtureBudgetLedger.bootstrap(
+                good_coord, reader=good_reader
+            )
+            good_ledger.admit(good_plan)
+            self.assertEqual(self.row_counts(good_ledger), (1, 12, 3))
+            reopened = b.FixtureBudgetLedger(good_coord, reader=good_reader)
+            self.assertEqual(self.row_counts(reopened), (1, 12, 3))
+            connection = sqlite3.connect(str(good_ledger.database_path))
+            try:
+                alias_mounts = {
+                    decode_u64(row[0])
+                    for row in connection.execute(
+                        "SELECT mount_id FROM owner_aliases"
+                    )
+                }
+                competing_mounts = {
+                    decode_u64(row[0])
+                    for row in connection.execute(
+                        "SELECT mount_id FROM competing_charges"
+                    )
+                }
+            finally:
+                connection.close()
+            self.assertEqual(alias_mounts, {other_visible})
+            self.assertEqual(competing_mounts, {other_visible})
+            self.assertGreater(good_calls["fdinfo"], 0)
+            self.assertEqual(good_calls["directory_opens"], good_calls["directory_closes"])
+            self.assertEqual(good_calls["fdinfo_opens"], good_calls["fdinfo_closes"])
+
+    def test_r5f1_mount_evidence_failures_and_descriptor_closure(self) -> None:
+        device = os.stat(self.base).st_dev
+        good_id = 10
+        good_info = backing_mount_line(device, mount_id=good_id)
+        present = {
+            f"{ROOT_CGROUP}/memory.max": "1000",
+            f"{ROOT_CGROUP}/memory.current": "0",
+        }
+        coord = self.new_coord("r5-evidence-coord")
+        backing = self.base / "r5-evidence-backing"
+        backing.mkdir(mode=0o700)
+        plan = make_plan(
+            [
+                replace(item, backing_path=str(backing))
+                for item in default_allocations()
+            ],
+            [
+                replace(item, backing_path=str(backing))
+                for item in default_competing()
+            ],
+            target=b.TargetScope("r5-evidence", ("/",)),
+        )
+        switch = SwitchReader()
+        with self.controlled_real_host(
+            cgroup_files=present,
+            mountinfo=good_info,
+            host_mem=1000,
+            disk_bytes=1000,
+            physical_mountinfo=True,
+            mount_id=good_id,
+        ) as (reader, calls):
+            switch.reader = reader
+            ledger = self.make_ledger(switch, coord=coord)
+            owner = ledger.admit(plan)
+            baseline_counts = self.all_row_counts(ledger)
+            baseline_owners = self.owner_rows(ledger)
+            baseline_charges = self.charge_rows(ledger)
+            self.assertEqual(baseline_counts["charges"], 12)
+            self.assertEqual(calls["fdinfo_opens"], calls["fdinfo_closes"])
+
+        wrong_device = os.makedev(
+            os.major(device) + 1, os.minor(device) + 1
+        )
+        cases: tuple[tuple[str, str, object | None], ...] = (
+            ("missing-field", good_info, b"pos:\t0\nino:\t1\n"),
+            ("missing-file", good_info, FileNotFoundError("fdinfo")),
+            (
+                "duplicate-field",
+                good_info,
+                b"mnt_id:\t10\nmnt_id:\t10\n",
+            ),
+            ("malformed-value", good_info, b"mnt_id:\tnot-a-number\n"),
+            ("zero-id", good_info, b"mnt_id:\t0\n"),
+            (
+                "overflow-id",
+                good_info,
+                b"mnt_id:\t18446744073709551616\n",
+            ),
+            ("unterminated-field", good_info, b"mnt_id:\t10"),
+            (
+                "over-limit-fdinfo",
+                good_info,
+                ("x" * 4097 + "\nmnt_id:\t10\n").encode("ascii"),
+            ),
+            (
+                "missing-record",
+                backing_mount_line(device, mount_id=good_id + 1),
+                None,
+            ),
+            ("duplicate-record", good_info + good_info, None),
+            (
+                "device-mismatch",
+                backing_mount_line(wrong_device, mount_id=good_id),
+                None,
+            ),
+            (
+                "path-mismatch",
+                backing_mount_line(
+                    device,
+                    mount_id=good_id,
+                    mount_point="/r5-not-containing",
+                ),
+                None,
+            ),
+        )
+        for name, info_text, override in cases:
+            with self.subTest(case=name):
+                case_coord = self.new_coord(f"r5-evidence-{name}")
+                coordination_overrides: dict[str, object] = {}
+                backing_overrides: dict[str, object] = {}
+                if override is not None:
+                    coordination_overrides[str(case_coord)] = override
+                    backing_overrides[str(backing)] = override
+                with self.controlled_real_host(
+                    cgroup_files=present,
+                    mountinfo=info_text,
+                    host_mem=1000,
+                    disk_bytes=1000,
+                    physical_mountinfo=True,
+                    mount_id=good_id,
+                    fdinfo_for_path=coordination_overrides,
+                ) as (bad_coord_reader, bad_coord_calls):
+                    self.assertIsNone(b._path_fstype(case_coord))
+                    self.assert_error(
+                        "LEDGER_FS_UNTRUSTED",
+                        b.FixtureBudgetLedger.bootstrap,
+                        case_coord,
+                        reader=bad_coord_reader,
+                    )
+                    self.assertFalse(
+                        (case_coord / b.LEDGER_ANCHOR_FILENAME).exists()
+                    )
+                    self.assertFalse((case_coord / b.LEDGER_FILENAME).exists())
+                    self.assertEqual(list(case_coord.iterdir()), [])
+                    self.assertEqual(
+                        bad_coord_calls["directory_opens"],
+                        bad_coord_calls["directory_closes"],
+                    )
+                    self.assertEqual(
+                        bad_coord_calls["fdinfo_opens"],
+                        bad_coord_calls["fdinfo_closes"],
+                    )
+                with self.controlled_real_host(
+                    cgroup_files=present,
+                    mountinfo=info_text,
+                    host_mem=1000,
+                    disk_bytes=1000,
+                    physical_mountinfo=True,
+                    mount_id=good_id,
+                    fdinfo_for_path=backing_overrides,
+                ) as (bad_reader, bad_calls):
+                    switch.reader = bad_reader
+                    self.assert_error("MOUNT_UNREADABLE", ledger.admit, plan)
+                    self.assertEqual(self.all_row_counts(ledger), baseline_counts)
+                    self.assertEqual(self.owner_rows(ledger), baseline_owners)
+                    self.assertEqual(self.charge_rows(ledger), baseline_charges)
+                    self.assertEqual(
+                        bad_calls["directory_opens"],
+                        bad_calls["directory_closes"],
+                    )
+                    self.assertEqual(
+                        bad_calls["fdinfo_opens"], bad_calls["fdinfo_closes"]
+                    )
+                    if name in ("duplicate-record",):
+                        self.assertEqual(bad_calls["fdinfo"], 0)
+                    else:
+                        self.assertGreater(bad_calls["fdinfo"], 0)
+
+        # The original charge remains releasable with proof controls after all
+        # refused observations.
+        seal = ledger.seal(owner)
+        self.assert_error(
+            "RELEASE_PROOF_FAILED",
+            ledger.release,
+            owner,
+            seal,
+            RejectVerifier(),
+        )
+        self.assertEqual(self.all_row_counts(ledger), baseline_counts)
+        ledger.release(owner, seal, AcceptVerifier())
+        self.assertEqual(
+            self.all_row_counts(ledger),
+            {
+                "owners": 0,
+                "charges": 0,
+                "owner_aliases": 0,
+                "competing_charges": 0,
+                "child_portions": 0,
+            },
+        )
+
+    def test_r5f1_mount_observation_work_bounds(self) -> None:
+        present = {
+            f"{ROOT_CGROUP}/memory.max": "1000",
+            f"{ROOT_CGROUP}/memory.current": "0",
+        }
+        dirs = []
+        for index in range(3):
+            directory = self.base / f"r5-work-{index}"
+            directory.mkdir(mode=0o700)
+            dirs.append(directory)
+        plan = make_plan(
+            [
+                replace(item, backing_path=str(dirs[index % 3]))
+                for index, item in enumerate(default_allocations())
+            ],
+            [
+                replace(item, backing_path=str(dirs[2]))
+                for item in default_competing()
+            ],
+            target=b.TargetScope("r5-work", ("/",)),
+        )
+        summary = b.validate_plan(plan)
+        path_count = 3
+        with self.controlled_real_host(
+            cgroup_files=present,
+            host_mem=1000,
+            disk_bytes=1000,
+            physical_mountinfo=True,
+        ) as (reader, calls):
+            observed = reader.observe(summary, ())
+            self.assertEqual(len(observed.paths), path_count)
+            self.assertTrue(all(item.failure is None for item in observed.paths))
+            self.assertEqual(calls["mountinfo"], 2)
+            self.assertEqual(calls["fdinfo"], 2 * path_count)
+            self.assertEqual(calls["fdinfo_opens"], 2 * path_count)
+            self.assertEqual(calls["fdinfo_closes"], 2 * path_count)
+            self.assertEqual(calls["fstatvfs"], path_count)
+            self.assertEqual(calls["directory_lookups"], 2 * path_count)
+            self.assertEqual(calls["directory_opens"], 2 * path_count)
+            self.assertEqual(calls["directory_closes"], 2 * path_count)
+            self.assertEqual(observed.cgroups[0].true_root_verified, False)
+
+        missing_dir = self.base / "r5-work-missing"
+        absent_plan = make_plan(
+            [
+                replace(item, backing_path=str(missing_dir))
+                for item in default_allocations()
+            ],
+            [
+                replace(item, backing_path=str(missing_dir))
+                for item in default_competing()
+            ],
+            target=b.TargetScope("r5-work-absent", ("/",)),
+        )
+        with self.controlled_real_host(
+            cgroup_files=present,
+            host_mem=1000,
+            disk_bytes=1000,
+            physical_mountinfo=True,
+        ) as (reader, calls):
+            observed = reader.observe(b.validate_plan(absent_plan), ())
+            self.assertEqual(
+                [item.failure for item in observed.paths], ["absent"]
+            )
+            self.assertEqual(calls["mountinfo"], 2)
+            self.assertEqual(calls["fdinfo"], 0)
+            self.assertEqual(calls["directory_lookups"], 0)
+            self.assertEqual(calls["fstatvfs"], 0)
+
+        # Absent root memory files add exactly one root-proof mountinfo scan.
+        with self.controlled_real_host(
+            cgroup_files={},
+            host_mem=1000,
+            disk_bytes=1000,
+            physical_mountinfo=True,
+        ) as (reader, calls):
+            observed = reader.observe(summary, ())
+            self.assertTrue(observed.cgroups[0].true_root_verified)
+            self.assertEqual(calls["mountinfo"], 3)
+            self.assertEqual(calls["lstat"], 2)
+            self.assertEqual(calls["fdinfo"], 2 * path_count)
+            self.assertEqual(calls["fstatvfs"], path_count)
+
+        coord = self.new_coord("r5-work-coord")
+        with self.controlled_real_host(
+            cgroup_files=present,
+            host_mem=1000,
+            disk_bytes=1000,
+            physical_mountinfo=True,
+        ) as (reader, calls):
+            ledger = b.FixtureBudgetLedger.bootstrap(coord, reader=reader)
+            self.assertEqual(calls["mountinfo"], 1)
+            self.assertEqual(calls["fdinfo"], 1)
+            self.assertEqual(calls["directory_lookups"], 1)
+            self.assertEqual(calls["fstatvfs"], 0)
+            self.assertEqual(calls["directory_opens"], calls["directory_closes"])
+            reopened = b.FixtureBudgetLedger(coord, reader=reader)
+            self.assertIsNotNone(reopened.database_path)
+            self.assertEqual(calls["mountinfo"], 2)
+            self.assertEqual(calls["fdinfo"], 2)
+            self.assertEqual(calls["directory_lookups"], 2)
+            self.assertEqual(calls["fstatvfs"], 0)
+            self.assertEqual(calls["directory_opens"], calls["directory_closes"])
+
+            owner = reopened.admit(plan)
+            after_admit = {
+                key: calls[key]
+                for key in (
+                    "mountinfo",
+                    "fdinfo",
+                    "fstatvfs",
+                    "directory_lookups",
+                )
+            }
+            identities = {
+                str(directory): b.FilesystemIdentity(
+                    str(directory),
+                    os.stat(directory).st_dev,
+                    10 + index,
+                    "/",
+                    index + 1,
+                )
+                for index, directory in enumerate(dirs)
+            }
+            envelope = b.calculate_envelope(summary, identities)
+            self.assertEqual(envelope.fixture_total_bytes, 100)
+            self.assertEqual(
+                {
+                    key: calls[key]
+                    for key in (
+                        "mountinfo",
+                        "fdinfo",
+                        "fstatvfs",
+                        "directory_lookups",
+                    )
+                },
+                after_admit,
+            )
+            reopened.subreserve(
+                owner,
+                caller_key="r5-work-child",
+                portions=(
+                    b.FixturePortion(
+                        "setup", "setup-volume", str(dirs[0]), 1
+                    ),
+                ),
+                memory_bytes=1,
+            )
+            self.assertEqual(
+                {
+                    key: calls[key]
+                    for key in (
+                        "mountinfo",
+                        "fdinfo",
+                        "fstatvfs",
+                        "directory_lookups",
+                    )
+                },
+                after_admit,
+            )
+            self.assertEqual(calls["directory_opens"], calls["directory_closes"])
+            self.assertEqual(calls["fdinfo_opens"], calls["fdinfo_closes"])
 
 
 if __name__ == "__main__":

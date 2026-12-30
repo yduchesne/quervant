@@ -61,10 +61,6 @@ quervant-test-support/
 
 Keep test-only fakes, helpers, and `mockall` out of release runtime dependencies. Production-quality `MemoryDirectory` is an intentional exception when part of the supported Directory API.
 
-<<<<<<< HEAD
-<<<<<<< HEAD
-<<<<<<< HEAD
-<<<<<<< HEAD
 ## Domain-oriented normalization and fuzzy-search acceptance (v0.1, PR 4 / PR 8)
 
 Domain functionality is optional and schema-configurable. The following are **feature acceptance** requirements once their owning PR is implemented; this documentation-only change does not claim that the tests or features exist today.
@@ -1601,6 +1597,73 @@ PASS; an exact allowlisted repository panic location may classify as
 exit remains `UNKNOWN` unless an independent prerequisite failure establishes
 `ENVIRONMENT_FAILURE`.
 
+## Publication failure diagnostics
+
+Start with the failed check’s `result.json` and `cases.json`. The RustFS
+and etcd runners also try to create `diagnostics.json` in that private
+directory for failed Cargo tests. Exact tests use the selected identity.
+Broad targets require a single observed failing case. Conflicting case
+identities prevent attribution. The combined publication
+runner validates the report against the single failed child case before
+copying it out of the temporary fixture and emitting a bounded summary on
+stderr. This makes the original observations available to the planner in a
+normal Codegrinder run. Standalone runs keep the summary on stderr and clean
+up private temporary files. No additional probe or rerun is needed to collect
+these observations.
+
+Version 1 records the selected case, **Cargo** exit code (which can differ
+from the classified runner exit), elapsed seconds and available memory,
+disk and inode snapshots where available. Resource numbers are sampled at
+failure and cannot establish peak consumption or rule out an earlier outage.
+
+Read `observations.failure` first. The shared filter observes the live
+libtest stream for every test family, including cases without custom
+instrumentation. It retains only bounded categories and coordinates.
+
+- `kind` distinguishes assertions, failed unwraps and other panics.
+  `no_panic` means no panic header was observed. `multiple_panics` omits
+  location and value attribution. `process` can identify a compile error
+  or a signal reported by Cargo. A signal alone cannot establish its cause.
+- When present, inspect `source` at `line` and `column` in the failed
+  candidate. The filter handles crate-local Rust `#[path]` module names.
+  It reduces a single run of parent components within the crate and checks
+  both the source directory and destination file without following symlinks.
+  Absolute, escaping or unresolved module paths cannot supply a location.
+- `left`, `right` and `variant` provide allowlisted discriminants when
+  recognized. Numbers are reduced to zero or nonzero. Unrecognized
+  comparison values become `other`. Inspect the assertion for the meaning
+  of each operand. The filter never copies the message or Debug payload.
+
+The normal exact-test classifier still needs a matching failed case and a
+unique safe panic location. Diagnostic fields grant no permission to
+classify, skip, retry or pass a check. A broad target failure stays
+unclassified even when the report contains a panic location. Existing
+test-specific observations supplement the generic evidence.
+
+| Observation | How to interpret it |
+| --- | --- |
+| `probe` | Distinguishes the initial empty writer wait from recovery after restoring control traffic. Compare the last actual response with the last call error, domain and gRPC codes. Only a call error increments `errors`. A successful unavailable reply increments `unavailable`. |
+| `transport` | Lookup, RPC, connect and control proxy byte deltas during the wait, plus final cached channels and free permits. A null byte count means no proxy was attached. |
+| `service`, `host`, `writer`, `child` | After the R06 deadline, read-only child snapshots share two seconds. Check admission, cleanup, dispatch, reconciliation and installed writer state. Missing replies have a fixed reason. These observations can lag the failed probe. |
+| `host_exit`, `activation` | On failed host shutdown, inspect the exit code or signal, forced termination flag, stderr capture status and first allowlisted marker. R5 distinguishes error cleanup at gate arrival or completion from shutdown after revocation assertions passed. |
+| `prepare` | Identifies the test document stage and typed commit error, including storage operation and I/O category where available. |
+| `bootstrap`, `lease`, `shutdown` | Last slow-bootstrap checkpoint, observed lease TTLs and whether the dirty child exited successfully and stderr collection completed. |
+
+These are untrusted troubleshooting hints. The test-only writer sends
+bounded records to an isolated private file for each invocation. The runner
+discards successful-case observations and validates field names, bounded
+integers and fixed tokens before persistence and again on relay. The optional
+report uses the same private single-link, no-replace installation as the
+result and is limited to 16 KiB. Missing or rejected diagnostics cannot
+change an outcome. Raw errors, credentials, host paths, service frames, object
+keys and panic bodies stay out of the report. A killed runner or a failure
+before a test starts may leave no observations.
+
+Use the exact phase and error class to investigate the first failing
+operation. Check whether the affected code is in scope before proposing a
+repair. Preserve the original assertions, deadlines and complete verification
+roster. A later successful replay cannot explain the earlier failure.
+
 ## D05-H2 read-only activation evidence and runner selection
 
 D05-H2 adds a crate-private, read-only activation-evidence evaluator in
@@ -1839,6 +1902,38 @@ Non-root paths, partial or malformed root files, permission or other I/O
 errors, unreadable, ambiguous or changed proof, and unverified observations
 still refuse as `UNKNOWN_CGROUP` without reservation rows. The proof is scanned
 at most once for `/` per observation and never once per child cgroup.
+
+Backing and coordination mount selection uses the visible filesystem of the
+opened directory rather than mountinfo text order. Each mountinfo snapshot
+rejects duplicate mount IDs and indexes complete validated records by their
+positive mount ID. For a canonical resolved directory path, the probe opens it
+with Linux `O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW`, reads that
+descriptor's own `/proc/self/fdinfo/<fd>` with a 4096-byte limit plus one
+overflow byte, and requires exactly one newline-terminated positive
+ASCII-decimal `mnt_id` field. The selected snapshot record must contain the
+resolved path at a path-component boundary and its major:minor device must
+match the opened directory's `fstat` device, which must be a directory. The
+first backing snapshot obtains available blocks and fragment size through
+`fstatvfs` on the same descriptor, and both the directory and fdinfo
+descriptors are closed on success and every failure path. Stacked mounts at
+one mountpoint therefore resolve to the record named by the opened directory's
+mount ID: a covered trusted record cannot admit a visible overlay or remote
+filesystem, and a covered untrusted record cannot override a visible trusted
+record. Missing, duplicated, oversized, malformed, unreadable, duplicate-ID,
+device-mismatched, path-inconsistent or otherwise unavailable evidence fails
+closed as `MOUNT_UNREADABLE` for backing admission and as
+`LEDGER_FS_UNTRUSTED` for coordination validation/bootstrap before any anchor
+or database file is created. Overlay, unbound remote, unknown and changed
+before/after or outstanding identities keep their existing
+`UNRESOLVED_OVERLAY`, `EXTERNAL_BOUND_REQUIRED`, `UNKNOWN_CAPACITY` and
+`IDENTITY_CHANGED` refusals without reservation rows. Because Linux may reuse a
+mount ID after unmount, each admission still takes two fresh snapshots and
+compares all observed identities rather than caching a mount ID; bootstrap and
+ordinary constructor validation each take one fresh snapshot for the
+coordination directory, and the root cgroup proof retains its separate strict
+single-mountpoint scan. This selection requires Linux `/proc/self/mountinfo`
+and `/proc/self/fdinfo`; absence or inconsistency fails closed with no textual
+or prefix-only fallback.
 
 Admission requires a caller-supplied, canonical, owned, non-symlink private
 coordination directory (no group/other access) on a trusted local filesystem;

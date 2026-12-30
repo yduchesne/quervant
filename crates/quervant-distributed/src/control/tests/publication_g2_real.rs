@@ -854,7 +854,14 @@ impl RealRig {
         .await
         .expect("open external writer");
         writer.insert(document).expect("insert");
-        let prepared = match writer.prepare_commit().await.expect("prepare commit") {
+        let outcome = writer
+            .prepare_commit()
+            .await
+            .inspect_err(|error| {
+                crate::test_diagnostics::record(crate::test_diagnostics::prepare(&key, error));
+            })
+            .expect("prepare commit");
+        let prepared = match outcome {
             PreparationOutcome::Prepared(prepared) => prepared,
             PreparationOutcome::NoChange => panic!("preparation must advance"),
         };

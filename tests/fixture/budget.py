@@ -743,43 +743,170 @@ def _iter_mountinfo(handle: Any) -> Iterator[_MountRecord]:
         )
 
 
-def _mount_entries() -> list[tuple[int, str, str]]:
-    entries: list[tuple[int, str, str]] = []
+def _mount_entries() -> dict[int, _MountRecord]:
+    records: dict[int, _MountRecord] = {}
     with open("/proc/self/mountinfo", encoding="utf-8") as handle:
         for record in _iter_mountinfo(handle):
-            entries.append((record.mount_id, record.mount_point, record.fstype))
-    return entries
+            if record.mount_id in records:
+                raise ValueError("mountinfo has duplicate mount id")
+            records[record.mount_id] = record
+    return records
 
 
-def _find_mount(
-    entries: Sequence[tuple[int, str, str]], real_path: str
-) -> tuple[int, str, str] | None:
-    best: tuple[int, str, str] | None = None
-    best_length = -1
-    for entry in entries:
-        mount_point = entry[1]
-        if mount_point == "/":
-            matches = real_path.startswith("/")
-        else:
-            matches = real_path == mount_point or real_path.startswith(
-                mount_point.rstrip("/") + "/"
-            )
-        if matches and len(mount_point) > best_length:
-            best = entry
-            best_length = len(mount_point)
-    return best
+def _mount_contains_path(mount_point: str, real_path: str) -> bool:
+    if mount_point == "/":
+        return real_path.startswith("/")
+    prefix = mount_point.rstrip("/")
+    if not prefix:
+        return real_path.startswith("/")
+    return real_path == prefix or real_path.startswith(prefix + "/")
+
+
+def _read_fd_mount_id(fd: int) -> int | None:
+    """Read exactly one bounded newline-terminated mnt_id field for fd."""
+
+    try:
+        chunks: list[bytes] = []
+        total = 0
+        with open(f"/proc/self/fdinfo/{fd}", "rb") as handle:
+            while True:
+                chunk = handle.read(4097 - total)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > 4096:
+                    return None
+                chunks.append(chunk)
+        data = b"".join(chunks)
+    except OSError:
+        return None
+    try:
+        text = data.decode("ascii")
+    except UnicodeDecodeError:
+        return None
+    found: list[int] = []
+    for raw_line in text.splitlines(keepends=True):
+        has_newline = raw_line.endswith("\n")
+        line = raw_line[:-1] if has_newline else raw_line
+        if not line.startswith("mnt_id"):
+            continue
+        if not line.startswith("mnt_id:") or not has_newline:
+            return None
+        value = line[len("mnt_id:"):].lstrip(" \t")
+        if not value or not value.isascii() or not value.isdigit():
+            return None
+        number = int(value, 10)
+        if number <= 0 or number > U64_MAX:
+            return None
+        found.append(number)
+    if len(found) != 1:
+        return None
+    return found[0]
+
+
+@dataclass(frozen=True, slots=True)
+class _DirectoryMount:
+    record: _MountRecord
+    device: int
+    inode: int
+    blocks_available: int | None = None
+    block_size: int | None = None
+    blocks_error: bool = False
+
+
+def _observe_directory_mount(
+    real_path: str,
+    entries: Mapping[int, _MountRecord],
+    *,
+    measure_blocks: bool,
+) -> _DirectoryMount | None:
+    """Open a resolved directory and select its visible mount by fdinfo mnt_id."""
+
+    if (
+        not isinstance(real_path, str)
+        or not real_path
+        or "\x00" in real_path
+        or not posixpath.isabs(real_path)
+    ):
+        return None
+    try:
+        fd = os.open(
+            real_path,
+            os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW,
+        )
+    except OSError:
+        return None
+    try:
+        try:
+            info = os.fstat(fd)
+        except OSError:
+            return None
+        if not stat.S_ISDIR(info.st_mode):
+            return None
+        mount_id = _read_fd_mount_id(fd)
+        if mount_id is None:
+            return None
+        record = entries.get(mount_id)
+        if record is None:
+            return None
+        if not _mount_contains_path(record.mount_point, real_path):
+            return None
+        try:
+            expected_device = os.makedev(record.device_major, record.device_minor)
+        except (OverflowError, ValueError):
+            return None
+        if expected_device != info.st_dev:
+            return None
+        blocks_available: int | None = None
+        block_size: int | None = None
+        blocks_error = False
+        if measure_blocks:
+            try:
+                stats = os.fstatvfs(fd)
+                blocks_available = int(stats.f_bavail)
+                block_size = int(stats.f_frsize)
+            except (OSError, OverflowError, TypeError, ValueError):
+                blocks_error = True
+        return _DirectoryMount(
+            record=record,
+            device=info.st_dev,
+            inode=info.st_ino,
+            blocks_available=blocks_available,
+            block_size=block_size,
+            blocks_error=blocks_error,
+        )
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def _identity_from_mount(
+    real_path: str, observed: _DirectoryMount
+) -> FilesystemIdentity:
+    record = observed.record
+    return FilesystemIdentity(
+        real_path=real_path,
+        device=observed.device,
+        mount_id=record.mount_id,
+        mount_point=record.mount_point,
+        inode=observed.inode,
+    )
 
 
 def _path_fstype(path: Path) -> str | None:
     try:
         entries = _mount_entries()
-    except (OSError, ValueError):
+        real_path = os.path.realpath(path)
+        observed = _observe_directory_mount(
+            real_path, entries, measure_blocks=False
+        )
+    except (OSError, OverflowError, ValueError):
         return None
-    real_path = os.path.realpath(path)
-    match = _find_mount(entries, real_path)
-    if match is None:
+    if observed is None:
         return None
-    return match[2]
+    return observed.record.fstype
 
 
 def _cgroup_root_identity(path: Path) -> tuple[int, int, int] | None:
@@ -862,32 +989,21 @@ class RealHostReader:
         )
 
     def _identity(
-        self, real_path: str, entries: Sequence[tuple[int, str, str]]
+        self, real_path: str, entries: Mapping[int, _MountRecord]
     ) -> FilesystemIdentity | None:
-        try:
-            info = os.stat(real_path)
-        except OSError:
-            return None
-        if not stat.S_ISDIR(info.st_mode):
-            return None
-        match = _find_mount(entries, real_path)
-        if match is None:
-            return None
-        mount_id, mount_point, _fstype = match
-        return FilesystemIdentity(
-            real_path=real_path,
-            device=info.st_dev,
-            mount_id=mount_id,
-            mount_point=mount_point,
-            inode=info.st_ino,
+        observed = _observe_directory_mount(
+            real_path, entries, measure_blocks=False
         )
+        if observed is None:
+            return None
+        return _identity_from_mount(real_path, observed)
 
     def _observe_paths(self, paths: Sequence[str]) -> list[PathObservation]:
         try:
             before_entries = _mount_entries()
             mount_error = False
-        except (OSError, ValueError):
-            before_entries = []
+        except (OSError, OverflowError, ValueError):
+            before_entries = {}
             mount_error = True
         preliminary: list[
             tuple[
@@ -906,23 +1022,32 @@ class RealHostReader:
                 preliminary.append((path, None, None, None, "unreadable_mount"))
                 continue
             first_real = os.path.realpath(path)
-            before = self._identity(first_real, before_entries)
-            if before is None:
+            observed_before = _observe_directory_mount(
+                first_real, before_entries, measure_blocks=True
+            )
+            if observed_before is None:
                 preliminary.append((path, None, None, None, "unreadable_mount"))
                 continue
-            try:
-                stats = os.statvfs(first_real)
-            except OSError:
+            before = _identity_from_mount(first_real, observed_before)
+            if observed_before.blocks_error:
                 preliminary.append((path, before, None, None, "unreadable_mount"))
                 continue
             preliminary.append(
-                (path, before, int(stats.f_bavail), int(stats.f_frsize), None)
+                (
+                    path,
+                    before,
+                    observed_before.blocks_available,
+                    observed_before.block_size,
+                    None,
+                )
             )
+        # Release the first snapshot index before building the second one.
+        del before_entries
         try:
             after_entries = _mount_entries()
             after_error = False
-        except (OSError, ValueError):
-            after_entries = []
+        except (OSError, OverflowError, ValueError):
+            after_entries = {}
             after_error = True
         observations: list[PathObservation] = []
         for path, before, blocks, block_size, failure in preliminary:
@@ -938,8 +1063,19 @@ class RealHostReader:
                     )
                 )
                 continue
-            after = self._identity(os.path.realpath(path), after_entries)
-            if after is None or before != after:
+            after_real = os.path.realpath(path)
+            observed_after = _observe_directory_mount(
+                after_real, after_entries, measure_blocks=False
+            )
+            if observed_after is None:
+                observations.append(
+                    PathObservation(
+                        path, before, None, blocks, block_size, "unreadable_mount"
+                    )
+                )
+                continue
+            after = _identity_from_mount(after_real, observed_after)
+            if before != after:
                 observations.append(
                     PathObservation(
                         path,
@@ -951,15 +1087,7 @@ class RealHostReader:
                     )
                 )
                 continue
-            mount = _find_mount(after_entries, after.real_path)
-            if mount is None:
-                observations.append(
-                    PathObservation(
-                        path, before, after, blocks, block_size, "unreadable_mount"
-                    )
-                )
-                continue
-            fstype = mount[2]
+            fstype = observed_after.record.fstype
             if fstype == "overlay":
                 failure = "unresolved_overlay"
             elif fstype in REJECTED_FSTYPES:
@@ -1645,9 +1773,18 @@ class FixtureBudgetLedger:
             raise AdmissionError("INVALID_TIMEOUT", "busy timeout must be an integer")
         if busy_timeout_ms <= 0 or busy_timeout_ms > 600_000:
             raise AdmissionError("INVALID_TIMEOUT", "busy timeout must be finite and positive")
-        self._directory = _validate_coordination_dir(coordination_dir)
-        self._db_path = self._directory / LEDGER_FILENAME
-        self._anchor_path = self._directory / LEDGER_ANCHOR_FILENAME
+        directory = _validate_coordination_dir(coordination_dir)
+        self._initialize_validated(directory, reader, busy_timeout_ms)
+
+    def _initialize_validated(
+        self,
+        directory: Path,
+        reader: HostReader | None,
+        busy_timeout_ms: int,
+    ) -> None:
+        self._directory = directory
+        self._db_path = directory / LEDGER_FILENAME
+        self._anchor_path = directory / LEDGER_ANCHOR_FILENAME
         self._reader = reader if reader is not None else RealHostReader()
         self._busy_timeout_ms = busy_timeout_ms
         anchor = _read_anchor_file(self._anchor_path)
@@ -1771,7 +1908,9 @@ class FixtureBudgetLedger:
             raise AdmissionError(
                 "LEDGER_DATABASE_INVALID", "coordination anchor cannot be finalized"
             ) from None
-        return cls(directory, reader=reader, busy_timeout_ms=busy_timeout_ms)
+        ledger = cls.__new__(cls)
+        ledger._initialize_validated(directory, reader, busy_timeout_ms)
+        return ledger
 
     @property
     def database_path(self) -> Path:

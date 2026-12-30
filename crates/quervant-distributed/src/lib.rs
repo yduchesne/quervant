@@ -115,6 +115,8 @@ mod local;
 pub mod publication;
 pub mod rpc;
 pub mod service;
+#[cfg(test)]
+mod test_diagnostics;
 
 /// Returns the underlying core crate's project identifier.
 #[must_use]

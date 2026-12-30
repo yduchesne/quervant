@@ -19,6 +19,8 @@ import stat
 import sys
 from pathlib import Path
 
+from rust_diagnostics import Failure, compiler_source
+
 MAX_RESULT_BYTES = 16384
 MAX_CASES = 512
 MAX_CASE_FILE_BYTES = 65536
@@ -175,9 +177,9 @@ def build_result(outcome: str, exit_code: int, reason_code: str) -> dict[str, ob
 
 
 def _write_bytes_no_replace(dir_fd: int, name: str, data: bytes) -> None:
-    if name not in ("result.json", "cases.json"):
+    if name not in ("result.json", "cases.json", "failure.json", "diagnostics.json"):
         raise ArtifactError("unsupported artifact name")
-    max_bytes = MAX_RESULT_BYTES if name == "result.json" else MAX_CASE_FILE_BYTES
+    max_bytes = MAX_CASE_FILE_BYTES if name == "cases.json" else MAX_RESULT_BYTES
     if len(data) > max_bytes:
         raise ArtifactError("artifact exceeds maximum size")
     try:
@@ -265,7 +267,7 @@ def _write_bytes_no_replace(dir_fd: int, name: str, data: bytes) -> None:
 
 
 def _read_private_file(directory: str, name: str, max_bytes: int) -> bytes:
-    if name not in ("result.json", "cases.json"):
+    if name not in ("result.json", "cases.json", "failure.json", "diagnostics.json", "observations.jsonl"):
         raise ArtifactError("unsupported artifact name")
     dir_fd = validate_private_dir(directory)
     try:
@@ -460,7 +462,7 @@ def write_result(
         os.close(dir_fd)
 
 
-def filter_output_stream() -> int:
+def filter_output_stream(failure_dir: str | None = None) -> int:
     """Stream child output, emitting only bounded allowlisted safe lines.
 
     Lines are drained incrementally with bounded per-line memory and a bounded
@@ -471,6 +473,7 @@ def filter_output_stream() -> int:
     stdout = sys.stdout
     emitted = 0
     suppressed = False
+    failure = Failure() if failure_dir else None
 
     def emit(line: str) -> None:
         nonlocal emitted, suppressed
@@ -484,20 +487,28 @@ def filter_output_stream() -> int:
         chunk = stdin.readline(MAX_STREAM_LINE + 2)
         if not chunk:
             break
-        if not chunk.endswith(b"\n") and len(chunk) >= MAX_STREAM_LINE + 2:
+        # Inspect a bounded prefix of long Debug messages for fixed categories.
+        # Only a complete ASCII line may reach the proof stream.
+        overflow = not chunk.endswith(b"\n") and len(chunk) >= MAX_STREAM_LINE + 2
+        if overflow:
             while True:
                 tail = stdin.readline(4096)
                 if not tail or tail.endswith(b"\n"):
                     break
-            continue
         raw = chunk.rstrip(b"\r\n")
-        if len(raw) > MAX_STREAM_LINE:
+        complete = not overflow and len(raw) <= MAX_STREAM_LINE and raw.isascii()
+        line = raw[:MAX_STREAM_LINE].decode("ascii", errors="replace")
+        case_match = STREAM_CASE_RE.fullmatch(line) if complete else None
+        panic = PANIC_LOCATION_RE.fullmatch(line) if complete else None
+        location = None
+        if panic and len(panic[1]) <= MAX_SOURCE and int(panic[2]) and int(panic[3]):
+            source = compiler_source(panic[1])
+            if source:
+                location = (source, panic[2], panic[3])
+        if failure is not None:
+            failure.observe(line, location, case_match)
+        if not complete:
             continue
-        try:
-            line = raw.decode("ascii")
-        except UnicodeDecodeError:
-            continue
-        case_match = STREAM_CASE_RE.fullmatch(line)
         if case_match is not None:
             emit(f"test {case_match.group(1)} ... {case_match.group(2)}")
             continue
@@ -514,22 +525,22 @@ def filter_output_stream() -> int:
                 f"{result_match.group(5)} measured; {result_match.group(6)} filtered out"
             )
             continue
-        panic_match = PANIC_LOCATION_RE.fullmatch(line)
-        if panic_match is not None:
-            path = panic_match.group(1)
-            if (
-                len(path) <= MAX_SOURCE
-                and all(
-                    part not in ("", ".", "..") for part in path.split("/")
-                )
-            ):
-                emit(
-                    "panic-location "
-                    f"{path}:{panic_match.group(2)}:{panic_match.group(3)}"
-                )
+        if location:
+            emit("panic-location " + ":".join(location))
     if suppressed:
         stdout.write("output sanitized: additional lines suppressed\n")
     stdout.flush()
+    if failure_dir and failure is not None:
+        try:
+            data = json.dumps(failure.snapshot(), separators=(",", ":")).encode("ascii")
+            fd = validate_private_dir(failure_dir)
+            try:
+                _write_bytes_no_replace(fd, "failure.json", data)
+            finally:
+                os.close(fd)
+        except (ArtifactError, OSError):
+            # An unavailable optional diagnostic must not break the proof filter.
+            pass
     return 0
 
 
@@ -538,7 +549,7 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     sub = parser.add_subparsers(dest="command", required=True)
     validate = sub.add_parser("validate-dir")
     validate.add_argument("directory")
-    sub.add_parser("filter-output")
+    sub.add_parser("filter-output").add_argument("--failure-dir")
     read_result_parser = sub.add_parser("read-result")
     read_result_parser.add_argument("--dir", required=True)
     emit_cases_parser = sub.add_parser("emit-cases")
@@ -562,7 +573,7 @@ def main(argv: list[str] | None = None) -> int:
             os.close(fd)
             return 0
         if args.command == "filter-output":
-            return filter_output_stream()
+            return filter_output_stream(args.failure_dir)
         if args.command == "read-result":
             result = read_result(args.dir)
             print(
