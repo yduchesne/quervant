@@ -13,6 +13,7 @@ fits its measured runtime peak.
 
 from __future__ import annotations
 
+import json
 import os
 import posixpath
 import secrets
@@ -22,11 +23,13 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
+from urllib.parse import quote
 
 U64_MAX = (1 << 64) - 1
 FIXTURE_CAP_BYTES = 20_000_000_000
 LEDGER_FILENAME = "budget-ledger.sqlite3"
-LEDGER_SCHEMA_VERSION = "1"
+LEDGER_ANCHOR_FILENAME = "budget-ledger.anchor"
+LEDGER_SCHEMA_VERSION = "2"
 
 SETUP = "setup"
 ETCD_MEMBERS = "etcd_members"
@@ -163,6 +166,16 @@ def _cgroup_ancestors(path: str) -> tuple[str, ...]:
     return tuple(result)
 
 
+def _encode_u64(value: int, label: str = "value") -> bytes:
+    return _u64(value, label).to_bytes(8, "big")
+
+
+def _decode_u64(value: Any, label: str) -> int:
+    if not isinstance(value, bytes) or len(value) != 8:
+        raise AdmissionError("LEDGER_CORRUPT", f"{label} is not canonical u64")
+    return int.from_bytes(value, "big", signed=False)
+
+
 @dataclass(frozen=True)
 class Allocation:
     """One named fixture allocation limit and its backing host directory."""
@@ -183,6 +196,16 @@ class CompetingReservation:
     reservation_id: str
     bytes: int
     backing_path: str
+
+
+@dataclass(frozen=True)
+class FixturePortion:
+    """One named fixture allocation portion delegated to a child caller."""
+
+    allocation_id: str
+    identity: str
+    backing_path: str
+    bytes: int
 
 
 @dataclass(frozen=True)
@@ -209,9 +232,15 @@ class FixturePlan:
 
 @dataclass(frozen=True)
 class PlanSummary:
-    """Validated, deduplicated plan independent of host observations."""
+    """Validated plan independent of host observations.
+
+    ``allocations`` holds one unique allocation per ID for the cap sum while
+    ``allocation_references`` retains every validated reference path so aliases
+    can be proven without charging the allocation more than once.
+    """
 
     allocations: tuple[Allocation, ...]
+    allocation_references: tuple[Allocation, ...]
     competing_storage: tuple[CompetingReservation, ...]
     category_bytes: Mapping[str, int]
     fixture_total_bytes: int
@@ -257,6 +286,7 @@ def validate_plan(plan: FixturePlan) -> PlanSummary:
         raise AdmissionError("INVALID_PLAN", "competing_storage must be a sequence")
 
     unique: list[Allocation] = []
+    references: list[Allocation] = []
     seen_ids: dict[str, Allocation] = {}
     for raw in plan.allocations:
         if not isinstance(raw, Allocation):
@@ -282,13 +312,13 @@ def validate_plan(plan: FixturePlan) -> PlanSummary:
             backing_path=backing_path,
             no_writer_reason=reason,
         )
+        references.append(normalized)
         previous = seen_ids.get(allocation_id)
         if previous is not None:
             if (
                 previous.category != normalized.category
                 or previous.identity != normalized.identity
                 or previous.bytes != normalized.bytes
-                or previous.backing_path != normalized.backing_path
                 or previous.no_writer_reason != normalized.no_writer_reason
             ):
                 raise AdmissionError(
@@ -411,6 +441,7 @@ def validate_plan(plan: FixturePlan) -> PlanSummary:
 
     return PlanSummary(
         allocations=tuple(unique),
+        allocation_references=tuple(references),
         competing_storage=tuple(competing),
         category_bytes=dict(category_totals),
         fixture_total_bytes=fixture_total,
@@ -425,6 +456,116 @@ def validate_plan(plan: FixturePlan) -> PlanSummary:
     )
 
 
+@dataclass(frozen=True)
+class FilesystemIdentity:
+    """Observed identity for one host backing directory."""
+
+    real_path: str
+    device: int
+    mount_id: int
+    mount_point: str
+    inode: int
+
+
+@dataclass(frozen=True)
+class ObservedBacking:
+    """Persisted identity of one requested backing path."""
+
+    requested_path: str
+    real_path: str
+    device: int
+    inode: int
+    mount_id: int
+    mount_point: str
+
+
+def _validate_identity_fields(
+    identity: Any, label: str, code: str
+) -> FilesystemIdentity:
+    if not isinstance(identity, FilesystemIdentity):
+        raise AdmissionError(code, f"{label} filesystem identity required")
+    if (
+        not isinstance(identity.real_path, str)
+        or not identity.real_path
+        or "\x00" in identity.real_path
+        or not posixpath.isabs(identity.real_path)
+        or not isinstance(identity.mount_point, str)
+        or not identity.mount_point.startswith("/")
+        or isinstance(identity.device, bool)
+        or not isinstance(identity.device, int)
+        or identity.device < 0
+        or identity.device > U64_MAX
+        or isinstance(identity.inode, bool)
+        or not isinstance(identity.inode, int)
+        or identity.inode < 0
+        or identity.inode > U64_MAX
+        or isinstance(identity.mount_id, bool)
+        or not isinstance(identity.mount_id, int)
+        or identity.mount_id < 0
+        or identity.mount_id > U64_MAX
+    ):
+        raise AdmissionError(code, f"invalid {label} filesystem identity")
+    return identity
+
+
+def _mapping_identity(value: Any, label: str, code: str) -> tuple[Any, Any]:
+    if value is None:
+        raise AdmissionError(code, "filesystem key is unknown")
+    if isinstance(value, FilesystemIdentity):
+        _validate_identity_fields(value, label, code)
+        return value.device, (value.device, value.inode)
+    try:
+        hash(value)
+    except TypeError:
+        raise AdmissionError(code, "filesystem key is invalid") from None
+    return value, None
+
+
+def _resolve_plan_aliases(
+    summary: PlanSummary,
+    identities: Mapping[str, Any],
+    *,
+    code: str = "INVALID_ENVELOPE",
+) -> dict[str, Any]:
+    """Resolve all allocation references, proving same-ID directory aliases."""
+
+    if not isinstance(identities, Mapping):
+        raise AdmissionError("INVALID_ENVELOPE", "filesystem map is required")
+    path_keys: dict[str, Any] = {}
+    allocation_keys: dict[str, Any] = {}
+    allocation_proofs: dict[str, tuple[Any, bool, str]] = {}
+    for reference in summary.allocation_references:
+        path = reference.backing_path
+        if path not in identities:
+            raise AdmissionError(code, f"missing filesystem for {path}")
+        key, proof = _mapping_identity(identities[path], path, code)
+        allocation_id = reference.allocation_id
+        previous = allocation_proofs.get(allocation_id)
+        if previous is None:
+            allocation_proofs[allocation_id] = (proof, proof is not None, path)
+            allocation_keys[allocation_id] = key
+        else:
+            prev_proof, prev_proven, prev_path = previous
+            if proof is not None and prev_proven:
+                if proof != prev_proof:
+                    raise AdmissionError(
+                        "IDENTITY_CHANGED",
+                        f"allocation {allocation_id} references different directories",
+                    )
+            elif path != prev_path:
+                raise AdmissionError(
+                    "IDENTITY_CHANGED",
+                    f"allocation {allocation_id} alias lacks directory identity proof",
+                )
+            elif key != allocation_keys[allocation_id]:
+                raise AdmissionError(
+                    "IDENTITY_CHANGED",
+                    f"allocation {allocation_id} alias changed filesystem",
+                )
+        path_keys[path] = key
+    return path_keys
+
+
 def calculate_envelope(
     plan: FixturePlan | PlanSummary,
     filesystems: Mapping[str, Any],
@@ -434,29 +575,21 @@ def calculate_envelope(
     summary = plan if isinstance(plan, PlanSummary) else validate_plan(plan)
     if not isinstance(filesystems, Mapping):
         raise AdmissionError("INVALID_ENVELOPE", "filesystem map is required")
+    path_keys = _resolve_plan_aliases(summary, filesystems)
     per_filesystem: dict[Any, int] = {}
     per_filesystem_competing: dict[Any, int] = {}
     for allocation in summary.allocations:
-        try:
-            key = filesystems[allocation.backing_path]
-        except KeyError:
-            raise AdmissionError(
-                "INVALID_ENVELOPE", f"missing filesystem for {allocation.backing_path}"
-            ) from None
-        if key is None:
-            raise AdmissionError("INVALID_ENVELOPE", "filesystem key is unknown")
+        key = path_keys[allocation.backing_path]
         per_filesystem[key] = _checked_add(
             per_filesystem.get(key, 0), allocation.bytes, "filesystem fixture total"
         )
     for reservation in summary.competing_storage:
-        try:
-            key = filesystems[reservation.backing_path]
-        except KeyError:
+        path = reservation.backing_path
+        if path not in filesystems:
             raise AdmissionError(
-                "INVALID_ENVELOPE", f"missing filesystem for {reservation.backing_path}"
-            ) from None
-        if key is None:
-            raise AdmissionError("INVALID_ENVELOPE", "filesystem key is unknown")
+                "INVALID_ENVELOPE", f"missing filesystem for {path}"
+            )
+        key, _proof = _mapping_identity(filesystems[path], path, "INVALID_ENVELOPE")
         per_filesystem_competing[key] = _checked_add(
             per_filesystem_competing.get(key, 0),
             reservation.bytes,
@@ -478,16 +611,6 @@ def calculate_envelope(
         disk_safety_margin_bytes=summary.disk_safety_margin_bytes,
         memory_safety_margin_bytes=summary.memory_safety_margin_bytes,
     )
-
-
-@dataclass(frozen=True)
-class FilesystemIdentity:
-    """Observed identity for one host backing directory."""
-
-    real_path: str
-    device: int
-    mount_id: int
-    mount_point: str
 
 
 @dataclass(frozen=True)
@@ -591,22 +714,28 @@ def _path_fstype(path: Path) -> str | None:
     return match[2]
 
 
+def _plan_requested_paths(summary: PlanSummary) -> list[str]:
+    requested: list[str] = []
+    seen: set[str] = set()
+    for allocation in summary.allocation_references:
+        if allocation.backing_path not in seen:
+            seen.add(allocation.backing_path)
+            requested.append(allocation.backing_path)
+    for reservation in summary.competing_storage:
+        if reservation.backing_path not in seen:
+            seen.add(reservation.backing_path)
+            requested.append(reservation.backing_path)
+    return requested
+
+
 class RealHostReader:
     """Portable host probe using statvfs, /proc/meminfo and cgroup v2 files."""
 
     def observe(
         self, summary: PlanSummary, extra_paths: tuple[str, ...]
     ) -> HostObservation:
-        requested: list[str] = []
-        seen: set[str] = set()
-        for allocation in summary.allocations:
-            if allocation.backing_path not in seen:
-                seen.add(allocation.backing_path)
-                requested.append(allocation.backing_path)
-        for reservation in summary.competing_storage:
-            if reservation.backing_path not in seen:
-                seen.add(reservation.backing_path)
-                requested.append(reservation.backing_path)
+        requested = _plan_requested_paths(summary)
+        seen = set(requested)
         for path in extra_paths:
             if path not in seen:
                 seen.add(path)
@@ -629,6 +758,8 @@ class RealHostReader:
             info = os.stat(real_path)
         except OSError:
             return None
+        if not stat.S_ISDIR(info.st_mode):
+            return None
         match = _find_mount(entries, real_path)
         if match is None:
             return None
@@ -638,6 +769,7 @@ class RealHostReader:
             device=info.st_dev,
             mount_id=mount_id,
             mount_point=mount_point,
+            inode=info.st_ino,
         )
 
     def _observe_paths(self, paths: Sequence[str]) -> list[PathObservation]:
@@ -813,14 +945,15 @@ class ChildReservation:
     root_id: int
     parent_id: int
     capability: str = field(repr=False)
-    allocation_id: str
-    identity: str
-    bytes: int
-    backing_path: str
-    category: str
+    caller_key: str
+    portions: tuple[FixturePortion, ...]
+    memory_bytes: int
 
     def __repr__(self) -> str:
-        return f"ChildReservation(owner_id={self.owner_id}, allocation_id={self.allocation_id!r})"
+        return (
+            "ChildReservation("
+            f"owner_id={self.owner_id}, caller_key={self.caller_key!r})"
+        )
 
 
 @dataclass(frozen=True)
@@ -841,6 +974,29 @@ class OwnedResource:
     bytes: int
     backing_path: str
     no_writer_reason: str | None
+    aliases: tuple[ObservedBacking, ...]
+
+
+@dataclass(frozen=True)
+class CompetingRecord:
+    """One competing storage charge with its originally observed identity."""
+
+    kind: str
+    reservation_id: str
+    bytes: int
+    backing_path: str
+    identity: ObservedBacking
+
+
+@dataclass(frozen=True)
+class ChildPortionRecord:
+    """One named fixture portion inside a child envelope."""
+
+    allocation_id: str
+    category: str
+    identity: str
+    backing_path: str
+    bytes: int
 
 
 @dataclass(frozen=True)
@@ -849,11 +1005,9 @@ class ChildRecord:
 
     owner_id: int
     parent_id: int
-    allocation_id: str
-    identity: str
-    category: str
-    bytes: int
-    backing_path: str
+    caller_key: str
+    portions: tuple[ChildPortionRecord, ...]
+    memory_bytes: int
     state: str
 
 
@@ -864,7 +1018,7 @@ class ReleaseProofContext:
     owner_id: int
     sealed_revision: int
     resources: tuple[OwnedResource, ...]
-    competing: tuple[CompetingReservation, ...]
+    competing: tuple[CompetingRecord, ...]
     children: tuple[ChildRecord, ...]
 
 
@@ -885,18 +1039,18 @@ _SCHEMA_STATEMENTS = (
         capability TEXT NOT NULL UNIQUE,
         state TEXT NOT NULL,
         revision INTEGER NOT NULL,
-        allocation_id TEXT,
-        identity TEXT,
-        category TEXT,
-        bytes INTEGER,
-        backing_path TEXT,
-        no_writer_reason TEXT,
-        fixture_total_bytes INTEGER,
-        memory_demand_bytes INTEGER,
-        sealed_revision INTEGER,
-        released_revision INTEGER
+        caller_key TEXT,
+        fixture_total_bytes BLOB,
+        memory_demand_bytes BLOB NOT NULL,
+        sealed_revision INTEGER
     )
     """,
+    """
+    CREATE UNIQUE INDEX owners_parent_caller
+    ON owners(parent_id, caller_key) WHERE parent_id IS NOT NULL
+    """,
+    "CREATE INDEX owners_root ON owners(root_id)",
+    "CREATE INDEX owners_parent ON owners(parent_id)",
     """
     CREATE TABLE charges (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -904,26 +1058,65 @@ _SCHEMA_STATEMENTS = (
         allocation_id TEXT NOT NULL,
         category TEXT NOT NULL,
         identity TEXT NOT NULL,
-        bytes INTEGER NOT NULL,
+        bytes BLOB NOT NULL,
         backing_path TEXT NOT NULL,
         no_writer_reason TEXT,
         UNIQUE(owner_id, allocation_id)
     )
     """,
     """
+    CREATE TABLE owner_aliases (
+        owner_id INTEGER NOT NULL REFERENCES owners(id),
+        allocation_id TEXT NOT NULL,
+        backing_path TEXT NOT NULL,
+        real_path TEXT NOT NULL,
+        device BLOB NOT NULL,
+        inode BLOB NOT NULL,
+        mount_id BLOB NOT NULL,
+        mount_point TEXT NOT NULL,
+        PRIMARY KEY(owner_id, allocation_id, backing_path)
+    )
+    """,
+    "CREATE INDEX owner_aliases_owner ON owner_aliases(owner_id)",
+    """
     CREATE TABLE competing_charges (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         owner_id INTEGER NOT NULL REFERENCES owners(id),
         kind TEXT NOT NULL,
         reservation_id TEXT NOT NULL,
-        bytes INTEGER NOT NULL,
+        bytes BLOB NOT NULL,
         backing_path TEXT NOT NULL,
+        real_path TEXT NOT NULL,
+        device BLOB NOT NULL,
+        inode BLOB NOT NULL,
+        mount_id BLOB NOT NULL,
+        mount_point TEXT NOT NULL,
         UNIQUE(owner_id, kind),
         UNIQUE(owner_id, reservation_id)
     )
     """,
+    """
+    CREATE TABLE child_portions (
+        owner_id INTEGER NOT NULL REFERENCES owners(id),
+        allocation_id TEXT NOT NULL,
+        category TEXT NOT NULL,
+        identity TEXT NOT NULL,
+        bytes BLOB NOT NULL,
+        backing_path TEXT NOT NULL,
+        PRIMARY KEY(owner_id, allocation_id)
+    )
+    """,
 )
-_EXPECTED_TABLES = frozenset({"meta", "owners", "charges", "competing_charges"})
+_EXPECTED_TABLES = frozenset(
+    {
+        "meta",
+        "owners",
+        "charges",
+        "owner_aliases",
+        "competing_charges",
+        "child_portions",
+    }
+)
 
 _PATH_FAILURE_CODES = {
     "absent": "PATH_ABSENT",
@@ -991,6 +1184,315 @@ def _validate_coordination_dir(directory: str | os.PathLike[str]) -> Path:
     return path
 
 
+@dataclass(frozen=True)
+class _LedgerAnchor:
+    token: str
+    device: int
+    inode: int
+
+
+def _fsync_directory(directory: Path) -> None:
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+    fd = os.open(directory, flags)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _validate_private_regular(path: Path, label: str) -> os.stat_result:
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        raise AdmissionError(
+            "LEDGER_DATABASE_INVALID", f"{label} is missing"
+        ) from None
+    except OSError:
+        raise AdmissionError(
+            "LEDGER_DATABASE_INVALID", f"{label} unavailable"
+        ) from None
+    if (
+        stat.S_ISLNK(info.st_mode)
+        or not stat.S_ISREG(info.st_mode)
+        or info.st_uid != os.geteuid()
+        or info.st_nlink != 1
+        or (info.st_mode & 0o077) != 0
+    ):
+        raise AdmissionError(
+            "LEDGER_DATABASE_INVALID",
+            f"{label} must be a private owned regular file",
+        )
+    return info
+
+
+def _read_anchor_file(path: Path) -> _LedgerAnchor:
+    info = _validate_private_regular(path, "coordination anchor")
+    if info.st_size <= 0 or info.st_size > 4096:
+        raise AdmissionError("LEDGER_CORRUPT", "coordination anchor is malformed")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        raise AdmissionError(
+            "LEDGER_DATABASE_INVALID", "coordination anchor unavailable"
+        ) from None
+    try:
+        try:
+            fd_info = os.fstat(fd)
+        except OSError:
+            raise AdmissionError(
+                "LEDGER_DATABASE_INVALID", "coordination anchor unavailable"
+            ) from None
+        if (
+            stat.S_ISLNK(fd_info.st_mode)
+            or not stat.S_ISREG(fd_info.st_mode)
+            or fd_info.st_uid != os.geteuid()
+            or fd_info.st_nlink != 1
+            or (fd_info.st_mode & 0o077) != 0
+            or (fd_info.st_dev, fd_info.st_ino) != (info.st_dev, info.st_ino)
+        ):
+            raise AdmissionError(
+                "LEDGER_DATABASE_INVALID", "coordination anchor changed"
+            )
+        chunks: list[bytes] = []
+        total = 0
+        try:
+            while True:
+                chunk = os.read(fd, 4097 - total)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > 4096:
+                    raise AdmissionError(
+                        "LEDGER_CORRUPT", "coordination anchor is malformed"
+                    )
+                chunks.append(chunk)
+        except OSError:
+            raise AdmissionError(
+                "LEDGER_DATABASE_INVALID", "coordination anchor unavailable"
+            ) from None
+        data = b"".join(chunks)
+    finally:
+        os.close(fd)
+    try:
+        decoded = json.loads(data.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        raise AdmissionError("LEDGER_CORRUPT", "coordination anchor is malformed") from None
+    if not isinstance(decoded, dict) or set(decoded) != {
+        "version",
+        "token",
+        "device",
+        "inode",
+    }:
+        raise AdmissionError("LEDGER_CORRUPT", "coordination anchor is malformed")
+    token = decoded["token"]
+    device = decoded["device"]
+    inode = decoded["inode"]
+    if (
+        decoded["version"] != 1
+        or isinstance(decoded["version"], bool)
+        or not isinstance(token, str)
+        or len(token) != 64
+        or any(character not in "0123456789abcdef" for character in token)
+        or isinstance(device, bool)
+        or not isinstance(device, int)
+        or device < 0
+        or device > U64_MAX
+        or isinstance(inode, bool)
+        or not isinstance(inode, int)
+        or inode < 0
+        or inode > U64_MAX
+    ):
+        raise AdmissionError("LEDGER_CORRUPT", "coordination anchor is malformed")
+    return _LedgerAnchor(token, device, inode)
+
+
+def _write_all(fd: int, payload: bytes) -> None:
+    view = memoryview(payload)
+    while view:
+        written = os.write(fd, view)
+        if written <= 0:
+            raise OSError("short write")
+        view = view[written:]
+
+
+def _write_anchor_file(
+    path: Path,
+    token: str,
+    device: int | None,
+    inode: int | None,
+    *,
+    exclusive: bool,
+) -> None:
+    payload = (
+        json.dumps(
+            {"version": 1, "token": token, "device": device, "inode": inode},
+            separators=(",", ":"),
+        ).encode("utf-8")
+        + b"\n"
+    )
+    flags = os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
+    if exclusive:
+        flags |= os.O_CREAT | os.O_EXCL
+    fd = os.open(path, flags, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        if not exclusive:
+            info = os.fstat(fd)
+            if (
+                not stat.S_ISREG(info.st_mode)
+                or info.st_uid != os.geteuid()
+                or info.st_nlink != 1
+            ):
+                raise OSError("anchor file invalid")
+            os.ftruncate(fd, 0)
+        _write_all(fd, payload)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _connect_sqlite_ready(
+    db_path: Path,
+    busy_timeout_ms: int,
+    expected_identity: tuple[int, int] | None,
+) -> sqlite3.Connection:
+    info = _validate_private_regular(db_path, "coordination database")
+    identity = (info.st_dev, info.st_ino)
+    if expected_identity is not None and identity != expected_identity:
+        raise AdmissionError(
+            "LEDGER_DATABASE_INVALID", "coordination database identity changed"
+        )
+    uri = "file:" + quote(str(db_path), safe="/") + "?mode=rw"
+    try:
+        connection = sqlite3.connect(
+            uri,
+            uri=True,
+            timeout=busy_timeout_ms / 1000.0,
+            isolation_level=None,
+        )
+    except sqlite3.Error as exc:
+        text = str(exc).lower()
+        if isinstance(exc, sqlite3.OperationalError) and "unable to open" in text:
+            raise AdmissionError(
+                "LEDGER_DATABASE_INVALID", "coordination database cannot be opened"
+            ) from None
+        raise _map_sqlite_error(exc) from None
+    try:
+        after = _validate_private_regular(db_path, "coordination database")
+        if (after.st_dev, after.st_ino) != identity:
+            raise AdmissionError(
+                "LEDGER_DATABASE_INVALID", "coordination database changed during open"
+            )
+        connection.execute(f"PRAGMA busy_timeout = {busy_timeout_ms}")
+        connection.execute("PRAGMA synchronous = FULL")
+        connection.execute("PRAGMA foreign_keys = ON")
+    except AdmissionError:
+        connection.close()
+        raise
+    except sqlite3.Error as exc:
+        connection.close()
+        raise _map_sqlite_error(exc) from None
+    return connection
+
+
+@dataclass
+class _OwnerRow:
+    id: int
+    root_id: int | None
+    parent_id: int | None
+    capability: str
+    state: str
+    revision: int
+    caller_key: str | None
+    fixture_total: int | None
+    memory_bytes: int
+    sealed_revision: int | None
+
+
+@dataclass(frozen=True)
+class _ChargeRow:
+    owner_id: int
+    allocation_id: str
+    category: str
+    identity: str
+    bytes: int
+    backing_path: str
+    no_writer_reason: str | None
+
+
+@dataclass(frozen=True)
+class _AliasRow:
+    owner_id: int
+    allocation_id: str
+    backing_path: str
+    real_path: str
+    device: int
+    inode: int
+    mount_id: int
+    mount_point: str
+
+
+@dataclass(frozen=True)
+class _CompetingRow:
+    owner_id: int
+    kind: str
+    reservation_id: str
+    bytes: int
+    backing_path: str
+    real_path: str
+    device: int
+    inode: int
+    mount_id: int
+    mount_point: str
+
+
+@dataclass(frozen=True)
+class _PortionRow:
+    owner_id: int
+    allocation_id: str
+    category: str
+    identity: str
+    bytes: int
+    backing_path: str
+
+
+@dataclass
+class _LedgerState:
+    owners: dict[int, _OwnerRow]
+    charges: dict[int, dict[str, _ChargeRow]]
+    aliases: dict[int, dict[str, dict[str, _AliasRow]]]
+    competing: dict[int, list[_CompetingRow]]
+    portions: dict[int, dict[str, _PortionRow]]
+    child_by_parent_caller: dict[tuple[int, str], int]
+    children_by_parent: dict[int, list[int]]
+    child_fixture_used: dict[tuple[int, str], int]
+    child_memory_used: dict[int, int]
+
+
+def _validate_identity_numbers(
+    real_path: Any,
+    device_value: Any,
+    inode_value: Any,
+    mount_id_value: Any,
+    mount_point: Any,
+    label: str,
+) -> tuple[str, int, int, int, str]:
+    if (
+        not isinstance(real_path, str)
+        or not real_path
+        or "\x00" in real_path
+        or not posixpath.isabs(real_path)
+        or not isinstance(mount_point, str)
+        or not mount_point.startswith("/")
+    ):
+        raise AdmissionError("LEDGER_CORRUPT", f"bad {label} identity path")
+    device = _decode_u64(device_value, f"{label} device")
+    inode = _decode_u64(inode_value, f"{label} inode")
+    mount_id = _decode_u64(mount_id_value, f"{label} mount id")
+    return real_path, device, inode, mount_id, mount_point
+
+
 class FixtureBudgetLedger:
     """Cross-process SQLite reservation ledger and host admission entry point."""
 
@@ -1007,95 +1509,153 @@ class FixtureBudgetLedger:
             raise AdmissionError("INVALID_TIMEOUT", "busy timeout must be finite and positive")
         self._directory = _validate_coordination_dir(coordination_dir)
         self._db_path = self._directory / LEDGER_FILENAME
+        self._anchor_path = self._directory / LEDGER_ANCHOR_FILENAME
         self._reader = reader if reader is not None else RealHostReader()
         self._busy_timeout_ms = busy_timeout_ms
+        anchor = _read_anchor_file(self._anchor_path)
+        self._anchor_token = anchor.token
+        self._anchor_database_identity = (anchor.device, anchor.inode)
         self._initialize_database()
+
+    @classmethod
+    def bootstrap(
+        cls,
+        coordination_dir: str | os.PathLike[str],
+        reader: HostReader | None = None,
+        *,
+        busy_timeout_ms: int = 5000,
+    ) -> FixtureBudgetLedger:
+        """Initialize one brand-new anchored ledger in a private directory."""
+
+        if isinstance(busy_timeout_ms, bool) or not isinstance(busy_timeout_ms, int):
+            raise AdmissionError("INVALID_TIMEOUT", "busy timeout must be an integer")
+        if busy_timeout_ms <= 0 or busy_timeout_ms > 600_000:
+            raise AdmissionError("INVALID_TIMEOUT", "busy timeout must be finite and positive")
+        directory = _validate_coordination_dir(coordination_dir)
+        anchor_path = directory / LEDGER_ANCHOR_FILENAME
+        db_path = directory / LEDGER_FILENAME
+        for path in (anchor_path, db_path):
+            try:
+                os.lstat(path)
+            except FileNotFoundError:
+                continue
+            except OSError:
+                raise AdmissionError(
+                    "LEDGER_DATABASE_INVALID", "coordination path unavailable"
+                ) from None
+            raise AdmissionError(
+                "LEDGER_ALREADY_EXISTS", "coordination ledger is already established"
+            )
+        token = secrets.token_hex(32)
+        try:
+            _write_anchor_file(anchor_path, token, None, None, exclusive=True)
+            _fsync_directory(directory)
+        except FileExistsError:
+            raise AdmissionError(
+                "LEDGER_ALREADY_EXISTS", "coordination ledger is already established"
+            ) from None
+        except OSError:
+            raise AdmissionError(
+                "LEDGER_DATABASE_INVALID", "coordination anchor cannot be created"
+            ) from None
+        try:
+            flags = os.O_RDWR | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(db_path, flags, 0o600)
+            try:
+                os.fchmod(fd, 0o600)
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            _fsync_directory(directory)
+        except FileExistsError:
+            raise AdmissionError(
+                "LEDGER_ALREADY_EXISTS", "coordination ledger is already established"
+            ) from None
+        except OSError:
+            raise AdmissionError(
+                "LEDGER_DATABASE_INVALID", "coordination database cannot be created"
+            ) from None
+        try:
+            db_info = os.lstat(db_path)
+        except OSError:
+            raise AdmissionError(
+                "LEDGER_DATABASE_INVALID", "coordination database unavailable"
+            ) from None
+        db_identity = (db_info.st_dev, db_info.st_ino)
+        connection: sqlite3.Connection | None = None
+        try:
+            connection = _connect_sqlite_ready(db_path, busy_timeout_ms, db_identity)
+            connection.execute("BEGIN IMMEDIATE")
+            for statement in _SCHEMA_STATEMENTS:
+                connection.execute(statement)
+            connection.execute(
+                "INSERT INTO meta(key, value) VALUES('schema_version', ?)",
+                (LEDGER_SCHEMA_VERSION,),
+            )
+            connection.execute(
+                "INSERT INTO meta(key, value) VALUES('anchor_id', ?)",
+                (token,),
+            )
+            connection.execute("COMMIT")
+        except AdmissionError:
+            if connection is not None:
+                try:
+                    connection.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+            raise
+        except sqlite3.Error as exc:
+            if connection is not None:
+                try:
+                    connection.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+            raise _map_sqlite_error(exc) from None
+        except (OverflowError, ValueError, TypeError):
+            if connection is not None:
+                try:
+                    connection.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+            raise AdmissionError(
+                "LEDGER_UNAVAILABLE", "ledger initialization failed"
+            ) from None
+        finally:
+            if connection is not None:
+                connection.close()
+        try:
+            _fsync_directory(directory)
+            _write_anchor_file(
+                anchor_path, token, db_identity[0], db_identity[1], exclusive=False
+            )
+            _fsync_directory(directory)
+        except OSError:
+            raise AdmissionError(
+                "LEDGER_DATABASE_INVALID", "coordination anchor cannot be finalized"
+            ) from None
+        return cls(directory, reader=reader, busy_timeout_ms=busy_timeout_ms)
 
     @property
     def database_path(self) -> Path:
         return self._db_path
 
-    def _validate_database_file(self, *, create: bool) -> None:
-        try:
-            info = os.lstat(self._db_path)
-        except FileNotFoundError:
-            if not create:
-                raise AdmissionError(
-                    "LEDGER_DATABASE_INVALID", "coordination database is missing"
-                ) from None
-            flags = os.O_RDWR | os.O_CREAT | os.O_EXCL
-            if hasattr(os, "O_NOFOLLOW"):
-                flags |= os.O_NOFOLLOW
-            try:
-                fd = os.open(self._db_path, flags, 0o600)
-            except FileExistsError:
-                return self._validate_database_file(create=False)
-            except OSError:
-                raise AdmissionError(
-                    "LEDGER_DATABASE_INVALID", "coordination database cannot be created"
-                ) from None
-            try:
-                os.fchmod(fd, 0o600)
-            finally:
-                os.close(fd)
-            info = os.lstat(self._db_path)
-        except OSError:
-            raise AdmissionError(
-                "LEDGER_DATABASE_INVALID", "coordination database unavailable"
-            ) from None
-        if (
-            stat.S_ISLNK(info.st_mode)
-            or not stat.S_ISREG(info.st_mode)
-            or info.st_uid != os.geteuid()
-            or info.st_nlink != 1
-            or (info.st_mode & 0o077) != 0
-        ):
-            raise AdmissionError(
-                "LEDGER_DATABASE_INVALID",
-                "coordination database must be a private owned regular file",
-            )
-
     def _connect(self) -> sqlite3.Connection:
-        self._validate_database_file(create=False)
-        try:
-            connection = sqlite3.connect(
-                str(self._db_path),
-                timeout=self._busy_timeout_ms / 1000.0,
-                isolation_level=None,
-            )
-        except sqlite3.Error as exc:
-            raise _map_sqlite_error(exc) from None
-        try:
-            connection.execute(f"PRAGMA busy_timeout = {self._busy_timeout_ms}")
-            connection.execute("PRAGMA synchronous = FULL")
-            connection.execute("PRAGMA foreign_keys = ON")
-        except sqlite3.Error as exc:
-            connection.close()
-            raise _map_sqlite_error(exc) from None
-        return connection
+        anchor = _read_anchor_file(self._anchor_path)
+        if (
+            anchor.token != self._anchor_token
+            or (anchor.device, anchor.inode) != self._anchor_database_identity
+        ):
+            raise AdmissionError("LEDGER_CORRUPT", "coordination anchor changed")
+        return _connect_sqlite_ready(
+            self._db_path,
+            self._busy_timeout_ms,
+            self._anchor_database_identity,
+        )
 
     def _initialize_database(self) -> None:
-        self._validate_database_file(create=True)
         connection = self._connect()
         try:
             connection.execute("BEGIN IMMEDIATE")
-            tables = {
-                row[0]
-                for row in connection.execute(
-                    "SELECT name FROM sqlite_master WHERE type = 'table'"
-                )
-            }
-            if not tables:
-                for statement in _SCHEMA_STATEMENTS:
-                    connection.execute(statement)
-                connection.execute(
-                    "INSERT INTO meta(key, value) VALUES('schema_version', ?)",
-                    (LEDGER_SCHEMA_VERSION,),
-                )
-                connection.execute("COMMIT")
-                return
-            if not _EXPECTED_TABLES.issubset(tables):
-                raise AdmissionError("LEDGER_CORRUPT", "ledger schema is incomplete")
             self._validate_ledger_state(connection)
             connection.execute("COMMIT")
         except AdmissionError:
@@ -1110,32 +1670,44 @@ class FixtureBudgetLedger:
             except sqlite3.Error:
                 pass
             raise _map_sqlite_error(exc) from None
+        except (OverflowError, ValueError, TypeError):
+            try:
+                connection.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+            raise AdmissionError("LEDGER_CORRUPT", "ledger metadata unreadable") from None
         finally:
             connection.close()
 
-    def _validate_ledger_state(self, connection: sqlite3.Connection) -> None:
-        try:
-            row = connection.execute(
-                "SELECT value FROM meta WHERE key = 'schema_version'"
-            ).fetchone()
-        except sqlite3.Error as exc:
-            raise _map_sqlite_error(exc) from None
-        if row is None or row[0] != LEDGER_SCHEMA_VERSION:
-            raise AdmissionError("LEDGER_CORRUPT", "ledger schema version mismatch")
-        try:
-            foreign = connection.execute("PRAGMA foreign_key_check").fetchall()
-        except sqlite3.Error as exc:
-            raise _map_sqlite_error(exc) from None
-        if foreign:
-            raise AdmissionError("LEDGER_CORRUPT", "ledger foreign key mismatch")
-        owners = connection.execute(
-            "SELECT id, root_id, parent_id, capability, state, revision, "
-            "allocation_id, identity, category, bytes, backing_path, "
-            "no_writer_reason, fixture_total_bytes, memory_demand_bytes, "
-            "sealed_revision, released_revision FROM owners ORDER BY id"
+    def _validate_ledger_state(self, connection: sqlite3.Connection) -> _LedgerState:
+        meta_rows = connection.execute(
+            "SELECT key, value FROM meta ORDER BY key"
         ).fetchall()
-        by_id: dict[int, tuple[Any, ...]] = {}
-        for owner in owners:
+        meta: dict[str, str] = {}
+        for row in meta_rows:
+            if (
+                not isinstance(row[0], str)
+                or not isinstance(row[1], str)
+                or row[0] in meta
+            ):
+                raise AdmissionError("LEDGER_CORRUPT", "bad ledger metadata")
+            meta[row[0]] = row[1]
+        if meta.get("schema_version") != LEDGER_SCHEMA_VERSION:
+            raise AdmissionError("LEDGER_CORRUPT", "ledger schema version mismatch")
+        if meta.get("anchor_id") != self._anchor_token:
+            raise AdmissionError("LEDGER_CORRUPT", "ledger anchor metadata mismatch")
+        if set(meta) != {"schema_version", "anchor_id"}:
+            raise AdmissionError("LEDGER_CORRUPT", "unexpected ledger metadata")
+        if connection.execute("PRAGMA foreign_key_check").fetchall():
+            raise AdmissionError("LEDGER_CORRUPT", "ledger foreign key mismatch")
+
+        owners: dict[int, _OwnerRow] = {}
+        capabilities: set[str] = set()
+        for row in connection.execute(
+            "SELECT id, root_id, parent_id, capability, state, revision, "
+            "caller_key, fixture_total_bytes, memory_demand_bytes, "
+            "sealed_revision FROM owners ORDER BY id"
+        ):
             (
                 owner_id,
                 root_id,
@@ -1143,98 +1715,89 @@ class FixtureBudgetLedger:
                 capability,
                 state,
                 revision,
-                allocation_id,
-                identity,
-                category,
-                byte_count,
-                backing_path,
-                no_writer_reason,
-                fixture_total,
-                memory_demand,
+                caller_key,
+                fixture_total_blob,
+                memory_blob,
                 sealed_revision,
-                released_revision,
-            ) = owner
-            if not isinstance(owner_id, int) or owner_id <= 0:
+            ) = row
+            if isinstance(owner_id, bool) or not isinstance(owner_id, int) or owner_id <= 0:
                 raise AdmissionError("LEDGER_CORRUPT", "bad owner id")
-            if not isinstance(capability, str) or not capability:
+            if owner_id in owners:
+                raise AdmissionError("LEDGER_CORRUPT", "duplicate owner id")
+            if not isinstance(capability, str) or not capability or capability in capabilities:
                 raise AdmissionError("LEDGER_CORRUPT", "bad capability row")
-            if state not in ("active", "sealed", "released"):
+            capabilities.add(capability)
+            if state not in ("active", "sealed"):
                 raise AdmissionError("LEDGER_CORRUPT", "bad owner state")
-            if not isinstance(revision, int) or revision < 0:
+            if isinstance(revision, bool) or not isinstance(revision, int) or revision < 0:
                 raise AdmissionError("LEDGER_CORRUPT", "bad owner revision")
-            is_root = root_id is None and parent_id is None
-            if (root_id is None) != (parent_id is None):
-                raise AdmissionError("LEDGER_CORRUPT", "ambiguous owner hierarchy")
-            if is_root:
-                if (
-                    fixture_total is None
-                    or memory_demand is None
-                    or isinstance(fixture_total, bool)
-                    or not isinstance(fixture_total, int)
-                    or fixture_total < 0
-                    or fixture_total > U64_MAX
-                    or isinstance(memory_demand, bool)
-                    or not isinstance(memory_demand, int)
-                    or memory_demand < 0
-                    or memory_demand > U64_MAX
-                ):
-                    raise AdmissionError("LEDGER_CORRUPT", "bad root totals")
+            memory_bytes = _decode_u64(memory_blob, "owner memory")
+            if root_id is None and parent_id is None:
+                if caller_key is not None:
+                    raise AdmissionError("LEDGER_CORRUPT", "root owner has caller key")
+                if fixture_total_blob is None:
+                    raise AdmissionError("LEDGER_CORRUPT", "root totals missing")
+                fixture_total = _decode_u64(fixture_total_blob, "root fixture total")
                 if state == "active" and sealed_revision is not None:
                     raise AdmissionError("LEDGER_CORRUPT", "active owner sealed")
                 if state == "sealed" and (
-                    sealed_revision != revision or revision <= 0
+                    isinstance(sealed_revision, bool)
+                    or not isinstance(sealed_revision, int)
+                    or sealed_revision != revision
+                    or revision <= 0
                 ):
                     raise AdmissionError("LEDGER_CORRUPT", "sealed revision mismatch")
-                if state == "released" and sealed_revision is None:
-                    raise AdmissionError("LEDGER_CORRUPT", "released owner never sealed")
-                if state == "released" and released_revision is None:
-                    raise AdmissionError("LEDGER_CORRUPT", "released revision missing")
-            else:
+                owners[owner_id] = _OwnerRow(
+                    owner_id,
+                    None,
+                    None,
+                    capability,
+                    state,
+                    revision,
+                    None,
+                    fixture_total,
+                    memory_bytes,
+                    sealed_revision,
+                )
+            elif root_id is not None and parent_id is not None:
                 if (
-                    not isinstance(allocation_id, str)
-                    or not allocation_id
-                    or not isinstance(identity, str)
-                    or not identity
-                    or category not in REQUIRED_CATEGORIES
-                    or not isinstance(backing_path, str)
-                    or not posixpath.isabs(backing_path)
-                    or isinstance(byte_count, bool)
-                    or not isinstance(byte_count, int)
-                    or byte_count < 0
-                    or byte_count > U64_MAX
+                    isinstance(root_id, bool)
+                    or not isinstance(root_id, int)
+                    or root_id <= 0
+                    or isinstance(parent_id, bool)
+                    or not isinstance(parent_id, int)
+                    or parent_id <= 0
                 ):
-                    raise AdmissionError("LEDGER_CORRUPT", "bad child charge")
-                if state not in ("active", "released"):
+                    raise AdmissionError("LEDGER_CORRUPT", "bad child hierarchy")
+                if not isinstance(caller_key, str) or not caller_key:
+                    raise AdmissionError("LEDGER_CORRUPT", "bad child caller key")
+                if fixture_total_blob is not None:
+                    raise AdmissionError("LEDGER_CORRUPT", "child has root total")
+                if state != "active" or revision != 0 or sealed_revision is not None:
                     raise AdmissionError("LEDGER_CORRUPT", "bad child state")
-                if no_writer_reason is not None and not isinstance(no_writer_reason, str):
-                    raise AdmissionError("LEDGER_CORRUPT", "bad child reason")
-            by_id[owner_id] = owner
+                owners[owner_id] = _OwnerRow(
+                    owner_id,
+                    root_id,
+                    parent_id,
+                    capability,
+                    state,
+                    revision,
+                    caller_key,
+                    None,
+                    memory_bytes,
+                    None,
+                )
+            else:
+                raise AdmissionError("LEDGER_CORRUPT", "ambiguous owner hierarchy")
 
-        for owner in owners:
-            owner_id, root_id, parent_id = owner[0], owner[1], owner[2]
-            if root_id is not None:
-                root = by_id.get(root_id)
-                parent = by_id.get(parent_id)
-                if root is None or root[1] is not None or root[2] is not None:
-                    raise AdmissionError("LEDGER_CORRUPT", "missing child root")
-                if parent is None:
-                    raise AdmissionError("LEDGER_CORRUPT", "missing child parent")
-                if parent[0] != root_id and parent[1] != root_id:
-                    raise AdmissionError("LEDGER_CORRUPT", "child parent root mismatch")
-                if root[4] == "released" and owner[4] != "released":
-                    raise AdmissionError("LEDGER_CORRUPT", "released root has active child")
-                if root[4] != "released" and owner[4] == "released":
-                    raise AdmissionError("LEDGER_CORRUPT", "active root has released child")
-
-        charge_totals: dict[int, int] = {}
-        charge_map: dict[tuple[int, str], tuple[Any, ...]] = {}
+        charges: dict[int, dict[str, _ChargeRow]] = {}
         for row in connection.execute(
             "SELECT owner_id, allocation_id, category, identity, bytes, "
             "backing_path, no_writer_reason FROM charges ORDER BY id"
         ):
-            owner_id, allocation_id, category, identity, byte_count, backing_path, reason = row
-            owner = by_id.get(owner_id)
-            if owner is None or owner[1] is not None or owner[2] is not None:
+            owner_id, allocation_id, category, identity, bytes_blob, backing_path, reason = row
+            owner = owners.get(owner_id)
+            if owner is None or owner.root_id is not None or owner.parent_id is not None:
                 raise AdmissionError("LEDGER_CORRUPT", "charge without root owner")
             if (
                 not isinstance(allocation_id, str)
@@ -1243,98 +1806,342 @@ class FixtureBudgetLedger:
                 or not isinstance(identity, str)
                 or not identity
                 or not isinstance(backing_path, str)
+                or not backing_path
+                or "\x00" in backing_path
                 or not posixpath.isabs(backing_path)
-                or isinstance(byte_count, bool)
-                or not isinstance(byte_count, int)
-                or byte_count < 0
-                or byte_count > U64_MAX
+                or backing_path.startswith("//")
                 or (reason is not None and not isinstance(reason, str))
             ):
                 raise AdmissionError("LEDGER_CORRUPT", "bad charge row")
-            key = (owner_id, allocation_id)
-            if key in charge_map:
+            byte_count = _decode_u64(bytes_blob, "charge bytes")
+            owner_charges = charges.setdefault(owner_id, {})
+            if allocation_id in owner_charges:
                 raise AdmissionError("LEDGER_CORRUPT", "duplicate charge row")
-            charge_map[key] = row
-            try:
-                charge_totals[owner_id] = _checked_add(
-                    charge_totals.get(owner_id, 0), byte_count, "ledger charge total"
-                )
-            except AdmissionError:
-                raise AdmissionError("LEDGER_CORRUPT", "charge total overflow") from None
-
-        for owner_id, owner in by_id.items():
-            if owner[1] is None and owner[2] is None:
-                if charge_totals.get(owner_id, 0) != owner[12]:
-                    raise AdmissionError("LEDGER_CORRUPT", "root total mismatch")
-
-        child_keys: set[tuple[int, str]] = set()
-        for owner in owners:
-            owner_id, root_id, parent_id = owner[0], owner[1], owner[2]
-            if root_id is None:
+            owner_charges[allocation_id] = _ChargeRow(
+                owner_id,
+                allocation_id,
+                category,
+                identity,
+                byte_count,
+                backing_path,
+                reason,
+            )
+        for owner_id, owner in owners.items():
+            if owner.root_id is not None:
                 continue
-            allocation_id = owner[6]
-            identity = owner[7]
-            category = owner[8]
-            byte_count = owner[9]
-            backing_path = owner[10]
-            key = (parent_id, allocation_id)
-            if key in child_keys:
-                raise AdmissionError("LEDGER_CORRUPT", "duplicate child allocation")
-            child_keys.add(key)
-            parent = by_id[parent_id]
-            if parent[1] is None and parent[2] is None:
-                charge = charge_map.get((parent_id, allocation_id))
-                if charge is None:
-                    raise AdmissionError("LEDGER_CORRUPT", "child without parent charge")
-                if (
-                    charge[2] != category
-                    or charge[3] != identity
-                    or charge[4] < byte_count
-                    or charge[5] != backing_path
-                ):
-                    raise AdmissionError("LEDGER_CORRUPT", "child exceeds parent charge")
-            else:
-                if (
-                    parent[6] != allocation_id
-                    or parent[7] != identity
-                    or parent[8] != category
-                    or parent[9] < byte_count
-                    or parent[10] != backing_path
-                ):
-                    raise AdmissionError("LEDGER_CORRUPT", "grandchild exceeds parent charge")
+            total = 0
+            for charge in charges.get(owner_id, {}).values():
+                try:
+                    total = _checked_add(total, charge.bytes, "ledger charge total")
+                except AdmissionError:
+                    raise AdmissionError(
+                        "LEDGER_CORRUPT", "charge total overflow"
+                    ) from None
+            if total != owner.fixture_total:
+                raise AdmissionError("LEDGER_CORRUPT", "root total mismatch")
 
+        aliases: dict[int, dict[str, dict[str, _AliasRow]]] = {}
+        alias_proofs: dict[tuple[int, str], tuple[int, int]] = {}
         for row in connection.execute(
-            "SELECT owner_id, kind, reservation_id, bytes, backing_path "
-            "FROM competing_charges ORDER BY id"
+            "SELECT owner_id, allocation_id, backing_path, real_path, device, "
+            "inode, mount_id, mount_point FROM owner_aliases "
+            "ORDER BY owner_id, allocation_id, backing_path"
         ):
-            owner_id, kind, reservation_id, byte_count, backing_path = row
-            owner = by_id.get(owner_id)
-            if owner is None or owner[1] is not None or owner[2] is not None:
+            (
+                owner_id,
+                allocation_id,
+                backing_path,
+                real_path,
+                device_blob,
+                inode_blob,
+                mount_id_blob,
+                mount_point,
+            ) = row
+            owner = owners.get(owner_id)
+            if owner is None or owner.root_id is not None or owner.parent_id is not None:
+                raise AdmissionError("LEDGER_CORRUPT", "alias without root owner")
+            if (
+                not isinstance(allocation_id, str)
+                or allocation_id not in charges.get(owner_id, {})
+                or not isinstance(backing_path, str)
+                or not backing_path
+                or "\x00" in backing_path
+                or not posixpath.isabs(backing_path)
+                or backing_path.startswith("//")
+            ):
+                raise AdmissionError("LEDGER_CORRUPT", "bad alias path")
+            parsed_real, device, inode, mount_id, parsed_mount = _validate_identity_numbers(
+                real_path,
+                device_blob,
+                inode_blob,
+                mount_id_blob,
+                mount_point,
+                "alias",
+            )
+            proof_key = (owner_id, allocation_id)
+            proof = (device, inode)
+            previous_proof = alias_proofs.get(proof_key)
+            if previous_proof is not None and previous_proof != proof:
+                raise AdmissionError("LEDGER_CORRUPT", "alias identity mismatch")
+            alias_proofs[proof_key] = proof
+            owner_aliases = aliases.setdefault(owner_id, {})
+            allocation_aliases = owner_aliases.setdefault(allocation_id, {})
+            if backing_path in allocation_aliases:
+                raise AdmissionError("LEDGER_CORRUPT", "duplicate alias row")
+            allocation_aliases[backing_path] = _AliasRow(
+                owner_id,
+                allocation_id,
+                backing_path,
+                parsed_real,
+                device,
+                inode,
+                mount_id,
+                parsed_mount,
+            )
+        for owner_id, owner in owners.items():
+            if owner.root_id is not None:
+                continue
+            for charge in charges.get(owner_id, {}).values():
+                allocation_aliases = aliases.get(owner_id, {}).get(
+                    charge.allocation_id, {}
+                )
+                if charge.backing_path not in allocation_aliases:
+                    raise AdmissionError(
+                        "LEDGER_CORRUPT", "charge canonical alias missing"
+                    )
+
+        competing: dict[int, list[_CompetingRow]] = {}
+        for row in connection.execute(
+            "SELECT owner_id, kind, reservation_id, bytes, backing_path, real_path, "
+            "device, inode, mount_id, mount_point FROM competing_charges ORDER BY id"
+        ):
+            (
+                owner_id,
+                kind,
+                reservation_id,
+                bytes_blob,
+                backing_path,
+                real_path,
+                device_blob,
+                inode_blob,
+                mount_id_blob,
+                mount_point,
+            ) = row
+            owner = owners.get(owner_id)
+            if owner is None or owner.root_id is not None or owner.parent_id is not None:
                 raise AdmissionError("LEDGER_CORRUPT", "competing charge without root")
             if (
                 kind not in COMPETING_KINDS
                 or not isinstance(reservation_id, str)
                 or not reservation_id
                 or not isinstance(backing_path, str)
+                or not backing_path
+                or "\x00" in backing_path
                 or not posixpath.isabs(backing_path)
-                or isinstance(byte_count, bool)
-                or not isinstance(byte_count, int)
-                or byte_count < 0
-                or byte_count > U64_MAX
+                or backing_path.startswith("//")
             ):
                 raise AdmissionError("LEDGER_CORRUPT", "bad competing charge")
+            parsed_real, device, inode, mount_id, parsed_mount = _validate_identity_numbers(
+                real_path,
+                device_blob,
+                inode_blob,
+                mount_id_blob,
+                mount_point,
+                "competing",
+            )
+            byte_count = _decode_u64(bytes_blob, "competing bytes")
+            owner_competing = competing.setdefault(owner_id, [])
+            for existing in owner_competing:
+                if existing.kind == kind or existing.reservation_id == reservation_id:
+                    raise AdmissionError("LEDGER_CORRUPT", "duplicate competing row")
+            owner_competing.append(
+                _CompetingRow(
+                    owner_id,
+                    kind,
+                    reservation_id,
+                    byte_count,
+                    backing_path,
+                    parsed_real,
+                    device,
+                    inode,
+                    mount_id,
+                    parsed_mount,
+                )
+            )
 
-    def _new_capability(
-        self, connection: sqlite3.Connection, forbidden: set[str]
-    ) -> str:
+        portions: dict[int, dict[str, _PortionRow]] = {}
+        for row in connection.execute(
+            "SELECT owner_id, allocation_id, category, identity, bytes, backing_path "
+            "FROM child_portions ORDER BY owner_id, allocation_id"
+        ):
+            owner_id, allocation_id, category, identity, bytes_blob, backing_path = row
+            owner = owners.get(owner_id)
+            if owner is None or owner.root_id is None or owner.parent_id is None:
+                raise AdmissionError("LEDGER_CORRUPT", "child portion without child")
+            if (
+                not isinstance(allocation_id, str)
+                or not allocation_id
+                or category not in REQUIRED_CATEGORIES
+                or not isinstance(identity, str)
+                or not identity
+                or not isinstance(backing_path, str)
+                or not backing_path
+                or "\x00" in backing_path
+                or not posixpath.isabs(backing_path)
+                or backing_path.startswith("//")
+            ):
+                raise AdmissionError("LEDGER_CORRUPT", "bad child portion")
+            byte_count = _decode_u64(bytes_blob, "child portion bytes")
+            owner_portions = portions.setdefault(owner_id, {})
+            if allocation_id in owner_portions:
+                raise AdmissionError("LEDGER_CORRUPT", "duplicate child portion")
+            owner_portions[allocation_id] = _PortionRow(
+                owner_id,
+                allocation_id,
+                category,
+                identity,
+                byte_count,
+                backing_path,
+            )
+
+        child_by_parent_caller: dict[tuple[int, str], int] = {}
+        children_by_parent: dict[int, list[int]] = {}
+        child_fixture_used: dict[tuple[int, str], int] = {}
+        child_memory_used: dict[int, int] = {}
+        validated_roots: dict[int, int] = {
+            owner.id: owner.id
+            for owner in owners.values()
+            if owner.root_id is None
+        }
+        for owner in owners.values():
+            if owner.root_id is None:
+                continue
+            root = owners.get(owner.root_id)
+            parent = owners.get(owner.parent_id)
+            if root is None or root.root_id is not None or root.parent_id is not None:
+                raise AdmissionError("LEDGER_CORRUPT", "missing child root")
+            if parent is None:
+                raise AdmissionError("LEDGER_CORRUPT", "missing child parent")
+            if parent.id != root.id and parent.root_id != root.id:
+                raise AdmissionError("LEDGER_CORRUPT", "child parent root mismatch")
+            if owner.id not in validated_roots:
+                chain: list[_OwnerRow] = []
+                chain_seen: set[int] = set()
+                cursor = owner
+                while cursor.id not in validated_roots:
+                    if cursor.id in chain_seen:
+                        raise AdmissionError("LEDGER_CORRUPT", "child hierarchy cycle")
+                    chain_seen.add(cursor.id)
+                    chain.append(cursor)
+                    if cursor.parent_id is None:
+                        if cursor.id != root.id:
+                            raise AdmissionError("LEDGER_CORRUPT", "child root mismatch")
+                        validated_roots[cursor.id] = root.id
+                        break
+                    parent_cursor = owners.get(cursor.parent_id)
+                    if parent_cursor is None:
+                        raise AdmissionError("LEDGER_CORRUPT", "missing child parent")
+                    if (
+                        parent_cursor.id != root.id
+                        and parent_cursor.root_id != root.id
+                    ):
+                        raise AdmissionError(
+                            "LEDGER_CORRUPT", "child parent root mismatch"
+                        )
+                    cursor = parent_cursor
+                if validated_roots.get(cursor.id) != root.id:
+                    raise AdmissionError("LEDGER_CORRUPT", "child root mismatch")
+                for node in chain:
+                    validated_roots[node.id] = root.id
+            elif validated_roots[owner.id] != root.id:
+                raise AdmissionError("LEDGER_CORRUPT", "child root mismatch")
+            caller_key = owner.caller_key
+            if not isinstance(caller_key, str) or not caller_key:
+                raise AdmissionError("LEDGER_CORRUPT", "bad child caller key")
+            key = (owner.parent_id, caller_key)
+            if key in child_by_parent_caller:
+                raise AdmissionError("LEDGER_CORRUPT", "duplicate child caller key")
+            child_by_parent_caller[key] = owner.id
+            children_by_parent.setdefault(owner.parent_id, []).append(owner.id)
+            for portion in portions.get(owner.id, {}).values():
+                if parent.root_id is None:
+                    parent_charge = charges.get(parent.id, {}).get(portion.allocation_id)
+                    if parent_charge is None:
+                        raise AdmissionError(
+                            "LEDGER_CORRUPT", "child portion without parent charge"
+                        )
+                    parent_category = parent_charge.category
+                    parent_identity = parent_charge.identity
+                    parent_bytes = parent_charge.bytes
+                else:
+                    parent_portion = portions.get(parent.id, {}).get(
+                        portion.allocation_id
+                    )
+                    if parent_portion is None:
+                        raise AdmissionError(
+                            "LEDGER_CORRUPT", "grandchild portion without parent portion"
+                        )
+                    parent_category = parent_portion.category
+                    parent_identity = parent_portion.identity
+                    parent_bytes = parent_portion.bytes
+                if (
+                    portion.category != parent_category
+                    or portion.identity != parent_identity
+                ):
+                    raise AdmissionError("LEDGER_CORRUPT", "child portion mismatch")
+                root_aliases = aliases.get(root.id, {}).get(portion.allocation_id, {})
+                if portion.backing_path not in root_aliases:
+                    raise AdmissionError(
+                        "LEDGER_CORRUPT", "child portion alias unverified"
+                    )
+                used_key = (parent.id, portion.allocation_id)
+                try:
+                    used = _checked_add(
+                        child_fixture_used.get(used_key, 0),
+                        portion.bytes,
+                        "child fixture sum",
+                    )
+                except AdmissionError:
+                    raise AdmissionError(
+                        "LEDGER_CORRUPT", "child fixture sum overflow"
+                    ) from None
+                if used > parent_bytes:
+                    raise AdmissionError(
+                        "LEDGER_CORRUPT", "child fixture sum exceeds parent"
+                    )
+                child_fixture_used[used_key] = used
+            try:
+                used_memory = _checked_add(
+                    child_memory_used.get(parent.id, 0),
+                    owner.memory_bytes,
+                    "child memory sum",
+                )
+            except AdmissionError:
+                raise AdmissionError(
+                    "LEDGER_CORRUPT", "child memory sum overflow"
+                ) from None
+            if used_memory > parent.memory_bytes:
+                raise AdmissionError(
+                    "LEDGER_CORRUPT", "child memory sum exceeds parent"
+                )
+            child_memory_used[parent.id] = used_memory
+
+        return _LedgerState(
+            owners=owners,
+            charges=charges,
+            aliases=aliases,
+            competing=competing,
+            portions=portions,
+            child_by_parent_caller=child_by_parent_caller,
+            children_by_parent=children_by_parent,
+            child_fixture_used=child_fixture_used,
+            child_memory_used=child_memory_used,
+        )
+
+    def _new_capability(self, forbidden: set[str]) -> str:
         for _ in range(8):
             candidate = secrets.token_urlsafe(32)
-            if candidate in forbidden:
-                continue
-            row = connection.execute(
-                "SELECT 1 FROM owners WHERE capability = ?", (candidate,)
-            ).fetchone()
-            if row is None:
+            if candidate not in forbidden:
                 return candidate
         raise AdmissionError("LEDGER_UNAVAILABLE", "capability generation failed")
 
@@ -1343,21 +2150,13 @@ class FixtureBudgetLedger:
         summary: PlanSummary,
         extra_paths: tuple[str, ...],
         observation: HostObservation,
-    ) -> tuple[dict[str, int], dict[int, int]]:
+    ) -> tuple[dict[str, FilesystemIdentity], dict[int, int]]:
         if not isinstance(observation, HostObservation):
             raise AdmissionError("INVALID_OBSERVATION", "host observation required")
         if observation.failure is not None:
             raise AdmissionError("ENVIRONMENT_UNAVAILABLE", observation.failure)
-        requested: list[str] = []
-        seen: set[str] = set()
-        for allocation in summary.allocations:
-            if allocation.backing_path not in seen:
-                seen.add(allocation.backing_path)
-                requested.append(allocation.backing_path)
-        for reservation in summary.competing_storage:
-            if reservation.backing_path not in seen:
-                seen.add(reservation.backing_path)
-                requested.append(reservation.backing_path)
+        requested = _plan_requested_paths(summary)
+        seen = set(requested)
         for path in extra_paths:
             if path not in seen:
                 seen.add(path)
@@ -1379,7 +2178,7 @@ class FixtureBudgetLedger:
         if set(observed_paths) != set(requested):
             raise AdmissionError("INVALID_OBSERVATION", "unexpected observed path")
 
-        path_to_device: dict[str, int] = {}
+        observed_identities: dict[str, FilesystemIdentity] = {}
         device_available: dict[int, int] = {}
         for path in requested:
             path_observation = observed_paths[path]
@@ -1396,21 +2195,9 @@ class FixtureBudgetLedger:
                 raise AdmissionError("UNKNOWN_CAPACITY", "missing filesystem identity")
             if before != after:
                 raise AdmissionError("IDENTITY_CHANGED", "filesystem identity changed")
-            if (
-                not isinstance(before.real_path, str)
-                or not before.real_path
-                or not isinstance(before.mount_point, str)
-                or not before.mount_point.startswith("/")
-                or isinstance(before.device, bool)
-                or not isinstance(before.device, int)
-                or before.device < 0
-                or before.device > U64_MAX
-                or isinstance(before.mount_id, bool)
-                or not isinstance(before.mount_id, int)
-                or before.mount_id < 0
-                or before.mount_id > U64_MAX
-            ):
-                raise AdmissionError("UNKNOWN_CAPACITY", "invalid filesystem identity")
+            validated = _validate_identity_fields(
+                before, path, "UNKNOWN_CAPACITY"
+            )
             blocks_available = _observation_u64(
                 path_observation.blocks_available, "UNKNOWN_CAPACITY", "blocks_available"
             )
@@ -1420,15 +2207,31 @@ class FixtureBudgetLedger:
             available = _checked_mul(
                 blocks_available, block_size, "filesystem capacity multiplication"
             )
-            device = before.device
+            device = validated.device
             previous = device_available.get(device)
             if previous is not None and previous != available:
                 raise AdmissionError(
                     "INCONSISTENT_CAPACITY", "aliases disagree on filesystem capacity"
                 )
             device_available[device] = available
-            path_to_device[path] = device
-        return path_to_device, device_available
+            observed_identities[path] = validated
+        return observed_identities, device_available
+
+    def _load_reservation(
+        self,
+        state: _LedgerState,
+        reservation: OwnerReservation | ChildReservation,
+    ) -> _OwnerRow:
+        if isinstance(reservation, OwnerReservation):
+            owner_id = reservation.owner_id
+        elif isinstance(reservation, ChildReservation):
+            owner_id = reservation.owner_id
+        else:
+            raise AdmissionError("OWNER_INVALID", "reservation handle required")
+        row = state.owners.get(owner_id)
+        if row is None or row.capability != reservation.capability:
+            raise AdmissionError("OWNER_INVALID", "reservation capability is invalid")
+        return row
 
     def admit(self, plan: FixturePlan) -> OwnerReservation:
         """Validate, probe host headroom and commit one owner reservation."""
@@ -1437,60 +2240,54 @@ class FixtureBudgetLedger:
         connection = self._connect()
         try:
             connection.execute("BEGIN IMMEDIATE")
-            self._validate_ledger_state(connection)
-            outstanding_disk_by_path: dict[str, int] = {}
-            for row in connection.execute(
-                "SELECT c.bytes, c.backing_path FROM charges c "
-                "JOIN owners o ON o.id = c.owner_id "
-                "WHERE o.root_id IS NULL AND o.parent_id IS NULL "
-                "AND o.state IN ('active', 'sealed')"
-            ):
-                byte_count = _observation_u64(row[0], "LEDGER_CORRUPT", "charge")
-                path = row[1]
-                if not isinstance(path, str) or not path:
-                    raise AdmissionError("LEDGER_CORRUPT", "charge path missing")
-                outstanding_disk_by_path[path] = _checked_add(
-                    outstanding_disk_by_path.get(path, 0),
-                    byte_count,
-                    "outstanding ledger charge",
-                )
-            for row in connection.execute(
-                "SELECT c.bytes, c.backing_path FROM competing_charges c "
-                "JOIN owners o ON o.id = c.owner_id "
-                "WHERE o.root_id IS NULL AND o.parent_id IS NULL "
-                "AND o.state IN ('active', 'sealed')"
-            ):
-                byte_count = _observation_u64(row[0], "LEDGER_CORRUPT", "competing charge")
-                path = row[1]
-                if not isinstance(path, str) or not path:
-                    raise AdmissionError("LEDGER_CORRUPT", "competing path missing")
-                outstanding_disk_by_path[path] = _checked_add(
-                    outstanding_disk_by_path.get(path, 0),
-                    byte_count,
-                    "outstanding ledger charge",
-                )
+            state = self._validate_ledger_state(connection)
+            outstanding_records: list[tuple[str, FilesystemIdentity]] = []
+            outstanding_paths: set[str] = set()
             outstanding_memory = 0
-            for row in connection.execute(
-                "SELECT memory_demand_bytes FROM owners "
-                "WHERE root_id IS NULL AND parent_id IS NULL "
-                "AND state IN ('active', 'sealed')"
-            ):
+            root_owners = [
+                owner
+                for owner in state.owners.values()
+                if owner.root_id is None and owner.parent_id is None
+            ]
+            for owner in root_owners:
                 outstanding_memory = _checked_add(
                     outstanding_memory,
-                    _observation_u64(row[0], "LEDGER_CORRUPT", "memory"),
+                    owner.memory_bytes,
                     "outstanding memory charge",
                 )
+                for alias_map in state.aliases.get(owner.id, {}).values():
+                    for path, alias in alias_map.items():
+                        outstanding_records.append(
+                            (
+                                path,
+                                FilesystemIdentity(
+                                    alias.real_path,
+                                    alias.device,
+                                    alias.mount_id,
+                                    alias.mount_point,
+                                    alias.inode,
+                                ),
+                            )
+                        )
+                        outstanding_paths.add(path)
+                for competing in state.competing.get(owner.id, []):
+                    outstanding_records.append(
+                        (
+                            competing.backing_path,
+                            FilesystemIdentity(
+                                competing.real_path,
+                                competing.device,
+                                competing.mount_id,
+                                competing.mount_point,
+                                competing.inode,
+                            ),
+                        )
+                    )
+                    outstanding_paths.add(competing.backing_path)
 
-            plan_paths = {item.backing_path for item in summary.allocations}
-            plan_paths.update(
-                item.backing_path for item in summary.competing_storage
-            )
+            plan_paths = set(_plan_requested_paths(summary))
             extra_paths = tuple(
-                sorted(
-                    path
-                    for path in outstanding_disk_by_path
-                    if path not in plan_paths
-                )
+                sorted(path for path in outstanding_paths if path not in plan_paths)
             )
             try:
                 observation = self._reader.observe(summary, extra_paths)
@@ -1501,10 +2298,21 @@ class FixtureBudgetLedger:
                     "ENVIRONMENT_UNAVAILABLE", type(exc).__name__
                 ) from None
 
-            path_to_device, device_available = self._resolve_observation(
+            observed_identities, device_available = self._resolve_observation(
                 summary, extra_paths, observation
             )
-            envelope = calculate_envelope(summary, path_to_device)
+            for path, persisted in outstanding_records:
+                current = observed_identities.get(path)
+                if current is None:
+                    raise AdmissionError(
+                        "UNKNOWN_CAPACITY", f"missing observation for {path}"
+                    )
+                if current != persisted:
+                    raise AdmissionError(
+                        "IDENTITY_CHANGED",
+                        f"outstanding path {path} identity changed",
+                    )
+            envelope = calculate_envelope(summary, observed_identities)
 
             host_mem = _observation_u64(
                 observation.host_mem_available, "UNKNOWN_MEMORY", "host memory"
@@ -1549,13 +2357,23 @@ class FixtureBudgetLedger:
                     cgroup_headroom[path] = limit - current if current <= limit else 0
 
             outstanding_disk_by_device: dict[int, int] = {}
-            for path, byte_count in outstanding_disk_by_path.items():
-                device = path_to_device[path]
-                outstanding_disk_by_device[device] = _checked_add(
-                    outstanding_disk_by_device.get(device, 0),
-                    byte_count,
-                    "outstanding filesystem charge",
-                )
+            for owner in root_owners:
+                for charge in state.charges.get(owner.id, {}).values():
+                    identity = observed_identities[charge.backing_path]
+                    device = identity.device
+                    outstanding_disk_by_device[device] = _checked_add(
+                        outstanding_disk_by_device.get(device, 0),
+                        charge.bytes,
+                        "outstanding filesystem charge",
+                    )
+                for competing in state.competing.get(owner.id, []):
+                    identity = observed_identities[competing.backing_path]
+                    device = identity.device
+                    outstanding_disk_by_device[device] = _checked_add(
+                        outstanding_disk_by_device.get(device, 0),
+                        competing.bytes,
+                        "outstanding competing charge",
+                    )
 
             for device in sorted(device_available):
                 available = device_available[device]
@@ -1596,12 +2414,17 @@ class FixtureBudgetLedger:
                 if memory_required > cgroup_headroom[path]:
                     raise AdmissionError("CGROUP_HEADROOM", f"cgroup {path} lacks headroom")
 
-            capability = self._new_capability(connection, set())
+            forbidden = {owner.capability for owner in state.owners.values()}
+            capability = self._new_capability(forbidden)
             connection.execute(
                 "INSERT INTO owners(root_id, parent_id, capability, state, revision, "
-                "fixture_total_bytes, memory_demand_bytes) "
-                "VALUES(NULL, NULL, ?, 'active', 0, ?, ?)",
-                (capability, summary.fixture_total_bytes, summary.host_memory_bytes),
+                "caller_key, fixture_total_bytes, memory_demand_bytes, sealed_revision) "
+                "VALUES(NULL, NULL, ?, 'active', 0, NULL, ?, ?, NULL)",
+                (
+                    capability,
+                    _encode_u64(summary.fixture_total_bytes, "fixture total"),
+                    _encode_u64(summary.host_memory_bytes, "memory demand"),
+                ),
             )
             owner_id = connection.execute("SELECT last_insert_rowid()").fetchone()[0]
             for allocation in summary.allocations:
@@ -1613,21 +2436,50 @@ class FixtureBudgetLedger:
                         allocation.allocation_id,
                         allocation.category,
                         allocation.identity,
-                        allocation.bytes,
+                        _encode_u64(allocation.bytes, "allocation bytes"),
                         allocation.backing_path,
                         allocation.no_writer_reason,
                     ),
                 )
+            alias_keys: set[tuple[str, str]] = set()
+            for reference in summary.allocation_references:
+                key = (reference.allocation_id, reference.backing_path)
+                if key in alias_keys:
+                    continue
+                alias_keys.add(key)
+                identity = observed_identities[reference.backing_path]
+                connection.execute(
+                    "INSERT INTO owner_aliases(owner_id, allocation_id, backing_path, "
+                    "real_path, device, inode, mount_id, mount_point) "
+                    "VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        owner_id,
+                        reference.allocation_id,
+                        reference.backing_path,
+                        identity.real_path,
+                        _encode_u64(identity.device, "device"),
+                        _encode_u64(identity.inode, "inode"),
+                        _encode_u64(identity.mount_id, "mount id"),
+                        identity.mount_point,
+                    ),
+                )
             for reservation in summary.competing_storage:
+                identity = observed_identities[reservation.backing_path]
                 connection.execute(
                     "INSERT INTO competing_charges(owner_id, kind, reservation_id, "
-                    "bytes, backing_path) VALUES(?, ?, ?, ?, ?)",
+                    "bytes, backing_path, real_path, device, inode, mount_id, mount_point) "
+                    "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         owner_id,
                         reservation.kind,
                         reservation.reservation_id,
-                        reservation.bytes,
+                        _encode_u64(reservation.bytes, "competing bytes"),
                         reservation.backing_path,
+                        identity.real_path,
+                        _encode_u64(identity.device, "device"),
+                        _encode_u64(identity.inode, "inode"),
+                        _encode_u64(identity.mount_id, "mount id"),
+                        identity.mount_point,
                     ),
                 )
             connection.execute("COMMIT")
@@ -1648,155 +2500,198 @@ class FixtureBudgetLedger:
                     "LEDGER_TRANSACTION_FAILED", "ledger transaction aborted"
                 ) from None
             raise _map_sqlite_error(exc) from None
+        except (OverflowError, ValueError, TypeError) as exc:
+            try:
+                connection.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+            raise AdmissionError(
+                "LEDGER_TRANSACTION_FAILED", "ledger binding failed"
+            ) from None
         finally:
             connection.close()
 
-    def _load_reservation(
-        self, connection: sqlite3.Connection, reservation: OwnerReservation | ChildReservation
-    ) -> tuple[Any, ...]:
-        if isinstance(reservation, OwnerReservation):
-            owner_id = reservation.owner_id
-        elif isinstance(reservation, ChildReservation):
-            owner_id = reservation.owner_id
-        else:
-            raise AdmissionError("OWNER_INVALID", "reservation handle required")
-        row = connection.execute(
-            "SELECT id, root_id, parent_id, capability, state, revision, "
-            "allocation_id, identity, category, bytes, backing_path, "
-            "no_writer_reason, fixture_total_bytes, memory_demand_bytes, "
-            "sealed_revision, released_revision FROM owners WHERE id = ?",
-            (owner_id,),
-        ).fetchone()
-        if row is None or row[3] != reservation.capability:
-            raise AdmissionError("OWNER_INVALID", "reservation capability is invalid")
-        return row
+    def _child_handle(self, state: _LedgerState, child_id: int) -> ChildReservation:
+        row = state.owners.get(child_id)
+        if row is None or row.root_id is None or row.parent_id is None:
+            raise AdmissionError("LEDGER_CORRUPT", "child row missing")
+        if not isinstance(row.caller_key, str):
+            raise AdmissionError("LEDGER_CORRUPT", "child caller key missing")
+        portions = tuple(
+            FixturePortion(
+                portion.allocation_id,
+                portion.identity,
+                portion.backing_path,
+                portion.bytes,
+            )
+            for portion in sorted(
+                state.portions.get(child_id, {}).values(),
+                key=lambda item: item.allocation_id,
+            )
+        )
+        return ChildReservation(
+            owner_id=child_id,
+            root_id=row.root_id,
+            parent_id=row.parent_id,
+            capability=row.capability,
+            caller_key=row.caller_key,
+            portions=portions,
+            memory_bytes=row.memory_bytes,
+        )
 
     def subreserve(
         self,
         parent: OwnerReservation | ChildReservation,
         *,
-        allocation_id: str,
-        identity: str,
-        bytes: int,
-        backing_path: str | None = None,
+        caller_key: str,
+        portions: Sequence[FixturePortion],
+        memory_bytes: int,
     ) -> ChildReservation:
-        """Delegate a named portion of an active owner envelope to a child."""
+        """Delegate named fixture portions and one memory portion to a child."""
 
-        allocation_id = _nonempty_string(allocation_id, "allocation_id")
-        identity = _nonempty_string(identity, "identity")
-        byte_count = _u64(bytes, "subreserved bytes")
-        if backing_path is not None:
-            backing_path = _absolute_backing_path(backing_path, "backing_path")
+        caller_key = _nonempty_string(caller_key, "caller_key", "INVALID_CALLER_KEY")
+        if not isinstance(portions, Sequence) or isinstance(portions, (str, bytes)):
+            raise AdmissionError("INVALID_PLAN", "portions must be a sequence")
+        normalized: list[FixturePortion] = []
+        seen_allocations: set[str] = set()
+        for raw in portions:
+            if not isinstance(raw, FixturePortion):
+                raise AdmissionError("INVALID_PLAN", "fixture portion required")
+            allocation_id = _nonempty_string(raw.allocation_id, "allocation_id")
+            identity_value = _nonempty_string(raw.identity, "identity")
+            backing_path = _absolute_backing_path(raw.backing_path, "backing_path")
+            byte_count = _u64(raw.bytes, "portion bytes")
+            if allocation_id in seen_allocations:
+                raise AdmissionError(
+                    "DUPLICATE_CONFLICT", "duplicate allocation in child request"
+                )
+            seen_allocations.add(allocation_id)
+            normalized.append(
+                FixturePortion(allocation_id, identity_value, backing_path, byte_count)
+            )
+        normalized.sort(key=lambda item: item.allocation_id)
+        memory_bytes = _u64(memory_bytes, "memory_bytes")
+        requested_portions = tuple(normalized)
+
         connection = self._connect()
         try:
             connection.execute("BEGIN IMMEDIATE")
-            self._validate_ledger_state(connection)
-            parent_row = self._load_reservation(connection, parent)
-            parent_id = parent_row[0]
-            parent_root_id = parent_row[1]
-            root_id = parent_root_id if parent_root_id is not None else parent_id
-            root = connection.execute(
-                "SELECT id, state FROM owners WHERE id = ?", (root_id,)
-            ).fetchone()
-            if root is None:
+            state = self._validate_ledger_state(connection)
+            parent_row = self._load_reservation(state, parent)
+            parent_id = parent_row.id
+            root_id = parent_row.root_id if parent_row.root_id is not None else parent_id
+            root_row = state.owners.get(root_id)
+            if root_row is None or root_row.root_id is not None or root_row.parent_id is not None:
                 raise AdmissionError("LEDGER_CORRUPT", "root owner missing")
-            if root[1] == "released":
-                raise AdmissionError("OWNER_RELEASED", "owner is already released")
-            if root[1] != "active":
-                raise AdmissionError("SEALED", "owner envelope is sealed")
-            if parent_root_id is None:
-                parent_charge = connection.execute(
-                    "SELECT category, identity, bytes, backing_path FROM charges "
-                    "WHERE owner_id = ? AND allocation_id = ?",
-                    (parent_id, allocation_id),
-                ).fetchone()
-                if parent_charge is None:
-                    raise AdmissionError(
-                        "ENVELOPE_EXCEEDED",
-                        "allocation is not part of the owner envelope",
-                    )
-                parent_category, parent_identity, parent_bytes, parent_path = parent_charge
-            else:
-                if parent_row[6] != allocation_id:
-                    raise AdmissionError(
-                        "ENVELOPE_EXCEEDED",
-                        "child can only delegate its own named allocation",
-                    )
-                parent_category = parent_row[8]
-                parent_identity = parent_row[7]
-                parent_bytes = parent_row[9]
-                parent_path = parent_row[10]
-            if identity != parent_identity:
-                raise AdmissionError("DUPLICATE_CONFLICT", "subreservation identity changed")
-            if backing_path is not None and backing_path != parent_path:
-                raise AdmissionError("DUPLICATE_CONFLICT", "subreservation backing changed")
-            existing = connection.execute(
-                "SELECT id, root_id, parent_id, capability, allocation_id, identity, "
-                "bytes, backing_path, category FROM owners "
-                "WHERE parent_id = ? AND allocation_id = ?",
-                (parent_id, allocation_id),
-            ).fetchone()
-            if existing is not None:
+            existing_id = state.child_by_parent_caller.get((parent_id, caller_key))
+            if existing_id is not None:
+                existing = self._child_handle(state, existing_id)
                 if (
-                    existing[5] != identity
-                    or existing[6] != byte_count
-                    or existing[7] != parent_path
-                    or existing[8] != parent_category
+                    existing.root_id != root_id
+                    or existing.parent_id != parent_id
+                    or existing.caller_key != caller_key
+                    or existing.portions != requested_portions
+                    or existing.memory_bytes != memory_bytes
                 ):
                     raise AdmissionError(
-                        "DUPLICATE_CONFLICT", "repeated child changed bound or identity"
+                        "DUPLICATE_CONFLICT", "repeated child changed envelope"
                     )
                 connection.execute("COMMIT")
-                return ChildReservation(
-                    owner_id=existing[0],
-                    root_id=existing[1],
-                    parent_id=existing[2],
-                    capability=existing[3],
-                    allocation_id=existing[4],
-                    identity=existing[5],
-                    bytes=existing[6],
-                    backing_path=existing[7],
-                    category=existing[8],
+                return existing
+            if root_row.state != "active":
+                raise AdmissionError("SEALED", "owner envelope is sealed")
+            if parent_row.root_id is None:
+                parent_portions = {
+                    allocation_id: (
+                        charge.category,
+                        charge.identity,
+                        charge.bytes,
+                    )
+                    for allocation_id, charge in state.charges.get(parent_id, {}).items()
+                }
+            else:
+                parent_portions = {
+                    allocation_id: (
+                        portion.category,
+                        portion.identity,
+                        portion.bytes,
+                    )
+                    for allocation_id, portion in state.portions.get(parent_id, {}).items()
+                }
+            root_aliases = state.aliases.get(root_id, {})
+            portion_categories: dict[str, str] = {}
+            for portion in requested_portions:
+                parent_info = parent_portions.get(portion.allocation_id)
+                if parent_info is None:
+                    raise AdmissionError(
+                        "ENVELOPE_EXCEEDED",
+                        "allocation is not part of the parent envelope",
+                    )
+                parent_category, parent_identity, parent_bytes = parent_info
+                if portion.identity != parent_identity:
+                    raise AdmissionError(
+                        "DUPLICATE_CONFLICT", "subreservation identity changed"
+                    )
+                if portion.backing_path not in root_aliases.get(
+                    portion.allocation_id, {}
+                ):
+                    raise AdmissionError(
+                        "DUPLICATE_CONFLICT", "subreservation backing path unverified"
+                    )
+                used = state.child_fixture_used.get(
+                    (parent_id, portion.allocation_id), 0
                 )
-            if byte_count > parent_bytes:
+                if portion.bytes > parent_bytes or used > parent_bytes - portion.bytes:
+                    raise AdmissionError(
+                        "ENVELOPE_EXCEEDED", "child request exceeds remaining envelope"
+                    )
+                portion_categories[portion.allocation_id] = parent_category
+            used_memory = state.child_memory_used.get(parent_id, 0)
+            if (
+                memory_bytes > parent_row.memory_bytes
+                or used_memory > parent_row.memory_bytes - memory_bytes
+            ):
                 raise AdmissionError(
-                    "ENVELOPE_EXCEEDED", "child request exceeds remaining envelope"
+                    "ENVELOPE_EXCEEDED", "child memory exceeds remaining envelope"
                 )
-            forbidden = {parent.capability} | {
-                row[0]
-                for row in connection.execute(
-                    "SELECT capability FROM owners WHERE id = ? OR id = ?",
-                    (parent_id, root_id),
-                )
-            }
-            child_capability = self._new_capability(connection, forbidden)
+            forbidden = {row.capability for row in state.owners.values()}
+            forbidden.add(parent.capability)
+            child_capability = self._new_capability(forbidden)
             connection.execute(
                 "INSERT INTO owners(root_id, parent_id, capability, state, revision, "
-                "allocation_id, identity, category, bytes, backing_path) "
-                "VALUES(?, ?, ?, 'active', 0, ?, ?, ?, ?, ?)",
+                "caller_key, fixture_total_bytes, memory_demand_bytes, sealed_revision) "
+                "VALUES(?, ?, ?, 'active', 0, ?, NULL, ?, NULL)",
                 (
                     root_id,
                     parent_id,
                     child_capability,
-                    allocation_id,
-                    identity,
-                    parent_category,
-                    byte_count,
-                    parent_path,
+                    caller_key,
+                    _encode_u64(memory_bytes, "child memory"),
                 ),
             )
             child_id = connection.execute("SELECT last_insert_rowid()").fetchone()[0]
+            for portion in requested_portions:
+                connection.execute(
+                    "INSERT INTO child_portions(owner_id, allocation_id, category, "
+                    "identity, bytes, backing_path) VALUES(?, ?, ?, ?, ?, ?)",
+                    (
+                        child_id,
+                        portion.allocation_id,
+                        portion_categories[portion.allocation_id],
+                        portion.identity,
+                        _encode_u64(portion.bytes, "child portion bytes"),
+                        portion.backing_path,
+                    ),
+                )
             connection.execute("COMMIT")
             return ChildReservation(
                 owner_id=child_id,
                 root_id=root_id,
                 parent_id=parent_id,
                 capability=child_capability,
-                allocation_id=allocation_id,
-                identity=identity,
-                bytes=byte_count,
-                backing_path=parent_path,
-                category=parent_category,
+                caller_key=caller_key,
+                portions=requested_portions,
+                memory_bytes=memory_bytes,
             )
         except AdmissionError:
             try:
@@ -1814,6 +2709,14 @@ class FixtureBudgetLedger:
                     "LEDGER_TRANSACTION_FAILED", "ledger transaction aborted"
                 ) from None
             raise _map_sqlite_error(exc) from None
+        except (OverflowError, ValueError, TypeError) as exc:
+            try:
+                connection.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+            raise AdmissionError(
+                "LEDGER_TRANSACTION_FAILED", "ledger binding failed"
+            ) from None
         finally:
             connection.close()
 
@@ -1825,25 +2728,20 @@ class FixtureBudgetLedger:
         connection = self._connect()
         try:
             connection.execute("BEGIN IMMEDIATE")
-            self._validate_ledger_state(connection)
-            row = self._load_reservation(connection, reservation)
-            if row[1] is not None or row[2] is not None:
+            state = self._validate_ledger_state(connection)
+            row = self._load_reservation(state, reservation)
+            if row.root_id is not None or row.parent_id is not None:
                 raise AdmissionError("INVALID_OWNER", "only a root owner can be sealed")
-            state = row[4]
-            revision = row[5]
-            sealed_revision = row[14]
-            if state == "released":
-                raise AdmissionError("OWNER_RELEASED", "owner is already released")
-            if state == "sealed":
+            if row.state == "sealed":
                 connection.execute("COMMIT")
-                return SealRecord(reservation.owner_id, sealed_revision)
-            new_revision = _checked_add(revision, 1, "seal revision")
-            connection.execute(
+                return SealRecord(reservation.owner_id, row.sealed_revision)
+            new_revision = _checked_add(row.revision, 1, "seal revision")
+            cursor = connection.execute(
                 "UPDATE owners SET state = 'sealed', revision = ?, sealed_revision = ? "
                 "WHERE id = ? AND state = 'active' AND revision = ?",
-                (new_revision, new_revision, reservation.owner_id, revision),
+                (new_revision, new_revision, reservation.owner_id, row.revision),
             )
-            if connection.total_changes < 1:
+            if cursor.rowcount != 1:
                 raise AdmissionError("LEDGER_CORRUPT", "seal update did not apply")
             connection.execute("COMMIT")
             return SealRecord(reservation.owner_id, new_revision)
@@ -1859,12 +2757,18 @@ class FixtureBudgetLedger:
             except sqlite3.Error:
                 pass
             raise _map_sqlite_error(exc) from None
+        except (OverflowError, ValueError, TypeError):
+            try:
+                connection.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+            raise AdmissionError("LEDGER_UNAVAILABLE", "seal update failed") from None
         finally:
             connection.close()
 
     def _release_context(
         self,
-        connection: sqlite3.Connection,
+        state: _LedgerState,
         reservation: OwnerReservation,
         seal_record: SealRecord,
     ) -> ReleaseProofContext:
@@ -1874,66 +2778,103 @@ class FixtureBudgetLedger:
             raise AdmissionError("PROOF_STALE", "seal record required")
         if seal_record.owner_id != reservation.owner_id:
             raise AdmissionError("PROOF_STALE", "seal belongs to another owner")
-        row = self._load_reservation(connection, reservation)
-        if row[1] is not None or row[2] is not None:
+        row = self._load_reservation(state, reservation)
+        if row.root_id is not None or row.parent_id is not None:
             raise AdmissionError("INVALID_OWNER", "only a root owner can be released")
-        if row[4] == "active":
+        if row.state == "active":
             raise AdmissionError("RELEASE_NOT_SEALED", "owner must be sealed before release")
-        if row[4] == "released":
-            raise AdmissionError("OWNER_RELEASED", "owner is already released")
-        if row[5] != seal_record.revision or row[14] != seal_record.revision:
+        if row.state != "sealed":
+            raise AdmissionError("LEDGER_CORRUPT", "unexpected owner state")
+        if row.revision != seal_record.revision or row.sealed_revision != seal_record.revision:
             raise AdmissionError("PROOF_STALE", "seal revision does not match owner")
-        resources = tuple(
-            OwnedResource(
-                allocation_id=charge[0],
-                category=charge[1],
-                identity=charge[2],
-                bytes=charge[3],
-                backing_path=charge[4],
-                no_writer_reason=charge[5],
+        root_id = reservation.owner_id
+        resources: list[OwnedResource] = []
+        for charge in sorted(
+            state.charges.get(root_id, {}).values(),
+            key=lambda item: item.allocation_id,
+        ):
+            alias_map = state.aliases.get(root_id, {}).get(charge.allocation_id, {})
+            aliases = tuple(
+                ObservedBacking(
+                    alias.backing_path,
+                    alias.real_path,
+                    alias.device,
+                    alias.inode,
+                    alias.mount_id,
+                    alias.mount_point,
+                )
+                for alias in sorted(
+                    alias_map.values(), key=lambda item: item.backing_path
+                )
             )
-            for charge in connection.execute(
-                "SELECT allocation_id, category, identity, bytes, backing_path, "
-                "no_writer_reason FROM charges WHERE owner_id = ? ORDER BY id",
-                (reservation.owner_id,),
+            resources.append(
+                OwnedResource(
+                    allocation_id=charge.allocation_id,
+                    category=charge.category,
+                    identity=charge.identity,
+                    bytes=charge.bytes,
+                    backing_path=charge.backing_path,
+                    no_writer_reason=charge.no_writer_reason,
+                    aliases=aliases,
+                )
             )
+        competing_rows = sorted(
+            state.competing.get(root_id, []), key=lambda item: item.kind
         )
         competing = tuple(
-            CompetingReservation(
-                kind=item[0],
-                reservation_id=item[1],
-                bytes=item[2],
-                backing_path=item[3],
+            CompetingRecord(
+                kind=item.kind,
+                reservation_id=item.reservation_id,
+                bytes=item.bytes,
+                backing_path=item.backing_path,
+                identity=ObservedBacking(
+                    item.backing_path,
+                    item.real_path,
+                    item.device,
+                    item.inode,
+                    item.mount_id,
+                    item.mount_point,
+                ),
             )
-            for item in connection.execute(
-                "SELECT kind, reservation_id, bytes, backing_path "
-                "FROM competing_charges WHERE owner_id = ? ORDER BY id",
-                (reservation.owner_id,),
-            )
+            for item in competing_rows
         )
-        children = tuple(
-            ChildRecord(
-                owner_id=child[0],
-                parent_id=child[1],
-                allocation_id=child[2],
-                identity=child[3],
-                category=child[4],
-                bytes=child[5],
-                backing_path=child[6],
-                state=child[7],
-            )
-            for child in connection.execute(
-                "SELECT id, parent_id, allocation_id, identity, category, bytes, "
-                "backing_path, state FROM owners WHERE root_id = ? ORDER BY id",
-                (reservation.owner_id,),
-            )
+        child_ids = sorted(
+            child_id
+            for child_id, child in state.owners.items()
+            if child.root_id == root_id
         )
+        children: list[ChildRecord] = []
+        for child_id in child_ids:
+            child = state.owners[child_id]
+            portions = tuple(
+                ChildPortionRecord(
+                    portion.allocation_id,
+                    portion.category,
+                    portion.identity,
+                    portion.backing_path,
+                    portion.bytes,
+                )
+                for portion in sorted(
+                    state.portions.get(child_id, {}).values(),
+                    key=lambda item: item.allocation_id,
+                )
+            )
+            children.append(
+                ChildRecord(
+                    owner_id=child_id,
+                    parent_id=child.parent_id,
+                    caller_key=child.caller_key or "",
+                    portions=portions,
+                    memory_bytes=child.memory_bytes,
+                    state=child.state,
+                )
+            )
         return ReleaseProofContext(
-            owner_id=reservation.owner_id,
+            owner_id=root_id,
             sealed_revision=seal_record.revision,
-            resources=resources,
+            resources=tuple(resources),
             competing=competing,
-            children=children,
+            children=tuple(children),
         )
 
     def release(
@@ -1947,8 +2888,8 @@ class FixtureBudgetLedger:
         connection = self._connect()
         try:
             connection.execute("BEGIN")
-            self._validate_ledger_state(connection)
-            context = self._release_context(connection, reservation, seal_record)
+            state = self._validate_ledger_state(connection)
+            context = self._release_context(state, reservation, seal_record)
             connection.execute("COMMIT")
         except AdmissionError:
             try:
@@ -1977,22 +2918,65 @@ class FixtureBudgetLedger:
         connection = self._connect()
         try:
             connection.execute("BEGIN IMMEDIATE")
-            self._validate_ledger_state(connection)
-            current_context = self._release_context(connection, reservation, seal_record)
+            state = self._validate_ledger_state(connection)
+            current_context = self._release_context(state, reservation, seal_record)
             if current_context != context:
                 raise AdmissionError("PROOF_STALE", "sealed owner changed during proof")
-            connection.execute(
-                "UPDATE owners SET state = 'released', released_revision = ? "
-                "WHERE id = ? AND state = 'sealed' AND revision = ?",
-                (seal_record.revision, reservation.owner_id, seal_record.revision),
+            root_id = reservation.owner_id
+            descendants = [
+                owner
+                for owner in state.owners.values()
+                if owner.root_id == root_id
+            ]
+
+            depths: dict[int, int] = {root_id: 0}
+
+            def child_depth(child: _OwnerRow) -> int:
+                if child.id in depths:
+                    return depths[child.id]
+                chain: list[_OwnerRow] = []
+                cursor = child
+                while cursor.id not in depths:
+                    parent = state.owners.get(cursor.parent_id)
+                    if parent is None:
+                        raise AdmissionError("LEDGER_CORRUPT", "child parent missing")
+                    chain.append(cursor)
+                    cursor = parent
+                    if len(chain) > len(state.owners):
+                        raise AdmissionError("LEDGER_CORRUPT", "child hierarchy cycle")
+                depth = depths[cursor.id]
+                for node in reversed(chain):
+                    depth += 1
+                    depths[node.id] = depth
+                return depths[child.id]
+
+            ordered = sorted(
+                descendants, key=lambda item: (-child_depth(item), item.id)
             )
-            if connection.total_changes < 1:
-                raise AdmissionError("PROOF_STALE", "release update did not apply")
+            for child in ordered:
+                connection.execute(
+                    "DELETE FROM child_portions WHERE owner_id = ?", (child.id,)
+                )
+                cursor = connection.execute(
+                    "DELETE FROM owners WHERE id = ? AND root_id = ?",
+                    (child.id, root_id),
+                )
+                if cursor.rowcount != 1:
+                    raise AdmissionError("LEDGER_CORRUPT", "child deletion mismatch")
             connection.execute(
-                "UPDATE owners SET state = 'released', released_revision = ? "
-                "WHERE root_id = ? AND state = 'active'",
-                (seal_record.revision, reservation.owner_id),
+                "DELETE FROM owner_aliases WHERE owner_id = ?", (root_id,)
             )
+            connection.execute("DELETE FROM charges WHERE owner_id = ?", (root_id,))
+            connection.execute(
+                "DELETE FROM competing_charges WHERE owner_id = ?", (root_id,)
+            )
+            cursor = connection.execute(
+                "DELETE FROM owners WHERE id = ? AND root_id IS NULL "
+                "AND parent_id IS NULL",
+                (root_id,),
+            )
+            if cursor.rowcount != 1:
+                raise AdmissionError("LEDGER_CORRUPT", "root deletion mismatch")
             connection.execute("COMMIT")
         except AdmissionError:
             try:
@@ -2005,6 +2989,18 @@ class FixtureBudgetLedger:
                 connection.execute("ROLLBACK")
             except sqlite3.Error:
                 pass
+            if isinstance(exc, sqlite3.IntegrityError):
+                raise AdmissionError(
+                    "LEDGER_TRANSACTION_FAILED", "release transaction aborted"
+                ) from None
             raise _map_sqlite_error(exc) from None
+        except (OverflowError, ValueError, TypeError):
+            try:
+                connection.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+            raise AdmissionError(
+                "LEDGER_TRANSACTION_FAILED", "release transaction failed"
+            ) from None
         finally:
             connection.close()

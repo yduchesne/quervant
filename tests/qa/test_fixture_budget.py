@@ -110,15 +110,30 @@ def identity(
     path: str = "/real/a",
     *,
     device: int = 1,
+    inode: int = 100,
     mount_id: int = 10,
     mount_point: str = "/",
 ) -> b.FilesystemIdentity:
-    return b.FilesystemIdentity(path, device, mount_id, mount_point)
+    return b.FilesystemIdentity(path, device, mount_id, mount_point, inode)
+
+
+def portion(
+    allocation_id: str,
+    byte_count: int,
+    *,
+    identity_value: str,
+    backing_path: str = A,
+) -> b.FixturePortion:
+    return b.FixturePortion(allocation_id, identity_value, backing_path, byte_count)
+
+
+def decode_u64(value: bytes) -> int:
+    return int.from_bytes(value, "big", signed=False)
 
 
 def requested_paths(summary: b.PlanSummary, extra_paths: tuple[str, ...]) -> list[str]:
     result: list[str] = []
-    for item in summary.allocations:
+    for item in summary.allocation_references:
         if item.backing_path not in result:
             result.append(item.backing_path)
     for item in summary.competing_storage:
@@ -138,6 +153,7 @@ def make_observation(
     blocks_for_path: dict[str, int] | None = None,
     block_size_for_path: dict[str, int] | None = None,
     mount_id_for_path: dict[str, int] | None = None,
+    inode_for_path: dict[str, int] | None = None,
     real_path_for_path: dict[str, str] | None = None,
     failure_for_path: dict[str, str] | None = None,
     before_for_path: dict[str, b.FilesystemIdentity] | None = None,
@@ -157,6 +173,7 @@ def make_observation(
     blocks_for_path = blocks_for_path or {}
     block_size_for_path = block_size_for_path or {}
     mount_id_for_path = mount_id_for_path or {}
+    inode_for_path = inode_for_path or {}
     real_path_for_path = real_path_for_path or {}
     failure_for_path = failure_for_path or {}
     before_for_path = before_for_path or {}
@@ -175,6 +192,7 @@ def make_observation(
         default_identity = identity(
             real_path,
             device=device,
+            inode=inode_for_path.get(path, 100),
             mount_id=mount_id_for_path.get(path, 10),
         )
         before = before_for_path.get(path, default_identity)
@@ -269,10 +287,19 @@ class FixtureBudgetTest(unittest.TestCase):
         *,
         coord: Path | None = None,
         busy_timeout_ms: int = 5000,
+        bootstrap: bool = True,
     ) -> b.FixtureBudgetLedger:
+        target = coord or self.new_coord()
+        selected_reader = reader or default_reader()
+        if bootstrap:
+            return b.FixtureBudgetLedger.bootstrap(
+                target,
+                reader=selected_reader,
+                busy_timeout_ms=busy_timeout_ms,
+            )
         return b.FixtureBudgetLedger(
-            coord or self.new_coord(),
-            reader=reader or default_reader(),
+            target,
+            reader=selected_reader,
             busy_timeout_ms=busy_timeout_ms,
         )
 
@@ -294,14 +321,31 @@ class FixtureBudgetTest(unittest.TestCase):
         finally:
             connection.close()
 
+    def all_row_counts(self, ledger: b.FixtureBudgetLedger) -> dict[str, int]:
+        connection = sqlite3.connect(str(ledger.database_path))
+        try:
+            return {
+                table: connection.execute(
+                    f"SELECT COUNT(*) FROM {table}"
+                ).fetchone()[0]
+                for table in (
+                    "owners",
+                    "charges",
+                    "owner_aliases",
+                    "competing_charges",
+                    "child_portions",
+                )
+            }
+        finally:
+            connection.close()
+
     def owner_rows(self, ledger: b.FixtureBudgetLedger) -> list[tuple]:
         connection = sqlite3.connect(str(ledger.database_path))
         try:
             return connection.execute(
                 "SELECT id, root_id, parent_id, capability, state, revision, "
-                "allocation_id, identity, bytes, backing_path, fixture_total_bytes, "
-                "memory_demand_bytes, sealed_revision, released_revision "
-                "FROM owners ORDER BY id"
+                "caller_key, fixture_total_bytes, memory_demand_bytes, "
+                "sealed_revision FROM owners ORDER BY id"
             ).fetchall()
         finally:
             connection.close()
@@ -450,13 +494,23 @@ class FixtureBudgetTest(unittest.TestCase):
         ]
         self.assertEqual(sum(item.bytes for item in competing), 24)
         plan = make_plan(aliased, competing)
-        envelope = b.calculate_envelope(plan, {A: 11, B: 11})
+        shared = {
+            A: identity("/real/a", device=11, inode=1),
+            B: identity("/real/b", device=11, inode=2),
+        }
+        envelope = b.calculate_envelope(plan, shared)
         self.assertEqual(envelope.fixture_total_bytes, expected_fixture)
         self.assertEqual(envelope.per_filesystem_bytes, {11: expected_fixture})
         self.assertEqual(envelope.competing_storage_bytes, 24)
         self.assertEqual(envelope.per_filesystem_competing_bytes, {11: 24})
 
-        distinct = b.calculate_envelope(plan, {A: 11, B: 12})
+        distinct = b.calculate_envelope(
+            plan,
+            {
+                A: identity("/real/a", device=11, inode=1),
+                B: identity("/real/b", device=12, inode=2),
+            },
+        )
         self.assertEqual(distinct.fixture_total_bytes, expected_fixture)
         self.assertEqual(
             distinct.per_filesystem_bytes,
@@ -500,12 +554,15 @@ class FixtureBudgetTest(unittest.TestCase):
         self.assertEqual(reservation.envelope.fixture_total_bytes, 570)
         connection = sqlite3.connect(str(positive.database_path))
         try:
-            competing_rows = connection.execute(
-                "SELECT SUM(bytes) FROM competing_charges"
-            ).fetchone()[0]
+            competing_rows = [
+                decode_u64(row[0])
+                for row in connection.execute(
+                    "SELECT bytes FROM competing_charges"
+                )
+            ]
         finally:
             connection.close()
-        self.assertEqual(competing_rows, 0)
+        self.assertEqual(sum(competing_rows), 0)
 
     # A4 -----------------------------------------------------------------
     def test_a4_u64_boundaries_and_overflow_refusals_write_nothing(self) -> None:
@@ -906,7 +963,7 @@ class Reader:
         self.calls += 1
         paths = []
         seen = set()
-        for item in summary.allocations:
+        for item in summary.allocation_references:
             if item.backing_path not in seen:
                 seen.add(item.backing_path)
                 paths.append(item.backing_path)
@@ -918,7 +975,7 @@ class Reader:
             if path not in seen:
                 seen.add(path)
                 paths.append(path)
-        ident = b.FilesystemIdentity('/real/back/a', 1, 10, '/')
+        ident = b.FilesystemIdentity('/real/back/a', 1, 10, '/', 1)
         observations = tuple(
             b.PathObservation(p, ident, ident, 150, 1) for p in paths
         )
@@ -983,6 +1040,8 @@ elif mode == 'attempt':
 """,
             encoding="utf-8",
         )
+        # Establish the anchored ledger before independent processes open it.
+        b.FixtureBudgetLedger.bootstrap(coord, reader=default_reader())
         # Pipe-controlled ordering: A commits before B attempts admission.
         a_in_r, a_in_w = os.pipe()
         a_out_r, a_out_w = os.pipe()
@@ -1058,19 +1117,17 @@ elif mode == 'attempt':
         self.assertEqual(len(reader.calls), 1)
         child = local.subreserve(
             owner,
-            allocation_id="setup",
-            identity="setup-volume",
-            bytes=5,
-            backing_path=A,
+            caller_key="caller-1",
+            portions=(portion("setup", 5, identity_value="setup-volume"),),
+            memory_bytes=5,
         )
         self.assertEqual(len(reader.calls), 1)
         self.assertEqual(self.row_counts(local), (2, 12, 3))
         duplicate = local.subreserve(
             owner,
-            allocation_id="setup",
-            identity="setup-volume",
-            bytes=5,
-            backing_path=A,
+            caller_key="caller-1",
+            portions=(portion("setup", 5, identity_value="setup-volume"),),
+            memory_bytes=5,
         )
         self.assertEqual(duplicate, child)
         self.assertEqual(self.row_counts(local), (2, 12, 3))
@@ -1082,55 +1139,55 @@ elif mode == 'attempt':
             "DUPLICATE_CONFLICT",
             local.subreserve,
             owner,
-            allocation_id="setup",
-            identity="setup-volume",
-            bytes=4,
+            caller_key="caller-1",
+            portions=(portion("setup", 4, identity_value="setup-volume"),),
+            memory_bytes=5,
         )
         self.assert_error(
             "DUPLICATE_CONFLICT",
             local.subreserve,
             owner,
-            allocation_id="setup",
-            identity="other-volume",
-            bytes=5,
+            caller_key="caller-1",
+            portions=(portion("setup", 5, identity_value="other-volume"),),
+            memory_bytes=5,
         )
         self.assert_error(
             "DUPLICATE_CONFLICT",
             local.subreserve,
             owner,
-            allocation_id="setup",
-            identity="setup-volume",
-            bytes=11,
+            caller_key="caller-1",
+            portions=(portion("setup", 5, identity_value="setup-volume"),),
+            memory_bytes=4,
         )
         self.assert_error(
             "ENVELOPE_EXCEEDED",
             local.subreserve,
             owner,
-            allocation_id="cleanup",
-            identity="cleanup-volume",
-            bytes=6,
+            caller_key="caller-2",
+            portions=(portion("setup", 11, identity_value="setup-volume"),),
+            memory_bytes=1,
         )
         self.assert_error(
             "ENVELOPE_EXCEEDED",
             local.subreserve,
             owner,
-            allocation_id="not-planned",
-            identity="unknown",
-            bytes=1,
+            caller_key="caller-2",
+            portions=(portion("cleanup", 6, identity_value="cleanup-volume"),),
+            memory_bytes=1,
         )
         self.assert_error(
             "ENVELOPE_EXCEEDED",
             local.subreserve,
-            child,
-            allocation_id="setup",
-            identity="setup-volume",
-            bytes=6,
+            owner,
+            caller_key="caller-2",
+            portions=(portion("not-planned", 1, identity_value="unknown"),),
+            memory_bytes=1,
         )
         grandchild = local.subreserve(
             child,
-            allocation_id="setup",
-            identity="setup-volume",
-            bytes=3,
+            caller_key="grandchild",
+            portions=(portion("setup", 3, identity_value="setup-volume"),),
+            memory_bytes=3,
         )
         self.assertEqual(grandchild.root_id, owner.owner_id)
         self.assertEqual(grandchild.parent_id, child.owner_id)
@@ -1138,19 +1195,30 @@ elif mode == 'attempt':
             "ENVELOPE_EXCEEDED",
             local.subreserve,
             child,
-            allocation_id="cleanup",
-            identity="cleanup-volume",
-            bytes=1,
+            caller_key="grandchild-over",
+            portions=(portion("setup", 3, identity_value="setup-volume"),),
+            memory_bytes=1,
+        )
+        self.assert_error(
+            "ENVELOPE_EXCEEDED",
+            local.subreserve,
+            child,
+            caller_key="grandchild-other",
+            portions=(portion("cleanup", 1, identity_value="cleanup-volume"),),
+            memory_bytes=1,
         )
         self.assertEqual(len(reader.calls), 1)
         # Global outstanding charges still represent exactly one owner envelope.
         connection = sqlite3.connect(str(local.database_path))
         try:
-            outstanding = connection.execute(
-                "SELECT SUM(c.bytes) FROM charges c JOIN owners o "
-                "ON o.id = c.owner_id WHERE o.root_id IS NULL "
-                "AND o.state IN ('active', 'sealed')"
-            ).fetchone()[0]
+            outstanding = sum(
+                decode_u64(row[0])
+                for row in connection.execute(
+                    "SELECT c.bytes FROM charges c JOIN owners o "
+                    "ON o.id = c.owner_id WHERE o.root_id IS NULL "
+                    "AND o.state IN ('active', 'sealed')"
+                )
+            )
         finally:
             connection.close()
         self.assertEqual(outstanding, 100)
@@ -1178,9 +1246,9 @@ elif mode == 'attempt':
             "SEALED",
             ledger.subreserve,
             owner,
-            allocation_id="setup",
-            identity="setup-volume",
-            bytes=1,
+            caller_key="late",
+            portions=(portion("setup", 1, identity_value="setup-volume"),),
+            memory_bytes=1,
         )
         self.assertEqual(self.row_counts(ledger), (1, 12, 3))
 
@@ -1223,6 +1291,7 @@ elif mode == 'attempt':
                 cgroup_limit=58,
             ),
             coord=coord,
+            bootstrap=False,
         )
         self.assert_error("DISK_HEADROOM", other.admit, plan)
 
@@ -1236,14 +1305,32 @@ elif mode == 'attempt':
         ledger.release(owner, seal_record, TrueVerifier())
         self.assertEqual(seen[0].owner_id, owner.owner_id)
         self.assertEqual(seen[0].sealed_revision, 1)
-        self.assertEqual(self.owner_rows(ledger)[0][4], "released")
-        self.assertIsNotNone(self.owner_rows(ledger)[0][13])
-        # Released charges no longer block a subsequent owner on the same ledger.
+        self.assertEqual(self.owner_rows(ledger), [])
+        self.assertEqual(
+            self.all_row_counts(ledger),
+            {
+                "owners": 0,
+                "charges": 0,
+                "owner_aliases": 0,
+                "competing_charges": 0,
+                "child_portions": 0,
+            },
+        )
+        # Released charges are deleted and no longer block a subsequent owner.
         reused = ledger.admit(plan)
         self.assertNotEqual(reused.owner_id, owner.owner_id)
-        self.assertEqual(self.row_counts(ledger), (2, 24, 6))
+        self.assertEqual(self.row_counts(ledger), (1, 12, 3))
+        self.assert_error("OWNER_INVALID", ledger.seal, owner)
         self.assert_error(
-            "OWNER_RELEASED", ledger.seal, owner
+            "OWNER_INVALID",
+            ledger.subreserve,
+            owner,
+            caller_key="after-release",
+            portions=(portion("setup", 1, identity_value="setup-volume"),),
+            memory_bytes=1,
+        )
+        self.assert_error(
+            "OWNER_INVALID", ledger.release, owner, seal_record, TrueVerifier()
         )
 
         # Owner process exits without sealing; its charge persists.
@@ -1259,7 +1346,7 @@ class Reader:
     def observe(self, summary, extra_paths):
         paths = []
         seen = set()
-        for item in summary.allocations:
+        for item in summary.allocation_references:
             if item.backing_path not in seen:
                 seen.add(item.backing_path)
                 paths.append(item.backing_path)
@@ -1271,7 +1358,7 @@ class Reader:
             if path not in seen:
                 seen.add(path)
                 paths.append(path)
-        ident = b.FilesystemIdentity('/real/back/a', 1, 10, '/')
+        ident = b.FilesystemIdentity('/real/back/a', 1, 10, '/', 1)
         return b.HostObservation(
             summary.target.process_label,
             tuple(b.PathObservation(p, ident, ident, 107, 1) for p in paths),
@@ -1312,6 +1399,7 @@ os._exit(0)
 """,
             encoding="utf-8",
         )
+        b.FixtureBudgetLedger.bootstrap(exit_coord, reader=default_reader())
         capability_path = self.base / "capability.txt"
         completed = subprocess.run(
             [
@@ -1328,7 +1416,7 @@ os._exit(0)
         self.assertEqual(completed.returncode, 0, completed.stderr)
         capability = capability_path.read_text(encoding="utf-8")
         self.assertNotIn(capability, completed.stdout + completed.stderr)
-        exit_ledger = self.make_ledger(coord=exit_coord)
+        exit_ledger = self.make_ledger(coord=exit_coord, bootstrap=False)
         exit_rows = self.owner_rows(exit_ledger)
         self.assertEqual(len(exit_rows), 1)
         self.assertEqual(exit_rows[0][4], "active")
@@ -1349,7 +1437,10 @@ os._exit(0)
         )
         self.assertEqual(self.owner_rows(exit_ledger)[0][4], "sealed")
         exit_ledger.release(exit_owner, exit_seal, TrueVerifier())
-        self.assertEqual(self.owner_rows(exit_ledger)[0][4], "released")
+        self.assertEqual(self.owner_rows(exit_ledger), [])
+        self.assert_error(
+            "OWNER_INVALID", exit_ledger.seal, exit_owner
+        )
 
         # A transaction aborted during charge insertion leaves no partial owner.
         abort_coord = self.new_coord("abort")
@@ -1532,10 +1623,12 @@ con.close()
         self.assert_error("LEDGER_CORRUPT", orphan_ledger.admit, make_plan())
         self.assertEqual(self.owner_rows(orphan_ledger), before_rows)
 
-        # Non-database bytes remain untouched and fail closed.
+        # Non-database bytes in the established file remain untouched.
         file_coord = self.new_coord("badfile")
-        bad_db = file_coord / b.LEDGER_FILENAME
-        bad_db.write_bytes(b"not a sqlite database")
+        bad_ledger = self.make_ledger(coord=file_coord)
+        bad_db = bad_ledger.database_path
+        with open(bad_db, "wb") as handle:
+            handle.write(b"not a sqlite database")
         os.chmod(bad_db, 0o600)
         original = bad_db.read_bytes()
         self.assert_error(
@@ -1573,20 +1666,18 @@ con.close()
             root_id=owner.owner_id,
             parent_id=owner.owner_id,
             capability="wrong",
-            allocation_id="setup",
-            identity="setup-volume",
-            bytes=1,
-            backing_path=A,
-            category=b.SETUP,
+            caller_key="fake",
+            portions=(portion("setup", 1, identity_value="setup-volume"),),
+            memory_bytes=1,
         )
         self.assert_error("INVALID_OWNER", active_ledger.seal, fake_child)
         self.assert_error(
             "OWNER_INVALID",
             active_ledger.subreserve,
             fake_child,
-            allocation_id="setup",
-            identity="setup-volume",
-            bytes=1,
+            caller_key="child",
+            portions=(portion("setup", 1, identity_value="setup-volume"),),
+            memory_bytes=1,
         )
         self.assert_error(
             "RELEASE_NOT_SEALED",
@@ -1604,11 +1695,9 @@ con.close()
                 root_id=None,
                 parent_id=None,
                 capability=owner.capability,
-                allocation_id="setup",
-                identity="setup-volume",
-                bytes=1,
-                backing_path=A,
-                category=b.SETUP,
+                caller_key="fake",
+                portions=(portion("setup", 1, identity_value="setup-volume"),),
+                memory_bytes=1,
             ),
         )
         self.assert_error(
@@ -1679,12 +1768,11 @@ con.close()
         self.assertEqual(self.row_counts(ledger), (1, 12, 3))
         child = ledger.subreserve(
             owner,
-            allocation_id="setup",
-            identity="setup-id",
-            bytes=1,
-            backing_path=A,
+            caller_key="cheap",
+            portions=(portion("setup", 1, identity_value="setup-id"),),
+            memory_bytes=1,
         )
-        self.assertEqual(child.bytes, 1)
+        self.assertEqual(child.portions[0].bytes, 1)
         self.assertEqual(len(reader.calls), 1)
 
     # Plan/validation and helper coverage --------------------------------
@@ -1799,7 +1887,9 @@ con.close()
         self.assertEqual(summary.fixture_total_bytes, 100)
         self.assertEqual(summary.competing_storage_bytes, 60)
         self.assertEqual(summary.host_memory_bytes, 55)
-        envelope = b.calculate_envelope(summary, {A: 3})
+        envelope = b.calculate_envelope(
+            summary, {A: identity("/real/a", device=3, inode=1)}
+        )
         self.assertEqual(envelope.cgroup_demands, {"/": 55, "/fixture": 55})
         self.assertEqual(envelope.process_memory_bytes, 40)
         self.assertEqual(envelope.buffer_memory_bytes, 10)
@@ -2056,10 +2146,14 @@ con.close()
                 try:
                     raw.execute(
                         "INSERT INTO owners(root_id, parent_id, capability, state, "
-                        "revision, allocation_id, identity, category, bytes, backing_path) "
-                        "VALUES(?, ?, 'injected-child', 'active', 0, 'setup', "
-                        "'setup-volume', 'setup', 1, '/back/a')",
-                        (stale_owner.owner_id, stale_owner.owner_id),
+                        "revision, caller_key, fixture_total_bytes, memory_demand_bytes, "
+                        "sealed_revision) VALUES(?, ?, 'injected-child', 'active', 0, "
+                        "'injected', NULL, ?, NULL)",
+                        (
+                            stale_owner.owner_id,
+                            stale_owner.owner_id,
+                            b._encode_u64(0),
+                        ),
                     )
                     raw.commit()
                 finally:
@@ -2073,8 +2167,6 @@ con.close()
             stale_seal,
             MutatingVerifier(),
         )
-        # The injected row is ambiguous against its parent charge; validation
-        # itself now fails closed rather than releasing.
         self.assertEqual(self.owner_rows(stale_ledger)[0][4], "sealed")
 
         # Release an owner that has a child after sealing is impossible; seal a
@@ -2084,9 +2176,9 @@ con.close()
         child_owner = child_ledger.admit(plan)
         child = child_ledger.subreserve(
             child_owner,
-            allocation_id="setup",
-            identity="setup-volume",
-            bytes=5,
+            caller_key="child",
+            portions=(portion("setup", 5, identity_value="setup-volume"),),
+            memory_bytes=5,
         )
         child_seal = child_ledger.seal(child_owner)
         contexts: list[b.ReleaseProofContext] = []
@@ -2100,15 +2192,26 @@ con.close()
                 )
 
         child_ledger.release(child_owner, child_seal, CheckingVerifier())
-        self.assertEqual(contexts[0].children[0].allocation_id, "setup")
-        self.assertEqual(self.owner_rows(child_ledger)[0][4], "released")
-        self.assertEqual(self.owner_rows(child_ledger)[1][4], "released")
+        self.assertEqual(
+            contexts[0].children[0].portions[0].allocation_id, "setup"
+        )
+        self.assertEqual(contexts[0].children[0].memory_bytes, 5)
+        self.assertEqual(self.owner_rows(child_ledger), [])
+        self.assertEqual(self.all_row_counts(child_ledger)["child_portions"], 0)
         self.assert_error(
-            "OWNER_RELEASED",
+            "OWNER_INVALID",
             child_ledger.release,
             child_owner,
             child_seal,
             CheckingVerifier(),
+        )
+        self.assert_error(
+            "OWNER_INVALID",
+            child_ledger.subreserve,
+            child,
+            caller_key="grandchild",
+            portions=(portion("setup", 1, identity_value="setup-volume"),),
+            memory_bytes=1,
         )
 
         # Additional subreserve/observation argument branches.
@@ -2119,36 +2222,1074 @@ con.close()
             "INVALID_INTEGER",
             arg_ledger.subreserve,
             arg_owner,
-            allocation_id="setup",
-            identity="setup-volume",
-            bytes=-1,
+            caller_key="arg",
+            portions=(portion("setup", -1, identity_value="setup-volume"),),
+            memory_bytes=1,
         )
         self.assert_error(
             "INVALID_BACKING_PATH",
             arg_ledger.subreserve,
             arg_owner,
-            allocation_id="setup",
-            identity="setup-volume",
-            bytes=1,
-            backing_path="relative",
+            caller_key="arg",
+            portions=(
+                portion(
+                    "setup",
+                    1,
+                    identity_value="setup-volume",
+                    backing_path="relative",
+                ),
+            ),
+            memory_bytes=1,
         )
         self.assert_error(
             "DUPLICATE_CONFLICT",
             arg_ledger.subreserve,
             arg_owner,
-            allocation_id="setup",
-            identity="setup-volume",
-            bytes=1,
-            backing_path=B,
+            caller_key="arg",
+            portions=(
+                portion(
+                    "setup",
+                    1,
+                    identity_value="setup-volume",
+                    backing_path=B,
+                ),
+            ),
+            memory_bytes=1,
+        )
+        self.assert_error(
+            "INVALID_CALLER_KEY",
+            arg_ledger.subreserve,
+            arg_owner,
+            caller_key="",
+            portions=(portion("setup", 1, identity_value="setup-volume"),),
+            memory_bytes=1,
+        )
+        self.assert_error(
+            "DUPLICATE_CONFLICT",
+            arg_ledger.subreserve,
+            arg_owner,
+            caller_key="dup",
+            portions=(
+                portion("setup", 1, identity_value="setup-volume"),
+                portion("setup", 1, identity_value="setup-volume"),
+            ),
+            memory_bytes=1,
         )
         self.assert_error(
             "OWNER_INVALID",
             arg_ledger.subreserve,
             "not-a-handle",
-            allocation_id="setup",
-            identity="setup-volume",
-            bytes=1,
+            caller_key="arg",
+            portions=(portion("setup", 1, identity_value="setup-volume"),),
+            memory_bytes=1,
         )
+
+    # F1 -----------------------------------------------------------------
+    def test_f1_explicit_anchored_bootstrap_and_missing_ledger_fail_closed(self) -> None:
+        plan = make_plan(competing=zero_competing())
+        reader = default_reader(
+            blocks_for_path={A: 107},
+            block_size_for_path={A: 1},
+            host_mem=58,
+            cgroup_limit=58,
+        )
+        coord = self.new_coord("f1-bootstrap")
+        ledger = self.make_ledger(reader, coord=coord)
+        owner = ledger.admit(plan)
+        self.assertEqual(self.row_counts(ledger), (1, 12, 3))
+        # Bootstrap is first-use only and never resets an established ledger.
+        self.assert_error(
+            "LEDGER_ALREADY_EXISTS",
+            b.FixtureBudgetLedger.bootstrap,
+            coord,
+            reader=reader,
+        )
+        self.assertEqual(self.row_counts(ledger), (1, 12, 3))
+        reopened = self.make_ledger(reader, coord=coord, bootstrap=False)
+        self.assertEqual(self.row_counts(reopened), (1, 12, 3))
+        # Adding a missing DB never recreates it or admits a second owner.
+        reopened.database_path.unlink()
+        self.assert_error(
+            "LEDGER_DATABASE_INVALID",
+            b.FixtureBudgetLedger,
+            coord,
+            reader=reader,
+        )
+        self.assertFalse(reopened.database_path.exists())
+        self.assert_error("LEDGER_DATABASE_INVALID", reopened.admit, plan)
+        self.assertFalse(reopened.database_path.exists())
+        self.assert_error("LEDGER_DATABASE_INVALID", reopened.seal, owner)
+        self.assertFalse(reopened.database_path.exists())
+
+        # Replacing the established DB with another anchored database refuses.
+        replace_coord = self.new_coord("f1-replace")
+        replace_ledger = self.make_ledger(reader, coord=replace_coord)
+        replace_ledger.admit(plan)
+        other_ledger = self.make_ledger(reader, coord=self.new_coord("f1-other"))
+        other_ledger.admit(plan)
+        os.replace(other_ledger.database_path, replace_ledger.database_path)
+        original_replacement_bytes = replace_ledger.database_path.read_bytes()
+        self.assert_error(
+            "LEDGER_DATABASE_INVALID",
+            b.FixtureBudgetLedger,
+            replace_coord,
+            reader=reader,
+        )
+        self.assert_error(
+            "LEDGER_DATABASE_INVALID", replace_ledger.admit, plan
+        )
+        self.assertEqual(
+            replace_ledger.database_path.read_bytes(),
+            original_replacement_bytes,
+        )
+        connection = sqlite3.connect(str(replace_ledger.database_path))
+        try:
+            self.assertEqual(
+                connection.execute("SELECT COUNT(*) FROM owners").fetchone()[0], 1
+            )
+        finally:
+            connection.close()
+
+        # Partial bootstrap: anchor without DB, DB without anchor, and a
+        # half-written anchor all refuse without completing the bootstrap.
+        anchor_only = self.new_coord("f1-anchor-only")
+        partial = self.make_ledger(reader, coord=anchor_only)
+        partial.database_path.unlink()
+        self.assert_error(
+            "LEDGER_DATABASE_INVALID", b.FixtureBudgetLedger, anchor_only, reader=reader
+        )
+        self.assertFalse(partial.database_path.exists())
+        self.assert_error(
+            "LEDGER_ALREADY_EXISTS",
+            b.FixtureBudgetLedger.bootstrap,
+            anchor_only,
+            reader=reader,
+        )
+        self.assertFalse(partial.database_path.exists())
+
+        db_only = self.new_coord("f1-db-only")
+        source = self.make_ledger(reader, coord=self.new_coord("f1-source"))
+        source.admit(plan)
+        source_bytes = source.database_path.read_bytes()
+        copied_db = db_only / b.LEDGER_FILENAME
+        copied_db.write_bytes(source_bytes)
+        os.chmod(copied_db, 0o600)
+        self.assert_error(
+            "LEDGER_DATABASE_INVALID", b.FixtureBudgetLedger, db_only, reader=reader
+        )
+        self.assertFalse((db_only / b.LEDGER_ANCHOR_FILENAME).exists())
+        self.assert_error(
+            "LEDGER_ALREADY_EXISTS",
+            b.FixtureBudgetLedger.bootstrap,
+            db_only,
+            reader=reader,
+        )
+        self.assertEqual(copied_db.read_bytes(), source_bytes)
+
+        half_anchor = self.new_coord("f1-half-anchor")
+        b._write_anchor_file(
+            half_anchor / b.LEDGER_ANCHOR_FILENAME,
+            "a" * 64,
+            None,
+            None,
+            exclusive=True,
+        )
+        self.assert_error(
+            "LEDGER_CORRUPT", b.FixtureBudgetLedger, half_anchor, reader=reader
+        )
+        self.assertFalse((half_anchor / b.LEDGER_FILENAME).exists())
+        self.assert_error(
+            "LEDGER_ALREADY_EXISTS",
+            b.FixtureBudgetLedger.bootstrap,
+            half_anchor,
+            reader=reader,
+        )
+
+        # Changed anchor identity and unanchored legacy schema both fail closed
+        # without deleting or migrating existing rows.
+        mismatch = self.new_coord("f1-anchor-mismatch")
+        mismatch_ledger = self.make_ledger(reader, coord=mismatch)
+        mismatch_owner = mismatch_ledger.admit(plan)
+        db_info = os.lstat(mismatch_ledger.database_path)
+        b._write_anchor_file(
+            mismatch / b.LEDGER_ANCHOR_FILENAME,
+            "b" * 64,
+            db_info.st_dev,
+            db_info.st_ino,
+            exclusive=False,
+        )
+        before_counts = self.all_row_counts(mismatch_ledger)
+        self.assert_error("LEDGER_CORRUPT", mismatch_ledger.seal, mismatch_owner)
+        self.assert_error(
+            "LEDGER_CORRUPT", b.FixtureBudgetLedger, mismatch, reader=reader
+        )
+        self.assertEqual(self.all_row_counts(mismatch_ledger), before_counts)
+
+        legacy = self.new_coord("f1-legacy")
+        legacy_ledger = self.make_ledger(reader, coord=legacy)
+        legacy_ledger.admit(plan)
+        raw = sqlite3.connect(str(legacy_ledger.database_path))
+        try:
+            raw.execute("DELETE FROM meta WHERE key = 'anchor_id'")
+            raw.execute("UPDATE meta SET value = '1' WHERE key = 'schema_version'")
+            raw.commit()
+        finally:
+            raw.close()
+        legacy_bytes = legacy_ledger.database_path.read_bytes()
+        self.assert_error("LEDGER_CORRUPT", b.FixtureBudgetLedger, legacy, reader=reader)
+        self.assertEqual(legacy_ledger.database_path.read_bytes(), legacy_bytes)
+        self.assert_error("LEDGER_CORRUPT", legacy_ledger.admit, plan)
+        self.assertEqual(legacy_ledger.database_path.read_bytes(), legacy_bytes)
+        connection = sqlite3.connect(str(legacy_ledger.database_path))
+        try:
+            self.assertEqual(
+                connection.execute("SELECT COUNT(*) FROM owners").fetchone()[0], 1
+            )
+        finally:
+            connection.close()
+
+    # F2 -----------------------------------------------------------------
+    def test_f2_verified_same_id_aliases_charge_once_and_require_proof(self) -> None:
+        base = default_allocations()
+        alias_plan = make_plan(
+            [*base, replace(base[0], backing_path=B)],
+            zero_competing(A),
+        )
+        summary = b.validate_plan(alias_plan)
+        self.assertEqual(len(summary.allocations), 12)
+        self.assertEqual(len(summary.allocation_references), 13)
+        self.assertEqual(summary.fixture_total_bytes, 100)
+        alias_a = identity("/real/a", device=1, inode=10, mount_id=10)
+        alias_b = identity("/bind/b", device=1, inode=10, mount_id=11, mount_point="/mnt")
+        envelope = b.calculate_envelope(summary, {A: alias_a, B: alias_b})
+        self.assertEqual(envelope.fixture_total_bytes, 100)
+        self.assertEqual(envelope.per_filesystem_bytes, {1: 100})
+        self.assert_error(
+            "IDENTITY_CHANGED",
+            b.calculate_envelope,
+            summary,
+            {A: alias_a, B: replace(alias_b, inode=11)},
+        )
+        self.assert_error(
+            "IDENTITY_CHANGED",
+            b.calculate_envelope,
+            summary,
+            {A: 1, B: 1},
+        )
+
+        def observation(
+            summary_arg: b.PlanSummary,
+            extra: tuple[str, ...],
+            *,
+            inode_b: int = 10,
+        ) -> b.HostObservation:
+            return make_observation(
+                summary_arg,
+                extra,
+                device_for_path={A: 1, B: 1},
+                inode_for_path={A: 10, B: inode_b},
+                real_path_for_path={A: "/real/a", B: "/bind/b"},
+                mount_id_for_path={A: 10, B: 11},
+                blocks_for_path={A: 107, B: 107},
+                block_size_for_path={A: 1, B: 1},
+                host_mem=58,
+                cgroup_limit=58,
+            )
+
+        exact_reader = FakeReader(lambda summary_arg, extra: observation(summary_arg, extra))
+        exact = self.make_ledger(exact_reader, coord=self.new_coord("f2-exact"))
+        owner = exact.admit(alias_plan)
+        self.assertEqual(len(exact_reader.calls), 1)
+        self.assertEqual(self.row_counts(exact), (1, 12, 3))
+        connection = sqlite3.connect(str(exact.database_path))
+        try:
+            setup_charge = connection.execute(
+                "SELECT bytes FROM charges WHERE allocation_id = 'setup'"
+            ).fetchone()[0]
+            self.assertEqual(decode_u64(setup_charge), 10)
+            owner_total = connection.execute(
+                "SELECT fixture_total_bytes FROM owners WHERE id = ?",
+                (owner.owner_id,),
+            ).fetchone()[0]
+            self.assertEqual(decode_u64(owner_total), 100)
+            setup_aliases = {
+                row[0]
+                for row in connection.execute(
+                    "SELECT backing_path FROM owner_aliases "
+                    "WHERE allocation_id = 'setup'"
+                )
+            }
+        finally:
+            connection.close()
+        self.assertEqual(setup_aliases, {A, B})
+        child = exact.subreserve(
+            owner,
+            caller_key="alias-child",
+            portions=(portion("setup", 10, identity_value="setup-volume", backing_path=B),),
+            memory_bytes=55,
+        )
+        self.assertEqual(child.portions[0].backing_path, B)
+        self.assertEqual(len(exact_reader.calls), 1)
+        before = self.all_row_counts(exact)
+        self.assert_error(
+            "DUPLICATE_CONFLICT",
+            exact.subreserve,
+            owner,
+            caller_key="unobserved",
+            portions=(
+                portion(
+                    "setup",
+                    1,
+                    identity_value="setup-volume",
+                    backing_path="/back/c",
+                ),
+            ),
+            memory_bytes=1,
+        )
+        self.assertEqual(self.all_row_counts(exact), before)
+
+        short = self.make_ledger(
+            FakeReader(
+                lambda summary_arg, extra: make_observation(
+                    summary_arg,
+                    extra,
+                    device_for_path={A: 1, B: 1},
+                    inode_for_path={A: 10, B: 10},
+                    real_path_for_path={A: "/real/a", B: "/bind/b"},
+                    mount_id_for_path={A: 10, B: 11},
+                    blocks_for_path={A: 106, B: 106},
+                    block_size_for_path={A: 1, B: 1},
+                    host_mem=58,
+                    cgroup_limit=58,
+                )
+            ),
+            coord=self.new_coord("f2-short"),
+        )
+        self.assert_error("DISK_HEADROOM", short.admit, alias_plan)
+        self.assertEqual(self.row_counts(short), (0, 0, 0))
+
+        wrong_directory = self.make_ledger(
+            FakeReader(lambda summary_arg, extra: observation(summary_arg, extra, inode_b=11)),
+            coord=self.new_coord("f2-wrong-inode"),
+        )
+        self.assert_error("IDENTITY_CHANGED", wrong_directory.admit, alias_plan)
+        self.assertEqual(self.row_counts(wrong_directory), (0, 0, 0))
+
+        real_dir = self.base / "f2-real-dir"
+        real_dir.mkdir(mode=0o700)
+        link_dir = self.base / "f2-link-dir"
+        link_dir.symlink_to(real_dir)
+        observed = b.RealHostReader()._observe_paths((str(real_dir), str(link_dir)))
+        self.assertIsNone(observed[0].failure)
+        self.assertIsNone(observed[1].failure)
+        self.assertIsNotNone(observed[0].before)
+        self.assertEqual(observed[0].before, observed[1].before)
+        self.assertEqual(observed[0].before.inode, real_dir.stat().st_ino)
+        self.assertEqual(observed[0].before.real_path, os.path.realpath(real_dir))
+
+    # F3 -----------------------------------------------------------------
+    def test_f3_nested_caller_envelopes_fit_exact_and_refuse_excess(self) -> None:
+        plan = make_plan(competing=zero_competing())
+        reader = default_reader(
+            blocks_for_path={A: 1000},
+            block_size_for_path={A: 1},
+            host_mem=1000,
+            cgroup_limit=1000,
+        )
+        ledger = self.make_ledger(reader, coord=self.new_coord("f3"))
+        owner = ledger.admit(plan)
+        self.assertEqual(len(reader.calls), 1)
+
+        child1 = ledger.subreserve(
+            owner,
+            caller_key="a",
+            portions=(
+                portion("setup", 6, identity_value="setup-volume"),
+                portion("scratch", 2, identity_value="scratch-volume"),
+            ),
+            memory_bytes=30,
+        )
+        child2 = ledger.subreserve(
+            owner,
+            caller_key="b",
+            portions=(
+                portion("setup", 4, identity_value="setup-volume"),
+                portion("cleanup", 1, identity_value="cleanup-volume"),
+            ),
+            memory_bytes=25,
+        )
+        self.assertNotEqual(child1.capability, child2.capability)
+        self.assertNotEqual(child1.owner_id, child2.owner_id)
+        self.assertEqual(len(reader.calls), 1)
+        counts = self.all_row_counts(ledger)
+        self.assertEqual(counts["owners"], 3)
+        self.assertEqual(counts["child_portions"], 4)
+        self.assertEqual(counts["charges"], 12)
+        self.assertEqual(counts["competing_charges"], 3)
+        connection = sqlite3.connect(str(ledger.database_path))
+        try:
+            setup_parts = {
+                row[0]: decode_u64(row[1])
+                for row in connection.execute(
+                    "SELECT owner_id, bytes FROM child_portions "
+                    "WHERE allocation_id = 'setup'"
+                )
+            }
+            self.assertEqual(set(setup_parts.values()), {6, 4})
+            self.assertEqual(sum(setup_parts.values()), 10)
+            child_memory = [
+                decode_u64(row[0])
+                for row in connection.execute(
+                    "SELECT memory_demand_bytes FROM owners WHERE parent_id IS NOT NULL"
+                )
+            ]
+            self.assertEqual(sum(child_memory), 55)
+            root_memory = connection.execute(
+                "SELECT memory_demand_bytes FROM owners WHERE id = ?",
+                (owner.owner_id,),
+            ).fetchone()[0]
+            self.assertEqual(decode_u64(root_memory), 55)
+            root_fixture = connection.execute(
+                "SELECT fixture_total_bytes FROM owners WHERE id = ?",
+                (owner.owner_id,),
+            ).fetchone()[0]
+            self.assertEqual(decode_u64(root_fixture), 100)
+            global_charges = sum(
+                decode_u64(row[0])
+                for row in connection.execute("SELECT bytes FROM charges")
+            )
+            self.assertEqual(global_charges, 100)
+        finally:
+            connection.close()
+
+        retry = ledger.subreserve(
+            owner,
+            caller_key="a",
+            portions=(
+                portion("setup", 6, identity_value="setup-volume"),
+                portion("scratch", 2, identity_value="scratch-volume"),
+            ),
+            memory_bytes=30,
+        )
+        self.assertEqual(retry, child1)
+        self.assertEqual(self.all_row_counts(ledger), counts)
+        for changed in (
+            {
+                "portions": (
+                    portion("setup", 5, identity_value="setup-volume"),
+                    portion("scratch", 2, identity_value="scratch-volume"),
+                ),
+                "memory_bytes": 30,
+            },
+            {
+                "portions": (
+                    portion("setup", 6, identity_value="setup-volume"),
+                    portion("scratch", 2, identity_value="scratch-volume"),
+                ),
+                "memory_bytes": 29,
+            },
+            {
+                "portions": (
+                    portion("setup", 6, identity_value="other-volume"),
+                    portion("scratch", 2, identity_value="scratch-volume"),
+                ),
+                "memory_bytes": 30,
+            },
+        ):
+            self.assert_error(
+                "DUPLICATE_CONFLICT",
+                ledger.subreserve,
+                owner,
+                caller_key="a",
+                **changed,
+            )
+            self.assertEqual(self.all_row_counts(ledger), counts)
+
+        # Root sibling portions and memory fit exactly, so one byte more fails.
+        self.assert_error(
+            "ENVELOPE_EXCEEDED",
+            ledger.subreserve,
+            owner,
+            caller_key="c-fixture",
+            portions=(portion("setup", 1, identity_value="setup-volume"),),
+            memory_bytes=0,
+        )
+        self.assert_error(
+            "ENVELOPE_EXCEEDED",
+            ledger.subreserve,
+            owner,
+            caller_key="c-memory",
+            portions=(),
+            memory_bytes=1,
+        )
+        self.assertEqual(self.all_row_counts(ledger), counts)
+
+        # Same caller key under a different parent is distinct; grandchild fits.
+        grandchild = ledger.subreserve(
+            child1,
+            caller_key="a",
+            portions=(portion("setup", 6, identity_value="setup-volume"),),
+            memory_bytes=30,
+        )
+        self.assertNotEqual(grandchild.owner_id, child1.owner_id)
+        self.assertEqual(grandchild.parent_id, child1.owner_id)
+        self.assertEqual(grandchild.root_id, owner.owner_id)
+        nested_counts = self.all_row_counts(ledger)
+        self.assertEqual(nested_counts["owners"], 4)
+        self.assertEqual(nested_counts["child_portions"], 5)
+        self.assert_error(
+            "ENVELOPE_EXCEEDED",
+            ledger.subreserve,
+            child1,
+            caller_key="g-fixture",
+            portions=(portion("setup", 1, identity_value="setup-volume"),),
+            memory_bytes=0,
+        )
+        self.assert_error(
+            "ENVELOPE_EXCEEDED",
+            ledger.subreserve,
+            child1,
+            caller_key="g-memory",
+            portions=(),
+            memory_bytes=1,
+        )
+        self.assertEqual(self.all_row_counts(ledger), nested_counts)
+
+        seal = ledger.seal(owner)
+        self.assert_error(
+            "SEALED",
+            ledger.subreserve,
+            owner,
+            caller_key="sealed-child",
+            portions=(portion("cleanup", 1, identity_value="cleanup-volume"),),
+            memory_bytes=0,
+        )
+        self.assertEqual(self.all_row_counts(ledger), nested_counts)
+        self.assertEqual(
+            ledger.subreserve(
+                owner,
+                caller_key="a",
+                portions=(
+                    portion("setup", 6, identity_value="setup-volume"),
+                    portion("scratch", 2, identity_value="scratch-volume"),
+                ),
+                memory_bytes=30,
+            ),
+            child1,
+        )
+        self.assert_error(
+            "RELEASE_PROOF_FAILED",
+            ledger.release,
+            owner,
+            seal,
+            RejectVerifier(),
+        )
+        self.assertEqual(self.all_row_counts(ledger), nested_counts)
+
+        class CaptureVerifier:
+            def verify(self, context: b.ReleaseProofContext) -> bool:
+                self.context = context
+                return True
+
+        verifier = CaptureVerifier()
+        ledger.release(owner, seal, verifier)
+        self.assertEqual(
+            {child.owner_id for child in verifier.context.children},
+            {child1.owner_id, child2.owner_id, grandchild.owner_id},
+        )
+        record = next(
+            child
+            for child in verifier.context.children
+            if child.owner_id == child1.owner_id
+        )
+        self.assertEqual(
+            {(item.allocation_id, item.bytes) for item in record.portions},
+            {("setup", 6), ("scratch", 2)},
+        )
+        self.assertEqual(record.memory_bytes, 30)
+        self.assertEqual(
+            self.all_row_counts(ledger),
+            {
+                "owners": 0,
+                "charges": 0,
+                "owner_aliases": 0,
+                "competing_charges": 0,
+                "child_portions": 0,
+            },
+        )
+        self.assert_error("OWNER_INVALID", ledger.seal, owner)
+        self.assert_error(
+            "OWNER_INVALID",
+            ledger.subreserve,
+            grandchild,
+            caller_key="after-release",
+            portions=(),
+            memory_bytes=0,
+        )
+
+    # F4 -----------------------------------------------------------------
+    def test_f4_outstanding_backing_identity_continuity_and_release_context(self) -> None:
+        c_path = "/back/c"
+        e_path = "/back/e"
+        id_a = identity("/real/a", device=1, inode=10, mount_id=10)
+        id_b = identity("/bind/b", device=1, inode=10, mount_id=11, mount_point="/mnt")
+        id_c = identity("/real/c", device=2, inode=20, mount_id=20)
+        id_e = identity("/real/e", device=3, inode=30, mount_id=30)
+        known = {A: id_a, B: id_b, c_path: id_c, e_path: id_e}
+
+        def observation(
+            summary_arg: b.PlanSummary,
+            extra: tuple[str, ...],
+            *,
+            overrides: dict[str, b.FilesystemIdentity] | None = None,
+        ) -> b.HostObservation:
+            identities = dict(known)
+            if overrides:
+                identities.update(overrides)
+            paths = []
+            for path in requested_paths(summary_arg, extra):
+                ident = identities[path]
+                paths.append(
+                    b.PathObservation(path, ident, ident, 10**9, 1, None)
+                )
+            cgroups = tuple(
+                b.CgroupObservation(path, 10**12, 0, False)
+                for path in summary_arg.target.cgroup_paths
+            )
+            return b.HostObservation(
+                summary_arg.target.process_label,
+                tuple(paths),
+                10**12,
+                cgroups,
+            )
+
+        first_plan = make_plan(
+            [*default_allocations(), replace(default_allocations()[0], backing_path=B)],
+            [
+                replace(item, backing_path=e_path)
+                for item in default_competing()
+            ],
+        )
+        second_plan = make_plan(
+            [replace(item, backing_path=c_path) for item in default_allocations()],
+            [replace(item, backing_path=c_path) for item in default_competing()],
+        )
+
+        coord = self.new_coord("f4-stable")
+        ledger = self.make_ledger(
+            FakeReader(lambda summary_arg, extra: observation(summary_arg, extra)),
+            coord=coord,
+        )
+        first = ledger.admit(first_plan)
+        second = ledger.admit(second_plan)
+        self.assertNotEqual(first.owner_id, second.owner_id)
+        self.assertEqual(self.row_counts(ledger), (2, 24, 6))
+        first_seal = ledger.seal(first)
+
+        class Capture:
+            def verify(self, context: b.ReleaseProofContext) -> bool:
+                self.context = context
+                return True
+
+        capture = Capture()
+        ledger.release(first, first_seal, capture)
+        resource = next(
+            item
+            for item in capture.context.resources
+            if item.allocation_id == "setup"
+        )
+        self.assertEqual({alias.requested_path for alias in resource.aliases}, {A, B})
+        alias_b = next(alias for alias in resource.aliases if alias.requested_path == B)
+        self.assertEqual(alias_b.real_path, id_b.real_path)
+        self.assertEqual(alias_b.device, id_b.device)
+        self.assertEqual(alias_b.inode, id_b.inode)
+        self.assertEqual(alias_b.mount_id, id_b.mount_id)
+        self.assertEqual(alias_b.mount_point, id_b.mount_point)
+        competing_build = next(
+            item for item in capture.context.competing if item.kind == "build"
+        )
+        self.assertEqual(competing_build.identity.requested_path, e_path)
+        self.assertEqual(competing_build.identity.inode, id_e.inode)
+        self.assertEqual(competing_build.identity.device, id_e.device)
+        self.assertEqual(self.row_counts(ledger), (1, 12, 3))
+        self.assertEqual(self.owner_rows(ledger)[0][0], second.owner_id)
+
+        for label, overrides in (
+            ("fixture-inode", {B: replace(id_b, inode=11)}),
+            ("fixture-mount", {B: replace(id_b, mount_id=12)}),
+            ("fixture-device", {B: replace(id_b, device=4)}),
+            ("fixture-real-path", {B: replace(id_b, real_path="/replaced/b")}),
+            ("competing-inode", {e_path: replace(id_e, inode=31)}),
+            ("competing-mount", {e_path: replace(id_e, mount_id=31)}),
+        ):
+            case_coord = self.new_coord("f4-" + label)
+            case_ledger = self.make_ledger(
+                FakeReader(lambda summary_arg, extra: observation(summary_arg, extra)),
+                coord=case_coord,
+            )
+            case_ledger.admit(first_plan)
+            before_owners = self.owner_rows(case_ledger)
+            before_counts = self.all_row_counts(case_ledger)
+            changed_ledger = self.make_ledger(
+                FakeReader(
+                    lambda summary_arg, extra, selected=overrides: observation(
+                        summary_arg, extra, overrides=selected
+                    )
+                ),
+                coord=case_coord,
+                bootstrap=False,
+            )
+            self.assert_error(
+                "IDENTITY_CHANGED", changed_ledger.admit, second_plan
+            )
+            self.assertEqual(self.owner_rows(changed_ledger), before_owners)
+            self.assertEqual(self.all_row_counts(changed_ledger), before_counts)
+            self.assertEqual(before_owners[0][4], "active")
+
+    # F5 -----------------------------------------------------------------
+    def test_f5_release_deletes_completed_rows_and_bounds_validation_work(self) -> None:
+        plan = make_plan(competing=zero_competing())
+        reader = default_reader(
+            blocks_for_path={A: 1000},
+            block_size_for_path={A: 1},
+            host_mem=1000,
+            cgroup_limit=1000,
+        )
+
+        class Accept:
+            def verify(self, context: b.ReleaseProofContext) -> bool:
+                return True
+
+        zero_counts = {
+            "owners": 0,
+            "charges": 0,
+            "owner_aliases": 0,
+            "competing_charges": 0,
+            "child_portions": 0,
+        }
+        coord = self.new_coord("f5-cycles")
+        ledger = self.make_ledger(reader, coord=coord)
+        previous = None
+        for cycle in range(4):
+            owner = ledger.admit(plan)
+            child = ledger.subreserve(
+                owner,
+                caller_key="cycle",
+                portions=(portion("setup", 1, identity_value="setup-volume"),),
+                memory_bytes=1,
+            )
+            if previous is not None:
+                old_owner, old_seal, old_child = previous
+                snapshot = self.all_row_counts(ledger)
+                snapshot_rows = self.owner_rows(ledger)
+                self.assert_error(
+                    "OWNER_INVALID", ledger.release, old_owner, old_seal, Accept()
+                )
+                self.assert_error("OWNER_INVALID", ledger.seal, old_owner)
+                self.assert_error(
+                    "OWNER_INVALID",
+                    ledger.subreserve,
+                    old_child,
+                    caller_key="old",
+                    portions=(),
+                    memory_bytes=0,
+                )
+                self.assertEqual(self.all_row_counts(ledger), snapshot)
+                self.assertEqual(self.owner_rows(ledger), snapshot_rows)
+            seal = ledger.seal(owner)
+            if cycle == 0:
+                before_failure = self.all_row_counts(ledger)
+                self.assert_error(
+                    "RELEASE_PROOF_FAILED",
+                    ledger.release,
+                    owner,
+                    seal,
+                    RejectVerifier(),
+                )
+                self.assertEqual(self.all_row_counts(ledger), before_failure)
+                self.assertEqual(self.owner_rows(ledger)[0][4], "sealed")
+            ledger.release(owner, seal, Accept())
+            self.assertEqual(self.all_row_counts(ledger), zero_counts)
+            previous = (owner, seal, child)
+
+        # Interrupted release transaction retains every row until retried.
+        interrupted_coord = self.new_coord("f5-interrupted")
+        interrupted = self.make_ledger(reader, coord=interrupted_coord)
+        interrupted_owner = interrupted.admit(plan)
+        interrupted.subreserve(
+            interrupted_owner,
+            caller_key="child",
+            portions=(portion("setup", 2, identity_value="setup-volume"),),
+            memory_bytes=2,
+        )
+        interrupted_seal = interrupted.seal(interrupted_owner)
+        raw = sqlite3.connect(str(interrupted.database_path))
+        try:
+            raw.execute(
+                "CREATE TRIGGER abort_release BEFORE DELETE ON owners "
+                f"WHEN OLD.id = {interrupted_owner.owner_id} "
+                "BEGIN SELECT RAISE(ABORT, 'injected release abort'); END"
+            )
+            raw.commit()
+        finally:
+            raw.close()
+        before_interrupted = self.all_row_counts(interrupted)
+        self.assert_error(
+            "LEDGER_TRANSACTION_FAILED",
+            interrupted.release,
+            interrupted_owner,
+            interrupted_seal,
+            Accept(),
+        )
+        self.assertEqual(self.all_row_counts(interrupted), before_interrupted)
+        self.assertEqual(self.owner_rows(interrupted)[0][4], "sealed")
+        raw = sqlite3.connect(str(interrupted.database_path))
+        try:
+            raw.execute("DROP TRIGGER abort_release")
+            raw.commit()
+        finally:
+            raw.close()
+        interrupted.release(interrupted_owner, interrupted_seal, Accept())
+        self.assertEqual(self.all_row_counts(interrupted), zero_counts)
+
+        # Later admission materializes no more rows than an equivalent fresh
+        # ledger with the same live reservations.
+        def materialized_rows(target_ledger: b.FixtureBudgetLedger, action) -> int:
+            counts = {"rows": 0}
+            original_connect = b.sqlite3.connect
+
+            def counting_connect(*args, **kwargs):
+                connection = original_connect(*args, **kwargs)
+
+                def factory(cursor, row):
+                    counts["rows"] += 1
+                    return tuple(row)
+
+                connection.row_factory = factory
+                return connection
+
+            with mock.patch.object(b.sqlite3, "connect", side_effect=counting_connect):
+                action()
+            return counts["rows"]
+
+        fresh_coord = self.new_coord("f5-fresh")
+        fresh = self.make_ledger(reader, coord=fresh_coord)
+        ledger.admit(plan)
+        fresh.admit(plan)
+        recycled_rows = materialized_rows(ledger, lambda: ledger.admit(plan))
+        fresh_rows = materialized_rows(fresh, lambda: fresh.admit(plan))
+        self.assertGreater(recycled_rows, 0)
+        self.assertEqual(recycled_rows, fresh_rows)
+        self.assertEqual(self.row_counts(ledger), (2, 24, 6))
+        self.assertEqual(self.row_counts(fresh), (2, 24, 6))
+
+        # Empty-ledger cheap plan remains admissible and materializes only the
+        # empty metadata path before its single new owner.
+        cheap_allocations = [
+            alloc("setup", b.SETUP, "setup-id", 0, A, "none"),
+            alloc("etcd-0", b.ETCD_MEMBERS, "etcd-0-id", 0, A, "none"),
+            alloc("etcd-1", b.ETCD_MEMBERS, "etcd-1-id", 0, A, "none"),
+            alloc("etcd-2", b.ETCD_MEMBERS, "etcd-2-id", 0, A, "none"),
+            alloc("provider-data", b.PROVIDER_DATA, "provider-data-id", 0, A, "none"),
+            alloc(
+                "provider-writable",
+                b.PROVIDER_WRITABLE_LAYERS,
+                "provider-writable-id",
+                0,
+                A,
+                "none",
+            ),
+            alloc("workspaces", b.WORKSPACES, "workspace-id", 0, A, "none"),
+            alloc("scratch", b.SCRATCH, "scratch-id", 0, A, "none"),
+            alloc("diagnostics", b.DIAGNOSTICS, "diagnostics-id", 0, A, "none"),
+            alloc("overlap", b.OVERLAP, "overlap-id", 0, A, "none"),
+            alloc("retry", b.RETRY_RETENTION, "retry-id", 0, A, "none"),
+            alloc("cleanup", b.CLEANUP, "cleanup-id", 0, A, "none"),
+        ]
+        cheap_plan = make_plan(
+            cheap_allocations,
+            zero_competing(),
+            process_memory=0,
+            buffer_memory=0,
+            tmpfs_growth=0,
+            disk_margin=1,
+            memory_margin=1,
+        )
+        cheap_reader = default_reader(
+            blocks_for_path={A: 1},
+            block_size_for_path={A: 1},
+            host_mem=1,
+            cgroup_limit=1,
+        )
+        empty = self.make_ledger(cheap_reader, coord=self.new_coord("f5-empty"))
+        empty_rows = materialized_rows(empty, lambda: empty.admit(cheap_plan))
+        self.assertGreater(empty_rows, 0)
+        self.assertLess(empty_rows, recycled_rows)
+        self.assertEqual(self.row_counts(empty), (1, 12, 3))
+
+    # F6 -----------------------------------------------------------------
+    def test_f6_full_u64_persistence_reopen_contention_and_malformed_state(self) -> None:
+        high_competing = 2**63 + 1
+        high_memory = 2**63 + 1
+        first_plan = make_plan(
+            default_allocations(),
+            [
+                b.CompetingReservation("build", "build-id", high_competing, A),
+                b.CompetingReservation("image", "image-id", 1, A),
+                b.CompetingReservation("cache", "cache-id", 2, A),
+            ],
+            process_memory=high_memory,
+            buffer_memory=10,
+            tmpfs_growth=5,
+            memory_margin=3,
+        )
+        first_memory_total = high_memory + 10 + 5
+        first_competing_total = high_competing + 1 + 2
+        high_reader = default_reader(
+            blocks_for_path={A: b.U64_MAX},
+            block_size_for_path={A: 1},
+            host_mem=b.U64_MAX,
+            cgroup_limit=b.U64_MAX,
+            cgroup_current=0,
+        )
+        coord = self.new_coord("f6-high")
+        ledger = self.make_ledger(high_reader, coord=coord)
+        ledger.admit(first_plan)
+        self.assertEqual(self.row_counts(ledger), (1, 12, 3))
+        reopened = self.make_ledger(high_reader, coord=coord, bootstrap=False)
+        self.assertEqual(self.row_counts(reopened), (1, 12, 3))
+        connection = sqlite3.connect(str(ledger.database_path))
+        try:
+            stored_owner = connection.execute(
+                "SELECT fixture_total_bytes, memory_demand_bytes FROM owners"
+            ).fetchone()
+            self.assertEqual(decode_u64(stored_owner[0]), 100)
+            self.assertEqual(decode_u64(stored_owner[1]), first_memory_total)
+            stored_competing = {
+                row[0]: decode_u64(row[1])
+                for row in connection.execute(
+                    "SELECT kind, bytes FROM competing_charges"
+                )
+            }
+        finally:
+            connection.close()
+        self.assertEqual(
+            stored_competing,
+            {"build": high_competing, "image": 1, "cache": 2},
+        )
+
+        second_plan = make_plan(competing=zero_competing(A))
+        second_memory_total = 40 + 10 + 5
+        second_disk_exact = 100 + first_competing_total + 100 + 7
+        second_memory_exact = second_memory_total + first_memory_total + 3
+        before_second = self.all_row_counts(ledger)
+        disk_short = self.make_ledger(
+            default_reader(
+                blocks_for_path={A: second_disk_exact - 1},
+                block_size_for_path={A: 1},
+                host_mem=b.U64_MAX,
+                cgroup_limit=b.U64_MAX,
+                cgroup_current=0,
+            ),
+            coord=coord,
+            bootstrap=False,
+        )
+        self.assert_error("DISK_HEADROOM", disk_short.admit, second_plan)
+        self.assertEqual(self.all_row_counts(disk_short), before_second)
+        memory_short = self.make_ledger(
+            default_reader(
+                blocks_for_path={A: second_disk_exact},
+                block_size_for_path={A: 1},
+                host_mem=second_memory_exact - 1,
+                cgroup_limit=b.U64_MAX,
+                cgroup_current=0,
+            ),
+            coord=coord,
+            bootstrap=False,
+        )
+        self.assert_error("MEMORY_HEADROOM", memory_short.admit, second_plan)
+        self.assertEqual(self.all_row_counts(memory_short), before_second)
+        exact = self.make_ledger(
+            default_reader(
+                blocks_for_path={A: second_disk_exact},
+                block_size_for_path={A: 1},
+                host_mem=second_memory_exact,
+                cgroup_limit=second_memory_exact,
+                cgroup_current=0,
+            ),
+            coord=coord,
+            bootstrap=False,
+        )
+        exact.admit(second_plan)
+        self.assertEqual(self.row_counts(exact), (2, 24, 6))
+
+        # Malformed BLOB encodings and mixed legacy storage refuse fail closed
+        # without repairing or mutating the affected ledger.
+        for label, statement in (
+            ("short-blob", "UPDATE charges SET bytes = X'0001' WHERE allocation_id = 'setup'"),
+            (
+                "legacy-integer",
+                "UPDATE competing_charges SET bytes = 5 WHERE kind = 'build'",
+            ),
+            (
+                "legacy-text",
+                "UPDATE owners SET memory_demand_bytes = '55' WHERE parent_id IS NULL",
+            ),
+            (
+                "long-blob",
+                "UPDATE owners SET fixture_total_bytes = X'000000000000000001' "
+                "WHERE parent_id IS NULL",
+            ),
+        ):
+            bad_coord = self.new_coord("f6-" + label)
+            bad_ledger = self.make_ledger(
+                default_reader(
+                    blocks_for_path={A: 1000},
+                    block_size_for_path={A: 1},
+                    host_mem=1000,
+                    cgroup_limit=1000,
+                ),
+                coord=bad_coord,
+            )
+            bad_ledger.admit(make_plan(competing=zero_competing(A)))
+            raw = sqlite3.connect(str(bad_ledger.database_path))
+            try:
+                raw.execute(statement)
+                raw.commit()
+            finally:
+                raw.close()
+            before_bad = self.all_row_counts(bad_ledger)
+            self.assert_error(
+                "LEDGER_CORRUPT",
+                b.FixtureBudgetLedger,
+                bad_coord,
+                reader=default_reader(),
+            )
+            self.assert_error(
+                "LEDGER_CORRUPT",
+                bad_ledger.admit,
+                make_plan(competing=zero_competing(A)),
+            )
+            self.assertEqual(self.all_row_counts(bad_ledger), before_bad)
+
+        # Checked u64 outstanding-memory sum overflow is a typed refusal with no
+        # partial owner; a paired fresh ledger admits the same plan.
+        overflow_coord = self.new_coord("f6-overflow")
+        overflow_plan = make_plan(
+            competing=zero_competing(A),
+            process_memory=2**63,
+            buffer_memory=0,
+            tmpfs_growth=0,
+            memory_margin=3,
+        )
+        overflow_ledger = self.make_ledger(high_reader, coord=overflow_coord)
+        overflow_ledger.admit(overflow_plan)
+        before_overflow = self.all_row_counts(overflow_ledger)
+        self.assert_error("OVERFLOW", overflow_ledger.admit, overflow_plan)
+        self.assertEqual(self.all_row_counts(overflow_ledger), before_overflow)
+        paired = self.make_ledger(high_reader, coord=self.new_coord("f6-paired"))
+        paired.admit(overflow_plan)
+        self.assertEqual(self.row_counts(paired), (1, 12, 3))
 
     def test_a6_real_probe_smoke_and_mount_helpers(self) -> None:
         # Exercise the portable reader against a real local temporary directory
@@ -2175,6 +3316,7 @@ con.close()
         self.assertIsNotNone(path.before)
         self.assertIsNotNone(path.after)
         self.assertEqual(path.before, path.after)
+        self.assertGreater(path.before.inode, 0)
         self.assertIsNotNone(path.blocks_available)
         self.assertIsNotNone(path.block_size)
         self.assertIsNotNone(observation.host_mem_available)

@@ -1767,8 +1767,9 @@ and the existing `tests/qa/run_artifact.py`, `tests/etcd/run.sh`,
 result protocols are unchanged.
 
 `tests/fixture/budget.py` defines immutable `Allocation`,
-`CompetingReservation`, `TargetScope` and `FixturePlan` records; host
-observation records `FilesystemIdentity`, `PathObservation`,
+`CompetingReservation`, `FixturePortion`, `TargetScope` and `FixturePlan`
+records; host observation records `FilesystemIdentity` (including directory
+device, inode, mount ID and mount point), `PathObservation`,
 `CgroupObservation` and `HostObservation`; and the typed `AdmissionError` with
 stable non-secret codes. `validate_plan()` requires one explicit nonnegative
 byte limit for every I1 category (`setup`, exactly three `etcd_members`,
@@ -1777,10 +1778,12 @@ byte limit for every I1 category (`setup`, exactly three `etcd_members`,
 `no_writer_reason` for any zero category, explicit `build`/`image`/`cache`
 reservations, process-memory, buffer and tmpfs-growth bounds, explicit
 prefix-closed target cgroup ancestors, and positive disk and memory safety
-margins. Alias references with one allocation ID count once only when their
-category, identity, bound and backing path are identical; changed identity or
-bound is refused. Every plan integer is validated in `0..2^64-1`, and checked
-addition/multiplication rejects overflow even at the Python boundary.
+margins. `PlanSummary` retains every validated allocation reference while
+counting one unique allocation per ID for the cap. Repeated references for one
+ID must have the same category, logical identity, byte bound and zero-writer
+reason; changed identity or bound is refused. Every plan integer is validated
+in `0..2^64-1`, and checked addition/multiplication rejects overflow even at the
+Python boundary.
 
 The I1 fixture formula is the checked sum of unique allocation limits across the
 ten mandatory categories, including all three etcd members and explicit
@@ -1790,41 +1793,63 @@ Separate build/image/cache reservations are reported independently and never
 enter the fixture total, but they compete in filesystem headroom. The pure
 `calculate_envelope()` result exposes the fixture total, per-filesystem fixture
 bytes, separate competing bytes, total host-memory demand and the demand for
-each applicable cgroup. The D05 logical workspace charges are not treated as
-allocated bytes or RSS estimates.
+each applicable cgroup. `calculate_envelope()` consumes resolved filesystem
+identities and proves that all references for one allocation ID resolve to the
+same directory by `(st_dev, st_ino)`; different mount IDs can represent a bind
+alias, while a shared device alone never proves one. Verified aliases charge the
+canonical allocation path once; distinct allocation IDs remain additive even on
+one device. The D05 logical workspace charges are not treated as allocated
+bytes or RSS estimates.
 
 `RealHostReader` is the default probe and can be replaced only for deterministic
-QA through the `HostReader` protocol. Each planned backing directory is resolved
-to its real path, mount identity and `st_dev`, symlink/bind aliases sharing one
-device are grouped, and available bytes are computed with checked
-`f_bavail * f_frsize`. Missing paths, unreadable mount data, overlays without
-a verified host backing, unbound remote filesystems, changed identities,
-missing observations, inconsistent alias capacities and unknown values are
-refused without a reservation write. Remote provider allocations must name an
-explicit local host backing path rather than infer provider capacity from the
-client host. Host `MemAvailable` and every explicitly mapped cgroup v2
-`memory.max`/`memory.current` value are read in the same probe; a verified
-`max` cgroup is interpreted through the known host availability, never through
-an invented unlimited capacity, and an unverified unlimited value is refused.
+QA through the `HostReader` protocol. Each planned backing reference is resolved
+to its real path, mount identity, `st_dev` and directory `st_ino`, and available
+bytes are computed with checked `f_bavail * f_frsize`. Missing paths, unreadable
+mount data, overlays without a verified host backing, unbound remote
+filesystems, changed identities, missing observations, inconsistent alias
+capacities and unknown values are refused without a reservation write. Remote
+provider allocations must name an explicit local host backing path rather than
+infer provider capacity from the client host. Host `MemAvailable` and every
+explicitly mapped cgroup v2 `memory.max`/`memory.current` value are read in the
+same probe; a verified `max` cgroup is interpreted through the known host
+availability, never through an invented unlimited capacity, and an unverified
+unlimited value is refused.
 
 Admission requires a caller-supplied, canonical, owned, non-symlink private
-coordination directory (no group/other access) on a trusted local filesystem.
-It contains the private regular `budget-ledger.sqlite3` database; a missing or
-isolated directory, a symlinked/public database or a coordination path under
-`CODEGRINDER_CHECK_ARTIFACT_DIR` fails closed. `FixtureBudgetLedger.admit()`
-uses one SQLite `BEGIN IMMEDIATE` transaction with full synchronous commits and
-a finite busy timeout. Inside that transaction it validates ledger state, reads
-outstanding ledger charges, performs exactly one fresh host probe (including
-outstanding charge backing paths), checks headroom for the complete path and
-refuses on any shortfall or busy lock before inserting the owner row,
-per-allocation fixture charges and competing reservations atomically. Nested
-subreservations perform one ledger transaction and no host reprobe.
+coordination directory (no group/other access) on a trusted local filesystem;
+a coordination path under `CODEGRINDER_CHECK_ARTIFACT_DIR` fails closed. First
+use is explicit through `FixtureBudgetLedger.bootstrap()`, which refuses an
+already established directory, creates a private regular anchor with exclusive
+creation and directory sync, creates and initializes the private
+`budget-ledger.sqlite3` database with SQLite `FULL` durability, and binds an
+unpredictable anchor identity plus the database file identity before syncing
+the directory. Ordinary `FixtureBudgetLedger(...)` opens only an established
+anchored database with SQLite `mode=rw` (never creating an empty replacement),
+revalidates the anchor and file identity around connection setup, and validates
+the bound metadata on every open. Missing, partial, mismatched, symlinked,
+replaced or old unanchored ledgers fail closed without recreating, deleting or
+migrating state. `FixtureBudgetLedger.admit()` uses one SQLite `BEGIN IMMEDIATE`
+transaction with full synchronous commits and a finite busy timeout. Inside
+that transaction it validates current ledger state, reads outstanding charges
+and all persisted alias/competing identities, performs exactly one fresh host
+probe (including every outstanding path), verifies each outstanding path still
+matches its originally observed identity before any remap or insertion, checks
+headroom for the complete path, and inserts the owner row, canonical fixture
+charges, verified alias identities and competing reservations atomically.
+Nested subreservations perform one ledger transaction and no host reprobe.
+
+Every persisted byte and identity value uses canonical eight-byte big-endian
+BLOB encoding. Reads reject legacy integer/text storage, malformed lengths and
+arithmetic overflow as typed `LEDGER_CORRUPT`/`OVERFLOW` refusals, and use
+checked Python arithmetic rather than SQLite numeric `SUM`.
 
 Per filesystem, admission requires
 
 `new fixture bytes + new competing bytes + outstanding ledger bytes + disk safety margin <= available bytes`.
 
-For memory and each applicable cgroup it requires
+Each outstanding allocation is counted once through its canonical charge path
+after all its aliases pass identity continuity; competing charges are counted
+separately. For memory and each applicable cgroup it requires
 
 `process memory + buffers + tmpfs growth + outstanding owner memory + memory safety margin <= headroom`.
 
@@ -1836,27 +1861,34 @@ already consumed free space may reject a run but cannot over-admit it.
 
 Owner capabilities and distinct delegated child capabilities are generated with
 the standard-library `secrets` module and are never rendered in reprs, errors or
-runner output. A child may subreserve only a named allocation already in its
-parent's envelope, with identical identity and backing and bytes not exceeding
-the parent's remaining named charge; identical repeated child requests are
-idempotent and changed bounds or identity are refused. Child rows are excluded
-from global outstanding totals because all nested work spends the one root
-owner envelope.
+runner output. `subreserve()` requires a nonempty caller idempotency key scoped
+to the immediate parent, a canonical set of named fixture portions and one
+combined memory portion. Each named portion names only a root-verified alias for
+its allocation. Repeated identical `(parent, caller key)` content returns the
+same child handle; changed content conflicts. New children check all direct
+sibling sums and the requested fixture and memory portions against the immediate
+parent's remaining portions (root charges/memory for the root, the child's own
+portions for descendants). Children never add a second global disk or memory
+charge.
 
-Owner states are `active -> sealed -> released`. Sealing is transactional and
-stops all new nested charges. Release first requires a verifier tied to the
-sealed owner and revision and receives the root resources, competing charges
-and all child records; it must establish joined children and absent owned
-resources. A rejecting, unavailable or stale proof retains every charge, and
-no PID- or time-based expiry exists. Only a successful revalidated proof marks
-the owner and descendants released so a later owner can reuse the capacity.
-Corrupt or ambiguous ledger rows are kept intact and fail closed with
+Owner states are `active -> sealed`. Sealing is transactional and stops all new
+nested charges. Release first requires a verifier tied to the sealed owner and
+revision and receives the root resources with all original alias identities,
+competing charges with their original identities, and all child envelopes. A
+rejecting, unavailable or stale proof retains every charge and child row, and
+no PID- or time-based expiry exists. Only after a successful revalidated proof
+does one transaction delete child rows deepest-first, aliases, fixture and
+competing charges and the root, so completed owners are not retained and later
+validation work scales with current live reservations rather than historical
+runs. Old handles after deletion receive `OWNER_INVALID` without a tombstone
+table. Corrupt or ambiguous ledger rows are kept intact and fail closed with
 `LEDGER_CORRUPT`; interrupted or aborted transactions recover without partial
 rows. `validate_plan()`/`calculate_envelope()` cover the pure model, while the
-disposable-ledger QA cases in `tests/qa/test_fixture_budget.py` cover I1-I5,
-including exact/one-byte boundaries, aliases, cgroup fallback, cross-process
-serialization, child envelopes, failed release, process exit and transaction
-recovery.
+disposable-ledger QA cases in `tests/qa/test_fixture_budget.py` cover I1-I5 and
+review-1 F1-F6, including exact/one-byte boundaries, verified and rejected
+aliases, cgroup fallback, cross-process serialization, nested child envelopes,
+outstanding identity continuity, failed and interrupted release, process exit,
+bounded row materialization and transaction recovery.
 
 ```sh
 python3 -m unittest discover -s tests/qa -p 'test_fixture_budget.py' -v
