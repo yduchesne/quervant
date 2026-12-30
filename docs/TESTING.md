@@ -1801,6 +1801,11 @@ canonical allocation path once; distinct allocation IDs remain additive even on
 one device. The D05 logical workspace charges are not treated as allocated
 bytes or RSS estimates.
 
+`tests/fixture` exports the package-level portion and release-record API,
+including `FixturePortion`, `ObservedBacking`, `CompetingRecord` and
+`ChildPortionRecord`, alongside the plan, observation, ledger and verifier
+records.
+
 `RealHostReader` is the default probe and can be replaced only for deterministic
 QA through the `HostReader` protocol. Each planned backing reference is resolved
 to its real path, mount identity, `st_dev` and directory `st_ino`, and available
@@ -1820,11 +1825,20 @@ streaming `/proc/self/mountinfo` proof requires exactly one `cgroup2` mount at
 with inode 1, and a matching directory device identity unchanged before and
 after the proof. That root marker is transient with absent limit and current
 values (never a fabricated current reading), and admission uses the already
-checked host `MemAvailable` as the root headroom. Non-root paths, partial or
-malformed root files, permission or other I/O errors, unreadable, ambiguous or
-changed proof, and unverified observations still refuse as `UNKNOWN_CGROUP`
-without reservation rows. The proof is scanned at most once for `/` per
-observation and never once per child cgroup.
+checked host `MemAvailable` as the root headroom. Both the root fallback proof
+and the backing/coordination mount probes require complete mountinfo records:
+each newline-terminated record has exactly one separator, at least six left
+fields (positive ASCII-decimal mount and parent IDs, ASCII-decimal major:minor
+device numbers, nonempty absolute root and mount point except the kernel nsfs
+`mnt:[<digits>]` root identity, and nonempty mount options) plus zero or more
+optional left fields, and exactly three nonempty right fields (filesystem type,
+source, including valid `none`, and super options). Malformed unrelated or matching records are rejected rather than
+skipped: the root fallback refuses as `UNKNOWN_CGROUP`, backing admission as
+`MOUNT_UNREADABLE`, and coordination bootstrap as `LEDGER_FS_UNTRUSTED`.
+Non-root paths, partial or malformed root files, permission or other I/O
+errors, unreadable, ambiguous or changed proof, and unverified observations
+still refuse as `UNKNOWN_CGROUP` without reservation rows. The proof is scanned
+at most once for `/` per observation and never once per child cgroup.
 
 Admission requires a caller-supplied, canonical, owned, non-symlink private
 coordination directory (no group/other access) on a trusted local filesystem;
@@ -1896,10 +1910,12 @@ table. Corrupt or ambiguous ledger rows are kept intact and fail closed with
 `LEDGER_CORRUPT`; interrupted or aborted transactions recover without partial
 rows. `validate_plan()`/`calculate_envelope()` cover the pure model, while the
 disposable-ledger QA cases in `tests/qa/test_fixture_budget.py` cover I1-I5,
-review-1 F1-F6 and review-3 F1, including exact/one-byte boundaries, verified and
-rejected aliases, ordinary and verified true-root cgroup admission and refusal
-paths, proof failure and scan counts, injected-marker refusal, cgroup fallback,
-cross-process serialization, nested child envelopes, outstanding identity
+review-1 F1-F6, review-3 F1 and review-4 F1/F2, including exact/one-byte
+boundaries, verified and rejected aliases, ordinary and verified true-root
+cgroup admission and refusal paths, complete and truncated mountinfo records
+for both the root proof and backing/coordination probes, proof failure and scan
+counts, injected-marker refusal, cgroup fallback, cross-process serialization,
+nested child envelopes and direct package exports, outstanding identity
 continuity, failed and interrupted release, process exit, bounded row
 materialization and transaction recovery.
 

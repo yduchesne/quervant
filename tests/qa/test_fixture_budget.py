@@ -253,6 +253,17 @@ class FakeReader:
         return self.factory(summary, extra_paths)
 
 
+class SwitchReader:
+    def __init__(self, reader: b.HostReader | None = None) -> None:
+        self.reader = reader
+
+    def observe(
+        self, summary: b.PlanSummary, extra_paths: tuple[str, ...]
+    ) -> b.HostObservation:
+        assert self.reader is not None
+        return self.reader.observe(summary, extra_paths)
+
+
 def default_reader(**observation_options) -> FakeReader:
     return FakeReader(
         lambda summary, extra_paths: make_observation(
@@ -412,6 +423,7 @@ class FixtureBudgetTest(unittest.TestCase):
         root_stats: object | list[object] | None = None,
         host_mem: int = 58,
         disk_bytes: int = 167,
+        physical_mountinfo: bool = False,
     ):
         reader = b.RealHostReader()
         files = dict(cgroup_files or {})
@@ -456,14 +468,19 @@ class FixtureBudgetTest(unittest.TestCase):
             mock.patch.object(Path, "read_text", controlled_read_text),
             mock.patch("builtins.open", controlled_open),
             mock.patch.object(b.os, "lstat", controlled_lstat),
-            mock.patch.object(b, "_mount_entries", return_value=[(1, "/", "ext4")]),
             mock.patch.object(
                 b.os,
                 "statvfs",
                 return_value=SimpleNamespace(f_bavail=disk_bytes, f_frsize=1),
             ),
         ):
-            yield reader, root_calls
+            if physical_mountinfo:
+                yield reader, root_calls
+            else:
+                with mock.patch.object(
+                    b, "_mount_entries", return_value=[(1, "/", "ext4")]
+                ):
+                    yield reader, root_calls
 
     def owner_rows(self, ledger: b.FixtureBudgetLedger) -> list[tuple]:
         connection = sqlite3.connect(str(ledger.database_path))
@@ -3938,6 +3955,515 @@ con.close()
             self.assertEqual(len(observed.cgroups), 4)
             self.assertFalse(observed.cgroups[0].true_root_verified)
             self.assertEqual(calls["mountinfo"], 0)
+
+    # Review 4 F1: complete mountinfo structural validation ---------------
+    def test_r4f1_root_mountinfo_records_require_complete_structure(self) -> None:
+        child_ok = {
+            f"{ROOT_CGROUP}/fixture/memory.max": "1000",
+            f"{ROOT_CGROUP}/fixture/memory.current": "0",
+        }
+
+        # Complete record with optional left fields and a valid "none" source
+        # admits at exact host/disk headroom.
+        plan, _ = self.real_plan("r4f1-root-valid", target_paths=("/",))
+        complete_optional = (
+            "122 113 0:25 / /sys/fs/cgroup "
+            "rw,nosuid,nodev,noexec,relatime shared:1 master:2 "
+            "- cgroup2 none rw\n"
+        )
+        with self.controlled_real_host(
+            cgroup_files={},
+            mountinfo=complete_optional,
+            host_mem=58,
+            disk_bytes=167,
+        ) as (reader, calls):
+            ledger = self.make_ledger(
+                reader, coord=self.new_coord("r4f1-root-valid")
+            )
+            ledger.admit(plan)
+            self.assertEqual(self.row_counts(ledger), (1, 12, 3))
+            self.assertEqual(calls["mountinfo"], 1)
+
+        def refuse_root_record(name: str, mountinfo: str) -> None:
+            case_plan, _ = self.real_plan(
+                f"r4f1-root-{name}", target_paths=("/", "/fixture")
+            )
+            with self.controlled_real_host(
+                cgroup_files=child_ok,
+                mountinfo=mountinfo,
+                host_mem=1000,
+                disk_bytes=167,
+            ) as (reader, calls):
+                ledger = self.make_ledger(
+                    reader, coord=self.new_coord(f"r4f1-root-{name}")
+                )
+                self.assert_error("UNKNOWN_CGROUP", ledger.admit, case_plan)
+                self.assertEqual(
+                    self.all_row_counts(ledger),
+                    {
+                        "owners": 0,
+                        "charges": 0,
+                        "owner_aliases": 0,
+                        "competing_charges": 0,
+                        "child_portions": 0,
+                    },
+                )
+                self.assertEqual(calls["mountinfo"], 1)
+
+        malformed_records = {
+            "missing-left-options": (
+                "122 113 0:25 / /sys/fs/cgroup - cgroup2 cgroup2 rw\n"
+            ),
+            "truncated-after-fstype": (
+                "122 113 0:25 / /sys/fs/cgroup "
+                "rw,nosuid,nodev,noexec,relatime - cgroup2\n"
+            ),
+            "missing-right-source": (
+                "122 113 0:25 / /sys/fs/cgroup rw - cgroup2 rw\n"
+            ),
+            "missing-right-super-options": (
+                "122 113 0:25 / /sys/fs/cgroup rw - cgroup2 cgroup2\n"
+            ),
+            "missing-newline": (
+                "122 113 0:25 / /sys/fs/cgroup "
+                "rw,nosuid,nodev,noexec,relatime - cgroup2 cgroup2 rw"
+            ),
+            "zero-mount-id": (
+                "0 113 0:25 / /sys/fs/cgroup rw - cgroup2 cgroup2 rw\n"
+            ),
+            "invalid-mount-id": (
+                "x 113 0:25 / /sys/fs/cgroup rw - cgroup2 cgroup2 rw\n"
+            ),
+            "zero-parent-id": (
+                "122 0 0:25 / /sys/fs/cgroup rw - cgroup2 cgroup2 rw\n"
+            ),
+            "invalid-parent-id": (
+                "122 x 0:25 / /sys/fs/cgroup rw - cgroup2 cgroup2 rw\n"
+            ),
+            "invalid-device-major": (
+                "122 113 x:25 / /sys/fs/cgroup rw - cgroup2 cgroup2 rw\n"
+            ),
+            "missing-device-minor": (
+                "122 113 0: / /sys/fs/cgroup rw - cgroup2 cgroup2 rw\n"
+            ),
+            "extra-right-field": (
+                "122 113 0:25 / /sys/fs/cgroup rw - cgroup2 cgroup2 rw extra\n"
+            ),
+            "extra-separator": (
+                "122 113 0:25 / /sys/fs/cgroup rw - cgroup2 - cgroup2 rw\n"
+            ),
+            "relative-mount-root": (
+                "122 113 0:25 fixture /sys/fs/cgroup rw - cgroup2 cgroup2 rw\n"
+            ),
+            "relative-mount-point": (
+                "122 113 0:25 / sys/fs/cgroup rw - cgroup2 cgroup2 rw\n"
+            ),
+            "malformed-unrelated-record": (
+                "7 1 8:1 / /not-cgroup rw - ext4 /dev/sda\n"
+                + mountinfo_line()
+            ),
+        }
+        for name, mountinfo in malformed_records.items():
+            with self.subTest(case=name):
+                refuse_root_record(name, mountinfo)
+
+        # Present root files retain the ordinary path and perform no proof scan,
+        # even when an unused malformed mountinfo would fail the fallback proof.
+        present_plan, _ = self.real_plan(
+            "r4f1-root-present", target_paths=("/",)
+        )
+        present_files = {
+            f"{ROOT_CGROUP}/memory.max": "100",
+            f"{ROOT_CGROUP}/memory.current": "42",
+        }
+        with self.controlled_real_host(
+            cgroup_files=present_files,
+            mountinfo="malformed line without separator\n",
+            host_mem=1000,
+            disk_bytes=167,
+        ) as (reader, calls):
+            ledger = self.make_ledger(
+                reader, coord=self.new_coord("r4f1-root-present")
+            )
+            ledger.admit(present_plan)
+            self.assertEqual(self.row_counts(ledger), (1, 12, 3))
+            self.assertEqual(calls["mountinfo"], 0)
+
+    def test_r4f1_backing_mountinfo_records_validate_before_admission(self) -> None:
+        # Physical backing snapshots use the shared parser: bootstrap reads once,
+        # admission takes two snapshots and absent root files add one proof scan.
+        absent_plan, _ = self.real_plan(
+            "r4f1-physical-absent", target_paths=("/",)
+        )
+        with self.controlled_real_host(
+            cgroup_files={},
+            host_mem=58,
+            disk_bytes=167,
+            physical_mountinfo=True,
+        ) as (reader, calls):
+            ledger = self.make_ledger(
+                reader, coord=self.new_coord("r4f1-physical-absent")
+            )
+            before = calls["mountinfo"]
+            ledger.admit(absent_plan)
+            self.assertEqual(self.row_counts(ledger), (1, 12, 3))
+            self.assertEqual(calls["mountinfo"] - before, 3)
+
+        present_plan, _ = self.real_plan(
+            "r4f1-physical-present", target_paths=("/",)
+        )
+        present_files = {
+            f"{ROOT_CGROUP}/memory.max": "1000",
+            f"{ROOT_CGROUP}/memory.current": "0",
+        }
+        with self.controlled_real_host(
+            cgroup_files=present_files,
+            host_mem=1000,
+            disk_bytes=167,
+            physical_mountinfo=True,
+        ) as (reader, calls):
+            ledger = self.make_ledger(
+                reader, coord=self.new_coord("r4f1-physical-present")
+            )
+            before = calls["mountinfo"]
+            ledger.admit(present_plan)
+            self.assertEqual(self.row_counts(ledger), (1, 12, 3))
+            self.assertEqual(calls["mountinfo"] - before, 2)
+
+        # A previously bootstrapped ledger with present root files retains old
+        # charges when the backing probe reads a truncated record the old parser
+        # accepted. The same complete record admits.
+        coord = self.new_coord("r4f1-backing-malformed")
+        switch = SwitchReader()
+        with self.controlled_real_host(
+            cgroup_files=present_files,
+            host_mem=1000,
+            disk_bytes=167,
+            physical_mountinfo=True,
+        ) as (reader, calls):
+            switch.reader = reader
+            ledger = self.make_ledger(switch, coord=coord)
+            owner = ledger.admit(present_plan)
+            self.assertEqual(self.row_counts(ledger), (1, 12, 3))
+            baseline_counts = self.all_row_counts(ledger)
+            baseline_owners = self.owner_rows(ledger)
+            baseline_charges = self.charge_rows(ledger)
+        truncated_backing = "82 67 8:48 / / rw,relatime shared:1 - ext4 /dev/sdd\n"
+        with self.controlled_real_host(
+            cgroup_files=present_files,
+            mountinfo=truncated_backing,
+            host_mem=1000,
+            disk_bytes=1000,
+            physical_mountinfo=True,
+        ) as (bad_reader, bad_calls):
+            switch.reader = bad_reader
+            self.assert_error("MOUNT_UNREADABLE", ledger.admit, present_plan)
+            self.assertEqual(self.all_row_counts(ledger), baseline_counts)
+            self.assertEqual(self.owner_rows(ledger), baseline_owners)
+            self.assertEqual(self.charge_rows(ledger), baseline_charges)
+            self.assertEqual(bad_calls["mountinfo"], 2)
+        seal = ledger.seal(owner)
+        self.assert_error(
+            "RELEASE_PROOF_FAILED", ledger.release, owner, seal, RejectVerifier()
+        )
+        self.assertEqual(self.all_row_counts(ledger), baseline_counts)
+        ledger.release(owner, seal, AcceptVerifier())
+        self.assertEqual(
+            self.all_row_counts(ledger),
+            {
+                "owners": 0,
+                "charges": 0,
+                "owner_aliases": 0,
+                "competing_charges": 0,
+                "child_portions": 0,
+            },
+        )
+
+        # Coordination path validation and bootstrap refuse malformed mount
+        # evidence before creating an anchor or database.
+        coord = self.new_coord("r4f1-bootstrap-malformed")
+        with self.controlled_real_host(
+            mountinfo=truncated_backing,
+            physical_mountinfo=True,
+        ):
+            with self.assertRaises(ValueError):
+                b._mount_entries()
+            self.assertIsNone(b._path_fstype(coord))
+            self.assert_error(
+                "LEDGER_FS_UNTRUSTED",
+                b.FixtureBudgetLedger.bootstrap,
+                coord,
+            )
+            self.assertFalse((coord / b.LEDGER_ANCHOR_FILENAME).exists())
+            self.assertFalse((coord / b.LEDGER_FILENAME).exists())
+            self.assertEqual(list(coord.iterdir()), [])
+
+    def test_r4f1_rejected_mount_evidence_preserves_outstanding_and_release(
+        self,
+    ) -> None:
+        zero_counts = {
+            "owners": 0,
+            "charges": 0,
+            "owner_aliases": 0,
+            "competing_charges": 0,
+            "child_portions": 0,
+        }
+
+        def release_original(
+            ledger: b.FixtureBudgetLedger,
+            owner: b.OwnerReservation,
+            baseline: dict[str, int],
+        ) -> None:
+            seal = ledger.seal(owner)
+            self.assert_error(
+                "RELEASE_PROOF_FAILED",
+                ledger.release,
+                owner,
+                seal,
+                RejectVerifier(),
+            )
+            self.assertEqual(self.all_row_counts(ledger), baseline)
+            ledger.release(owner, seal, AcceptVerifier())
+            self.assertEqual(self.all_row_counts(ledger), zero_counts)
+
+        # Root-only mapping with absent root files and a malformed root record.
+        root_plan, _ = self.real_plan(
+            "r4f1-outstanding-root", target_paths=("/",)
+        )
+        root_switch = SwitchReader()
+        with self.controlled_real_host(
+            cgroup_files={},
+            host_mem=58,
+            disk_bytes=167,
+        ) as (reader, calls):
+            root_switch.reader = reader
+            root_ledger = self.make_ledger(
+                root_switch, coord=self.new_coord("r4f1-outstanding-root")
+            )
+            root_owner = root_ledger.admit(root_plan)
+            root_baseline = self.all_row_counts(root_ledger)
+        with self.controlled_real_host(
+            cgroup_files={},
+            mountinfo=(
+                "122 113 0:25 / /sys/fs/cgroup "
+                "rw,nosuid,nodev,noexec,relatime - cgroup2\n"
+            ),
+            host_mem=1000,
+            disk_bytes=1000,
+        ) as (bad_reader, bad_calls):
+            root_switch.reader = bad_reader
+            self.assert_error("UNKNOWN_CGROUP", root_ledger.admit, root_plan)
+            self.assertEqual(self.all_row_counts(root_ledger), root_baseline)
+            self.assertEqual(bad_calls["mountinfo"], 1)
+        release_original(root_ledger, root_owner, root_baseline)
+
+        # Root-plus-child mapping with an existing child row and a malformed
+        # root record: no row changes, then the whole original envelope releases.
+        child_plan, child_backing = self.real_plan(
+            "r4f1-outstanding-child", target_paths=("/", "/fixture")
+        )
+        child_files = {
+            f"{ROOT_CGROUP}/fixture/memory.max": "1000",
+            f"{ROOT_CGROUP}/fixture/memory.current": "0",
+        }
+        child_switch = SwitchReader()
+        with self.controlled_real_host(
+            cgroup_files=child_files,
+            host_mem=58,
+            disk_bytes=167,
+        ) as (reader, calls):
+            child_switch.reader = reader
+            child_ledger = self.make_ledger(
+                child_switch, coord=self.new_coord("r4f1-outstanding-child")
+            )
+            child_owner = child_ledger.admit(child_plan)
+            child_ledger.subreserve(
+                child_owner,
+                caller_key="existing-child",
+                portions=(
+                    b.FixturePortion(
+                        "setup", "setup-volume", str(child_backing), 6
+                    ),
+                ),
+                memory_bytes=10,
+            )
+            child_baseline = self.all_row_counts(child_ledger)
+            self.assertEqual(child_baseline["owners"], 2)
+            self.assertEqual(child_baseline["child_portions"], 1)
+        with self.controlled_real_host(
+            cgroup_files=child_files,
+            mountinfo=(
+                "122 113 0:25 / /sys/fs/cgroup rw - cgroup2 cgroup2\n"
+            ),
+            host_mem=1000,
+            disk_bytes=1000,
+        ) as (bad_reader, bad_calls):
+            child_switch.reader = bad_reader
+            self.assert_error("UNKNOWN_CGROUP", child_ledger.admit, child_plan)
+            self.assertEqual(self.all_row_counts(child_ledger), child_baseline)
+            self.assertEqual(bad_calls["mountinfo"], 1)
+        release_original(child_ledger, child_owner, child_baseline)
+
+        # Ordinary present-root-file path with a malformed backing mount record.
+        present_plan, _ = self.real_plan(
+            "r4f1-outstanding-present", target_paths=("/", "/fixture")
+        )
+        present_files = {
+            f"{ROOT_CGROUP}/memory.max": "1000",
+            f"{ROOT_CGROUP}/memory.current": "0",
+            f"{ROOT_CGROUP}/fixture/memory.max": "1000",
+            f"{ROOT_CGROUP}/fixture/memory.current": "0",
+        }
+        present_switch = SwitchReader()
+        with self.controlled_real_host(
+            cgroup_files=present_files,
+            host_mem=1000,
+            disk_bytes=167,
+            physical_mountinfo=True,
+        ) as (reader, calls):
+            present_switch.reader = reader
+            present_ledger = self.make_ledger(
+                present_switch, coord=self.new_coord("r4f1-outstanding-present")
+            )
+            present_owner = present_ledger.admit(present_plan)
+            present_baseline = self.all_row_counts(present_ledger)
+        truncated_backing = "82 67 8:48 / / rw,relatime shared:1 - ext4 /dev/sdd\n"
+        with self.controlled_real_host(
+            cgroup_files=present_files,
+            mountinfo=truncated_backing,
+            host_mem=1000,
+            disk_bytes=1000,
+            physical_mountinfo=True,
+        ) as (bad_reader, bad_calls):
+            present_switch.reader = bad_reader
+            self.assert_error("MOUNT_UNREADABLE", present_ledger.admit, present_plan)
+            self.assertEqual(self.all_row_counts(present_ledger), present_baseline)
+            self.assertEqual(bad_calls["mountinfo"], 2)
+        release_original(present_ledger, present_owner, present_baseline)
+
+        # Present but malformed root memory files refuse without a proof scan.
+        malformed_root_plan, _ = self.real_plan(
+            "r4f1-outstanding-malformed-root-file", target_paths=("/",)
+        )
+        malformed_switch = SwitchReader()
+        with self.controlled_real_host(
+            cgroup_files=present_files,
+            host_mem=1000,
+            disk_bytes=167,
+        ) as (reader, calls):
+            malformed_switch.reader = reader
+            malformed_ledger = self.make_ledger(
+                malformed_switch,
+                coord=self.new_coord("r4f1-outstanding-malformed-root-file"),
+            )
+            malformed_owner = malformed_ledger.admit(malformed_root_plan)
+            malformed_baseline = self.all_row_counts(malformed_ledger)
+        with self.controlled_real_host(
+            cgroup_files={
+                f"{ROOT_CGROUP}/memory.max": "bad",
+                f"{ROOT_CGROUP}/memory.current": "0",
+            },
+            host_mem=1000,
+            disk_bytes=1000,
+        ) as (bad_reader, bad_calls):
+            malformed_switch.reader = bad_reader
+            self.assert_error("UNKNOWN_CGROUP", malformed_ledger.admit, malformed_root_plan)
+            self.assertEqual(self.all_row_counts(malformed_ledger), malformed_baseline)
+            self.assertEqual(bad_calls["mountinfo"], 0)
+        release_original(malformed_ledger, malformed_owner, malformed_baseline)
+
+    # Review 4 F2: package-level portion and release-record exports --------
+    def test_r4f2_package_exports_child_and_release_records(self) -> None:
+        import fixture as fixture_package
+        from fixture import (
+            ChildPortionRecord,
+            CompetingRecord,
+            FixturePortion,
+            ObservedBacking,
+        )
+
+        for name, exported in (
+            ("FixturePortion", FixturePortion),
+            ("ObservedBacking", ObservedBacking),
+            ("CompetingRecord", CompetingRecord),
+            ("ChildPortionRecord", ChildPortionRecord),
+        ):
+            self.assertIn(name, fixture_package.__all__)
+            self.assertIs(exported, getattr(b, name))
+
+        plan = make_plan(competing=zero_competing())
+        reader = default_reader(
+            blocks_for_path={A: 1000},
+            block_size_for_path={A: 1},
+            host_mem=1000,
+            cgroup_limit=1000,
+        )
+        ledger = self.make_ledger(reader, coord=self.new_coord("r4f2"))
+        owner = ledger.admit(plan)
+        child = ledger.subreserve(
+            owner,
+            caller_key="package-child",
+            portions=(
+                FixturePortion("setup", "setup-volume", A, 6),
+            ),
+            memory_bytes=30,
+        )
+        self.assertIsInstance(child.portions[0], FixturePortion)
+        counts = self.all_row_counts(ledger)
+        self.assert_error(
+            "ENVELOPE_EXCEEDED",
+            ledger.subreserve,
+            owner,
+            caller_key="failed-sibling",
+            portions=(FixturePortion("setup", "setup-volume", A, 5),),
+            memory_bytes=0,
+        )
+        self.assertEqual(self.all_row_counts(ledger), counts)
+
+        seal = ledger.seal(owner)
+        self.assert_error(
+            "RELEASE_PROOF_FAILED",
+            ledger.release,
+            owner,
+            seal,
+            RejectVerifier(),
+        )
+        self.assertEqual(self.all_row_counts(ledger), counts)
+
+        class CaptureVerifier:
+            def __init__(self) -> None:
+                self.context: b.ReleaseProofContext | None = None
+
+            def verify(self, context: b.ReleaseProofContext) -> bool:
+                self.context = context
+                return True
+
+        capture = CaptureVerifier()
+        ledger.release(owner, seal, capture)
+        assert capture.context is not None
+        self.assertTrue(capture.context.resources)
+        aliases = capture.context.resources[0].aliases
+        self.assertTrue(aliases)
+        self.assertIsInstance(aliases[0], ObservedBacking)
+        self.assertTrue(capture.context.competing)
+        self.assertIsInstance(capture.context.competing[0], CompetingRecord)
+        child_record = next(
+            item
+            for item in capture.context.children
+            if item.owner_id == child.owner_id
+        )
+        self.assertTrue(child_record.portions)
+        self.assertIsInstance(child_record.portions[0], ChildPortionRecord)
+        self.assertEqual(
+            self.all_row_counts(ledger),
+            {
+                "owners": 0,
+                "charges": 0,
+                "owner_aliases": 0,
+                "competing_charges": 0,
+                "child_portions": 0,
+            },
+        )
 
 
 if __name__ == "__main__":

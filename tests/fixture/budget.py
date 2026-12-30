@@ -19,7 +19,7 @@ import posixpath
 import secrets
 import sqlite3
 import stat
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
@@ -666,21 +666,88 @@ def _unescape_mount(value: str) -> str:
     )
 
 
+def _mount_decimal(value: str, *, positive: bool) -> int:
+    if not value or not value.isascii() or not value.isdigit():
+        raise ValueError("mountinfo number is malformed")
+    number = int(value, 10)
+    if positive and number <= 0:
+        raise ValueError("mountinfo id must be positive")
+    return number
+
+
+def _mount_device(value: str) -> tuple[int, int]:
+    fields = value.split(":")
+    if len(fields) != 2:
+        raise ValueError("mountinfo device is malformed")
+    return (
+        _mount_decimal(fields[0], positive=False),
+        _mount_decimal(fields[1], positive=False),
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class _MountRecord:
+    mount_id: int
+    device_major: int
+    device_minor: int
+    mount_root: str
+    mount_point: str
+    fstype: str
+
+
+def _iter_mountinfo(handle: Any) -> Iterator[_MountRecord]:
+    """Stream and structurally validate complete Linux mountinfo records."""
+
+    for line in handle:
+        if not line.endswith("\n"):
+            raise ValueError("mountinfo record is not newline-terminated")
+        record = line[:-1]
+        left, separator, right = record.partition(" - ")
+        if not separator or " - " in right:
+            raise ValueError("mountinfo record has an invalid separator")
+        left_fields = left.split()
+        right_fields = right.split()
+        if len(left_fields) < 6 or len(right_fields) != 3:
+            raise ValueError("mountinfo record has missing or extra fields")
+        mount_id = _mount_decimal(left_fields[0], positive=True)
+        _mount_decimal(left_fields[1], positive=True)
+        device_major, device_minor = _mount_device(left_fields[2])
+        mount_root = _unescape_mount(left_fields[3])
+        mount_point = _unescape_mount(left_fields[4])
+        if not left_fields[5]:
+            raise ValueError("mountinfo mount options are missing")
+        fstype = right_fields[0]
+        source = right_fields[1]
+        super_options = right_fields[2]
+        if not fstype or not source or not super_options:
+            raise ValueError("mountinfo right-side fields are missing")
+        if not mount_point.startswith("/") or not mount_root:
+            raise ValueError("mountinfo mount point must be absolute")
+        # Linux nsfs records use the kernel identity mnt:[<digits>] as root.
+        if not mount_root.startswith("/") and not (
+            fstype == "nsfs"
+            and mount_root.startswith("mnt:[")
+            and mount_root.endswith("]")
+            and mount_root[5:-1].isascii()
+            and mount_root[5:-1].isdigit()
+            and len(mount_root[5:-1]) > 0
+        ):
+            raise ValueError("mountinfo mount root must be absolute")
+        yield _MountRecord(
+            mount_id=mount_id,
+            device_major=device_major,
+            device_minor=device_minor,
+            mount_root=mount_root,
+            mount_point=mount_point,
+            fstype=fstype,
+        )
+
+
 def _mount_entries() -> list[tuple[int, str, str]]:
     entries: list[tuple[int, str, str]] = []
     with open("/proc/self/mountinfo", encoding="utf-8") as handle:
-        for line in handle:
-            left, separator, right = line.partition(" - ")
-            if not separator:
-                continue
-            left_fields = left.split()
-            right_fields = right.split()
-            if len(left_fields) < 5 or not right_fields:
-                continue
-            mount_id = int(left_fields[0])
-            mount_point = _unescape_mount(left_fields[4])
-            fstype = right_fields[0]
-            entries.append((mount_id, mount_point, fstype))
+        for record in _iter_mountinfo(handle):
+            entries.append((record.mount_id, record.mount_point, record.fstype))
     return entries
 
 
@@ -736,43 +803,17 @@ def _verify_true_cgroup2_root() -> bool:
     root_device: int | None = None
     try:
         with open("/proc/self/mountinfo", encoding="utf-8") as handle:
-            for line in handle:
-                raw = line.rstrip("\n")
-                if not raw:
-                    return False
-                left, separator, right = raw.partition(" - ")
-                if not separator:
-                    return False
-                left_fields = left.split()
-                right_fields = right.split()
-                if len(left_fields) < 5 or not right_fields:
-                    return False
-                try:
-                    int(left_fields[0], 10)
-                    int(left_fields[1], 10)
-                except ValueError:
-                    return False
-                major_text, device_separator, minor_text = left_fields[2].partition(":")
-                if (
-                    not device_separator
-                    or not major_text
-                    or not minor_text
-                    or not major_text.isascii()
-                    or not major_text.isdigit()
-                    or not minor_text.isascii()
-                    or not minor_text.isdigit()
-                ):
-                    return False
-                mount_root = _unescape_mount(left_fields[3])
-                mount_point = _unescape_mount(left_fields[4])
-                if mount_point != "/sys/fs/cgroup":
+            for record in _iter_mountinfo(handle):
+                if record.mount_point != "/sys/fs/cgroup":
                     continue
                 matched += 1
                 if matched > 1:
                     return False
-                if right_fields[0] != "cgroup2" or mount_root != "/":
+                if record.fstype != "cgroup2" or record.mount_root != "/":
                     return False
-                root_device = os.makedev(int(major_text, 10), int(minor_text, 10))
+                root_device = os.makedev(
+                    record.device_major, record.device_minor
+                )
     except (OSError, ValueError, OverflowError):
         return False
     if matched != 1 or root_device is None:
