@@ -799,9 +799,12 @@ class SyntheticRunnerProtocolTests(unittest.TestCase):
             "fi\n"
             'if [[ -n "${QA_FAIL_EXACT_STATUS:-}" && "$*" == *" --exact "* && "$*" != *"--list"* && "$*" != *"--bins"* && "$*" != *" --list --ignored"* ]]; then exit "$QA_FAIL_EXACT_STATUS"; fi\n'
             'if [[ -n "${QA_FAIL_TARGET_STATUS:-}" && "$*" == *" --ignored --test-threads=1"* && "$*" != *"--exact"* && "$*" != *"--list"* ]]; then exit "$QA_FAIL_TARGET_STATUS"; fi\n'
-            'if [[ "${QA_EMIT_FAILED_LINE:-0}" == "1" && "$*" == *" --exact "* && "$*" != *"--list"* && "$*" != *"--bins"* ]]; then\n'
+            'if [[ "${QA_EMIT_FAILED_LINE:-0}" == "1" && "${!#}" == *"${QA_FAILED_SUFFIX:-}" && "$*" == *" --exact "* && "$*" != *"--list"* && "$*" != *"--bins"* ]]; then\n'
             '  case_name="${!#}"\n'
             "  printf 'test %s ... FAILED\\n' \"$case_name\"\n"
+            '  if [[ -n "${QA_OBSERVATIONS:-}" ]]; then\n'
+            '    printf "%s\\n" "$QA_OBSERVATIONS" > "$QUERVANT_TEST_OBSERVATIONS"\n'
+            '  fi\n'
             '  if [[ -n "${QA_PANIC_LOCATION:-}" ]]; then\n'
             '    printf "thread \'%s\' (1234) panicked at %s:\\n" "$case_name" "$QA_PANIC_LOCATION"\n'
             '    printf "SECRET-PANIC-MESSAGE=%s\\n" "${QA_SECRET_MARKER:-hidden}"\n'
@@ -1408,6 +1411,156 @@ class SyntheticRunnerProtocolTests(unittest.TestCase):
                     payload = assert_result_schema(self, artifact, "UNKNOWN", status)
                     self.assertEqual(payload["reason_code"], "UNCLASSIFIED_FAILURE")
                 self.assertEqual(list(tmp.iterdir()), [], "private temp cleaned")
+
+    def test_private_failure_summaries_survive_both_boundaries(self):
+        snapshots = {
+            "host::tests_real::activation_transition_real_r5_revocation_blocks_activation": [
+                dict(kind="host_exit", code=1, signal=0, forced=0, capture="complete",
+                     bytes=33, marker="HOST_CONTROL_FATAL"),
+                dict(kind="activation", phase="revocation_verified"),
+            ],
+            "host::tests_real::integration_i::integration_i_real_r06_outages_cancellation_cleanup": [
+                dict(kind="probe", phase="restored_committed", attempts=13, elapsed_ms=35020,
+                     last="unavailable", last_error="grpc_status", domain=7, grpc=14,
+                     errors=3, unavailable=10),
+                dict(kind="transport", lookups=13, calls=10, attempts=3, connects=1,
+                     cached=1, permits_free=10, control_bytes=6312),
+                dict(kind="service", observed=10, predispatch=0, writer_opens=1,
+                     qpub_reads=2, evidence=1, admission_closed=0, cleanup_pending=1, unsettled=1),
+                dict(kind="host", paused=0, gated=0, views=20, views_done=18,
+                     control_connects=4, dials=2, reconciles=19, reconciles_done=18,
+                     cycles=20, reports=20),
+                dict(kind="writer", state="OPENING", target="COMMITTED", operation=5, generation=3),
+            ],
+            "control::tests::publication_g2_real::active_real_publication_recovery_barrier": [
+                dict(kind="prepare", document="beta", cause="io", operation="write", io="timeout"),
+            ],
+        }
+        for case, events in snapshots.items():
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as raw:
+                base = Path(raw)
+                source = private_dir(base, "source")
+                child = private_dir(base, "child")
+                parent = private_dir(base, "parent")
+                observations = source / "observations.jsonl"
+                observations.write_text("".join(json.dumps(e) + "\n" for e in events))
+                observations.chmod(0o600)
+                cases = child / "cases.json"
+                cases.write_text(json.dumps({"version": 1, "cases": [{
+                    "id": case, "status": "FAIL", "error_code": "EXIT_101",
+                    "source": "tests/rustfs/run-d04.sh", "context": "exact",
+                }]}))
+                cases.chmod(0o600)
+                for first, second, extra in (
+                    (source, child, ["--case", case, "--elapsed", "45", "--status", "101"]),
+                    (child, parent, []),
+                ):
+                    result = subprocess.run(
+                        [sys.executable, str(HELPER.with_name("publication_diagnostics.py")),
+                         "--dir", str(first), "--destination", str(second), *extra],
+                        capture_output=True, text=True, timeout=10,
+                    )
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertFalse(result.stdout)
+                    self.assertLess(len(result.stderr), 1500)
+                    report = json.loads((second / "diagnostics.json").read_text())
+                    self.assertEqual(report["case"], case)
+                    for event in events:
+                        self.assertEqual(report["observations"][event["kind"]],
+                                         {k: v for k, v in event.items() if k != "kind"})
+                    self.assertIn(json.dumps(report, separators=(",", ":")), result.stderr)
+
+    def test_diagnostics_relay_revalidates_private_data_before_emitting(self):
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            child = private_dir(base, "child")
+            parent = private_dir(base, "parent")
+            case = "host::tests_real::host_real_r06_slow_bootstrap_interrupted_residue_and_clean_quarantine"
+            cases = child / "cases.json"
+            cases.write_text(json.dumps({"version": 1, "cases": [{
+                "id": case, "status": "FAIL", "error_code": "EXIT_101",
+                "source": "tests/rustfs/run-d04.sh", "context": "host",
+            }]}))
+            cases.chmod(0o600)
+            path = child / "diagnostics.json"
+            destination = parent / "diagnostics.json"
+            report = dict(version=1, case=case, elapsed_s=31, exit_code=101,
+                          resources={}, observations={"bootstrap": {"phase": "shutdown"}})
+
+            def relay():
+                return subprocess.run(
+                    [sys.executable, str(HELPER.with_name("publication_diagnostics.py")),
+                     "--dir", str(child), "--destination", str(parent)],
+                    capture_output=True, text=True, timeout=10,
+                )
+
+            for malformed in (
+                json.dumps(dict(report, case="other_failed_case")),
+                json.dumps(dict(report, observations={"bootstrap": {"phase": "private-detail"}})),
+                json.dumps(dict(report, exit_code=True)),
+                json.dumps(dict(report, resources={"private-detail": 10})),
+                json.dumps(report).replace('"version": 1', '"version": 1, "version": 1'),
+                "x" * 16385,
+            ):
+                path.write_text(malformed)
+                path.chmod(0o600)
+                result = relay()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertNotIn("private-detail", result.stdout + result.stderr)
+                self.assertFalse(destination.exists())
+            path.unlink()
+            path.symlink_to(cases)
+            self.assertNotEqual(relay().returncode, 0)
+            self.assertFalse(destination.exists())
+            path.unlink()
+            path.write_text(json.dumps(report))
+            path.chmod(0o600)
+            self.assertEqual(relay().returncode, 0)
+            self.assertEqual(json.loads(destination.read_text()), report)
+            self.assertNotEqual(relay().returncode, 0)
+            self.assertEqual(json.loads(destination.read_text()), report)
+
+    def test_exact_failure_retains_private_observations_without_changing_unknown(self):
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            tmp = private_dir(base, "tmp")
+            env = self.lifecycle_runner_env(base, os.environ.copy())
+            self._install_publication_stubs(base)
+            event = dict(kind="bootstrap", phase="reconcile")
+            suffix = "host_real_r06_slow_bootstrap_interrupted_residue_and_clean_quarantine"
+            for name, events in (
+                ("valid", json.dumps(event)),
+                ("invalid", json.dumps(dict(event, detail="child-secret-value"))),
+            ):
+                artifact = private_dir(base, name)
+                result = subprocess.run(
+                    ["bash", str(RUN_PUBLICATION), "--host-smoke"],
+                    cwd=ROOT, env=dict(env, TMPDIR=str(tmp), QA_EMIT_FAILED_LINE="1",
+                                      QA_FAILED_SUFFIX=suffix,
+                                      QA_FAIL_LIFECYCLE_STATUS="101", QA_OBSERVATIONS=events,
+                                      CODEGRINDER_CHECK_ARTIFACT_DIR=str(artifact)),
+                    capture_output=True, text=True, timeout=120,
+                )
+                self.assertEqual(result.returncode, 101, result.stderr)
+                assert_result_schema(self, artifact, "UNKNOWN", 101)
+                self.assertEqual(list(tmp.iterdir()), [])
+                path = artifact / "diagnostics.json"
+                persisted = result.stdout + result.stderr + "".join(
+                    p.read_text() for p in artifact.iterdir()
+                )
+                self.assertNotIn("child-secret-value", persisted)
+                if name == "invalid":
+                    self.assertFalse(path.exists())
+                    continue
+                self.assertIn("reconcile", result.stderr[-1500:])
+                self.assertNotIn("reconcile", result.stdout)
+                self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+                report = json.loads(path.read_text())
+                self.assertTrue(report["case"].endswith(suffix))
+                self.assertEqual(report["exit_code"], 101)
+                self.assertEqual(report["observations"]["bootstrap"],
+                                 {k: v for k, v in event.items() if k != "kind"})
+                self.assertIn("tmp_free_mib", report["resources"])
 
     def test_run_publication_child_failure_is_unknown_without_g_pass(self) -> None:
         with tempfile.TemporaryDirectory() as raw:

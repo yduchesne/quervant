@@ -684,6 +684,10 @@ if [[ "$child_status" -ne 0 ]]; then
     if ! python3 tests/qa/run_artifact.py failure-summary --dir "$child_aux" >&2; then
       printf 'run-publication.sh: could not format validated child failure summary\n' >&2
     fi
+    if [[ -e "$child_aux/diagnostics.json" || -L "$child_aux/diagnostics.json" ]]; then
+      python3 tests/qa/publication_diagnostics.py --dir "$child_aux" \
+        --destination "$artifact_dir" || true
+    fi
   else
     printf 'run-publication.sh: delegated RustFS child reported no validated case evidence\n' >&2
   fi

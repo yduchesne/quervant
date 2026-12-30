@@ -547,6 +547,23 @@ impl ChildDiagnostics {
         )
     }
 
+    fn exit_observation(
+        &self,
+        status: std::process::ExitStatus,
+        forced: bool,
+    ) -> serde_json::Value {
+        #[cfg(unix)]
+        let signal = std::os::unix::process::ExitStatusExt::signal(&status);
+        #[cfg(not(unix))]
+        let signal = None::<i32>;
+        serde_json::json!({
+            "kind": "host_exit", "code": status.code().unwrap_or_default(),
+            "signal": signal.unwrap_or_default(), "forced": u8::from(forced),
+            "capture": self.outcome.to_string(), "bytes": self.bytes,
+            "marker": self.markers().first().copied().unwrap_or("none"),
+        })
+    }
+
     fn require_complete(&self, context: &str) -> &str {
         assert!(
             self.complete(),
@@ -555,6 +572,26 @@ impl ChildDiagnostics {
         );
         &self.text
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn host_exit_observation_keeps_signal_and_known_marker_only() {
+    use std::os::unix::process::ExitStatusExt;
+
+    let diagnostics = ChildDiagnostics {
+        text: "private detail HOST_CONTROL_FATAL".to_owned(),
+        outcome: DiagnosticOutcome::Complete,
+        bytes: 33,
+    };
+    let status = std::process::ExitStatus::from_raw(9);
+    assert_eq!(
+        diagnostics.exit_observation(status, true),
+        serde_json::json!({
+            "kind": "host_exit", "code": 0, "signal": 9, "forced": 1,
+            "capture": "complete", "bytes": 33, "marker": "HOST_CONTROL_FATAL",
+        })
+    );
 }
 
 async fn collect_child_diagnostics<R: AsyncRead + Unpin>(
@@ -672,10 +709,17 @@ impl HostChild {
             rustix::process::Pid::from_raw(pid as i32).expect("valid pid"),
             rustix::process::Signal::TERM,
         );
-        if let Some(status) = self.wait_timeout(Duration::from_secs(20)).await {
-            return status;
+        let waited = self.wait_timeout(Duration::from_secs(20)).await;
+        let status = match waited {
+            Some(status) => status,
+            None => kill_and_reap(&mut self.child, "host child graceful stop").await,
+        };
+        if !status.success() {
+            let diagnostics = self.read_stderr().await;
+            let event = diagnostics.exit_observation(status, waited.is_none());
+            crate::test_diagnostics::record(event);
         }
-        kill_and_reap(&mut self.child, "host child graceful stop").await
+        status
     }
 
     async fn stop_graceful_with_stderr(mut self) -> (std::process::ExitStatus, ChildDiagnostics) {
@@ -5104,6 +5148,7 @@ async fn host_real_r05_skipped_wait_control_rejected_after_retry() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires owned three-member etcd and pinned RustFS; run tests/distributed/run-publication.sh"]
 async fn host_real_r06_slow_bootstrap_interrupted_residue_and_clean_quarantine() {
+    use crate::test_diagnostics::{bootstrap, record};
     use sha2::Digest;
 
     if std::env::var("QUERVANT_HOST_SELF_CHILD").ok().as_deref() == Some("r06-pause") {
@@ -5114,6 +5159,7 @@ async fn host_real_r06_slow_bootstrap_interrupted_residue_and_clean_quarantine()
         run_r06_dirty_child_host().await;
         return;
     }
+    bootstrap("setup");
     let (mut rig, mut coord, _) = prepare_rig("hostr06", true).await;
     let workspace = rig.fresh_workspace("r06-node");
     let config_dir = rig.fresh_dir("r06-config");
@@ -5136,6 +5182,7 @@ async fn host_real_r06_slow_bootstrap_interrupted_residue_and_clean_quarantine()
         authority_port,
     );
     let node_bin = host_binary("quervant-search-node", "QUERVANT_HOST_NODE_BIN");
+    bootstrap("membership");
     let node_host = HostChild::spawn(&node_bin, &node_config);
     wait_node_live(&rig, Incarnation::new(1).unwrap()).await;
     let epoch_key = format!("/quervant/v1/control/nodes/{:016x}/epoch", node().get()).into_bytes();
@@ -5154,6 +5201,7 @@ async fn host_real_r06_slow_bootstrap_interrupted_residue_and_clean_quarantine()
     // its own leader session alive during the controlled delay without
     // enrolling the node.
     assert!(live_before.lease > 0, "live record carries a real lease");
+    bootstrap("slow_lease");
     let lease_ttl_start = rig
         .cluster_mut()
         .root()
@@ -5188,6 +5236,9 @@ async fn host_real_r06_slow_bootstrap_interrupted_residue_and_clean_quarantine()
         .lease_time_to_live(live_before.lease)
         .await
         .expect("fresh raw lease TTL after delay");
+    record(serde_json::json!({
+        "kind": "lease", "before": lease_ttl_start, "after": lease_ttl_after,
+    }));
     assert!(
         lease_ttl_after > 0,
         "original lease remains positive after an interval longer than TTL"
@@ -5218,6 +5269,7 @@ async fn host_real_r06_slow_bootstrap_interrupted_residue_and_clean_quarantine()
 
     // Enrol, assign and publish a real first commit so the actual child opens a
     // nonempty committed workspace through the qualified host path.
+    bootstrap("publish");
     enrol_live_node(&rig, &mut coord, Incarnation::new(1).unwrap()).await;
     let _ = wait_assignments(&rig, &mut coord, Incarnation::new(1).unwrap()).await;
     let grant = allocate_writer_grant_ready(&rig, &mut coord, shard_id(0), "grant inc1").await;
@@ -5239,6 +5291,7 @@ async fn host_real_r06_slow_bootstrap_interrupted_residue_and_clean_quarantine()
         0xa1,
     )
     .await;
+    bootstrap("materialize");
     wait_reader_report(
         &rig,
         Incarnation::new(1).unwrap(),
@@ -5271,6 +5324,7 @@ async fn host_real_r06_slow_bootstrap_interrupted_residue_and_clean_quarantine()
 
     // Interrupt the actual child only after its own artifact exists, wait for
     // OS termination and verify the exact bytes remain on disk.
+    bootstrap("interrupt");
     let status = node_host.kill_abrupt().await;
     assert!(!status.success());
     assert_eq!(
@@ -5292,6 +5346,7 @@ async fn host_real_r06_slow_bootstrap_interrupted_residue_and_clean_quarantine()
     // Wait for the interrupted child's live lease to expire while keeping the
     // parent Coordinator session alive. No leave was issued; the successor can
     // register only after the crashed incarnation's lease is gone.
+    bootstrap("expiry");
     let live_expiry_deadline = tokio::time::Instant::now() + Duration::from_secs(25);
     loop {
         let _ = coord.tick().await;
@@ -5312,6 +5367,7 @@ async fn host_real_r06_slow_bootstrap_interrupted_residue_and_clean_quarantine()
     // Fresh enrolled incarnation and leaf on the same dirty root: the residue
     // stays retained/charged, no positive probe/report or new physical
     // admission occurs, and remote QPUB/object/sentinel bytes are unchanged.
+    bootstrap("successor");
     let workspace2_port = free_port();
     let node_config2 = write_node_config(
         &rig,
@@ -5330,6 +5386,7 @@ async fn host_real_r06_slow_bootstrap_interrupted_residue_and_clean_quarantine()
     let _ = writer_assignment;
     // Observe the successor's exact assignment reconciliation and dirty-root
     // refusal through the bounded child frame before asserting no readiness.
+    bootstrap("reconcile");
     let assignment_deadline = tokio::time::Instant::now() + Duration::from_secs(20);
     loop {
         let line = fresh
@@ -5389,6 +5446,7 @@ async fn host_real_r06_slow_bootstrap_interrupted_residue_and_clean_quarantine()
         pki.nodes[1].fingerprint,
         workspace2_port,
     );
+    bootstrap("quarantine");
     let probe = transport2
         .reader_slot_probe()
         .probe(
@@ -5419,7 +5477,12 @@ async fn host_real_r06_slow_bootstrap_interrupted_residue_and_clean_quarantine()
 
     // Shutdown with dirty/unsettled owned workspace is non-success and does
     // not remove residue, fabricate release or mutate remote state.
+    bootstrap("shutdown");
     let (status, diagnostics) = fresh.stop_graceful_with_stderr().await;
+    record(serde_json::json!({
+        "kind": "shutdown", "success": u8::from(status.success()),
+        "complete": u8::from(diagnostics.complete()),
+    }));
     assert!(
         !status.success(),
         "dirty workspace shutdown must fail closed, never claim release"
@@ -5448,6 +5511,7 @@ async fn host_real_r06_slow_bootstrap_interrupted_residue_and_clean_quarantine()
     // registration on a fresh root. The same host, root and original live
     // incarnation lose their real etcd lease beyond TTL, so the positive
     // continuity oracle above must fail; the child then stops cleanly.
+    bootstrap("pause_control");
     let (mut pause_rig, mut pause_coord, _) = prepare_rig("hostr06pause", false).await;
     let pause_workspace = pause_rig.fresh_workspace("r06-pause-node");
     let pause_config_dir = pause_rig.fresh_dir("r06-pause-config");
@@ -5493,6 +5557,7 @@ async fn host_real_r06_slow_bootstrap_interrupted_residue_and_clean_quarantine()
         .await
         .expect("positive pause lease TTL");
     assert!(pause_ttl_start > 0);
+    bootstrap("pause_expiry");
     let pause_deadline = tokio::time::Instant::now() + Duration::from_secs(18);
     while tokio::time::Instant::now() < pause_deadline {
         let _ = pause_coord.tick().await;
@@ -5514,6 +5579,7 @@ async fn host_real_r06_slow_bootstrap_interrupted_residue_and_clean_quarantine()
     assert_eq!(pause_qpub_after, pause_qpub_before);
     assert_eq!(pause_etag_after, pause_etag_before);
     assert_eq!(pause_rig.fixture.list_keys(), pause_objects_before);
+    bootstrap("pause_shutdown");
     let status = pause_child.stop_graceful().await;
     assert!(
         status.success(),
@@ -8015,7 +8081,16 @@ async fn setup_activation_single_node(label: &str, commit_second: bool) -> Activ
 }
 
 async fn stop_activation_node_and_finish(rig: ActivationRealRig) {
+    finish_activation_at(rig, "cleanup").await;
+}
+
+async fn finish_activation_at(rig: ActivationRealRig, phase: &'static str) {
     let status = rig.node_child.stop_graceful().await;
+    if !status.success() {
+        crate::test_diagnostics::record(serde_json::json!({
+            "kind": "activation", "phase": phase,
+        }));
+    }
     assert!(status.success(), "activation node child shutdown failed");
     rig.rig.finish().await;
 }
@@ -10092,7 +10167,7 @@ async fn activation_transition_real_r5_revocation_blocks_activation() {
     .await
     {
         drop(future);
-        stop_activation_node_and_finish(activation).await;
+        finish_activation_at(activation, "arrival_error").await;
         panic!("{error}");
     }
     let cluster_bytes = *cid().as_bytes();
@@ -10187,7 +10262,7 @@ async fn activation_transition_real_r5_revocation_blocks_activation() {
     {
         Ok(result) => result,
         Err(error) => {
-            stop_activation_node_and_finish(activation).await;
+            finish_activation_at(activation, "completion_error").await;
             panic!("{error}");
         }
     };
@@ -10200,7 +10275,7 @@ async fn activation_transition_real_r5_revocation_blocks_activation() {
     let after = activation.rig.raw(b"/quervant/v1/").await;
     assert_catalog_unchanged(&before, &after, activation_operation());
     assert_activation_qpub_unchanged(&activation.rig, &qpub_before);
-    stop_activation_node_and_finish(activation).await;
+    finish_activation_at(activation, "revocation_verified").await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

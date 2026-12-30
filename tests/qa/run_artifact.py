@@ -175,9 +175,9 @@ def build_result(outcome: str, exit_code: int, reason_code: str) -> dict[str, ob
 
 
 def _write_bytes_no_replace(dir_fd: int, name: str, data: bytes) -> None:
-    if name not in ("result.json", "cases.json"):
+    if name not in ("result.json", "cases.json", "diagnostics.json"):
         raise ArtifactError("unsupported artifact name")
-    max_bytes = MAX_RESULT_BYTES if name == "result.json" else MAX_CASE_FILE_BYTES
+    max_bytes = MAX_CASE_FILE_BYTES if name == "cases.json" else MAX_RESULT_BYTES
     if len(data) > max_bytes:
         raise ArtifactError("artifact exceeds maximum size")
     try:
@@ -265,7 +265,7 @@ def _write_bytes_no_replace(dir_fd: int, name: str, data: bytes) -> None:
 
 
 def _read_private_file(directory: str, name: str, max_bytes: int) -> bytes:
-    if name not in ("result.json", "cases.json"):
+    if name not in ("result.json", "cases.json", "diagnostics.json", "observations.jsonl"):
         raise ArtifactError("unsupported artifact name")
     dir_fd = validate_private_dir(directory)
     try:

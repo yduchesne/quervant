@@ -1601,6 +1601,47 @@ PASS; an exact allowlisted repository panic location may classify as
 exit remains `UNKNOWN` unless an independent prerequisite failure establishes
 `ENVIRONMENT_FAILURE`.
 
+## Publication failure diagnostics
+
+Start with the failed check’s `result.json` and `cases.json`. For a nonzero
+exact distributed Cargo invocation, the RustFS runner also tries to create
+`diagnostics.json` in the same private directory. The combined publication
+runner validates the report against the single failed child case before
+copying it out of the temporary fixture and emitting a bounded summary on
+stderr. This makes the original observations available to the planner in a
+normal Codegrinder run. Standalone runs keep the summary on stderr and clean
+up private temporary files. No additional probe or rerun is needed to collect
+these observations.
+
+Version 1 records the selected case, **Cargo** exit code (which can differ
+from the classified runner exit), elapsed seconds and available memory,
+disk and inode snapshots where available. Resource numbers are sampled at
+failure and cannot establish peak consumption or rule out an earlier outage.
+
+| Observation | How to interpret it |
+| --- | --- |
+| `probe` | Distinguishes the initial empty writer wait from recovery after restoring control traffic. Compare the last actual response with the last call error, domain and gRPC codes. Only a call error increments `errors`. A successful unavailable reply increments `unavailable`. |
+| `transport` | Lookup, RPC, connect and control proxy byte deltas during the wait, plus final cached channels and free permits. A null byte count means no proxy was attached. |
+| `service`, `host`, `writer`, `child` | After the R06 deadline, read-only child snapshots share two seconds. Check admission, cleanup, dispatch, reconciliation and installed writer state. Missing replies have a fixed reason. These observations can lag the failed probe. |
+| `host_exit`, `activation` | On failed host shutdown, inspect the exit code or signal, forced termination flag, stderr capture status and first allowlisted marker. R5 distinguishes error cleanup at gate arrival or completion from shutdown after revocation assertions passed. |
+| `prepare` | Identifies the test document stage and typed commit error, including storage operation and I/O category where available. |
+| `bootstrap`, `lease`, `shutdown` | Last slow-bootstrap checkpoint, observed lease TTLs and whether the dirty child exited successfully and stderr collection completed. |
+
+These are untrusted troubleshooting hints. The test-only writer sends
+bounded records to an isolated private file for each invocation. The runner
+discards successful-case observations and validates field names, bounded
+integers and fixed tokens before persistence and again on relay. The optional
+report uses the same private single-link, no-replace installation as the
+result and is limited to 16 KiB. Missing or rejected diagnostics cannot
+change an outcome. Raw errors, credentials, paths, service frames, object
+keys and panic bodies stay out of the report. A killed runner or a failure
+before a test starts may leave no observations.
+
+Use the exact phase and error class to investigate the first failing
+operation. Check whether the affected code is in scope before proposing a
+repair. Preserve the original assertions, deadlines and complete verification
+roster. A later successful replay cannot explain the earlier failure.
+
 ## D05-H2 read-only activation evidence and runner selection
 
 D05-H2 adds a crate-private, read-only activation-evidence evaluator in

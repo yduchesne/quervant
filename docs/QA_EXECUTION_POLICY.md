@@ -325,9 +325,11 @@ live-key transition watch through a fresh raw etcd revision barrier before
 accepting the post-fault outcome, with an isolated owned test-only key watch
 control proving the collector rejects a copied positive live-record PUT and
 accepts a legal release PUT with clean DELETE. When a selected case fails, the
-runner retains only its exact safe case ID and allowlisted repository-relative
-panic source path with line/column; a bare `FAILED` line or ambiguous Cargo exit
-remains `UNKNOWN`. The affected-package coverage command remains
+runner classifies it using the exact safe case ID and allowlisted repository-relative
+panic source path with line/column. A bare `FAILED` line or ambiguous Cargo exit
+remains `UNKNOWN`. [Publication failure diagnostics](TESTING.md#publication-failure-diagnostics)
+can explain a failure. They cannot change its classification, relax a gate,
+expand the permitted changes or provide proof of a pass. The affected-package coverage command remains
 `cargo llvm-cov --locked -p quervant-distributed --all-targets --all-features
 --no-cfg-coverage --fail-under-lines 85`; the real G2 service runner is separate
 evidence for the pinned single-instance RustFS and owned three-member etcd
