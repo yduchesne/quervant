@@ -21,10 +21,14 @@ The job roster and order are exactly:
 | `scope` | Always | Classifier, deterministic QA tests, whitespace and documentation-link checks |
 | `workspace` | `RPC`, `BENCHMARK`, `FULL` | Broad workspace tests, Clippy, docs and coverage |
 | `etcd-catalog` | `RPC`, `FULL` | Real authenticated etcd v3.6.17 D02 single-member catalog acceptance, D03 three-member coordinator acceptance, D04-P1 provisioning acceptance, D04-D writer-grant allocation and D05 durable enrolment acceptance (`tests/etcd/run.sh`; five serial suites with fail-closed D05 discovery in both the integration and in-crate real fault targets, exact execution of each complete discovered name once, and independent fixture assertions) |
-| `rustfs` | `FULL` only | Existing real-RustFS acceptance roster plus the D04-P2/D04-D/D04-E combined owned-etcd + RustFS runner covering publication initialization, cross-store grant allocation, operational owner installation and the D04-I cross-component publication cases (`tests/distributed/run-publication.sh`) |
+| `rustfs` | `FULL` only | Bounded fixture storage on Docker from D06-PRE-A0-B, the existing real-RustFS acceptance roster plus the D04-P2/D04-D/D04-E combined owned-etcd + RustFS runner covering publication initialization, cross-store grant allocation, operational owner installation and the D04-I cross-component publication cases (`tests/distributed/run-publication.sh`) |
 | `benchmark-adapter-contract` | `BENCHMARK`, `FULL` | Existing adapter unit tests and Lucene compile |
 | `python-benchmark-framework` | `BENCHMARK`, `FULL` | Existing Python benchmark suite, once under coverage |
 | `rust` | Always evaluated | Required aggregator; no product test commands |
+
+**D06-PRE-A0-B storage qualification.** The `rustfs` job runs the disposable Docker probe before the real-service suites. Only the exact `tests/fixture` tree from #195 (A0-A) predates the probe. CI reports that baseline as pending implementation. Every other fixture tree requires `python3 tests/fixture/qualify_storage.py --runtime docker`. A missing probe, failed inspection, timeout or nonzero exit fails the job. The step removes the job’s RustFS connection settings from its environment so the probe must own its bounded resources. The remaining steps keep their original service and credentials.
+
+Local Codegrinder VERIFY runs `python3 tests/fixture/qualify_storage.py --runtime podman` as a host-only check with rootless Podman. Each runtime must independently prove enforcement and reclamation. Neither successful synthetic QA nor one runtime’s result qualifies the other.
 
 Exact guards:
 

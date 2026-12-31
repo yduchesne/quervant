@@ -120,6 +120,8 @@ Work from current main and merged dependencies. Use docs/distributed/D06-PRE-ROA
 - Inspect effective mount types, identities, capacity, permissions, log configuration and image-created volumes behind a startup barrier. Refuse unknown or unexpected writable storage before allowing workload writes. Verify both runtime variants without privileged setup or host filesystem changes.
 - Require a verified dedicated bound before using a supplied service for bounded work. Reject an unqualified endpoint before mutation. Preserve legacy external service handling. Never redirect, stop or inspect unrelated storage.
 - Prove the kernel limit and reclamation with a tiny real allocation and a refused excess write. Exercise a hidden parent volume and incorrect effective limits. The probe must own, remove and verify its own resources on success and failure without relying on later cleanup work. Keep multi-service execution out of this PR.
+- Implement one probe at `tests/fixture/qualify_storage.py` with explicit `--runtime podman` and `--runtime docker` modes. Local independent VERIFY owns the appended host-only check on rootless Podman. The existing hosted Ubuntu `rustfs` job runs `python3 tests/fixture/qualify_storage.py --runtime docker` under the required `rust` gate. The coding agent implements and inspects both modes, runs the eight unmarked checks and deterministic QA tests, and leaves real probe execution to these gates. No workflow edits are required in A0-B.
+- Require the same real enforcement, refused write, reclamation and verified cleanup on both runtimes. Reserve a tiny disposable allocation through A0-A within the shared 20,000,000,000-byte and memory limits. Bound each run and reserve time for cleanup before the 10-minute CI timeout. Never fill the host, fall back to another runtime or use the existing RustFS service as the probe. Missing prerequisites, an inconclusive refusal or unverified cleanup must fail the gate. Report the runtime, phase, effective limit, observed result and cleanup outcome without secrets. Synthetic tests cannot satisfy either real gate.
 
 ### Allowed Paths
 - tests/fixture/**
@@ -135,6 +137,7 @@ Work from current main and merged dependencies. Use docs/distributed/D06-PRE-ROA
 - bash tests/etcd/run.sh
 - bash tests/distributed/run-publication.sh
 - python3 -m unittest discover -s tests/qa -p 'test_*.py'
+- host-only: python3 tests/fixture/qualify_storage.py --runtime podman
 
 ## D06-PRE-A0-C: Monitor shared usage and stop admission on accounting loss
 
