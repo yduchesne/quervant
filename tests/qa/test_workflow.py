@@ -288,6 +288,56 @@ class StandardWorkflowContractTests(unittest.TestCase):
         self.assertIn("'RPC'", etcd)
         self.assertIn("'FULL'", etcd)
 
+    def test_bounded_storage_docker_gate(self) -> None:
+        rustfs = job_block(text(), "rustfs")
+        header = (
+            "      - name: Qualify bounded fixture storage on Docker\n"
+            "        shell: bash\n"
+            "        timeout-minutes: 10\n"
+            "        run: |\n"
+        )
+        self.assertEqual(rustfs.count(header), 1)
+        self.assertLess(rustfs.index(header), rustfs.index("S3 adapter acceptance"))
+        body = rustfs.split(header)[1].split("\n      - ", 1)[0]
+        script = """
+git() {
+    [[ "$*" == "rev-parse --verify HEAD:tests/fixture" && -n "$TREE" ]] || return 42
+    echo "$TREE"
+}
+""" + "\n".join(line.removeprefix("          ") for line in body.splitlines())
+        with tempfile.TemporaryDirectory() as directory:
+            probe = Path(directory) / "tests/fixture/qualify_storage.py"
+            probe.parent.mkdir(parents=True)
+
+            def run(tree: str, status: int = 0) -> subprocess.CompletedProcess[str]:
+                return subprocess.run(
+                    ["bash", "-c", script], cwd=directory, timeout=10,
+                    env={
+                        "PATH": os.environ["PATH"], "TREE": tree, "STATUS": str(status),
+                        "QUERVANT_RUSTFS_ENDPOINT": "unused",
+                        "QUERVANT_RUSTFS_SECRET_KEY": "unused",
+                    },
+                    capture_output=True, text=True,
+                )
+
+            baseline = run("97b49225a1783346af69496661cc5db4638a4477")
+            self.assertEqual(baseline.returncode, 0, baseline.stderr)
+            self.assertIn("A0-A fixture baseline", baseline.stdout)
+            changed = "a" * 40
+            self.assertNotEqual(run(changed).returncode, 0)
+            probe.write_text(
+                "import os, sys\n"
+                "assert sys.argv[1:] == ['--runtime', 'docker']\n"
+                "assert not any(k.startswith('QUERVANT_RUSTFS_') for k in os.environ)\n"
+                "print('probe invoked')\n"
+                "sys.exit(int(os.environ['STATUS']))\n"
+            )
+            self.assertEqual(run("").returncode, 42)
+            for status in (0, 17):
+                result = run(changed, status)
+                self.assertEqual(result.returncode, status, result.stderr)
+                self.assertEqual(result.stdout.strip(), "probe invoked")
+
     def test_rustfs_roster_is_preserved(self) -> None:
         rustfs = job_block(text(), "rustfs")
         self.assertIn(

@@ -152,6 +152,24 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      - name: Qualify bounded fixture storage on Docker
+        shell: bash
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          # Only the exact A0-A fixture tree (#195) predates the A0-B probe.
+          fixture_tree="$(git rev-parse --verify HEAD:tests/fixture)"
+          if [[ "$fixture_tree" == 97b49225a1783346af69496661cc5db4638a4477 ]]; then
+            echo "::notice::A0-A fixture baseline. Docker storage qualification starts with A0-B."
+            exit 0
+          fi
+          if [[ ! -f tests/fixture/qualify_storage.py || -L tests/fixture/qualify_storage.py ]]; then
+            echo "::error::Missing regular A0-B storage probe"
+            exit 1
+          fi
+          # The legacy service belongs to the other steps in this job.
+          unset "${!QUERVANT_RUSTFS_@}"
+          python3 tests/fixture/qualify_storage.py --runtime docker
       - name: S3 adapter acceptance (real RustFS)
         run: |
           cargo test -p quervant-objectstore --features s3 --test pr13_s3_rustfs -- --ignored --test-threads=1
