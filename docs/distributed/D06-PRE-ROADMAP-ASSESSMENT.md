@@ -6,12 +6,13 @@
 
 The [D05 baseline](D05-CLOSEOUT.md) still uses a whole-cluster D03 placement snapshot, a fixed host roster and an activation transaction sized for that snapshot. A larger constant would increase the cost of each observation, rewrite and proof. Resource-driven placement requires replacing those dependencies together. D06-PRE does that first so D06 can route through one stable point-read interface. This is a design and sequencing decision. No implementation or measured capacity is claimed.
 
-The implementation is serialized on main. Each item depends on the preceding one. SYNC repaired the distributed test synchronization issues. Six corrective prerequisites now isolate the fixture contracts before A0 integrates them. A–C isolate encoding, snapshot consistency and complete topology publication. D–H separate identity, capacity arithmetic, transactional conservation and incremental scheduling. I–K2 carry the new projections through physical and publication boundaries. L–N keep production enablement behind verified offline conversion and end-to-end proof.
+The implementation is serialized on main. Each item depends on the preceding one. SYNC addressed the eight original synchronization findings. SYNC-B follows A0-A and precedes A0-B so the real publication gate can distinguish slow progress from a stall. The six A0 prerequisites still isolate the fixture contracts before A0 integrates them. A–C isolate encoding, snapshot consistency and complete topology publication. D–H separate identity, capacity arithmetic, transactional conservation and incremental scheduling. I–K2 carry the new projections through physical and publication boundaries. L–N keep production enablement behind verified offline conversion and end-to-end proof.
 
 | Item | Review focus | Required boundary beyond ordinary crate gates |
 |---|---|---|
 | D06-PRE-SYNC | All eight synchronization findings in existing distributed tests | Controlled interleavings, authenticated etcd and scoped RustFS |
 | D06-PRE-A0-A | Storage and memory admission | Checked arithmetic, aliasing and competing reservations |
+| D06-PRE-SYNC-B | Stable-cycle progress and bounded failure diagnostics | Deterministic delay and stall controls plus the full real R05 exercise |
 | D06-PRE-A0-B | Effective filesystem limits | Tiny real enforcement probe on local Podman and hosted Docker |
 | D06-PRE-A0-C | Usage and peak accounting | Bursts, unlinked allocations, lost observations and admission closure |
 | D06-PRE-A0-D | Worker ownership and recovery | Bounded lifecycle, stale resources and independent cleanup checks |
@@ -46,6 +47,7 @@ On return to A0, reconcile the preserved candidate against the six merged change
 ## Review gates
 
 - **SYNC** must prove cache and writer contention, lock ownership, explicit gate release, lifecycle progress, cleanup, retry timing, worker startup and listener shutdown. Exercise both the intended order and a controlled failure for each finding. Keep production behavior and existing real-service coverage intact. SYNC uses existing fixtures and has no dependency on the A0 monitor.
+- **SYNC-B** must keep all 100 additional stable reconciliations and detect resource churn on any observed cycle. Bound inactivity and total duration independently. Preserve an allowlisted cause and last observed progress through the publication runner. A panic location alone cannot distinguish a stall from a failed invariant. This work must stand alone on main without the A0-B candidate.
 - **A0** must establish a portable containment and accounting method for the actual runner environments. The real test has one combined maximum of 20 GB (20,000,000,000 bytes). Include setup, provider storage, three etcd members, overlap and teardown. Report measured peak or a conservative high-water bound and residual bytes. A free-space preflight alone cannot qualify the monitor. Fail closed if storage cannot be bounded. Separately budget build space and memory.
 - **C and H** must demonstrate complete desired topology, deterministic bounded progress and no hidden roster, per-turn or per-request aggregate limit. Adding capacity must restore eligible pending work without rehashing. Fragmentation and retained debt may keep placement degraded even with apparent aggregate space.
 - **J2 and K2** are safety gates. Preserve sole pointer authority, independent historical reconciliation and every live activation witness in one atomic transaction. Require real backend conformance for its enabled transaction envelope. A deployment with insufficient headroom reports the constraint. Larger backend settings require explicit provisioning. Never silently drop a guard.
@@ -55,10 +57,21 @@ Use Rust 1.98.1 and the [QA policy](../QA_EXECUTION_POLICY.md). Require native a
 
 ## Selection and exit
 
-Revision `d06-pre-v3` contains 24 entries. SYNC is complete on main. A0 is marked `SUSPENDED` and the other 22 entries are pending. [grind.toml](../../grind.toml) continues to select the same roadmap.
+Revision `d06-pre-v4` has 25 entries. SYNC and A0-A have merged. A0-A retains its previous roadmap annotation so the reviewed insertion touches only the new prerequisite and A0-B's scheduling fields. Codegrinder must verify the completed prefix against live merge evidence. [grind.toml](../../grind.toml) still selects the same roadmap.
 
-The suspension requires the original Codegrinder checkpoint for [PR #193](https://github.com/yduchesne/quervant/pull/193). Keep that PR open and retain its branch, worktree and journals. Before adopting this revision, let the old runner exit at an eligible checkpoint with no active worker or pending merge. An interruption during verification alone does not establish one. After the roadmap change merges, fast-forward the original checkout and use ordinary sequential execution. Codegrinder must accept the suspension and start D06-PRE-A0-A. A fresh checkout cannot infer a suspension from the status alone.
+### Resume the existing workflow
 
-After A0-F merges, Codegrinder returns to the original A0 with its prior attempts preserved. Require fresh planning, verification, independent review and hosted CI before A0 can merge. D06-PRE-A remains dependent on A0. Record A0 as complete only after confirming its merge.
+Use a Codegrinder version that supports a corrective prerequisite inside an active suspension. Keep the original checkout, state directory, roadmap path, configuration, branches, managed worktrees and [open A0 PR #193](https://github.com/yduchesne/quervant/pull/193). Let the previous runner and its workers exit before updating the checkout. An interrupted VERIFY needs successful reconciliation under the original contract. Do not edit journals, restart from a new checkout or change the status annotations by hand.
+
+After the reviewed insertion merges, fast-forward the original checkout on main and run in roadmap order with the original options.
+
+```bash
+git pull --ff-only origin main
+grind run --conf out/grind.toml
+```
+
+Codegrinder must retain A0 and A0-B separately and start SYNC-B from main. If admission fails, preserve both checkpoints and follow the reported recovery instructions. After verified SYNC-B merge, ordinary execution reconciles its changes into A0-B, preserves prior attempts and requires fresh planning and full verification. Resolve any conflicts within scope. A0-B keeps all nine checks, including local Podman qualification, and its hosted Docker requirement. Neither the failed publication test nor any partial VERIFY counts as a pass.
+
+After A0-B merges, continue through A0-C to A0-F. Only then may A0 return with its original PR identity and prior attempts. Require fresh planning, verification, independent review and hosted CI before merge. D06-PRE-A remains dependent on A0.
 
 The follow-on [D06 assessment](D06-ROADMAP-ASSESSMENT.md) covers 15 pending ingestion items. Codegrinder resolves dependencies within one roadmap. Only after N and all its predecessors merge with their required checks may a maintainer record closeout, review D06 against the delivered interfaces and switch the root selection to D06 ingestion. No automatic cross-roadmap chaining or execution from a planning branch.

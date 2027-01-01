@@ -1,7 +1,7 @@
 # D06-PRE — Scalable control plane and resource-driven admission implementation roadmap
 
 version: 2
-roadmap-revision: d06-pre-v3
+roadmap-revision: d06-pre-v4
 base-branch: main
 command-timeout-seconds: 7200
 merge-mode: auto
@@ -102,10 +102,47 @@ Work from current main and merged dependencies. Use docs/distributed/D06-PRE-ROA
 - bash tests/distributed/run-publication.sh
 - python3 -m unittest discover -s tests/qa -p 'test_*.py'
 
-## D06-PRE-A0-B: Enforce and inspect bounded provider and worker filesystems
+## D06-PRE-SYNC-B: Prove stable reconciliation from observed progress and diagnose stalled tests
 
 ### Status
 PENDING
+
+### Goal
+Make the distributed synchronization tests distinguish a slow but advancing host, a stalled reconciliation and an invariant violation. In D05-G2 R05 the wait for 100 additional stable cycles can fail at a shared panic site. A location and the total Cargo invocation duration do not identify the cause. Determine it from bounded evidence. Work from merged main with the existing real services, independently of the suspended storage changes.
+
+Follow docs/TESTING.md, docs/QA_EXECUTION_POLICY.md and docs/DETAILED_PR_PLAN_AUTHORING_GUIDE.md. PLAN and REPLAN must identify the affected tests, feature regimes, exact commands, work bounds and AUTO-RESOLVE within this test-only scope. Keep production behavior, scheduling, protocols and timeouts intact. Leave subprocess ownership and shutdown to A0-F. Codegrinder owns independent VERIFY, review, hosted rust and merge.
+
+### Dependencies
+- D06-PRE-A0-A
+
+### Acceptance
+- Audit distributed Rust tests and their wait helpers for fixed delays, retry counts and aggregate deadlines used as evidence of progress. Record the findings and dispositions in docs/TESTING.md. Fix R05 and equivalent brittle waits in test code. Preserve explicit timing contracts, bounded external calls, previous SYNC assertions and every real-service case. Report production defects or work beyond scope separately.
+- In host_real_r05_stable_cycles_and_coordinator_disconnection retain the observed baseline and at least 100 additional completed reconciliations by the intended live host. Check every observed snapshot for unchanged records, tasks and physical opens, zero queued or unsettled tasks and zero pins. Preserve all existing slot, workspace, dial, publication, lease, epoch, identity, Coordinator disconnection, restoration and cleanup checks. Deterministic tests supplement the real exercise.
+- Replace the fragile fixed aggregate wait with an inactivity watchdog and an independent finite overall safety bound. Only validated forward progress for the operation under test can renew the inactivity deadline. Repeated or irrelevant observations cannot extend it. Reject regression, malformed frames, child exit and invariant violations promptly. Bound each read by the earlier deadline. Justify the budgets against scheduling and cleanup requirements. Use real monotonic clocks for external work. No larger timeout alone, relaxed counts, blind sleeps, retries to green, skipped tests or success inferred from elapsed time.
+- Preserve structured failure context through the existing sanitized publication diagnostics. Distinguish inactivity, overall expiry, invalid or closed observation streams and invariant failures. Include bounded target and observed counts, last valid counters, elapsed and idle time, and an allowlisted reason when available. Mark missing observations explicitly. Never retain arbitrary panic text, raw frames, environment values or credentials. Malformed or oversized diagnostics must neither leak data nor affect verdicts, exit status, cleanup or the original failure.
+- Add deterministic native tests with controlled progress and delays. Require success for slow advancing cycles inside the safety bound. Require failure for a stall, duplicates, out-of-order or malformed frames, child exit, individual counter violations and progress that exceeds the absolute bound. Verify that 99 cycles cannot pass and that a transient violation cannot be hidden by later recovery. Test sanitized propagation, bounds and missing evidence with the existing QA helpers.
+- Run the full affected native suites, real etcd and publication runners, including R05 and both retry controls, and the QA suite. Require fresh evidence from the edited candidate. Preserve case registration, both positive and negative controls, coverage thresholds and required hosted jobs. Neither a smoke run nor a later passing retry discharges an earlier unexplained failure.
+
+### Allowed Paths
+- crates/quervant-distributed/src/**
+- crates/quervant-distributed/tests/**
+- tests/qa/**
+- docs/TESTING.md
+
+### Checks
+- cargo fmt --all -- --check
+- cargo fetch --locked && PROTOC="$(python3 tests/etcd/protoc-path.py)" && export PROTOC && cargo clippy --locked -p quervant-distributed --all-targets --all-features -- -D warnings
+- cargo fetch --locked && PROTOC="$(python3 tests/etcd/protoc-path.py)" && export PROTOC && cargo llvm-cov --locked -p quervant-distributed --all-targets --all-features --no-cfg-coverage --fail-under-lines 85
+- cargo fetch --locked && PROTOC="$(python3 tests/etcd/protoc-path.py)" && export PROTOC && RUSTDOCFLAGS="-D warnings" cargo doc --locked -p quervant-distributed --all-features --no-deps
+- git diff --check
+- bash tests/etcd/run.sh
+- bash tests/distributed/run-publication.sh
+- python3 -m unittest discover -s tests/qa -p 'test_*.py'
+
+## D06-PRE-A0-B: Enforce and inspect bounded provider and worker filesystems
+
+### Status
+SUSPENDED
 
 ### Goal
 Build the test-only launch and inspection primitives that realize A0-A reservations with rootless Podman locally and Docker on hosted Ubuntu. Exercise them with a disposable, bounded probe. Leave the live runner switchover to A0.
@@ -113,7 +150,7 @@ Build the test-only launch and inspection primitives that realize A0-A reservati
 Work from current main and merged dependencies. Use docs/distributed/D06-PRE-ROADMAP-ASSESSMENT.md for the split, the D06-PRE control-plane architecture §8 and D06 ingestion architecture §9 for the combined 20,000,000,000-byte ceiling and resource limits. Preserve production behavior and legacy gates. Register native tests at introduction. Follow docs/QA_EXECUTION_POLICY.md and docs/DETAILED_PR_PLAN_AUTHORING_GUIDE.md. PLAN and REPLAN must specify AUTO-RESOLVE within this scope, work bounds, affected features and additional QA. Codegrinder owns verification, independent review, hosted rust and merge.
 
 ### Dependencies
-- D06-PRE-A0-A
+- D06-PRE-SYNC-B
 
 ### Acceptance
 - Use unprivileged read-only roots and explicitly size-limited writable paths. Cover RustFS's declared /data parent, logs, temporary paths, shared memory and runtime-created mounts. Keep the pinned RustFS image and scoped credentials. The worker must isolate scratch, etcd and test output from writable checkout, toolchain and build caches.
