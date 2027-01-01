@@ -135,6 +135,9 @@ Follow [docs/QA_EXECUTION_POLICY.md](docs/QA_EXECUTION_POLICY.md) for the change
 
 - Define acceptance in Rust test code, preferably independently discoverable behavior-oriented cases with reusable fixtures and direct assertions. Use existing Python tests for Python tooling and thin Bash orchestration for external services. No custom PASS markers or post-processing of test logs. Preserve substantive assertions and required coverage.
 
+- Avoid timing-sensitive outcomes and acceptance criteria. Prove ordering and completion with observable state, counters or events tied to the operation. Use controlled clocks and explicit synchronization for deterministic tests. A sleep, a fixed number of yields, elapsed time alone or a successful retry cannot establish correctness.
+- When a test must wait on real timing or external work, use a progress watchdog. Renew its inactivity deadline only on verified forward progress. Bound total runtime and cleanup separately so continual noise or slow progress cannot hang the suite. Fail immediately on an invalid transition. Report the last safe observation and why the wait ended. Preserve explicit timing requirements and test them with a controlled clock where possible.
+
 - Fast unit tests and deterministic in-memory ObjectStore/failure-injection tests.
 - Shared ObjectStore adapter conformance suite.
 - RustFS container-backed integration tests for the S3-compatible adapter.

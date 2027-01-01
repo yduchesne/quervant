@@ -635,6 +635,17 @@ Local durability: real filesystem -> restart -> reader recovery
 
 Use fake adapters for isolated unit cases, but do not count them as RustFS acceptance evidence.
 
+## Progress and timing in tests
+
+Avoid timing-sensitive pass criteria. Specify the observable transition that proves each assertion, how it is tied to the intended operation and how the test controls ordering. Prefer barriers, acknowledgements and a controlled clock. Sleeps may pace polling. Elapsed time, a fixed delay, a yield count or a later successful retry cannot prove progress.
+
+For necessary timing-dependent scenarios, include a progress watchdog in the plan.
+
+- Name the progress signal, its baseline and its completion condition. Only valid forward progress for the intended operation renews the inactivity deadline. Do not renew on polling, duplicate events, unrelated activity or repeated failures.
+- Give the inactivity budget and a separate finite overall safety bound. Justify both and reserve time for cancellation, cleanup and joining owned tasks. Cap blocking reads at the earlier deadline. Use monotonic time for external work. Preserve explicit contractual deadlines even while progress continues.
+- Specify how to fail promptly on an invariant violation or terminal error. Distinguish a stall from overall expiry and report bounded, sanitized last observations without changing the test verdict.
+- Include deterministic controls for slow but valid progress, stalled or misleading activity, expiry despite progress and an invalid transition. Keep required real-service coverage and all original acceptance thresholds. A longer fixed timeout alone is insufficient.
+
 ---
 
 # 16. Verify external framework contracts
