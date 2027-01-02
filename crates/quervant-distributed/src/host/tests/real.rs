@@ -6727,8 +6727,47 @@ async fn host_real_r08_shutdown_quarantine_retains_lock_until_task_settlement() 
     rig.finish().await;
 }
 
+#[derive(Clone, Copy)]
+enum R09Phase {
+    Setup,
+    Parked,
+    Bound,
+    Release,
+    Settlement,
+    Cleanup,
+}
+
+impl R09Phase {
+    fn label(self, in_flight_calls: u32) -> &'static str {
+        match (in_flight_calls, self) {
+            (1, Self::Setup) => "r09_one_setup",
+            (1, Self::Parked) => "r09_one_parked",
+            (1, Self::Bound) => "r09_one_bound",
+            (1, Self::Release) => "r09_one_release",
+            (1, Self::Settlement) => "r09_one_settlement",
+            (1, Self::Cleanup) => "r09_one_cleanup",
+            (2, Self::Setup) => "r09_two_setup",
+            (2, Self::Parked) => "r09_two_parked",
+            (2, Self::Bound) => "r09_two_bound",
+            (2, Self::Release) => "r09_two_release",
+            (2, Self::Settlement) => "r09_two_settlement",
+            (2, Self::Cleanup) => "r09_two_cleanup",
+            _ => panic!("unsupported R09 in-flight call count"),
+        }
+    }
+}
+
+fn r09_begin(in_flight_calls: u32, phase: R09Phase) {
+    crate::test_diagnostics::case_probe(phase.label(in_flight_calls), "begin");
+}
+
+fn r09_complete(in_flight_calls: u32, phase: R09Phase) {
+    crate::test_diagnostics::case_probe(phase.label(in_flight_calls), "complete");
+}
+
 async fn run_r09_case(in_flight_calls: u32) {
     assert!(in_flight_calls == 1 || in_flight_calls == 2);
+    r09_begin(in_flight_calls, R09Phase::Setup);
     let label = if in_flight_calls == 1 {
         "hostr09one"
     } else {
@@ -6763,7 +6802,9 @@ async fn run_r09_case(in_flight_calls: u32) {
         nth: 1,
         fault: objectstore_proxy::Fault::DelayUntil(Arc::clone(&release)),
     });
+    r09_complete(in_flight_calls, R09Phase::Setup);
 
+    r09_begin(in_flight_calls, R09Phase::Parked);
     let mut node_host = SelfChild::spawn(R09_FULL_CASE, "r09", &node_config, &[]);
     wait_node_live(&rig, Incarnation::new(1).unwrap()).await;
     enrol_live_node(&rig, &mut coord, Incarnation::new(1).unwrap()).await;
@@ -6777,6 +6818,9 @@ async fn run_r09_case(in_flight_calls: u32) {
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+    r09_complete(in_flight_calls, R09Phase::Parked);
+
+    r09_begin(in_flight_calls, R09Phase::Bound);
     node_host
         .send_line(&format!(
             "HEAD\t{}\t{}\t{}\t{}\t{}",
@@ -6835,8 +6879,13 @@ async fn run_r09_case(in_flight_calls: u32) {
             "second host-owned HEAD forwarded while the delayed GET is still parked"
         );
     }
+    r09_complete(in_flight_calls, R09Phase::Bound);
 
+    r09_begin(in_flight_calls, R09Phase::Release);
     release.notify_one();
+    r09_complete(in_flight_calls, R09Phase::Release);
+
+    r09_begin(in_flight_calls, R09Phase::Settlement);
     let done_frame = node_host
         .next_prefixed_line("QVR09\tDONE", Duration::from_secs(15))
         .await;
@@ -6874,6 +6923,9 @@ async fn run_r09_case(in_flight_calls: u32) {
         proxy.upstream_observed_status("GET", &target_key, 200) >= 1,
         "parked GET reached RustFS after release"
     );
+    r09_complete(in_flight_calls, R09Phase::Settlement);
+
+    r09_begin(in_flight_calls, R09Phase::Cleanup);
     let status = node_host.stop_graceful().await;
     assert!(
         status.success(),
@@ -6881,6 +6933,193 @@ async fn run_r09_case(in_flight_calls: u32) {
     );
     proxy.stop().await;
     rig.finish().await;
+    r09_complete(in_flight_calls, R09Phase::Cleanup);
+}
+
+const R09_PROBE_CHILD_ENV: &str = "QUERVANT_R09_PROBE_CHILD";
+const R09_PROBE_CASE: &str =
+    "host::tests_real::r09_probe_phase_events_are_closed_and_survive_failure";
+const R09_PROBE_FAILURE_SENTINEL: &str = "R09_PROBE_FAILURE_SENTINEL";
+
+fn r09_probe_child(fail_after_bound: bool) {
+    for phase in [
+        R09Phase::Setup,
+        R09Phase::Parked,
+        R09Phase::Bound,
+        R09Phase::Release,
+        R09Phase::Settlement,
+        R09Phase::Cleanup,
+    ] {
+        r09_begin(1, phase);
+        r09_complete(1, phase);
+    }
+    for phase in [R09Phase::Setup, R09Phase::Parked, R09Phase::Bound] {
+        r09_begin(2, phase);
+        r09_complete(2, phase);
+    }
+    if fail_after_bound {
+        panic!("{R09_PROBE_FAILURE_SENTINEL}");
+    }
+    for phase in [R09Phase::Release, R09Phase::Settlement, R09Phase::Cleanup] {
+        r09_begin(2, phase);
+        r09_complete(2, phase);
+    }
+}
+
+fn run_r09_probe_child(exe: &Path, mode: &str) -> (std::process::Output, String) {
+    let dir = temp_dir(&format!("r09-probe-{mode}"));
+    let dir_path = dir.path().to_path_buf();
+    let path = dir_path.join("observations.jsonl");
+    write_private(&path, b"");
+    let output = std::process::Command::new(exe)
+        .env(R09_PROBE_CHILD_ENV, mode)
+        .env("QUERVANT_TEST_OBSERVATIONS", &path)
+        .arg("--exact")
+        .arg(R09_PROBE_CASE)
+        .arg("--nocapture")
+        .output()
+        .expect("spawn isolated R09 probe child");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let metadata = std::fs::symlink_metadata(&path).expect("private R09 probe file");
+        assert!(
+            metadata.is_file(),
+            "R09 probe observation is a regular file"
+        );
+        assert_eq!(
+            metadata.permissions().mode() & 0o777,
+            0o600,
+            "R09 probe observation remains private"
+        );
+    }
+    let raw = std::fs::read_to_string(&path).expect("read R09 probe observations");
+    drop(dir);
+    assert!(
+        !path.exists() && !dir_path.exists(),
+        "private R09 probe file and directory must be cleaned"
+    );
+    (output, raw)
+}
+
+#[test]
+fn r09_probe_phase_events_are_closed_and_survive_failure() {
+    if let Ok(mode) = std::env::var(R09_PROBE_CHILD_ENV) {
+        match mode.as_str() {
+            "negative" => r09_probe_child(true),
+            "positive" => r09_probe_child(false),
+            _ => panic!("invalid R09 probe child mode"),
+        }
+        return;
+    }
+    const ONE: [(&str, &str); 12] = [
+        ("r09_one_setup", "begin"),
+        ("r09_one_setup", "complete"),
+        ("r09_one_parked", "begin"),
+        ("r09_one_parked", "complete"),
+        ("r09_one_bound", "begin"),
+        ("r09_one_bound", "complete"),
+        ("r09_one_release", "begin"),
+        ("r09_one_release", "complete"),
+        ("r09_one_settlement", "begin"),
+        ("r09_one_settlement", "complete"),
+        ("r09_one_cleanup", "begin"),
+        ("r09_one_cleanup", "complete"),
+    ];
+    const TWO_BOUND: [(&str, &str); 6] = [
+        ("r09_two_setup", "begin"),
+        ("r09_two_setup", "complete"),
+        ("r09_two_parked", "begin"),
+        ("r09_two_parked", "complete"),
+        ("r09_two_bound", "begin"),
+        ("r09_two_bound", "complete"),
+    ];
+    const TWO_TAIL: [(&str, &str); 6] = [
+        ("r09_two_release", "begin"),
+        ("r09_two_release", "complete"),
+        ("r09_two_settlement", "begin"),
+        ("r09_two_settlement", "complete"),
+        ("r09_two_cleanup", "begin"),
+        ("r09_two_cleanup", "complete"),
+    ];
+    let exe = std::env::current_exe().expect("current exe");
+    for (mode, fail_after_bound, expected_exit) in [("negative", true, 101), ("positive", false, 0)]
+    {
+        let (output, raw) = run_r09_probe_child(&exe, mode);
+        assert_eq!(
+            output.status.code(),
+            Some(expected_exit),
+            "R09 probe child {mode} exit status"
+        );
+        if fail_after_bound {
+            assert!(
+                String::from_utf8_lossy(&output.stderr).contains(R09_PROBE_FAILURE_SENTINEL),
+                "negative R09 probe child must reach its intended sentinel failure"
+            );
+        }
+        assert!(
+            !raw.contains(R09_PROBE_FAILURE_SENTINEL),
+            "R09 probe sentinel must never enter observations"
+        );
+        let events: Vec<(String, String)> = raw
+            .lines()
+            .map(|line| {
+                let event: serde_json::Value =
+                    serde_json::from_str(line).expect("closed R09 probe JSON event");
+                let object = event.as_object().expect("R09 probe event object");
+                assert_eq!(object.len(), 3, "R09 probe event has exact fields");
+                assert_eq!(
+                    object.get("kind").and_then(serde_json::Value::as_str),
+                    Some("case_probe")
+                );
+                (
+                    object
+                        .get("phase")
+                        .and_then(serde_json::Value::as_str)
+                        .expect("R09 probe phase")
+                        .to_owned(),
+                    object
+                        .get("outcome")
+                        .and_then(serde_json::Value::as_str)
+                        .expect("R09 probe outcome")
+                        .to_owned(),
+                )
+            })
+            .collect();
+        let mut expected: Vec<(String, String)> = ONE
+            .iter()
+            .chain(TWO_BOUND.iter())
+            .map(|(phase, outcome)| ((*phase).to_owned(), (*outcome).to_owned()))
+            .collect();
+        if fail_after_bound {
+            assert_eq!(
+                events
+                    .last()
+                    .map(|(phase, outcome)| (phase.as_str(), outcome.as_str())),
+                Some(("r09_two_bound", "complete"))
+            );
+            assert!(
+                events.iter().all(|(phase, _)| !matches!(
+                    phase.as_str(),
+                    "r09_two_release" | "r09_two_settlement" | "r09_two_cleanup"
+                )),
+                "negative R09 probe retained a later phase"
+            );
+        } else {
+            expected.extend(
+                TWO_TAIL
+                    .iter()
+                    .map(|(phase, outcome)| ((*phase).to_owned(), (*outcome).to_owned())),
+            );
+            assert_eq!(
+                events
+                    .last()
+                    .map(|(phase, outcome)| (phase.as_str(), outcome.as_str())),
+                Some(("r09_two_cleanup", "complete"))
+            );
+        }
+        assert_eq!(events, expected, "R09 probe {mode} ordered closed events");
+    }
 }
 
 const R09_FULL_CASE: &str = "host::tests_real::host_real_r09_live_in_flight_bound_and_recovery";

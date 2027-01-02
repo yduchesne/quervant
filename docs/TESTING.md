@@ -2204,11 +2204,15 @@ for F2 diagnostics without production instrumentation or extra remote reads.
 Its closed `phase` set is `authority_t1_second_publish`,
 `authority_t3_second_publish`, `authority_t5_second_publish`, `writer_publish`,
 `placement_setup`, `placement_negative`, `placement_local_open`,
-`placement_guarded_drain` and `placement_cleanup`; its closed `outcome` set is
-`begin`, `complete`, the fixed publication categories (`committed_current`,
-`committed_historical`, `conflict`, `rejected`, `outcome_unknown`, `cancelled`,
-`failed_*`, `unknown_result`), and the fixed `call_error_*` categories for
-typed control/RPC errors. T1/T3/T5 second-publication assertions report the
+`placement_guarded_drain`, `placement_cleanup`, and the R09 milestones
+`r09_one_setup`, `r09_one_parked`, `r09_one_bound`, `r09_one_release`,
+`r09_one_settlement`, `r09_one_cleanup`, `r09_two_setup`, `r09_two_parked`,
+`r09_two_bound`, `r09_two_release`, `r09_two_settlement` and
+`r09_two_cleanup`; its closed `outcome` set is `begin`, `complete`, the fixed
+publication categories (`committed_current`, `committed_historical`,
+`conflict`, `rejected`, `outcome_unknown`, `cancelled`, `failed_*`,
+`unknown_result`), and the fixed `call_error_*` categories for typed
+control/RPC errors. T1/T3/T5 second-publication assertions report the
 exhaustive `PublicationCallResult`/`ReconcileOutcome` category and never format
 `Debug` response content; writer publication records the typed call result
 before its existing `expect`/`CommittedCurrent` assertion; placement D2 records
@@ -2216,6 +2220,47 @@ bounded phase milestones before and after setup, negative no-owner checks,
 local-owner open, guarded drain and cleanup. The same closed schema is
 revalidated at the direct helper and relay boundaries, and advisory retention
 failure cannot change the original test verdict or result protocol.
+
+### R09 phase diagnostic contract
+
+`run_r09_case` emits the same closed `case_probe` events for its one-permit and
+two-permit variants at six existing boundaries. `begin` is emitted immediately
+before the existing phase work and `complete` only after those existing
+assertions succeed:
+
+- `setup`: before `prepare_rig` through installation of the proxy delay rule.
+- `parked`: child start through the observed GET, enrolment and reader
+  assignment.
+- `bound`: HEAD command through the one- or two-permit assertions.
+- `release`: the existing release notification.
+- `settlement`: the DONE frame, settled counters, forwarded HEAD, reader report
+  and upstream GET assertions.
+- `cleanup`: before graceful stop through `proxy.stop` and `rig.finish`.
+
+The second variant's `r09_two_setup` `begin` replaces the first variant's final
+`r09_one_cleanup` `complete` as the retained last event, because the advisory
+parser retains only the last snapshot per kind. A failure inside a phase leaves
+that phase's `begin` as the last retained event until its assertions complete.
+The full successful sequence is 24 small JSON lines, well within the existing
+16,384-byte observation cap even with other retained events; it adds no service
+request, polling iteration, per-frame event or task. The existing runner owns
+the private observation file and cleanup, and malformed, missing, forbidden,
+oversized or non-writable advisory evidence cannot change the verdict, exact
+four-field `result.json`, exit status, per-case entry or cleanup. The advisory
+helper never fabricates `result.json`; the unchanged parent publication runner
+continues to own the journaled artifact directory and result protocol.
+
+The native test
+`host::tests_real::r09_probe_phase_events_are_closed_and_survive_failure`
+exercises the exact emission seam in an isolated child process with a private
+mode-0600 observation file. The negative child completes the one-call sequence
+and the two-call `bound` milestone, then fails deliberately with a fixed safe
+sentinel before `two_release`; its parent requires exit 101, the exact ordered
+closed events, `r09_two_bound complete` as the last phase, no later phase, no
+sentinel in the observation file and cleanup of the private file and directory.
+The positive control emits both complete sequences with exit 0. These controls
+prove the producer and validator only; a synthetic diagnostic cannot establish
+the cause of the historical R09 failure below.
 
 ### Causal limits
 
@@ -2324,3 +2369,33 @@ occupying socket or assign a fixture, port-collision, `TIME_WAIT`, environmental
 or flaky cause, so the VERIFY failure remains UNKNOWN. The fixture ownership,
 stop/reap contracts, live-port refusal and post-stop port-reuse assertions are
 unchanged, and no fix is claimed for an unproved cause.
+
+### Retained historical failure reconciliation
+
+Every retained failure below remains a separate historical observation. Later
+passing runs establish only their own executions; they do not reconstruct the
+missing original outcome, phase or socket owner, and no identity is labelled
+flaky, pre-existing, environmental or fixed. The R09 phase producer and the
+other closed `case_probe` producers can report a future repeat, but they cannot
+retroactively assign a cause to an earlier run.
+
+| Retained identity | Original failed assertion or typed result | Evidence absent from the original run | What later runs establish | Status and required independent observation on a future repeat |
+|---|---|---|---|---|
+| Authority T1 (line 1496) | Second publish's `CommittedCurrent` assertion failed. | Typed `PublicationCallResult` outcome and independent effect/non-effect proof for that attempt. | Later default-feature all-targets and complete publication runs, and VERIFY attempt 18, passed for their own runs. | Cause UNKNOWN. A repeat requires the closed `authority_t1_second_publish` category plus root-observed `CURRENT`/intent state showing whether any second write or revision occurred. |
+| Authority T3 (line 1765) | Second publish's `CommittedCurrent` assertion failed. | Typed publication outcome or call-error category and independent pointer-effect proof. | Same later passes as T1; they do not identify this original outcome. | Cause UNKNOWN. A repeat requires the closed `authority_t3_second_publish` category and independent root/authority state. |
+| Authority T4 (line 2349) | Released held-entry call join exceeded its finite watchdog with `Elapsed(())`. | Held-call/join phase, cancellation and acknowledgment state, and independent request-completion evidence. | Later all-targets and publication runs passed their own T4 executions. | Cause UNKNOWN. A repeat requires the exact join/hold phase, typed held-call outcome and independent server request or acknowledgment observation. |
+| Authority T5 (line 2941) | Second publish's `CommittedCurrent` assertion failed. | Typed publication outcome or call-error category and independent effect/non-effect proof. | Later all-targets, complete publication and VERIFY attempt 18 passed for their own runs. | Cause UNKNOWN. A repeat requires the closed `authority_t5_second_publish` category plus independent root/authority state. |
+| Authority T6 (line 3840) | Positive-control hold observed `inner_current = 0` instead of incrementing to 1. | Ordered inner-verification observations, timing/phase, and independent raw etcd state for that positive control. | Later all-targets and publication runs passed their own T6 executions. | Cause UNKNOWN. A repeat requires the exact phase and ordered inner-current observations plus independent etcd/quarantine state. |
+| Authority T9 (line 4281) | Valid raw capability-3 publish returned tonic `Cancelled` with transport `TimeoutExpired`. | Server-side receipt/status or completion evidence distinguishing server cancellation from client deadline. | Later all-targets and publication runs passed their own T9 executions. | Cause UNKNOWN. A repeat requires the closed call-error category plus independent server receipt/completion or raw transcript evidence. |
+| Placement D2 | Publication runner recorded exit 101, `CASE_COMMAND_UNKNOWN`, `EXIT_101`, panic with `process=unknown`, no location, elapsed 5 s. | Last completed placement phase, exact guarded outcome and root effect/non-effect detail. | A later full publication run reported placement `ok`, and VERIFY attempt 18 passed its own roster. | Cause UNKNOWN; the single location-free panic cannot be assigned to a phase. A repeat requires the retained `case_probe` phase and exact failing assertion/typed guarded outcome with independent desired/pointer/charge/probe state. |
+| Writer R04 (`tests/support/writer_real.rs:1089`) | Shared initial `publish_generation` call failed its `CommittedCurrent` assertion. | Typed publish result or call-error category and independent provider/root effect. | Later writer subset, full publication and VERIFY attempt 18 passed for their own runs. | Cause UNKNOWN. A repeat requires the `writer_publish` closed category before the assertion plus independent root/provider state. |
+| Host R09 | Publication runner recorded exit 101, delegated `UNKNOWN`, `CASE_COMMAND_UNKNOWN`, elapsed 5 s, panic with `process=unknown`, no location. | Which of the one-call/two-call milestones failed, the assertion outcome and fixture effects. | One bounded `--host-smoke` diagnostic and later complete publication/VERIFY runs passed for their own runs. | Cause UNKNOWN. A future repeat requires the last retained `r09_one_*` or `r09_two_*` phase, the failing assertion location and independent child/provider/cleanup effect evidence. A phase marker alone is not causal proof. |
+| Listener CHECK-2 (`integration_i.rs:1793`) | `AddrInUse` (os error 98) rebinding the aborted refusing-listener port after stop/reap. | Which socket held the port and its owner/lifecycle state. | One unchanged exact-case diagnostic passed in 0.11 s; later VERIFY attempt 18 coverage passed its own run. | Cause UNKNOWN. A repeat requires an independent socket-owner observation and fixture/task lifecycle evidence; without one the fixture-ownership decision remains with A0-F/maintainer. |
+| Historical D05-G2 R05 | Shared panic location and total Cargo duration only. | Which R05 phase stalled and whether the old 45-second aggregate wait expired. | One `--host-smoke` diagnostic passed R05 and both retry controls; deterministic paused time proves the old aggregate limit rejects 100 cycles delivered over 100 s. | Cause UNKNOWN, treated separately from the F2 identities. A repeat requires the closed `sync_wait` reason/invariant/counters or exact stalled child-phase observation; a shared panic site is insufficient. |
+
+No new authorized diagnostic run repeats the exhausted authority, placement,
+writer, R09 or listener probes to seek a pass, and no historical failure is
+presented as causally closed by green local or hosted checks. Every mandatory
+local roadmap check still runs on the final candidate; hosted `FULL` and the
+unknown-cause identities require independent VERIFY and maintainer disposition
+where stated.
