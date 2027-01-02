@@ -326,6 +326,10 @@ enum FrameReadError {
         cap: usize,
         kind: String,
     },
+    Unterminated {
+        bytes: usize,
+        kind: String,
+    },
 }
 
 impl std::fmt::Display for FrameReadError {
@@ -346,6 +350,10 @@ impl std::fmt::Display for FrameReadError {
             Self::Oversized { bytes, cap, kind } => write!(
                 formatter,
                 "oversized child frame kind={kind} bytes={bytes} cap={cap}"
+            ),
+            Self::Unterminated { bytes, kind } => write!(
+                formatter,
+                "child stdout closed with unterminated frame kind={kind} bytes={bytes}"
             ),
         }
     }
@@ -421,10 +429,11 @@ impl<R: AsyncBufRead + Unpin> BoundedFrameReader<R> {
                 if bytes.is_empty() {
                     return Ok(None);
                 }
-                if bytes.last() == Some(&b'\r') {
-                    bytes.pop();
-                }
-                return Ok(Some(String::from_utf8_lossy(&bytes).into_owned()));
+                let kind = safe_frame_kind_from_bytes(bytes.iter().copied());
+                return Err(FrameReadError::Unterminated {
+                    bytes: bytes.len(),
+                    kind,
+                });
             }
             let mut consumed = 0usize;
             let mut completed = false;
@@ -3325,6 +3334,7 @@ fn map_stable_line_result(
         Err(FrameReadError::Timeout { .. }) => Err(StableLineReadError::Timeout),
         Err(FrameReadError::Oversized { .. }) => Err(StableLineReadError::Oversized),
         Err(FrameReadError::Io { .. }) => Err(StableLineReadError::Io),
+        Err(FrameReadError::Unterminated { .. }) => Err(StableLineReadError::Closed),
     }
 }
 
@@ -12718,6 +12728,313 @@ async fn r05_cycle_wait_terminal_frames_use_bounded_reader() {
             expected_last
         );
     }
+}
+
+#[tokio::test]
+async fn r05_cycle_wait_rejects_unterminated_target_frame() {
+    use tokio::io::AsyncWriteExt;
+
+    let baseline = stable_test_baseline();
+    let target = stable_advance_snapshot(&baseline, STABLE_CYCLE_INCREMENT);
+
+    // Negative: a parseable target QVCYCLE without a terminating LF is an EOF
+    // fragment, not a complete frame.
+    let (client, mut server) = tokio::io::duplex(16 * 1024);
+    server
+        .write_all(target.to_frame().as_bytes())
+        .await
+        .unwrap();
+    drop(server);
+    let mut source = TestFrameSource::new(client);
+    let failure = wait_for_stable_cycles(&mut source, baseline)
+        .await
+        .expect_err("unterminated target frame must not satisfy the wait");
+    assert_eq!(failure.reason, StableWaitReason::ClosedStream);
+    assert!(failure.invariant.is_none());
+    assert!(failure.last_valid.is_none());
+    assert_eq!(failure.frames, 0);
+    assert_eq!(
+        failure.target_cycles,
+        baseline.cycles + STABLE_CYCLE_INCREMENT
+    );
+    assert_eq!(failure.baseline_cycles, baseline.cycles);
+    let diagnostic = stable_cycle_diagnostic(&failure);
+    assert_eq!(diagnostic["kind"], "sync_wait");
+    assert_eq!(diagnostic["phase"], "stable");
+    assert_eq!(diagnostic["reason"], "closed_stream");
+    assert_eq!(diagnostic["frames"], 0);
+    assert_eq!(diagnostic["last_valid_present"], 0);
+
+    // A complete preceding cycle remains the last valid observation when the
+    // following target frame is truncated at EOF.
+    let first = stable_advance_snapshot(&baseline, 1);
+    let (client, mut server) = tokio::io::duplex(16 * 1024);
+    server.write_all(first.to_frame().as_bytes()).await.unwrap();
+    server.write_all(b"\n").await.unwrap();
+    server
+        .write_all(target.to_frame().as_bytes())
+        .await
+        .unwrap();
+    drop(server);
+    let mut source = TestFrameSource::new(client);
+    let failure = wait_for_stable_cycles(&mut source, baseline)
+        .await
+        .expect_err("incomplete target after a valid cycle must not satisfy the wait");
+    assert_eq!(failure.reason, StableWaitReason::ClosedStream);
+    assert_eq!(failure.frames, 1);
+    assert_eq!(
+        failure.last_valid.expect("preceding valid cycle").cycles,
+        baseline.cycles + 1
+    );
+
+    // Positive controls: identical LF- and CRLF-terminated frames are accepted.
+    for ending in [b"\n".as_slice(), b"\r\n".as_slice()] {
+        let (client, mut server) = tokio::io::duplex(16 * 1024);
+        server
+            .write_all(target.to_frame().as_bytes())
+            .await
+            .unwrap();
+        server.write_all(ending).await.unwrap();
+        drop(server);
+        let mut source = TestFrameSource::new(client);
+        let accepted = wait_for_stable_cycles(&mut source, baseline)
+            .await
+            .expect("newline-terminated target frame accepted");
+        assert_eq!(accepted.cycles, target.cycles);
+    }
+}
+
+#[tokio::test]
+async fn bounded_frame_reader_rejects_unterminated_eof_and_preserves_frames() {
+    use tokio::io::AsyncWriteExt;
+
+    let deadline = || tokio::time::Instant::now() + Duration::from_secs(2);
+
+    // Empty EOF remains an ordinary closed stream.
+    let (client, server) = tokio::io::duplex(64);
+    drop(server);
+    let mut reader = BoundedFrameReader::new(BufReader::new(client), MAX_SELF_CHILD_FRAME_BYTES);
+    assert_eq!(reader.next_line_at(deadline()).await, Ok(None));
+
+    // Complete LF and CRLF lines preserve their existing parsing.
+    let (client, mut server) = tokio::io::duplex(64);
+    server.write_all(b"QVOK\t1\nQVOK\t2\r\n").await.unwrap();
+    drop(server);
+    let mut reader = BoundedFrameReader::new(BufReader::new(client), MAX_SELF_CHILD_FRAME_BYTES);
+    assert_eq!(
+        reader.next_line_at(deadline()).await,
+        Ok(Some("QVOK\t1".to_owned()))
+    );
+    assert_eq!(
+        reader.next_line_at(deadline()).await,
+        Ok(Some("QVOK\t2".to_owned()))
+    );
+    assert_eq!(reader.next_line_at(deadline()).await, Ok(None));
+
+    // Exact frame cap accepted; one byte over cap is rejected.
+    let exact = "x".repeat(MAX_SELF_CHILD_FRAME_BYTES);
+    let (client, mut server) = tokio::io::duplex(16 * 1024);
+    server.write_all(exact.as_bytes()).await.unwrap();
+    server.write_all(b"\n").await.unwrap();
+    drop(server);
+    let mut reader = BoundedFrameReader::new(BufReader::new(client), MAX_SELF_CHILD_FRAME_BYTES);
+    assert_eq!(
+        reader.next_line_at(deadline()).await,
+        Ok(Some(exact.clone()))
+    );
+
+    let over = "x".repeat(MAX_SELF_CHILD_FRAME_BYTES + 1);
+    let (client, mut server) = tokio::io::duplex(16 * 1024);
+    server.write_all(over.as_bytes()).await.unwrap();
+    drop(server);
+    let mut reader = BoundedFrameReader::new(BufReader::new(client), MAX_SELF_CHILD_FRAME_BYTES);
+    match reader.next_line_at(deadline()).await {
+        Err(FrameReadError::Oversized { bytes, cap, kind }) => {
+            assert_eq!(bytes, MAX_SELF_CHILD_FRAME_BYTES + 1);
+            assert_eq!(cap, MAX_SELF_CHILD_FRAME_BYTES);
+            assert_eq!(kind, "x".repeat(32));
+        }
+        other => panic!("expected oversized error, got {other:?}"),
+    }
+
+    // Nonempty EOF without LF is rejected with only bounded metadata, never the
+    // fragment text. A trailing CR without LF is also incomplete.
+    let secret = "fragment-must-not-be-reported";
+    let fragment = format!("QVCYCLE\t{secret}");
+    let (client, mut server) = tokio::io::duplex(64);
+    server.write_all(fragment.as_bytes()).await.unwrap();
+    drop(server);
+    let mut reader = BoundedFrameReader::new(BufReader::new(client), MAX_SELF_CHILD_FRAME_BYTES);
+    let error = reader
+        .next_line_at(deadline())
+        .await
+        .expect_err("unterminated EOF frame rejected");
+    match &error {
+        FrameReadError::Unterminated { bytes, kind } => {
+            assert_eq!(*bytes, fragment.len());
+            assert_eq!(kind, "QVCYCLE");
+        }
+        other => panic!("expected unterminated error, got {other:?}"),
+    }
+    let rendered = error.to_string();
+    assert!(
+        rendered.contains("child stdout closed")
+            && rendered.contains("unterminated")
+            && rendered.contains("kind=QVCYCLE")
+            && rendered.contains(&format!("bytes={}", fragment.len())),
+        "{rendered}"
+    );
+    assert!(!rendered.contains(secret), "{rendered}");
+
+    let cr = b"QVOK\t1\r";
+    let (client, mut server) = tokio::io::duplex(64);
+    server.write_all(cr).await.unwrap();
+    drop(server);
+    let mut reader = BoundedFrameReader::new(BufReader::new(client), MAX_SELF_CHILD_FRAME_BYTES);
+    match reader.next_line_at(deadline()).await {
+        Err(FrameReadError::Unterminated { bytes, kind }) => {
+            assert_eq!(bytes, cr.len());
+            assert_eq!(kind, "QVOK");
+        }
+        other => panic!("expected unterminated CR error, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn r05_cycle_snapshot_wait_rejects_unterminated_frame_before_predicate() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::AsyncWriteExt;
+
+    let baseline = stable_test_baseline();
+    let frame = stable_advance_snapshot(&baseline, 1).to_frame();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+
+    let calls = AtomicUsize::new(0);
+    let (client, mut server) = tokio::io::duplex(16 * 1024);
+    server.write_all(frame.as_bytes()).await.unwrap();
+    drop(server);
+    let mut source = TestFrameSource::new(client);
+    let error = wait_for_cycle_snapshot(
+        &mut source,
+        "r05-unterminated-single",
+        deadline,
+        |snapshot| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Ok(snapshot.cycles > baseline.cycles)
+        },
+    )
+    .await
+    .expect_err("unterminated single-target frame must be rejected");
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert!(
+        error.contains("target=r05-unterminated-single")
+            && error.contains("frames=0")
+            && error.contains("last_snapshot=none")
+            && error.contains("unterminated")
+            && error.contains("kind=QVCYCLE")
+            && !error.contains("malformed cycle frame"),
+        "{error}"
+    );
+
+    let calls = AtomicUsize::new(0);
+    let (client, mut server) = tokio::io::duplex(16 * 1024);
+    server.write_all(frame.as_bytes()).await.unwrap();
+    server.write_all(b"\n").await.unwrap();
+    drop(server);
+    let mut source = TestFrameSource::new(client);
+    let snapshot =
+        wait_for_cycle_snapshot(&mut source, "r05-terminated-single", deadline, |snapshot| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Ok(snapshot.cycles > baseline.cycles)
+        })
+        .await
+        .expect("newline-terminated single-target frame accepted");
+    assert_eq!(snapshot.cycles, baseline.cycles + 1);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn r05_capture_wait_rejects_unterminated_frames_before_acceptance() {
+    use tokio::io::AsyncWriteExt;
+
+    let (expected, header, attempts) = capture_frames(1);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+
+    // Incomplete QVEND at EOF must not be parsed as a complete end frame.
+    let incomplete = format!("{header}\n{}\nQVEND\t1", attempts[0]);
+    let (client, mut server) = tokio::io::duplex(16 * 1024);
+    server.write_all(incomplete.as_bytes()).await.unwrap();
+    drop(server);
+    let mut source = TestFrameSource::new(client);
+    let error = receive_capture_from(&mut source, deadline)
+        .await
+        .expect_err("unterminated QVEND must be rejected");
+    assert!(
+        error.contains("stage=body")
+            && error.contains("frames=2")
+            && error.contains("attempts=1")
+            && error.contains("last_kind=QVATT")
+            && error.contains("unterminated")
+            && error.contains("kind=QVEND")
+            && !error.contains("malformed QVEND"),
+        "{error}"
+    );
+
+    // The same capture with a terminated QVEND remains accepted.
+    let complete = format!("{incomplete}\n");
+    let (client, mut server) = tokio::io::duplex(16 * 1024);
+    server.write_all(complete.as_bytes()).await.unwrap();
+    drop(server);
+    let mut source = TestFrameSource::new(client);
+    let snapshot = receive_capture_from(&mut source, deadline)
+        .await
+        .expect("terminated capture accepted");
+    assert_eq!(snapshot, expected);
+
+    // An incomplete QVCAP header fails before header parsing or frame counting.
+    let (client, mut server) = tokio::io::duplex(16 * 1024);
+    server.write_all(header.as_bytes()).await.unwrap();
+    drop(server);
+    let mut source = TestFrameSource::new(client);
+    let error = receive_capture_from(&mut source, deadline)
+        .await
+        .expect_err("unterminated QVCAP header must be rejected");
+    assert!(
+        error.contains("stage=header")
+            && error.contains("frames=0")
+            && error.contains("attempts=0")
+            && error.contains("last_kind=none")
+            && error.contains("unterminated")
+            && error.contains("kind=QVCAP"),
+        "{error}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn self_child_unterminated_frame_is_closed_and_safe() {
+    let secret = "fragment-must-not-leak";
+    let mut child = shell_self_child(&format!("printf 'QVOK\\t{secret}'"));
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let error = tokio::time::timeout(Duration::from_secs(2), child.next_line_at(deadline))
+        .await
+        .expect("unterminated child frame outer guard")
+        .expect_err("unterminated child frame rejected");
+    assert!(
+        error.contains("child stdout closed")
+            && error.contains("unterminated")
+            && error.contains("kind=QVOK")
+            && !error.contains(secret),
+        "{error}"
+    );
+    let status = tokio::time::timeout(
+        Duration::from_secs(2),
+        child.wait_timeout(Duration::from_secs(2)),
+    )
+    .await
+    .expect("child wait outer guard")
+    .expect("child exit");
+    assert!(status.success());
 }
 
 #[tokio::test(start_paused = true)]

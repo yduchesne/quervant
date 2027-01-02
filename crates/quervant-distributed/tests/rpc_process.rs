@@ -1678,6 +1678,17 @@ async fn n17_idle_tcp_peer_is_released_by_the_handshake_timeout() {
     let mut server = ChildServer::spawn(&fixture, limits, VARIANT_OK).await;
     let pki = fixture.pki();
 
+    // Negative observation: a fresh server already reports zero active
+    // connections, so zero alone cannot prove the idle peer was admitted and
+    // later released. The monotonic peak proves admission happened first.
+    let baseline = server.snapshot().await;
+    assert_eq!(baseline.get("active_connections"), 0);
+    assert_eq!(baseline.get("peak_connections"), 0);
+    let admitted_then_released = |snapshot: &Snapshot| {
+        snapshot.get("peak_connections") == 1 && snapshot.get("active_connections") == 0
+    };
+    assert!(!admitted_then_released(&baseline));
+
     // Occupy the single slot with a peer that never performs a TLS handshake.
     let mut idle = tokio::net::TcpStream::connect(server.addr())
         .await
@@ -1686,15 +1697,17 @@ async fn n17_idle_tcp_peer_is_released_by_the_handshake_timeout() {
         .await
         .expect("write partial");
 
-    // The handshake timeout must release the slot within the watchdog.
-    assert!(
-        wait_for_snapshot(&mut server, Duration::from_millis(6_000), |snapshot| {
-            snapshot.get("active_connections") == 0
-        })
-        .await
-        .is_some(),
-        "handshake timeout must release the connection slot"
-    );
+    // The handshake timeout must admit and then release the slot within the
+    // existing single six-second watchdog.
+    let released = wait_for_snapshot(
+        &mut server,
+        Duration::from_millis(6_000),
+        admitted_then_released,
+    )
+    .await
+    .expect("handshake timeout must admit and release the connection slot");
+    assert_eq!(released.get("peak_connections"), 1);
+    assert_eq!(released.get("active_connections"), 0);
 
     let mut client = connect(&server, pki, "coordinator").await.expect("connect");
     client

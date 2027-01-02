@@ -2073,7 +2073,7 @@ timing contracts, subprocess ownership or shutdown.
 | `crates/quervant-distributed/src/host/tests/real.rs` R06 slow-lease / expiry / pause loops, R02 post-proof-loss delay, R10 quarantine observation | Actual lease TTL expiry, activation quiescence or absence of mutation over a deliberate window | Legitimate explicit timing contract or deliberate pacing/negative observation window | Retained; no blanket timeout extension |
 | `crates/quervant-distributed/src/host/tests/integration_i.rs` pre-dispatch marker wait and child phase waits | Exact marker file or child stats/QV frame transition | Bounded polling of one transition by deadline | Retained |
 | `crates/quervant-distributed/tests/rpc_process.rs` fixed-count 25 ms loops (N09, N11, N13, N15, N17, N18, F1-N01, F1-N02, F1-L02, F1-L03) | Child-server `SNAPSHOT` counter state after drop/cancel/deadline/connection release, or stable stall-barrier observations | Fixed-count polling used to prove async transitions | Replaced by `wait_for_snapshot` with a monotonic deadline and operation-tied predicate; effective safety budgets preserved (2.5 s, 3 s, 5 s, 6 s and 500 ms barrier window) |
-| `crates/quervant-distributed/tests/rpc_process.rs::n14_server_deadline_terminates_an_active_stream`, `n15_client_deadline_and_explicit_drop_cancel_the_stream`, `n17_idle_tcp_peer_is_released_by_the_handshake_timeout`, N18 200 ms no-dispatch window | Explicit server/client deadline contract, handshake-timeout contract and negative dispatch window | Legitimate explicit timing contract or deliberate pacing | Retained; assertions and timeouts unchanged |
+| `crates/quervant-distributed/tests/rpc_process.rs::n14_server_deadline_terminates_an_active_stream`, `n15_client_deadline_and_explicit_drop_cancel_the_stream`, `n17_idle_tcp_peer_is_released_by_the_handshake_timeout`, N18 200 ms no-dispatch window | Explicit server/client deadline contract, handshake-timeout contract and negative dispatch window | Legitimate explicit timing contract or deliberate pacing | Retained; assertions and timeouts unchanged. N17's completion predicate requires `peak_connections = 1` and `active_connections = 0` within the same 6 s budget so the initial zero state cannot satisfy the wait before peer admission |
 | `crates/quervant-distributed/tests/rpc/process.rs::await_ready`, `snapshot`, `stop_inner` | Bounded protocol-line framing until readiness/stats/stop sentinels under `READY_TIMEOUT`/`STOP_TIMEOUT` | Bounded protocol framing, not time polling | Retained |
 | `crates/quervant-distributed/tests/control/fixture.rs` `wait_cluster_ready`, `wait_member_ready`, `wait_agreed_leader`, `wait_no_quorum`, `exact_retry`, `snapshot_retry`, `await_client_certificate_rejection`, `ExactKeyWatch::wait_progress_at_or_beyond`, `ExactKeyWatch::close_and_join` and module timeout-contract tests | Raft readiness/leader/quorum/raw retry or structured log evidence tied to an explicit budget | Bounded polling of one transition or explicit timeout contract | Retained; `RAW_BUDGET`, `STARTUP_BUDGET`, `LOG_EVIDENCE_BUDGET` and controlled-paused tests unchanged |
 | `crates/quervant-distributed/tests/support/reader_real.rs` `wait_held_readers_result` / `wait_records_gone_result` and `tests/control/reader_report_real.rs` cleanup-refusal loop | Owner snapshot reader-slot/record/cleanup state | Bounded polling of one transition under an explicit deadline | Retained |
@@ -2110,6 +2110,46 @@ completion, so a later recovery frame cannot erase a transient observed
 violation. The post-wait R05 workspace, provider-call, lease, epoch, identity,
 Coordinator disconnection/restart, retry-control and cleanup assertions remain
 unchanged.
+
+### Framing disposition
+
+`BoundedFrameReader::next_line_at` accepts only newline-terminated frames. Empty
+EOF remains `Ok(None)`; complete LF and CRLF lines keep their existing parsing;
+the 4 KiB cap is checked before accumulation. Nonempty EOF without an LF returns
+a safe closed/unterminated error containing only the bounded byte count and the
+sanitized frame kind, never the fragment text. `map_stable_line_result` maps that
+condition to `closed_stream` with the existing bounded `sync_wait` fields, while
+`read_prefixed_line`, `SelfChild`, `TestFrameSource` and capture consumers fail
+before parsing or predicate invocation. Child frame producers in the host tests
+already write newline-terminated `QV` frames; `ScriptedFrameSource` remains a
+controlled-time timing oracle rather than a framing oracle.
+
+The actual-duplex negative control sends a parseable target `QVCYCLE` without an
+LF; it fails on the pre-fix candidate by accepting the target at the baseline
+plus 100 cycles, and after repair reports `closed_stream` with `frames = 0` and
+no accepted last-valid snapshot. A complete preceding valid cycle followed by an
+incomplete target retains only the preceding cycle, and identical LF and CRLF
+target frames remain accepted. Single-target and capture cases reject incomplete
+frames before their predicates/parsers run, including an incomplete `QVEND` and
+`QVCAP` header; complete captures remain accepted. Direct bounded-reader cases
+cover empty EOF, LF/CRLF, the exact 4 KiB boundary, one byte over cap, a trailing
+CR without LF and safe error text that never exposes fragment bytes, and a
+`SelfChild` shell control confirms no fragment leakage.
+
+### N17 admission-before-release
+
+`n17_idle_tcp_peer_is_released_by_the_handshake_timeout` first records a fresh
+server baseline with `active_connections = 0` and `peak_connections = 0` and
+asserts that this initial zero does not satisfy its wait predicate. After
+sending the partial TLS peer it waits within the existing single 6-second budget
+for one snapshot with the monotonic `peak_connections = 1` and
+`active_connections = 0`, then performs the existing valid-client negotiation and
+cleanup. A fast admit-and-release satisfies the predicate, while the pre-fix
+`active_connections == 0` predicate could complete before the raw peer was
+admitted and leave the valid client to hit its connection deadline. Other
+`wait_for_snapshot` callers were audited and do not accept an equivalent
+pre-operation default state for the transition they prove; production timeout
+contracts, delays and budgets are unchanged.
 
 ### Advisory diagnostic vocabulary
 
@@ -2155,3 +2195,44 @@ explain or discharge the historical failure. The deterministic paused-time
 negative control proves that the old 45-second aggregate wait rejects a valid
 100-cycle stream delivered over 100 seconds; it is not evidence that the
 historical failure took that path.
+
+### Retained F2 failure classifications
+
+Before review, one default-feature all-targets coding run retained six separate
+`authority_rpc_native` failures and one full publication run retained one real
+placement failure. These identities and observations remain distinct:
+
+- `authority_rpc_native_t1_mtls_authentication_revocation_and_fresh_channel`:
+the second publish's `CommittedCurrent` assertion failed at line 1496; the actual
+returned outcome was not retained. Classification: UNKNOWN historical failure.
+- `authority_rpc_native_t3_roundtrip_reply_validation_and_message_limit`: the
+second publish's `CommittedCurrent` assertion failed at line 1765; the actual
+returned outcome was not retained. Classification: UNKNOWN historical failure.
+- `authority_rpc_native_t4_bounds_cancellation_and_channel_reuse`: joining a
+released held entry call exceeded its finite join watchdog at line 2349
+(`Elapsed(())`). Classification: UNKNOWN historical failure.
+- `authority_rpc_native_t5_revocation_takeover_and_historical_boundary`: the
+second publish's `CommittedCurrent` assertion failed at line 2941; the actual
+returned outcome was not retained. Classification: UNKNOWN historical failure.
+- `authority_rpc_native_t6_post_inner_verification_failure_negative_and_positive_controls`:
+the positive-control hold observed `inner_current = 0` rather than the expected
+increment to 1 at line 3840. Classification: UNKNOWN historical failure.
+- `authority_rpc_native_t9_raw_server_envelope_and_capability_matrix`: the valid
+raw capability-3 publish returned tonic `Cancelled` with transport
+`TimeoutExpired` at line 4281. Classification: UNKNOWN historical failure.
+- `local::reader_real::placement_real_d2_guarded_drain_uses_real_owner_and_authority`:
+the full publication runner recorded exit 101, `CASE_COMMAND_UNKNOWN`,
+`EXIT_101`, sanitized diagnostics `kind=panic`, `process=unknown` with no
+location, and elapsed 5 s. Classification: UNKNOWN historical failure.
+
+Each of these later had a passing run, and on the unchanged reviewed head
+`50481925109973fbdc4d1257bc67e636de1daec6` one diagnostic invocation of
+the exact default-feature all-targets command passed in 26 s (including all six
+authority identities), followed sequentially by one full publication-runner
+invocation that passed in 1690 s with the placement case reported `ok`. Those
+later passes are non-reproduction for their own runs only: they do not establish
+whether the retained failures were scheduling pressure, harness behavior, test
+defects or production behavior. No in-scope test defect was demonstrated for F2,
+and no production or runner repair is implied; the retained failures remain
+unresolved for maintainer disposition and are not classified as flaky,
+pre-existing, fixed or environmental.
