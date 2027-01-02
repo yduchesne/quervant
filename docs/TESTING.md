@@ -2055,3 +2055,103 @@ accounting), A0-D (worker cleanup and real release verifier) and A0 (runner
 integration). Capacity can change after preflight and noncooperating host
 writers need the later A0-B/A0-C controls; these deterministic tests do not
 claim that any real fixture run is bounded by its plan arithmetic alone.
+
+## D06-PRE-SYNC-B distributed synchronization wait audit
+
+This section records the wait audit behind the R05 progress watchdog and the
+closed `sync_wait` advisory diagnostic. It changes test observation only; it
+does not change production host reconciliation, scheduling, protocols, explicit
+timing contracts, subprocess ownership or shutdown.
+
+### Wait audit findings and dispositions
+
+| Path / symbol | Operation-tied observation | Classification | Disposition |
+|---|---|---|---|
+| `crates/quervant-distributed/src/host/tests/real.rs::wait_for_cycle_snapshot` | One expected `QVCYCLE` snapshot (single-target baseline/outage/retry-control observations) under an absolute deadline | Bounded polling of one transition | Retained for existing single-target callers; its existing deadline and malformed/EOF tests remain |
+| `crates/quervant-distributed/src/host/tests/real.rs::host_real_r05_stable_cycles_and_coordinator_disconnection` | 100 additional completed reconcile cycles by the live host child (deliberately paced at 250 ms per successful cycle) | Previously a brittle 45 s aggregate deadline for a multi-progress operation | Replaced by `wait_for_stable_cycles`: 8 s inactivity watchdog renewed only by a strictly advancing, validated snapshot, plus an independent 180 s overall bound; all post-wait workspace, provider, lease, epoch, identity, disconnect/restart, retry-control and cleanup assertions retained |
+| `crates/quervant-distributed/src/host/tests/real.rs` `acquire`, `wait_node_live`, `wait_node_leave`, `wait_assignments`, `wait_reader_report`, `wait_leader`, `wait_pointer_owner`, `wait_node_live_for`, `wait_assignments_for`, `wait_reader_report_for`, `wait_shard_handles` | Raw etcd/control-view state transitions with an explicit predicate | Bounded polling of one or more observable transitions under a monotonic deadline | Retained; predicates and effective budgets unchanged |
+| `crates/quervant-distributed/src/host/tests/real.rs` R06 slow-lease / expiry / pause loops, R02 post-proof-loss delay, R10 quarantine observation | Actual lease TTL expiry, activation quiescence or absence of mutation over a deliberate window | Legitimate explicit timing contract or deliberate pacing/negative observation window | Retained; no blanket timeout extension |
+| `crates/quervant-distributed/src/host/tests/integration_i.rs` pre-dispatch marker wait and child phase waits | Exact marker file or child stats/QV frame transition | Bounded polling of one transition by deadline | Retained |
+| `crates/quervant-distributed/tests/rpc_process.rs` fixed-count 25 ms loops (N09, N11, N13, N15, N17, N18, F1-N01, F1-N02, F1-L02, F1-L03) | Child-server `SNAPSHOT` counter state after drop/cancel/deadline/connection release, or stable stall-barrier observations | Fixed-count polling used to prove async transitions | Replaced by `wait_for_snapshot` with a monotonic deadline and operation-tied predicate; effective safety budgets preserved (2.5 s, 3 s, 5 s, 6 s and 500 ms barrier window) |
+| `crates/quervant-distributed/tests/rpc_process.rs::n14_server_deadline_terminates_an_active_stream`, `n15_client_deadline_and_explicit_drop_cancel_the_stream`, `n17_idle_tcp_peer_is_released_by_the_handshake_timeout`, N18 200 ms no-dispatch window | Explicit server/client deadline contract, handshake-timeout contract and negative dispatch window | Legitimate explicit timing contract or deliberate pacing | Retained; assertions and timeouts unchanged |
+| `crates/quervant-distributed/tests/rpc/process.rs::await_ready`, `snapshot`, `stop_inner` | Bounded protocol-line framing until readiness/stats/stop sentinels under `READY_TIMEOUT`/`STOP_TIMEOUT` | Bounded protocol framing, not time polling | Retained |
+| `crates/quervant-distributed/tests/control/fixture.rs` `wait_cluster_ready`, `wait_member_ready`, `wait_agreed_leader`, `wait_no_quorum`, `exact_retry`, `snapshot_retry`, `await_client_certificate_rejection`, `ExactKeyWatch::wait_progress_at_or_beyond`, `ExactKeyWatch::close_and_join` and module timeout-contract tests | Raft readiness/leader/quorum/raw retry or structured log evidence tied to an explicit budget | Bounded polling of one transition or explicit timeout contract | Retained; `RAW_BUDGET`, `STARTUP_BUDGET`, `LOG_EVIDENCE_BUDGET` and controlled-paused tests unchanged |
+| `crates/quervant-distributed/tests/support/reader_real.rs` `wait_held_readers_result` / `wait_records_gone_result` and `tests/control/reader_report_real.rs` cleanup-refusal loop | Owner snapshot reader-slot/record/cleanup state | Bounded polling of one transition under an explicit deadline | Retained |
+| `crates/quervant-distributed/tests/support/writer_real.rs::wait_real` | Generic predicate helper | Fixed-count 1000 x 20 ms polling (unused helper) | Converted to a 20 s monotonic deadline loop preserving the existing effective budget |
+| `crates/quervant-distributed/tests/rpc_process.rs` and `host/tests/real.rs` other sleeps | Backoff, pacing between lifecycle ticks, or deliberate observation windows | Deliberate pacing | Retained; not used as proof of completion where an observable-state wait exists |
+
+### R05 stable-cycle wait contract
+
+`wait_for_stable_cycles` operates on the existing `FrameSource` and
+`HostCycleSnapshot` `QVCYCLE` wire format. It checks
+`baseline.cycles.checked_add(100)` before waiting and uses Tokio monotonic time.
+Both budgets start after the accepted baseline: 8 seconds of inactivity cover
+one existing 5-second child request cap plus scheduling slack, and an
+independent 180-second overall bound allows the required 25 seconds of cycle
+pacing plus substantial real-service work while leaving fixture cleanup
+separately bounded. Each read uses the earlier deadline and rejects a frame
+received at or after that deadline.
+
+The wait processes at most 4,096 bounded lines of at most 4 KiB each in one
+task with O(1) retained snapshot state and no new remote call. Benign non-`QV`
+output is skipped without renewing inactivity; malformed or unknown `QV`
+frames, `QVDONE`, oversized frames, EOF/closed stream, read errors, duplicate
+or regressing cycles, the line cap and invariant violations fail promptly. A
+positive cycle jump is legal because the child watch is latest-value.
+
+Only a strictly advancing snapshot that satisfies every observed invariant
+renews the inactivity watchdog. Every accepted snapshot requires unchanged
+baseline records, tasks started, reader/writer Core opens, healthy channel
+count, slot/peak values and physical dials; zero queued/unsettled tasks and
+pins; and cycle-consistent control-view attempt/completion, reconcile
+attempt/completion and reader/writer QPUB counters. Integer addition and
+subtraction are checked before use. Invariants are evaluated before target
+completion, so a later recovery frame cannot erase a transient observed
+violation. The post-wait R05 workspace, provider-call, lease, epoch, identity,
+Coordinator disconnection/restart, retry-control and cleanup assertions remain
+unchanged.
+
+### Advisory diagnostic vocabulary
+
+A stable-wait failure emits one bounded `sync_wait` observation through the
+existing private test-diagnostic writer before a fixed safe panic. Diagnostic
+write failure cannot change the test verdict or cleanup. No raw frame,
+arbitrary error, path or panic text is serialized.
+
+Closed `phase`: `stable`.
+
+Closed `reason`: `inactivity`, `overall_expiry`, `duplicate_or_regression`,
+`malformed_frame`, `oversized_frame`, `unknown_qv_frame`, `closed_stream`,
+`read_error`, `frame_cap`, `invariant`.
+
+Closed `invariant`: `none`, `cycle_overflow`, `records`, `tasks_started`,
+`queued`, `unsettled_tasks`, `pins`, `reader_core_opens`, `writer_core_opens`,
+`authority_channels`, `peak_reader_slots`, `peak_writer_slots`,
+`peak_materialization_slots`, `control_physical_dials`,
+`control_view_attempts`, `control_view_completions`, `reconcile_attempts`,
+`reconcile_completions`, `reader_qpub_reads`, `writer_qpub_reads`.
+
+Numeric fields are clamped to `0 <= value < 2**63` for the validator without
+affecting assertions: target/baseline cycles, explicit `last_valid_present`
+(0 or 1) and bounded last-valid cycle, view, reconcile, QPUB, authority,
+physical-open, slot/peak, physical-dial and resource counters, plus `frames`,
+`elapsed_ms` and `idle_ms`. Missing last-valid observation is explicit
+(`last_valid_present = 0` with zero counters). The validator in
+`tests/qa/publication_diagnostics.py` revalidates this closed schema at both
+the direct and relay boundaries. Absent, malformed, unsafe or oversized
+advisory diagnostics never change the exact four-field `result.json`, exit
+status, per-case outcomes, no-replace publication, standalone cleanup or
+runner classification.
+
+### Causal limits
+
+The historical D05-G2 R05 failure cause was not established from the available
+evidence, and the shared panic location and total Cargo duration did not prove
+which phase stalled or whether the 45-second aggregate limit was reached. One
+unchanged-candidate `bash tests/distributed/run-publication.sh --host-smoke`
+diagnostic passed all eight host-smoke cases including R05 and both R05 retry
+controls; that is non-reproduction for that single run only and does not
+explain or discharge the historical failure. The deterministic paused-time
+negative control proves that the old 45-second aggregate wait rejects a valid
+100-cycle stream delivered over 100 seconds; it is not evidence that the
+historical failure took that path.

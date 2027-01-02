@@ -2859,13 +2859,20 @@ fn real_header(capability: u32, request_byte: u8) -> HeaderInput {
 }
 
 async fn wait_real(label: &str, mut predicate: impl FnMut() -> bool) {
-    for _ in 0..1000 {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
         if predicate() {
             return;
         }
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        let now = tokio::time::Instant::now();
+        assert!(now < deadline, "{label} was not observed");
+        tokio::time::sleep(
+            deadline
+                .saturating_duration_since(now)
+                .min(Duration::from_millis(20)),
+        )
+        .await;
     }
-    panic!("{label} was not observed");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

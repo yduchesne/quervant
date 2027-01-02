@@ -54,6 +54,7 @@ use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout};
 use cluster_fixture::{ClusterFixture, ExactKeyEvent, ExactKeyEventKind, RawRecord};
 use support_publication::PublicationFixture;
 
+use super::test_support::HostCycleSnapshot;
 use crate::catalog::{
     EntryVersion, EtcdCatalog, IndexId, IndexName, LogicalShardId, OperationId,
     ProvisioningOperationId, RoutingTopology,
@@ -257,6 +258,11 @@ const MAX_CAPTURE_FRAMES: usize = 2 * super::test_support::MAX_CAPTURE_ATTEMPTS;
 const CHILD_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const CHILD_STDERR_TIMEOUT: Duration = Duration::from_secs(5);
 const CHILD_REAP_TIMEOUT: Duration = Duration::from_secs(5);
+const STABLE_CYCLE_INCREMENT: u64 = 100;
+const STABLE_CYCLE_INACTIVITY: Duration = Duration::from_secs(8);
+const STABLE_CYCLE_OVERALL: Duration = Duration::from_secs(180);
+const STABLE_CYCLE_MAX_LINES: usize = 4096;
+const MAX_DIAGNOSTIC_INTEGER: u64 = (1 << 63) - 1;
 
 const ALLOWED_DIAGNOSTIC_MARKERS: &[&str] = &[
     "HOST_CONTROL_FATAL",
@@ -3302,6 +3308,26 @@ async fn send_child_command(child: &mut SelfChild, command: &str) -> String {
     send_child_command_at(child, command, None).await
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StableLineReadError {
+    Timeout,
+    Closed,
+    Oversized,
+    Io,
+}
+
+fn map_stable_line_result(
+    result: Result<Option<String>, FrameReadError>,
+) -> Result<String, StableLineReadError> {
+    match result {
+        Ok(Some(line)) => Ok(line),
+        Ok(None) => Err(StableLineReadError::Closed),
+        Err(FrameReadError::Timeout { .. }) => Err(StableLineReadError::Timeout),
+        Err(FrameReadError::Oversized { .. }) => Err(StableLineReadError::Oversized),
+        Err(FrameReadError::Io { .. }) => Err(StableLineReadError::Io),
+    }
+}
+
 #[allow(async_fn_in_trait)]
 trait FrameSource {
     async fn next_line_at(&mut self, deadline: tokio::time::Instant) -> Result<String, String>;
@@ -3311,6 +3337,11 @@ trait FrameSource {
         prefix: &str,
         deadline: tokio::time::Instant,
     ) -> Result<String, String>;
+
+    async fn next_stable_line_at(
+        &mut self,
+        deadline: tokio::time::Instant,
+    ) -> Result<String, StableLineReadError>;
 }
 
 impl FrameSource for SelfChild {
@@ -3324,6 +3355,13 @@ impl FrameSource for SelfChild {
         deadline: tokio::time::Instant,
     ) -> Result<String, String> {
         self.next_prefixed_line_result_at(prefix, deadline).await
+    }
+
+    async fn next_stable_line_at(
+        &mut self,
+        deadline: tokio::time::Instant,
+    ) -> Result<String, StableLineReadError> {
+        map_stable_line_result(self.stdout.next_line_at(deadline).await)
     }
 }
 
@@ -3386,6 +3424,516 @@ async fn wait_for_cycle_snapshot<S: FrameSource>(
                     describe_cycle_snapshot(&snapshot)
                 ));
             }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StableWaitReason {
+    Inactivity,
+    OverallExpiry,
+    DuplicateOrRegression,
+    MalformedFrame,
+    OversizedFrame,
+    UnknownQvFrame,
+    ClosedStream,
+    ReadError,
+    FrameCap,
+    Invariant,
+}
+
+impl StableWaitReason {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Inactivity => "inactivity",
+            Self::OverallExpiry => "overall_expiry",
+            Self::DuplicateOrRegression => "duplicate_or_regression",
+            Self::MalformedFrame => "malformed_frame",
+            Self::OversizedFrame => "oversized_frame",
+            Self::UnknownQvFrame => "unknown_qv_frame",
+            Self::ClosedStream => "closed_stream",
+            Self::ReadError => "read_error",
+            Self::FrameCap => "frame_cap",
+            Self::Invariant => "invariant",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StableWaitInvariant {
+    CycleOverflow,
+    Records,
+    TasksStarted,
+    Queued,
+    UnsettledTasks,
+    Pins,
+    ReaderCoreOpens,
+    WriterCoreOpens,
+    AuthorityChannels,
+    PeakReaderSlots,
+    PeakWriterSlots,
+    PeakMaterializationSlots,
+    ControlPhysicalDials,
+    ControlViewAttempts,
+    ControlViewCompletions,
+    ReconcileAttempts,
+    ReconcileCompletions,
+    ReaderQpubReads,
+    WriterQpubReads,
+}
+
+impl StableWaitInvariant {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::CycleOverflow => "cycle_overflow",
+            Self::Records => "records",
+            Self::TasksStarted => "tasks_started",
+            Self::Queued => "queued",
+            Self::UnsettledTasks => "unsettled_tasks",
+            Self::Pins => "pins",
+            Self::ReaderCoreOpens => "reader_core_opens",
+            Self::WriterCoreOpens => "writer_core_opens",
+            Self::AuthorityChannels => "authority_channels",
+            Self::PeakReaderSlots => "peak_reader_slots",
+            Self::PeakWriterSlots => "peak_writer_slots",
+            Self::PeakMaterializationSlots => "peak_materialization_slots",
+            Self::ControlPhysicalDials => "control_physical_dials",
+            Self::ControlViewAttempts => "control_view_attempts",
+            Self::ControlViewCompletions => "control_view_completions",
+            Self::ReconcileAttempts => "reconcile_attempts",
+            Self::ReconcileCompletions => "reconcile_completions",
+            Self::ReaderQpubReads => "reader_qpub_reads",
+            Self::WriterQpubReads => "writer_qpub_reads",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct StableCycleFailure {
+    reason: StableWaitReason,
+    invariant: Option<StableWaitInvariant>,
+    target_cycles: u64,
+    baseline_cycles: u64,
+    last_valid: Option<Box<HostCycleSnapshot>>,
+    frames: usize,
+    elapsed_ms: u64,
+    idle_ms: u64,
+}
+
+fn stable_duration_millis(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
+fn stable_cycle_failure(
+    reason: StableWaitReason,
+    invariant: Option<StableWaitInvariant>,
+    target_cycles: u64,
+    baseline_cycles: u64,
+    last_valid: Option<HostCycleSnapshot>,
+    frames: usize,
+    started_at: tokio::time::Instant,
+    last_progress_at: tokio::time::Instant,
+    now: tokio::time::Instant,
+) -> StableCycleFailure {
+    StableCycleFailure {
+        reason,
+        invariant,
+        target_cycles,
+        baseline_cycles,
+        last_valid: last_valid.map(Box::new),
+        frames,
+        elapsed_ms: stable_duration_millis(now.saturating_duration_since(started_at)),
+        idle_ms: stable_duration_millis(now.saturating_duration_since(last_progress_at)),
+    }
+}
+
+fn stable_snapshot_invariant(
+    baseline: &HostCycleSnapshot,
+    snapshot: &HostCycleSnapshot,
+    delta_cycles: u64,
+) -> Result<(), StableWaitInvariant> {
+    use StableWaitInvariant as Invariant;
+    if snapshot.records != baseline.records {
+        return Err(Invariant::Records);
+    }
+    if snapshot.tasks_started != baseline.tasks_started {
+        return Err(Invariant::TasksStarted);
+    }
+    if snapshot.queued != 0 {
+        return Err(Invariant::Queued);
+    }
+    if snapshot.unsettled_tasks != 0 {
+        return Err(Invariant::UnsettledTasks);
+    }
+    if snapshot.pins != 0 {
+        return Err(Invariant::Pins);
+    }
+    if snapshot.reader_core_opens != baseline.reader_core_opens {
+        return Err(Invariant::ReaderCoreOpens);
+    }
+    if snapshot.writer_core_opens != baseline.writer_core_opens {
+        return Err(Invariant::WriterCoreOpens);
+    }
+    if snapshot.authority_channels != baseline.authority_channels {
+        return Err(Invariant::AuthorityChannels);
+    }
+    if snapshot.peak_reader_slots != baseline.peak_reader_slots {
+        return Err(Invariant::PeakReaderSlots);
+    }
+    if snapshot.peak_writer_slots != baseline.peak_writer_slots {
+        return Err(Invariant::PeakWriterSlots);
+    }
+    if snapshot.peak_materialization_slots != baseline.peak_materialization_slots {
+        return Err(Invariant::PeakMaterializationSlots);
+    }
+    if snapshot.control_physical_dials != baseline.control_physical_dials {
+        return Err(Invariant::ControlPhysicalDials);
+    }
+    let expected_delta = |base: u64, value: u64| {
+        value
+            .checked_sub(base)
+            .filter(|delta| *delta == delta_cycles)
+    };
+    if expected_delta(
+        baseline.control_view_attempts,
+        snapshot.control_view_attempts,
+    )
+    .is_none()
+    {
+        return Err(Invariant::ControlViewAttempts);
+    }
+    if expected_delta(
+        baseline.control_view_completions,
+        snapshot.control_view_completions,
+    )
+    .is_none()
+    {
+        return Err(Invariant::ControlViewCompletions);
+    }
+    if expected_delta(baseline.reconcile_attempts, snapshot.reconcile_attempts).is_none() {
+        return Err(Invariant::ReconcileAttempts);
+    }
+    if expected_delta(
+        baseline.reconcile_completions,
+        snapshot.reconcile_completions,
+    )
+    .is_none()
+    {
+        return Err(Invariant::ReconcileCompletions);
+    }
+    if expected_delta(baseline.reader_qpub_reads, snapshot.reader_qpub_reads).is_none() {
+        return Err(Invariant::ReaderQpubReads);
+    }
+    if expected_delta(baseline.writer_qpub_reads, snapshot.writer_qpub_reads).is_none() {
+        return Err(Invariant::WriterQpubReads);
+    }
+    Ok(())
+}
+
+fn stable_cycle_diagnostic(failure: &StableCycleFailure) -> serde_json::Value {
+    let clamp = |value: u64| value.min(MAX_DIAGNOSTIC_INTEGER);
+    let clamp_usize = |value: usize| clamp(u64::try_from(value).unwrap_or(u64::MAX));
+    let last = failure.last_valid.as_deref().copied().unwrap_or_default();
+    serde_json::json!({
+        "kind": "sync_wait",
+        "phase": "stable",
+        "reason": failure.reason.as_str(),
+        "invariant": failure.invariant.map_or("none", StableWaitInvariant::as_str),
+        "target_cycles": clamp(failure.target_cycles),
+        "baseline_cycles": clamp(failure.baseline_cycles),
+        "last_valid_present": u8::from(failure.last_valid.is_some()),
+        "last_cycles": clamp(last.cycles),
+        "last_records": clamp_usize(last.records),
+        "last_tasks_started": clamp(last.tasks_started),
+        "last_queued": clamp_usize(last.queued),
+        "last_unsettled_tasks": clamp_usize(last.unsettled_tasks),
+        "last_pins": clamp(u64::from(last.pins)),
+        "last_reader_core_opens": clamp(last.reader_core_opens),
+        "last_writer_core_opens": clamp(last.writer_core_opens),
+        "last_reader_qpub_reads": clamp(last.reader_qpub_reads),
+        "last_writer_qpub_reads": clamp(last.writer_qpub_reads),
+        "last_authority_channels": clamp(last.authority_channels),
+        "last_control_view_attempts": clamp(last.control_view_attempts),
+        "last_control_view_completions": clamp(last.control_view_completions),
+        "last_control_connect_attempts": clamp(last.control_connect_attempts),
+        "last_control_physical_dials": clamp(last.control_physical_dials),
+        "last_reconcile_attempts": clamp(last.reconcile_attempts),
+        "last_reconcile_completions": clamp(last.reconcile_completions),
+        "last_peak_reader_slots": clamp(last.peak_reader_slots),
+        "last_peak_writer_slots": clamp(last.peak_writer_slots),
+        "last_peak_materialization_slots": clamp(last.peak_materialization_slots),
+        "frames": clamp_usize(failure.frames),
+        "elapsed_ms": clamp(failure.elapsed_ms),
+        "idle_ms": clamp(failure.idle_ms),
+    })
+}
+
+fn stable_cycle_panic_summary(failure: &StableCycleFailure) -> String {
+    let clamp = |value: u64| value.min(MAX_DIAGNOSTIC_INTEGER);
+    let last_cycles = clamp(
+        failure
+            .last_valid
+            .as_deref()
+            .map_or(0, |snapshot| snapshot.cycles),
+    );
+    format!(
+        "R05 stable cycle wait failed phase=stable reason={} invariant={} target_cycles={} baseline_cycles={} last_valid_present={} last_cycles={} frames={} elapsed_ms={} idle_ms={}",
+        failure.reason.as_str(),
+        failure
+            .invariant
+            .map_or("none", StableWaitInvariant::as_str),
+        clamp(failure.target_cycles),
+        clamp(failure.baseline_cycles),
+        u8::from(failure.last_valid.is_some()),
+        last_cycles,
+        clamp(u64::try_from(failure.frames).unwrap_or(u64::MAX)),
+        clamp(failure.elapsed_ms),
+        clamp(failure.idle_ms),
+    )
+}
+
+fn fail_stable_cycle_wait(failure: StableCycleFailure) -> ! {
+    let diagnostic = stable_cycle_diagnostic(&failure);
+    crate::test_diagnostics::record(diagnostic);
+    panic!("{}", stable_cycle_panic_summary(&failure));
+}
+
+async fn wait_for_stable_cycles<S: FrameSource>(
+    source: &mut S,
+    baseline: HostCycleSnapshot,
+) -> Result<HostCycleSnapshot, StableCycleFailure> {
+    let started_at = tokio::time::Instant::now();
+    let baseline_cycles = baseline.cycles;
+    let Some(target_cycles) = baseline_cycles.checked_add(STABLE_CYCLE_INCREMENT) else {
+        let now = tokio::time::Instant::now();
+        return Err(stable_cycle_failure(
+            StableWaitReason::Invariant,
+            Some(StableWaitInvariant::CycleOverflow),
+            baseline_cycles.saturating_add(STABLE_CYCLE_INCREMENT),
+            baseline_cycles,
+            None,
+            0,
+            started_at,
+            started_at,
+            now,
+        ));
+    };
+    let overall_deadline = started_at + STABLE_CYCLE_OVERALL;
+    let mut idle_deadline = started_at + STABLE_CYCLE_INACTIVITY;
+    let mut last_progress_at = started_at;
+    let mut last_valid: Option<HostCycleSnapshot> = None;
+    let mut last_cycles = baseline_cycles;
+    let mut lines = 0usize;
+    loop {
+        let now = tokio::time::Instant::now();
+        if now >= overall_deadline {
+            return Err(stable_cycle_failure(
+                StableWaitReason::OverallExpiry,
+                None,
+                target_cycles,
+                baseline_cycles,
+                last_valid,
+                lines,
+                started_at,
+                last_progress_at,
+                now,
+            ));
+        }
+        if now >= idle_deadline {
+            return Err(stable_cycle_failure(
+                StableWaitReason::Inactivity,
+                None,
+                target_cycles,
+                baseline_cycles,
+                last_valid,
+                lines,
+                started_at,
+                last_progress_at,
+                now,
+            ));
+        }
+        if lines >= STABLE_CYCLE_MAX_LINES {
+            return Err(stable_cycle_failure(
+                StableWaitReason::FrameCap,
+                None,
+                target_cycles,
+                baseline_cycles,
+                last_valid,
+                lines,
+                started_at,
+                last_progress_at,
+                now,
+            ));
+        }
+        let read_deadline = idle_deadline.min(overall_deadline);
+        let line = match source.next_stable_line_at(read_deadline).await {
+            Ok(line) => line,
+            Err(StableLineReadError::Timeout) => {
+                let now = tokio::time::Instant::now();
+                let reason = if now >= overall_deadline {
+                    StableWaitReason::OverallExpiry
+                } else {
+                    StableWaitReason::Inactivity
+                };
+                return Err(stable_cycle_failure(
+                    reason,
+                    None,
+                    target_cycles,
+                    baseline_cycles,
+                    last_valid,
+                    lines,
+                    started_at,
+                    last_progress_at,
+                    now,
+                ));
+            }
+            Err(StableLineReadError::Closed) => {
+                let now = tokio::time::Instant::now();
+                return Err(stable_cycle_failure(
+                    StableWaitReason::ClosedStream,
+                    None,
+                    target_cycles,
+                    baseline_cycles,
+                    last_valid,
+                    lines,
+                    started_at,
+                    last_progress_at,
+                    now,
+                ));
+            }
+            Err(StableLineReadError::Oversized) => {
+                let now = tokio::time::Instant::now();
+                return Err(stable_cycle_failure(
+                    StableWaitReason::OversizedFrame,
+                    None,
+                    target_cycles,
+                    baseline_cycles,
+                    last_valid,
+                    lines,
+                    started_at,
+                    last_progress_at,
+                    now,
+                ));
+            }
+            Err(StableLineReadError::Io) => {
+                let now = tokio::time::Instant::now();
+                return Err(stable_cycle_failure(
+                    StableWaitReason::ReadError,
+                    None,
+                    target_cycles,
+                    baseline_cycles,
+                    last_valid,
+                    lines,
+                    started_at,
+                    last_progress_at,
+                    now,
+                ));
+            }
+        };
+        let now = tokio::time::Instant::now();
+        if now >= read_deadline {
+            let reason = if now >= overall_deadline {
+                StableWaitReason::OverallExpiry
+            } else {
+                StableWaitReason::Inactivity
+            };
+            return Err(stable_cycle_failure(
+                reason,
+                None,
+                target_cycles,
+                baseline_cycles,
+                last_valid,
+                lines,
+                started_at,
+                last_progress_at,
+                now,
+            ));
+        }
+        lines = lines.saturating_add(1);
+        if line == "QVCYCLE" || line.starts_with("QVCYCLE\t") {
+            let Some(snapshot) = HostCycleSnapshot::parse_frame(&line) else {
+                return Err(stable_cycle_failure(
+                    StableWaitReason::MalformedFrame,
+                    None,
+                    target_cycles,
+                    baseline_cycles,
+                    last_valid,
+                    lines,
+                    started_at,
+                    last_progress_at,
+                    now,
+                ));
+            };
+            let Some(delta_cycles) = snapshot.cycles.checked_sub(baseline_cycles) else {
+                return Err(stable_cycle_failure(
+                    StableWaitReason::DuplicateOrRegression,
+                    None,
+                    target_cycles,
+                    baseline_cycles,
+                    last_valid,
+                    lines,
+                    started_at,
+                    last_progress_at,
+                    now,
+                ));
+            };
+            if snapshot.cycles <= last_cycles || delta_cycles == 0 {
+                return Err(stable_cycle_failure(
+                    StableWaitReason::DuplicateOrRegression,
+                    None,
+                    target_cycles,
+                    baseline_cycles,
+                    last_valid,
+                    lines,
+                    started_at,
+                    last_progress_at,
+                    now,
+                ));
+            }
+            if let Err(invariant) = stable_snapshot_invariant(&baseline, &snapshot, delta_cycles) {
+                return Err(stable_cycle_failure(
+                    StableWaitReason::Invariant,
+                    Some(invariant),
+                    target_cycles,
+                    baseline_cycles,
+                    last_valid,
+                    lines,
+                    started_at,
+                    last_progress_at,
+                    now,
+                ));
+            }
+            last_valid = Some(snapshot);
+            last_cycles = snapshot.cycles;
+            last_progress_at = now;
+            idle_deadline = now + STABLE_CYCLE_INACTIVITY;
+            if snapshot.cycles >= target_cycles {
+                return Ok(snapshot);
+            }
+        } else if line == "QVDONE" || line.starts_with("QVDONE\t") {
+            return Err(stable_cycle_failure(
+                StableWaitReason::ClosedStream,
+                None,
+                target_cycles,
+                baseline_cycles,
+                last_valid,
+                lines,
+                started_at,
+                last_progress_at,
+                now,
+            ));
+        } else if line.starts_with("QV") {
+            return Err(stable_cycle_failure(
+                StableWaitReason::UnknownQvFrame,
+                None,
+                target_cycles,
+                baseline_cycles,
+                last_valid,
+                lines,
+                started_at,
+                last_progress_at,
+                now,
+            ));
         }
     }
 }
@@ -4589,59 +5137,15 @@ async fn host_real_r05_stable_cycles_and_coordinator_disconnection() {
     let proxy_total_before = proxy_total_calls(&proxy);
     let proxy_current_before = proxy_current_gets(&proxy, &rig, 0);
 
-    // Stable completed cycles: await 100 observed completed reconcile cycles,
-    // checking actual counters rather than inferring from elapsed time.
-    let end_deadline = tokio::time::Instant::now() + Duration::from_secs(45);
-    let end_snapshot = wait_for_cycle_snapshot(
-        &mut node_host,
-        &format!(
-            "R05 stable cycles target_cycles>={} unchanged resources",
-            base_snapshot.cycles + 100
-        ),
-        end_deadline,
-        |snapshot| {
-            if snapshot.records != base_snapshot.records {
-                return Err(format!(
-                    "stable cycle records changed: expected={} observed={}",
-                    base_snapshot.records, snapshot.records
-                ));
-            }
-            if snapshot.tasks_started != base_snapshot.tasks_started {
-                return Err(format!(
-                    "stable cycle tasks_started changed: expected={} observed={}",
-                    base_snapshot.tasks_started, snapshot.tasks_started
-                ));
-            }
-            if snapshot.queued != 0 {
-                return Err(format!("stable cycle queued={}", snapshot.queued));
-            }
-            if snapshot.unsettled_tasks != 0 {
-                return Err(format!(
-                    "stable cycle unsettled_tasks={}",
-                    snapshot.unsettled_tasks
-                ));
-            }
-            if snapshot.pins != 0 {
-                return Err(format!("stable cycle pins={}", snapshot.pins));
-            }
-            if snapshot.reader_core_opens != base_snapshot.reader_core_opens {
-                return Err(format!(
-                    "stable cycle reader_core_opens changed: expected={} observed={}",
-                    base_snapshot.reader_core_opens, snapshot.reader_core_opens
-                ));
-            }
-            if snapshot.writer_core_opens != base_snapshot.writer_core_opens {
-                return Err(format!(
-                    "stable cycle writer_core_opens changed: expected={} observed={}",
-                    base_snapshot.writer_core_opens, snapshot.writer_core_opens
-                ));
-            }
-            Ok(snapshot.cycles >= base_snapshot.cycles + 100)
-        },
-    )
-    .await
-    .unwrap_or_else(|error| panic!("{error}"));
-    let cycles = end_snapshot.cycles - base_snapshot.cycles;
+    // Stable completed cycles: await 100 observed completed reconcile cycles
+    // with an inactivity watchdog renewed only by validated progress.
+    let end_snapshot = wait_for_stable_cycles(&mut node_host, base_snapshot)
+        .await
+        .unwrap_or_else(|failure| fail_stable_cycle_wait(failure));
+    let cycles = end_snapshot
+        .cycles
+        .checked_sub(base_snapshot.cycles)
+        .expect("stable wait advanced beyond baseline");
     assert!(
         cycles >= 100,
         "observed only {cycles} completed host cycles"
@@ -4680,25 +5184,39 @@ async fn host_real_r05_stable_cycles_and_coordinator_disconnection() {
         "no new healthy Authority channel"
     );
     assert_eq!(
-        end_snapshot.control_view_attempts - base_snapshot.control_view_attempts,
+        end_snapshot
+            .control_view_attempts
+            .checked_sub(base_snapshot.control_view_attempts)
+            .expect("view attempts monotonic"),
         cycles,
         "exactly one control view attempt per completed stable cycle"
     );
     assert_eq!(
-        end_snapshot.control_view_completions - base_snapshot.control_view_completions,
+        end_snapshot
+            .control_view_completions
+            .checked_sub(base_snapshot.control_view_completions)
+            .expect("view completions monotonic"),
         cycles,
         "each stable control view completed once"
     );
     assert_eq!(
-        end_snapshot.reconcile_attempts - base_snapshot.reconcile_attempts,
+        end_snapshot
+            .reconcile_attempts
+            .checked_sub(base_snapshot.reconcile_attempts)
+            .expect("reconcile attempts monotonic"),
         cycles
     );
     assert_eq!(
-        end_snapshot.reconcile_completions - base_snapshot.reconcile_completions,
+        end_snapshot
+            .reconcile_completions
+            .checked_sub(base_snapshot.reconcile_completions)
+            .expect("reconcile completions monotonic"),
         cycles
     );
-    let connect_delta =
-        end_snapshot.control_connect_attempts - base_snapshot.control_connect_attempts;
+    let connect_delta = end_snapshot
+        .control_connect_attempts
+        .checked_sub(base_snapshot.control_connect_attempts)
+        .expect("control connect attempts monotonic");
     assert!(
         connect_delta >= cycles,
         "every stable view performed one logical connector operation: {connect_delta} >= {cycles}"
@@ -4707,14 +5225,24 @@ async fn host_real_r05_stable_cycles_and_coordinator_disconnection() {
         end_snapshot.control_physical_dials, base_snapshot.control_physical_dials,
         "warm per-endpoint clients add zero physical Endpoint::connect dials across 100 stable cycles"
     );
-    let reader_qpub = end_snapshot.reader_qpub_reads - base_snapshot.reader_qpub_reads;
-    let writer_qpub = end_snapshot.writer_qpub_reads - base_snapshot.writer_qpub_reads;
+    let reader_qpub = end_snapshot
+        .reader_qpub_reads
+        .checked_sub(base_snapshot.reader_qpub_reads)
+        .expect("reader QPUB reads monotonic");
+    let writer_qpub = end_snapshot
+        .writer_qpub_reads
+        .checked_sub(base_snapshot.writer_qpub_reads)
+        .expect("writer QPUB reads monotonic");
     assert_eq!(reader_qpub, cycles, "exact reader QPUB boundary reads");
     assert_eq!(writer_qpub, cycles, "exact writer QPUB boundary reads");
     let proxy_total = proxy_total_calls(&proxy) - proxy_total_before;
     let proxy_current = proxy_current_gets(&proxy, &rig, 0) - proxy_current_before;
-    let expected_provider_calls =
-        usize::try_from(reader_qpub + writer_qpub).expect("bounded provider calls");
+    let expected_provider_calls = usize::try_from(
+        reader_qpub
+            .checked_add(writer_qpub)
+            .expect("bounded provider call sum"),
+    )
+    .expect("bounded provider calls");
     assert_eq!(
         proxy_total, expected_provider_calls,
         "exact forwarded provider boundary calls"
@@ -11578,6 +12106,13 @@ impl FrameSource for TestFrameSource {
             .await
             .map_err(|error| error.to_string())
     }
+
+    async fn next_stable_line_at(
+        &mut self,
+        deadline: tokio::time::Instant,
+    ) -> Result<String, StableLineReadError> {
+        map_stable_line_result(self.reader.next_line_at(deadline).await)
+    }
 }
 
 fn test_cycle_frame(cycles: u64) -> String {
@@ -11587,6 +12122,673 @@ fn test_cycle_frame(cycles: u64) -> String {
         ..Default::default()
     }
     .to_frame()
+}
+
+fn stable_test_baseline() -> HostCycleSnapshot {
+    HostCycleSnapshot {
+        cycles: 10,
+        report_attempts: 10,
+        records: 2,
+        queued: 0,
+        unsettled_tasks: 0,
+        pins: 0,
+        predispatch_calls: 2,
+        active_calls: 0,
+        tasks_started: 6,
+        released: 4,
+        peak_reader_slots: 1,
+        peak_writer_slots: 2,
+        peak_materialization_slots: 3,
+        peak_memory_mib: 16,
+        peak_workspace_mib: 8,
+        reader_core_opens: 1,
+        reader_qpub_reads: 10,
+        reader_evidence_observations: 10,
+        writer_core_opens: 1,
+        writer_qpub_reads: 10,
+        writer_evidence_observations: 10,
+        authority_channels: 1,
+        control_view_attempts: 10,
+        control_view_completions: 10,
+        control_connect_attempts: 10,
+        control_physical_dials: 2,
+        membership_attempts: 10,
+        membership_completions: 10,
+        reconcile_attempts: 10,
+        reconcile_completions: 10,
+    }
+}
+
+fn stable_advance_snapshot(base: &HostCycleSnapshot, delta: u64) -> HostCycleSnapshot {
+    let checked = |value: u64| value.checked_add(delta).expect("test counter overflow");
+    let mut snapshot = *base;
+    snapshot.cycles = checked(base.cycles);
+    snapshot.control_view_attempts = checked(base.control_view_attempts);
+    snapshot.control_view_completions = checked(base.control_view_completions);
+    snapshot.control_connect_attempts = checked(base.control_connect_attempts);
+    snapshot.reconcile_attempts = checked(base.reconcile_attempts);
+    snapshot.reconcile_completions = checked(base.reconcile_completions);
+    snapshot.reader_qpub_reads = checked(base.reader_qpub_reads);
+    snapshot.writer_qpub_reads = checked(base.writer_qpub_reads);
+    snapshot
+}
+
+fn violate_stable_invariant(snapshot: &mut HostCycleSnapshot, invariant: StableWaitInvariant) {
+    use StableWaitInvariant as Invariant;
+    match invariant {
+        Invariant::Records => snapshot.records += 1,
+        Invariant::TasksStarted => snapshot.tasks_started += 1,
+        Invariant::Queued => snapshot.queued = 1,
+        Invariant::UnsettledTasks => snapshot.unsettled_tasks = 1,
+        Invariant::Pins => snapshot.pins = 1,
+        Invariant::ReaderCoreOpens => snapshot.reader_core_opens += 1,
+        Invariant::WriterCoreOpens => snapshot.writer_core_opens += 1,
+        Invariant::AuthorityChannels => snapshot.authority_channels += 1,
+        Invariant::PeakReaderSlots => snapshot.peak_reader_slots += 1,
+        Invariant::PeakWriterSlots => snapshot.peak_writer_slots += 1,
+        Invariant::PeakMaterializationSlots => snapshot.peak_materialization_slots += 1,
+        Invariant::ControlPhysicalDials => snapshot.control_physical_dials += 1,
+        Invariant::ControlViewAttempts => snapshot.control_view_attempts += 1,
+        Invariant::ControlViewCompletions => snapshot.control_view_completions += 1,
+        Invariant::ReconcileAttempts => snapshot.reconcile_attempts += 1,
+        Invariant::ReconcileCompletions => snapshot.reconcile_completions += 1,
+        Invariant::ReaderQpubReads => snapshot.reader_qpub_reads += 1,
+        Invariant::WriterQpubReads => snapshot.writer_qpub_reads += 1,
+        Invariant::CycleOverflow => panic!("cycle overflow is a baseline precondition"),
+    }
+}
+
+#[derive(Clone, Debug)]
+enum ScriptedStep {
+    Line(String),
+    Error(StableLineReadError),
+}
+
+struct ScriptedFrameSource {
+    origin: tokio::time::Instant,
+    events: std::collections::VecDeque<(Duration, ScriptedStep)>,
+    consumed: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl ScriptedFrameSource {
+    fn new(steps: impl IntoIterator<Item = (Duration, ScriptedStep)>) -> Self {
+        let mut events: std::collections::VecDeque<_> = steps.into_iter().collect();
+        events.make_contiguous().sort_by_key(|(delay, _)| *delay);
+        Self {
+            origin: tokio::time::Instant::now(),
+            events,
+            consumed: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        }
+    }
+
+    fn consumed(&self) -> usize {
+        self.consumed.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    async fn next_event_at(
+        &mut self,
+        deadline: tokio::time::Instant,
+    ) -> Result<String, StableLineReadError> {
+        let Some((delay, _)) = self.events.front() else {
+            tokio::time::sleep_until(deadline).await;
+            return Err(StableLineReadError::Timeout);
+        };
+        let at = self.origin + *delay;
+        if at > deadline {
+            tokio::time::sleep_until(deadline).await;
+            return Err(StableLineReadError::Timeout);
+        }
+        if at > tokio::time::Instant::now() {
+            tokio::time::sleep_until(at).await;
+        }
+        let (_, step) = self.events.pop_front().expect("scripted event present");
+        match step {
+            ScriptedStep::Line(line) => {
+                self.consumed
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(line)
+            }
+            ScriptedStep::Error(error) => Err(error),
+        }
+    }
+}
+
+impl FrameSource for ScriptedFrameSource {
+    async fn next_line_at(&mut self, deadline: tokio::time::Instant) -> Result<String, String> {
+        match self.next_event_at(deadline).await {
+            Ok(line) => Ok(line),
+            Err(StableLineReadError::Timeout) => Err("deadline expired".to_owned()),
+            Err(StableLineReadError::Closed) => Err("child stdout closed".to_owned()),
+            Err(StableLineReadError::Oversized) => Err("oversized child frame".to_owned()),
+            Err(StableLineReadError::Io) => Err("read child stdout failed".to_owned()),
+        }
+    }
+
+    async fn next_prefixed_line_at(
+        &mut self,
+        prefix: &str,
+        deadline: tokio::time::Instant,
+    ) -> Result<String, String> {
+        loop {
+            let line = self.next_line_at(deadline).await?;
+            if line.starts_with(prefix) {
+                return Ok(line);
+            }
+        }
+    }
+
+    async fn next_stable_line_at(
+        &mut self,
+        deadline: tokio::time::Instant,
+    ) -> Result<String, StableLineReadError> {
+        self.next_event_at(deadline).await
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn r05_cycle_wait_old_aggregate_rejects_slow_valid_progress_that_new_wait_accepts() {
+    let baseline = stable_test_baseline();
+    let steps: Vec<_> = (1..=100)
+        .map(|index| {
+            (
+                Duration::from_secs(index),
+                ScriptedStep::Line(stable_advance_snapshot(&baseline, index).to_frame()),
+            )
+        })
+        .collect();
+    let mut old_source = ScriptedFrameSource::new(steps.clone());
+    let old_deadline = tokio::time::Instant::now() + Duration::from_secs(45);
+    let error = wait_for_cycle_snapshot(
+        &mut old_source,
+        "r05-old-aggregate",
+        old_deadline,
+        |snapshot| Ok(snapshot.cycles >= baseline.cycles + 100),
+    )
+    .await
+    .expect_err("old aggregate deadline must reject a valid 100-second stream");
+    assert!(
+        error.contains("target=r05-old-aggregate")
+            && error.contains("deadline expired")
+            && error.contains("last_snapshot={")
+            && error.contains(&format!("cycles={}", baseline.cycles + 44)),
+        "{error}"
+    );
+    assert_eq!(old_source.consumed(), 45);
+
+    let mut new_source = ScriptedFrameSource::new(steps);
+    let accepted = wait_for_stable_cycles(&mut new_source, baseline)
+        .await
+        .expect("new inactivity+overall wait accepts slow valid progress");
+    assert_eq!(accepted.cycles, baseline.cycles + 100);
+    assert_eq!(new_source.consumed(), 100);
+}
+
+#[tokio::test(start_paused = true)]
+async fn r05_cycle_wait_exact_target_and_ninety_nine_cycle_control() {
+    let baseline = stable_test_baseline();
+    let exact_steps: Vec<_> = (1..=100)
+        .map(|delta| {
+            (
+                Duration::ZERO,
+                ScriptedStep::Line(stable_advance_snapshot(&baseline, delta).to_frame()),
+            )
+        })
+        .collect();
+    let mut exact_source = ScriptedFrameSource::new(exact_steps);
+    let accepted = wait_for_stable_cycles(&mut exact_source, baseline)
+        .await
+        .expect("exact 100-cycle target accepted");
+    assert_eq!(accepted.cycles, baseline.cycles + 100);
+    assert_eq!(exact_source.consumed(), 100);
+
+    let mut short_steps: Vec<_> = (1..=99)
+        .map(|delta| {
+            (
+                Duration::ZERO,
+                ScriptedStep::Line(stable_advance_snapshot(&baseline, delta).to_frame()),
+            )
+        })
+        .collect();
+    short_steps.push((
+        Duration::from_millis(1),
+        ScriptedStep::Error(StableLineReadError::Closed),
+    ));
+    let mut short_source = ScriptedFrameSource::new(short_steps);
+    let failure = wait_for_stable_cycles(&mut short_source, baseline)
+        .await
+        .expect_err("99 cycles must not satisfy the target");
+    assert_eq!(failure.reason, StableWaitReason::ClosedStream);
+    assert_eq!(failure.target_cycles, baseline.cycles + 100);
+    assert_eq!(
+        failure.last_valid.expect("last 99-cycle frame").cycles,
+        baseline.cycles + 99
+    );
+    assert_eq!(failure.frames, 99);
+    assert_eq!(short_source.consumed(), 99);
+}
+
+#[tokio::test(start_paused = true)]
+async fn r05_cycle_wait_stall_irrelevant_output_and_delayed_progress() {
+    let baseline = stable_test_baseline();
+
+    let mut stalled = ScriptedFrameSource::new([]);
+    let failure = wait_for_stable_cycles(&mut stalled, baseline)
+        .await
+        .expect_err("open stalled stream must expire at inactivity");
+    assert_eq!(failure.reason, StableWaitReason::Inactivity);
+    assert!(failure.last_valid.is_none());
+    assert_eq!(failure.frames, 0);
+    assert_eq!(failure.elapsed_ms, 8_000);
+    assert_eq!(failure.idle_ms, 8_000);
+    assert_eq!(stalled.consumed(), 0);
+
+    let mut irrelevant = ScriptedFrameSource::new([
+        (
+            Duration::from_secs(1),
+            ScriptedStep::Line(stable_advance_snapshot(&baseline, 1).to_frame()),
+        ),
+        (
+            Duration::from_secs(2),
+            ScriptedStep::Line("running 1 test".to_owned()),
+        ),
+        (
+            Duration::from_secs(4),
+            ScriptedStep::Line("benign output".to_owned()),
+        ),
+        (
+            Duration::from_secs(6),
+            ScriptedStep::Line("more output".to_owned()),
+        ),
+        (
+            Duration::from_secs(8),
+            ScriptedStep::Line("still output".to_owned()),
+        ),
+    ]);
+    let failure = wait_for_stable_cycles(&mut irrelevant, baseline)
+        .await
+        .expect_err("benign output must not renew inactivity");
+    assert_eq!(failure.reason, StableWaitReason::Inactivity);
+    assert_eq!(
+        failure.last_valid.expect("valid first frame").cycles,
+        baseline.cycles + 1
+    );
+    assert_eq!(failure.frames, 5);
+    assert_eq!(failure.elapsed_ms, 9_000);
+    assert_eq!(failure.idle_ms, 8_000);
+    assert_eq!(irrelevant.consumed(), 5);
+
+    let mut delayed_steps = Vec::new();
+    for index in 1..=10u64 {
+        delayed_steps.push((
+            Duration::from_secs(index * 7),
+            ScriptedStep::Line(stable_advance_snapshot(&baseline, index).to_frame()),
+        ));
+    }
+    for index in 11..=100u64 {
+        let seconds = 70 + (index - 10);
+        delayed_steps.push((
+            Duration::from_secs(seconds),
+            ScriptedStep::Line(stable_advance_snapshot(&baseline, index).to_frame()),
+        ));
+    }
+    let mut delayed = ScriptedFrameSource::new(delayed_steps);
+    let accepted = wait_for_stable_cycles(&mut delayed, baseline)
+        .await
+        .expect("delayed valid progress renews inactivity");
+    assert_eq!(accepted.cycles, baseline.cycles + 100);
+    assert_eq!(delayed.consumed(), 100);
+}
+
+#[tokio::test(start_paused = true)]
+async fn r05_cycle_wait_overall_expiry_despite_continuous_progress() {
+    let baseline = stable_test_baseline();
+    let steps: Vec<_> = (1..=100)
+        .map(|delta| {
+            (
+                Duration::from_secs(delta * 2),
+                ScriptedStep::Line(stable_advance_snapshot(&baseline, delta).to_frame()),
+            )
+        })
+        .collect();
+    let mut source = ScriptedFrameSource::new(steps);
+    let failure = wait_for_stable_cycles(&mut source, baseline)
+        .await
+        .expect_err("180-second overall bound must stop continuing 2-second progress");
+    assert_eq!(failure.reason, StableWaitReason::OverallExpiry);
+    assert_eq!(failure.target_cycles, baseline.cycles + 100);
+    assert_eq!(
+        failure.last_valid.expect("last valid cycle").cycles,
+        baseline.cycles + 89
+    );
+    assert_eq!(failure.frames, 89);
+    assert_eq!(failure.elapsed_ms, 180_000);
+    assert_eq!(failure.idle_ms, 2_000);
+    assert_eq!(source.consumed(), 90);
+}
+
+#[tokio::test(start_paused = true)]
+async fn r05_cycle_wait_duplicate_regression_and_positive_jump() {
+    let baseline = stable_test_baseline();
+    for (first_delta, second_delta, expected_last) in [(1, 1, 1), (2, 1, 2)] {
+        let mut source = ScriptedFrameSource::new([
+            (
+                Duration::ZERO,
+                ScriptedStep::Line(stable_advance_snapshot(&baseline, first_delta).to_frame()),
+            ),
+            (
+                Duration::from_millis(1),
+                ScriptedStep::Line(stable_advance_snapshot(&baseline, second_delta).to_frame()),
+            ),
+        ]);
+        let failure = wait_for_stable_cycles(&mut source, baseline)
+            .await
+            .expect_err("duplicate or regressing cycle must fail promptly");
+        assert_eq!(failure.reason, StableWaitReason::DuplicateOrRegression);
+        assert!(failure.invariant.is_none());
+        assert_eq!(
+            failure.last_valid.expect("last valid cycle").cycles,
+            baseline.cycles + expected_last
+        );
+        assert_eq!(failure.frames, 2);
+        assert_eq!(source.consumed(), 2);
+    }
+
+    let mut jump = ScriptedFrameSource::new([
+        (
+            Duration::ZERO,
+            ScriptedStep::Line(stable_advance_snapshot(&baseline, 7).to_frame()),
+        ),
+        (
+            Duration::from_millis(1),
+            ScriptedStep::Line(stable_advance_snapshot(&baseline, 100).to_frame()),
+        ),
+    ]);
+    let accepted = wait_for_stable_cycles(&mut jump, baseline)
+        .await
+        .expect("latest-value watch may coalesce positive cycle jumps");
+    assert_eq!(accepted.cycles, baseline.cycles + 100);
+    assert_eq!(jump.consumed(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn r05_cycle_wait_each_named_invariant_fails_at_first_violation() {
+    use StableWaitInvariant as Invariant;
+    let invariants = [
+        Invariant::Records,
+        Invariant::TasksStarted,
+        Invariant::Queued,
+        Invariant::UnsettledTasks,
+        Invariant::Pins,
+        Invariant::ReaderCoreOpens,
+        Invariant::WriterCoreOpens,
+        Invariant::AuthorityChannels,
+        Invariant::PeakReaderSlots,
+        Invariant::PeakWriterSlots,
+        Invariant::PeakMaterializationSlots,
+        Invariant::ControlPhysicalDials,
+        Invariant::ControlViewAttempts,
+        Invariant::ControlViewCompletions,
+        Invariant::ReconcileAttempts,
+        Invariant::ReconcileCompletions,
+        Invariant::ReaderQpubReads,
+        Invariant::WriterQpubReads,
+    ];
+    for invariant in invariants {
+        let baseline = stable_test_baseline();
+        let first = stable_advance_snapshot(&baseline, 1);
+        let mut invalid = stable_advance_snapshot(&baseline, 2);
+        violate_stable_invariant(&mut invalid, invariant);
+        let recovery = stable_advance_snapshot(&baseline, 3);
+        let mut source = ScriptedFrameSource::new([
+            (Duration::ZERO, ScriptedStep::Line(first.to_frame())),
+            (
+                Duration::from_millis(1),
+                ScriptedStep::Line(invalid.to_frame()),
+            ),
+            (
+                Duration::from_millis(2),
+                ScriptedStep::Line(recovery.to_frame()),
+            ),
+        ]);
+        let failure = wait_for_stable_cycles(&mut source, baseline)
+            .await
+            .expect_err("named invariant violation must fail before target");
+        assert_eq!(failure.reason, StableWaitReason::Invariant, "{invariant:?}");
+        assert_eq!(failure.invariant, Some(invariant), "{invariant:?}");
+        assert_eq!(
+            failure.last_valid.expect("prior valid frame").cycles,
+            baseline.cycles + 1,
+            "{invariant:?}"
+        );
+        assert_eq!(failure.frames, 2, "{invariant:?}");
+        assert_eq!(
+            source.consumed(),
+            2,
+            "later recovery frame must not erase {invariant:?}"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn r05_cycle_wait_cycle_overflow_and_diagnostic_clamp() {
+    let mut baseline = stable_test_baseline();
+    baseline.cycles = u64::MAX - 50;
+    let mut source =
+        ScriptedFrameSource::new([(Duration::ZERO, ScriptedStep::Line(test_cycle_frame(1)))]);
+    let failure = wait_for_stable_cycles(&mut source, baseline)
+        .await
+        .expect_err("cycle target overflow must fail before reading");
+    assert_eq!(failure.reason, StableWaitReason::Invariant);
+    assert_eq!(failure.invariant, Some(StableWaitInvariant::CycleOverflow));
+    assert!(failure.last_valid.is_none());
+    assert_eq!(failure.frames, 0);
+    assert_eq!(source.consumed(), 0);
+
+    let mut extreme = stable_test_baseline();
+    extreme.cycles = u64::MAX;
+    extreme.records = usize::MAX;
+    extreme.tasks_started = u64::MAX;
+    extreme.queued = usize::MAX;
+    extreme.unsettled_tasks = usize::MAX;
+    extreme.pins = u32::MAX;
+    extreme.reader_core_opens = u64::MAX;
+    extreme.writer_core_opens = u64::MAX;
+    extreme.reader_qpub_reads = u64::MAX;
+    extreme.writer_qpub_reads = u64::MAX;
+    extreme.authority_channels = u64::MAX;
+    extreme.control_view_attempts = u64::MAX;
+    extreme.control_view_completions = u64::MAX;
+    extreme.control_connect_attempts = u64::MAX;
+    extreme.control_physical_dials = u64::MAX;
+    extreme.reconcile_attempts = u64::MAX;
+    extreme.reconcile_completions = u64::MAX;
+    extreme.peak_reader_slots = u64::MAX;
+    extreme.peak_writer_slots = u64::MAX;
+    extreme.peak_materialization_slots = u64::MAX;
+    let clamped = stable_cycle_diagnostic(&StableCycleFailure {
+        reason: StableWaitReason::Invariant,
+        invariant: Some(StableWaitInvariant::Records),
+        target_cycles: u64::MAX,
+        baseline_cycles: u64::MAX,
+        last_valid: Some(Box::new(extreme)),
+        frames: usize::MAX,
+        elapsed_ms: u64::MAX,
+        idle_ms: u64::MAX,
+    });
+    let fields = clamped.as_object().expect("diagnostic object");
+    assert_eq!(fields.len(), 30);
+    assert_eq!(clamped["kind"], "sync_wait");
+    assert_eq!(clamped["phase"], "stable");
+    assert_eq!(clamped["reason"], "invariant");
+    assert_eq!(clamped["invariant"], "records");
+    assert_eq!(clamped["last_valid_present"], 1);
+    for (name, value) in fields {
+        if matches!(name.as_str(), "kind" | "phase" | "reason" | "invariant") {
+            assert!(value.is_string(), "{name}");
+        } else {
+            let number = value.as_u64().expect("numeric diagnostic field");
+            assert!(
+                number <= MAX_DIAGNOSTIC_INTEGER,
+                "{name}={number} exceeds validator range"
+            );
+        }
+    }
+    assert_eq!(clamped["last_cycles"], MAX_DIAGNOSTIC_INTEGER);
+    assert_eq!(clamped["frames"], MAX_DIAGNOSTIC_INTEGER);
+    assert_eq!(clamped["elapsed_ms"], MAX_DIAGNOSTIC_INTEGER);
+    assert_eq!(clamped["idle_ms"], MAX_DIAGNOSTIC_INTEGER);
+
+    let missing = stable_cycle_diagnostic(&StableCycleFailure {
+        reason: StableWaitReason::Inactivity,
+        invariant: None,
+        target_cycles: 20,
+        baseline_cycles: 10,
+        last_valid: None,
+        frames: 0,
+        elapsed_ms: 8_000,
+        idle_ms: 8_000,
+    });
+    assert_eq!(missing["last_valid_present"], 0);
+    assert_eq!(missing["invariant"], "none");
+    assert_eq!(missing["last_cycles"], 0);
+    assert_eq!(missing["last_records"], 0);
+}
+
+#[tokio::test]
+async fn r05_cycle_wait_terminal_frames_use_bounded_reader() {
+    use tokio::io::AsyncWriteExt;
+
+    let baseline = stable_test_baseline();
+    let oversized = format!("QVCYCLE\t{}\n", "9".repeat(MAX_SELF_CHILD_FRAME_BYTES + 32));
+    let valid = format!("{}\n", stable_advance_snapshot(&baseline, 1).to_frame());
+    let cases = [
+        (
+            b"QVCYCLE\tbad\n".to_vec(),
+            StableWaitReason::MalformedFrame,
+            1,
+            None,
+        ),
+        (
+            b"QVCYCLE\t1\t2\n".to_vec(),
+            StableWaitReason::MalformedFrame,
+            1,
+            None,
+        ),
+        (
+            b"QVWHAT\t1\n".to_vec(),
+            StableWaitReason::UnknownQvFrame,
+            1,
+            None,
+        ),
+        (
+            b"QVDONE\tOK\n".to_vec(),
+            StableWaitReason::ClosedStream,
+            1,
+            None,
+        ),
+        (
+            oversized.into_bytes(),
+            StableWaitReason::OversizedFrame,
+            0,
+            None,
+        ),
+        (Vec::new(), StableWaitReason::ClosedStream, 0, None),
+        (
+            valid.into_bytes(),
+            StableWaitReason::ClosedStream,
+            1,
+            Some(baseline.cycles + 1),
+        ),
+    ];
+    for (bytes, expected_reason, expected_frames, expected_last) in cases {
+        let (client, mut server) = tokio::io::duplex(16 * 1024);
+        if !bytes.is_empty() {
+            server.write_all(&bytes).await.unwrap();
+        }
+        drop(server);
+        let mut source = TestFrameSource::new(client);
+        let failure = wait_for_stable_cycles(&mut source, baseline)
+            .await
+            .expect_err("terminal frame must fail promptly");
+        assert_eq!(failure.reason, expected_reason);
+        assert!(failure.invariant.is_none());
+        assert_eq!(failure.frames, expected_frames);
+        assert_eq!(
+            failure.last_valid.map(|snapshot| snapshot.cycles),
+            expected_last
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn r05_cycle_wait_read_error_is_terminal() {
+    let baseline = stable_test_baseline();
+    let mut source =
+        ScriptedFrameSource::new([(Duration::ZERO, ScriptedStep::Error(StableLineReadError::Io))]);
+    let failure = wait_for_stable_cycles(&mut source, baseline)
+        .await
+        .expect_err("read error must fail promptly");
+    assert_eq!(failure.reason, StableWaitReason::ReadError);
+    assert!(failure.last_valid.is_none());
+    assert_eq!(failure.frames, 0);
+    assert_eq!(source.consumed(), 0);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn r05_cycle_wait_child_exit_is_closed_stream() {
+    let baseline = stable_test_baseline();
+    let mut child = shell_self_child("exit 0");
+    let failure = wait_for_stable_cycles(&mut child, baseline)
+        .await
+        .expect_err("child exit before target must fail promptly");
+    assert_eq!(failure.reason, StableWaitReason::ClosedStream);
+    assert!(failure.last_valid.is_none());
+    assert_eq!(failure.frames, 0);
+    if child.wait_timeout(Duration::from_secs(2)).await.is_none() {
+        let _ = tokio::time::timeout(Duration::from_secs(2), child.kill_abrupt()).await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn r05_cycle_wait_line_cap_bounds_total_lines() {
+    let baseline = stable_test_baseline();
+    let mut rejected_steps = vec![(
+        Duration::ZERO,
+        ScriptedStep::Line(stable_advance_snapshot(&baseline, 1).to_frame()),
+    )];
+    for _ in 0..(STABLE_CYCLE_MAX_LINES - 1) {
+        rejected_steps.push((Duration::ZERO, ScriptedStep::Line("benign".to_owned())));
+    }
+    rejected_steps.push((
+        Duration::ZERO,
+        ScriptedStep::Line(stable_advance_snapshot(&baseline, 100).to_frame()),
+    ));
+    let mut rejected = ScriptedFrameSource::new(rejected_steps);
+    let failure = wait_for_stable_cycles(&mut rejected, baseline)
+        .await
+        .expect_err("line 4097 must be rejected by the line cap");
+    assert_eq!(failure.reason, StableWaitReason::FrameCap);
+    assert_eq!(failure.frames, STABLE_CYCLE_MAX_LINES);
+    assert_eq!(
+        failure.last_valid.expect("first valid frame").cycles,
+        baseline.cycles + 1
+    );
+    assert_eq!(rejected.consumed(), STABLE_CYCLE_MAX_LINES);
+
+    let mut accepted_steps: Vec<_> = (0..(STABLE_CYCLE_MAX_LINES - 1))
+        .map(|_| (Duration::ZERO, ScriptedStep::Line("benign".to_owned())))
+        .collect();
+    accepted_steps.push((
+        Duration::ZERO,
+        ScriptedStep::Line(stable_advance_snapshot(&baseline, 100).to_frame()),
+    ));
+    let mut accepted_source = ScriptedFrameSource::new(accepted_steps);
+    let accepted = wait_for_stable_cycles(&mut accepted_source, baseline)
+        .await
+        .expect("target on line 4096 is accepted");
+    assert_eq!(accepted.cycles, baseline.cycles + 100);
+    assert_eq!(accepted_source.consumed(), STABLE_CYCLE_MAX_LINES);
 }
 
 fn error_frames(error: &str) -> usize {

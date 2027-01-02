@@ -21,7 +21,7 @@ use rpc::fixtures::{
     load_bindings,
 };
 use rpc::pki::TestPki;
-use rpc::process::{ChildServer, StopOutcome, raw_channel};
+use rpc::process::{ChildServer, Snapshot, StopOutcome, raw_channel};
 use tokio::io::AsyncWriteExt;
 use tokio_util::sync::CancellationToken;
 
@@ -212,6 +212,30 @@ async fn connect(
     )
     .expect("client config");
     RpcClient::connect(config).await
+}
+
+const STATE_POLL_INTERVAL: Duration = Duration::from_millis(25);
+
+async fn wait_for_snapshot(
+    server: &mut ChildServer,
+    budget: Duration,
+    mut predicate: impl FnMut(&Snapshot) -> bool,
+) -> Option<Snapshot> {
+    let deadline = tokio::time::Instant::now() + budget;
+    loop {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return None;
+        }
+        let remaining = deadline.saturating_duration_since(now);
+        tokio::time::sleep(remaining.min(STATE_POLL_INTERVAL)).await;
+        let snapshot = tokio::time::timeout_at(deadline, server.snapshot())
+            .await
+            .ok()?;
+        if predicate(&snapshot) {
+            return Some(snapshot);
+        }
+    }
 }
 
 fn domain_code(status: &tonic::Status) -> Option<u32> {
@@ -980,16 +1004,12 @@ async fn n09_overload_does_not_mask_capability_rejection() {
 
     drop(reader);
     drop(holder);
-    let mut recovered = false;
-    for _ in 0..100 {
-        tokio::time::sleep(Duration::from_millis(25)).await;
-        if server.snapshot().await.get("active_work") == 0 {
-            recovered = true;
-            break;
-        }
-    }
     assert!(
-        recovered,
+        wait_for_snapshot(&mut server, Duration::from_millis(2_500), |snapshot| {
+            snapshot.get("active_work") == 0
+        })
+        .await
+        .is_some(),
         "permits must be restored after the stream is dropped"
     );
 
@@ -1216,16 +1236,14 @@ async fn n12_slow_consumer_does_not_materialize_the_transcript() {
     ));
 
     // The producer must terminate on the server budget even without demand.
-    let mut terminated = false;
-    for _ in 0..200 {
-        tokio::time::sleep(Duration::from_millis(25)).await;
-        let snapshot = server.snapshot().await;
-        if snapshot.get("active_work") == 0 && snapshot.get("active_producers") == 0 {
-            terminated = true;
-            break;
-        }
-    }
-    assert!(terminated, "producer must release work at its deadline");
+    assert!(
+        wait_for_snapshot(&mut server, Duration::from_millis(5_000), |snapshot| {
+            snapshot.get("active_work") == 0 && snapshot.get("active_producers") == 0
+        })
+        .await
+        .is_some(),
+        "producer must release work at its deadline"
+    );
     let snapshot = server.snapshot().await;
     assert!(
         snapshot.get("samples_enqueued") < 128,
@@ -1304,15 +1322,14 @@ async fn n13_per_principal_and_global_limits_are_restored() {
 
     drop(reader_one);
     drop(first);
-    let mut released = false;
-    for _ in 0..100 {
-        tokio::time::sleep(Duration::from_millis(25)).await;
-        if server.snapshot().await.get("active_work") < 2 {
-            released = true;
-            break;
-        }
-    }
-    assert!(released, "dropping a reader releases its permit");
+    assert!(
+        wait_for_snapshot(&mut server, Duration::from_millis(2_500), |snapshot| {
+            snapshot.get("active_work") < 2
+        })
+        .await
+        .is_some(),
+        "dropping a reader releases its permit"
+    );
     hold(&mut extra)
         .await
         .expect("previously rejected principal now admits");
@@ -1320,15 +1337,14 @@ async fn n13_per_principal_and_global_limits_are_restored() {
     drop(reader_two);
     drop(second);
     drop(extra);
-    let mut quiescent = false;
-    for _ in 0..100 {
-        tokio::time::sleep(Duration::from_millis(25)).await;
-        if server.snapshot().await.get("active_work") == 0 {
-            quiescent = true;
-            break;
-        }
-    }
-    assert!(quiescent, "all permits restored");
+    assert!(
+        wait_for_snapshot(&mut server, Duration::from_millis(2_500), |snapshot| {
+            snapshot.get("active_work") == 0
+        })
+        .await
+        .is_some(),
+        "all permits restored"
+    );
     let stopped = server.stop().await;
     assert_eq!(stopped.get("active_work"), 0);
     assert_eq!(stopped.get("active_producers"), 0);
@@ -1465,16 +1481,14 @@ async fn n15_client_deadline_and_explicit_drop_cancel_the_stream() {
     ));
     drop(reader);
 
-    let mut cancelled = false;
-    for _ in 0..120 {
-        tokio::time::sleep(Duration::from_millis(25)).await;
-        let snapshot = server.snapshot().await;
-        if snapshot.get("cancelled_stops") >= 1 && snapshot.get("active_work") == 0 {
-            cancelled = true;
-            break;
-        }
-    }
-    assert!(cancelled, "explicit drop must cancel the producer");
+    assert!(
+        wait_for_snapshot(&mut server, Duration::from_millis(3_000), |snapshot| {
+            snapshot.get("cancelled_stops") >= 1 && snapshot.get("active_work") == 0
+        })
+        .await
+        .is_some(),
+        "explicit drop must cancel the producer"
+    );
 
     let mut client = connect(&server, pki, "coordinator").await.expect("connect");
     client
@@ -1633,15 +1647,14 @@ async fn n17_connection_cap_bounds_accepted_handshakes() {
     );
 
     drop(first);
-    let mut freed = false;
-    for _ in 0..120 {
-        tokio::time::sleep(Duration::from_millis(25)).await;
-        if server.snapshot().await.get("active_connections") <= 1 {
-            freed = true;
-            break;
-        }
-    }
-    assert!(freed, "dropping a channel frees its slot");
+    assert!(
+        wait_for_snapshot(&mut server, Duration::from_millis(3_000), |snapshot| {
+            snapshot.get("active_connections") <= 1
+        })
+        .await
+        .is_some(),
+        "dropping a channel frees its slot"
+    );
     let mut replacement = connect(&server, pki, "coordinator")
         .await
         .expect("replacement");
@@ -1674,16 +1687,12 @@ async fn n17_idle_tcp_peer_is_released_by_the_handshake_timeout() {
         .expect("write partial");
 
     // The handshake timeout must release the slot within the watchdog.
-    let mut released = false;
-    for _ in 0..240 {
-        tokio::time::sleep(Duration::from_millis(25)).await;
-        if server.snapshot().await.get("active_connections") == 0 {
-            released = true;
-            break;
-        }
-    }
     assert!(
-        released,
+        wait_for_snapshot(&mut server, Duration::from_millis(6_000), |snapshot| {
+            snapshot.get("active_connections") == 0
+        })
+        .await
+        .is_some(),
         "handshake timeout must release the connection slot"
     );
 
@@ -1778,30 +1787,25 @@ async fn n18_per_connection_stream_limit_bounds_open_probes() {
     );
 
     drop(readers.pop());
-    let mut available = false;
-    for _ in 0..120 {
-        tokio::time::sleep(Duration::from_millis(25)).await;
-        if server.snapshot().await.get("active_work") < 8 {
-            available = true;
-            break;
-        }
-    }
     assert!(
-        available,
+        wait_for_snapshot(&mut server, Duration::from_millis(3_000), |snapshot| {
+            snapshot.get("active_work") < 8
+        })
+        .await
+        .is_some(),
         "releasing a stream frees per-connection capacity"
     );
 
     drop(readers);
     drop(client);
-    let mut quiescent = false;
-    for _ in 0..200 {
-        tokio::time::sleep(Duration::from_millis(25)).await;
-        if server.snapshot().await.get("active_work") == 0 {
-            quiescent = true;
-            break;
-        }
-    }
-    assert!(quiescent, "all work released");
+    assert!(
+        wait_for_snapshot(&mut server, Duration::from_millis(5_000), |snapshot| {
+            snapshot.get("active_work") == 0
+        })
+        .await
+        .is_some(),
+        "all work released"
+    );
     let _ = server.stop().await;
 }
 
@@ -2022,25 +2026,20 @@ async fn f1_n01_stalled_flow_control_shutdown_is_bounded_and_typed() {
 
     // Establish a real stall barrier: a live producer, partial generation and
     // exactly one buffered sample, stable across two observations.
-    let mut barrier = None;
     let mut previous = None;
-    for _ in 0..20 {
-        tokio::time::sleep(Duration::from_millis(25)).await;
-        let snapshot = server.snapshot().await;
+    let barrier = wait_for_snapshot(&mut server, Duration::from_millis(500), |snapshot| {
         let enqueued = snapshot.get("samples_enqueued");
         let received = snapshot.get("samples_received");
-        if snapshot.get("active_producers") == 1
+        let stable = snapshot.get("active_producers") == 1
             && enqueued > 0
             && enqueued < 128
             && enqueued == received + 1
-            && previous == Some(enqueued)
-        {
-            barrier = Some(snapshot);
-            break;
-        }
+            && previous == Some(enqueued);
         previous = Some(enqueued);
-    }
-    let barrier = barrier.expect("F1-N01 real transport stall barrier");
+        stable
+    })
+    .await
+    .expect("F1-N01 real transport stall barrier");
 
     // STOP while the reader is still owned and unpolled.
     let completed_before = barrier.get("completed");
@@ -2157,20 +2156,14 @@ async fn f1_n02_cancelled_polled_read_is_reported_and_released() {
     );
 
     // Real server-side cancellation is observable.
-    let mut released = false;
-    for _ in 0..120 {
-        tokio::time::sleep(Duration::from_millis(25)).await;
-        let snapshot = server.snapshot().await;
-        if snapshot.get("active_work") == 0
-            && snapshot.get("cancelled_stops") >= 1
-            && snapshot.get("completed") == 0
-        {
-            released = true;
-            break;
-        }
-    }
     assert!(
-        released,
+        wait_for_snapshot(&mut server, Duration::from_millis(3_000), |snapshot| {
+            snapshot.get("active_work") == 0
+                && snapshot.get("cancelled_stops") >= 1
+                && snapshot.get("completed") == 0
+        })
+        .await
+        .is_some(),
         "F1-N02 producer cancelled and permits released within the bound"
     );
 
@@ -2425,16 +2418,11 @@ async fn f1_n05_production_trace_events_are_exact_and_secret_free() {
 
     // F2-L01: a *positive* partial stream. Without a real emitted sample the
     // accounting defect is invisible, so read and assert the first sample.
-    let mut quiescent = None;
-    for _ in 0..120 {
-        let snapshot = server.snapshot().await;
-        if snapshot.get("active_work") == 0 && snapshot.get("active_producers") == 0 {
-            quiescent = Some(snapshot);
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-    let before_partial = quiescent.expect("F2-L01 quiescent before the partial probe");
+    let before_partial = wait_for_snapshot(&mut server, Duration::from_millis(3_000), |snapshot| {
+        snapshot.get("active_work") == 0 && snapshot.get("active_producers") == 0
+    })
+    .await
+    .expect("F2-L01 quiescent before the partial probe");
     assert_eq!(
         before_partial.get("samples_received"),
         2,
@@ -2481,20 +2469,14 @@ async fn f1_n05_production_trace_events_are_exact_and_secret_free() {
     );
 
     drop(interrupted);
-    let mut cancelled = None;
-    for _ in 0..120 {
-        tokio::time::sleep(Duration::from_millis(25)).await;
-        let snapshot = server.snapshot().await;
-        if snapshot.get("active_work") == 0
+    let cancelled = wait_for_snapshot(&mut server, Duration::from_millis(3_000), |snapshot| {
+        snapshot.get("active_work") == 0
             && snapshot.get("active_producers") == 0
             && snapshot.get("cancelled_stops") > cancelled_before
             && snapshot.get("completed") == completed_before
-        {
-            cancelled = Some(snapshot);
-            break;
-        }
-    }
-    let cancelled = cancelled.expect("F2-L01 explicit cancellation observed");
+    })
+    .await
+    .expect("F2-L01 explicit cancellation observed");
     assert_eq!(
         cancelled.get("active_work"),
         0,
