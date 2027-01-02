@@ -2055,3 +2055,347 @@ accounting), A0-D (worker cleanup and real release verifier) and A0 (runner
 integration). Capacity can change after preflight and noncooperating host
 writers need the later A0-B/A0-C controls; these deterministic tests do not
 claim that any real fixture run is bounded by its plan arithmetic alone.
+
+## D06-PRE-SYNC-B distributed synchronization wait audit
+
+This section records the wait audit behind the R05 progress watchdog and the
+closed `sync_wait` advisory diagnostic. It changes test observation only; it
+does not change production host reconciliation, scheduling, protocols, explicit
+timing contracts, subprocess ownership or shutdown.
+
+### Wait audit findings and dispositions
+
+| Path / symbol | Operation-tied observation | Classification | Disposition |
+|---|---|---|---|
+| `crates/quervant-distributed/src/host/tests/real.rs::wait_for_cycle_snapshot` | One expected `QVCYCLE` snapshot (single-target baseline/outage/retry-control observations) under an absolute deadline | Bounded polling of one transition | Retained for existing single-target callers; its existing deadline and malformed/EOF tests remain |
+| `crates/quervant-distributed/src/host/tests/real.rs::host_real_r05_stable_cycles_and_coordinator_disconnection` | 100 additional completed reconcile cycles by the live host child (deliberately paced at 250 ms per successful cycle) | Previously a brittle 45 s aggregate deadline for a multi-progress operation | Replaced by `wait_for_stable_cycles`: 8 s inactivity watchdog renewed only by a strictly advancing, validated snapshot, plus an independent 180 s overall bound; all post-wait workspace, provider, lease, epoch, identity, disconnect/restart, retry-control and cleanup assertions retained |
+| `crates/quervant-distributed/src/host/tests/real.rs` `acquire`, `wait_node_live`, `wait_node_leave`, `wait_assignments`, `wait_reader_report`, `wait_leader`, `wait_pointer_owner`, `wait_node_live_for`, `wait_assignments_for`, `wait_reader_report_for`, `wait_shard_handles` | Raw etcd/control-view state transitions with an explicit predicate | Bounded polling of one or more observable transitions under a monotonic deadline | Retained; predicates and effective budgets unchanged |
+| `crates/quervant-distributed/src/host/tests/real.rs` R06 slow-lease / expiry / pause loops, R02 post-proof-loss delay, R10 quarantine observation | Actual lease TTL expiry, activation quiescence or absence of mutation over a deliberate window | Legitimate explicit timing contract or deliberate pacing/negative observation window | Retained; no blanket timeout extension |
+| `crates/quervant-distributed/src/host/tests/integration_i.rs` pre-dispatch marker wait and child phase waits | Exact marker file or child stats/QV frame transition | Bounded polling of one transition by deadline | Retained |
+| `crates/quervant-distributed/tests/rpc_process.rs` fixed-count 25 ms loops (N09, N11, N13, N15, N17, N18, F1-N01, F1-N02, F1-L02, F1-L03) | Child-server `SNAPSHOT` counter state after drop/cancel/deadline/connection release, or stable stall-barrier observations | Fixed-count polling used to prove async transitions | Replaced by `wait_for_snapshot` with a monotonic deadline and operation-tied predicate; effective safety budgets preserved (2.5 s, 3 s, 5 s, 6 s and 500 ms barrier window) |
+| `crates/quervant-distributed/tests/rpc_process.rs::n14_server_deadline_terminates_an_active_stream`, `n15_client_deadline_and_explicit_drop_cancel_the_stream`, `n17_idle_tcp_peer_is_released_by_the_handshake_timeout`, N18 200 ms no-dispatch window | Explicit server/client deadline contract, handshake-timeout contract and negative dispatch window | Legitimate explicit timing contract or deliberate pacing | Retained; assertions and timeouts unchanged. N17's completion predicate requires `peak_connections = 1` and `active_connections = 0` within the same 6 s budget so the initial zero state cannot satisfy the wait before peer admission |
+| `crates/quervant-distributed/tests/rpc/process.rs::await_ready`, `snapshot`, `stop_inner` | Bounded protocol-line framing until readiness/stats/stop sentinels under `READY_TIMEOUT`/`STOP_TIMEOUT` | Bounded protocol framing, not time polling | Retained |
+| `crates/quervant-distributed/tests/control/fixture.rs` `wait_cluster_ready`, `wait_member_ready`, `wait_agreed_leader`, `wait_no_quorum`, `exact_retry`, `snapshot_retry`, `await_client_certificate_rejection`, `ExactKeyWatch::wait_progress_at_or_beyond`, `ExactKeyWatch::close_and_join` and module timeout-contract tests | Raft readiness/leader/quorum/raw retry or structured log evidence tied to an explicit budget | Bounded polling of one transition or explicit timeout contract | Retained; `RAW_BUDGET`, `STARTUP_BUDGET`, `LOG_EVIDENCE_BUDGET` and controlled-paused tests unchanged |
+| `crates/quervant-distributed/tests/support/reader_real.rs` `wait_held_readers_result` / `wait_records_gone_result` and `tests/control/reader_report_real.rs` cleanup-refusal loop | Owner snapshot reader-slot/record/cleanup state | Bounded polling of one transition under an explicit deadline | Retained |
+| `crates/quervant-distributed/tests/support/writer_real.rs::wait_real` | Generic predicate helper | Fixed-count 1000 x 20 ms polling (unused helper) | Converted to a 20 s monotonic deadline loop preserving the existing effective budget |
+| `crates/quervant-distributed/tests/rpc_process.rs` and `host/tests/real.rs` other sleeps | Backoff, pacing between lifecycle ticks, or deliberate observation windows | Deliberate pacing | Retained; not used as proof of completion where an observable-state wait exists |
+
+### R05 stable-cycle wait contract
+
+`wait_for_stable_cycles` operates on the existing `FrameSource` and
+`HostCycleSnapshot` `QVCYCLE` wire format. It checks
+`baseline.cycles.checked_add(100)` before waiting and uses Tokio monotonic time.
+Both budgets start after the accepted baseline: 8 seconds of inactivity cover
+one existing 5-second child request cap plus scheduling slack, and an
+independent 180-second overall bound allows the required 25 seconds of cycle
+pacing plus substantial real-service work while leaving fixture cleanup
+separately bounded. Each read uses the earlier deadline and rejects a frame
+received at or after that deadline.
+
+The wait processes at most 4,096 bounded lines of at most 4 KiB each in one
+task with O(1) retained snapshot state and no new remote call. Benign non-`QV`
+output is skipped without renewing inactivity; malformed or unknown `QV`
+frames, `QVDONE`, oversized frames, EOF/closed stream, read errors, duplicate
+or regressing cycles, the line cap and invariant violations fail promptly. A
+positive cycle jump is legal because the child watch is latest-value.
+
+Only a strictly advancing snapshot that satisfies every observed invariant
+renews the inactivity watchdog. Every accepted snapshot requires unchanged
+baseline records, tasks started, reader/writer Core opens, healthy channel
+count, slot/peak values and physical dials; zero queued/unsettled tasks and
+pins; and cycle-consistent control-view attempt/completion, reconcile
+attempt/completion and reader/writer QPUB counters. Integer addition and
+subtraction are checked before use. Invariants are evaluated before target
+completion, so a later recovery frame cannot erase a transient observed
+violation. The post-wait R05 workspace, provider-call, lease, epoch, identity,
+Coordinator disconnection/restart, retry-control and cleanup assertions remain
+unchanged.
+
+### Framing disposition
+
+`BoundedFrameReader::next_line_at` accepts only newline-terminated frames. Empty
+EOF remains `Ok(None)`; complete LF and CRLF lines keep their existing parsing;
+the 4 KiB cap is checked before accumulation. Nonempty EOF without an LF returns
+a safe closed/unterminated error containing only the bounded byte count and the
+sanitized frame kind, never the fragment text. `map_stable_line_result` maps that
+condition to `closed_stream` with the existing bounded `sync_wait` fields, while
+`read_prefixed_line`, `SelfChild`, `TestFrameSource` and capture consumers fail
+before parsing or predicate invocation. Child frame producers in the host tests
+already write newline-terminated `QV` frames; `ScriptedFrameSource` remains a
+controlled-time timing oracle rather than a framing oracle.
+
+Frame-kind and frame-I/O diagnostics use closed vocabularies. The static
+`FrameKind` enum recognizes only the exact protocol/test tokens already emitted
+or consumed by these tests (`ARM`, `MARK`, `SNAP`, `TRIGGER`, `SELECTION`,
+`HEAD`, `STAT`, `HOSTOBS`, `STATUS`, and the `QV*` test frames such as
+`QVCYCLE`, `QVCMD`, `QVCAP`, `QVATT`, `QVEND`, `QVTRIG`, `QVPROBE`, `QVDONE`,
+`QVINS`, `QVASSIGN`, `QVI`, `QVOK` and their inspected peers) with an exact
+separator or end of token; every unknown, prefixed-lookalike, malformed,
+non-ASCII or overlong first token renders as `unknown`. No arbitrary child
+bytes are copied into a rendered `kind=`. `FrameReadError::Io` and child-command
+write/flush errors retain only a closed `FrameIoCategory` token and a bounded
+byte count, never the raw `std::io::Error` message. Direct bounded-reader,
+single-target, capture, command and self-child tests prove unknown tokens and
+injected I/O markers never enter rendered or retained failure text while exact
+known tokens, complete LF/CRLF frames, exact 4 KiB frames and positive controls
+remain accepted.
+
+The actual-duplex negative control sends a parseable target `QVCYCLE` without an
+LF; it fails on the pre-fix candidate by accepting the target at the baseline
+plus 100 cycles, and after repair reports `closed_stream` with `frames = 0` and
+no accepted last-valid snapshot. A complete preceding valid cycle followed by an
+incomplete target retains only the preceding cycle, and identical LF and CRLF
+target frames remain accepted. Single-target and capture cases reject incomplete
+frames before their predicates/parsers run, including an incomplete `QVEND` and
+`QVCAP` header; complete captures remain accepted. Direct bounded-reader cases
+cover empty EOF, LF/CRLF, the exact 4 KiB boundary, one byte over cap, a trailing
+CR without LF and safe error text that never exposes fragment bytes, and a
+`SelfChild` shell control confirms no fragment leakage.
+
+### N17 admission-before-release
+
+`n17_idle_tcp_peer_is_released_by_the_handshake_timeout` first records a fresh
+server baseline with `active_connections = 0` and `peak_connections = 0` and
+asserts that this initial zero does not satisfy its wait predicate. After
+sending the partial TLS peer it waits within the existing single 6-second budget
+for one snapshot with the monotonic `peak_connections = 1` and
+`active_connections = 0`, then performs the existing valid-client negotiation and
+cleanup. A fast admit-and-release satisfies the predicate, while the pre-fix
+`active_connections == 0` predicate could complete before the raw peer was
+admitted and leave the valid client to hit its connection deadline. Other
+`wait_for_snapshot` callers were audited and do not accept an equivalent
+pre-operation default state for the transition they prove; production timeout
+contracts, delays and budgets are unchanged.
+
+### Advisory diagnostic vocabulary
+
+A stable-wait failure emits one bounded `sync_wait` observation through the
+existing private test-diagnostic writer before a fixed safe panic. Diagnostic
+write failure cannot change the test verdict or cleanup. No raw frame,
+arbitrary error, path or panic text is serialized.
+
+Closed `phase`: `stable`.
+
+Closed `reason`: `inactivity`, `overall_expiry`, `duplicate_or_regression`,
+`malformed_frame`, `oversized_frame`, `unknown_qv_frame`, `closed_stream`,
+`read_error`, `frame_cap`, `invariant`.
+
+Closed `invariant`: `none`, `cycle_overflow`, `records`, `tasks_started`,
+`queued`, `unsettled_tasks`, `pins`, `reader_core_opens`, `writer_core_opens`,
+`authority_channels`, `peak_reader_slots`, `peak_writer_slots`,
+`peak_materialization_slots`, `control_physical_dials`,
+`control_view_attempts`, `control_view_completions`, `reconcile_attempts`,
+`reconcile_completions`, `reader_qpub_reads`, `writer_qpub_reads`.
+
+Numeric fields are clamped to `0 <= value < 2**63` for the validator without
+affecting assertions: target/baseline cycles, explicit `last_valid_present`
+(0 or 1) and bounded last-valid cycle, view, reconcile, QPUB, authority,
+physical-open, slot/peak, physical-dial and resource counters, plus `frames`,
+`elapsed_ms` and `idle_ms`. Missing last-valid observation is explicit
+(`last_valid_present = 0` with zero counters). The validator in
+`tests/qa/publication_diagnostics.py` revalidates this closed schema at both
+the direct and relay boundaries. Absent, malformed, unsafe or oversized
+advisory diagnostics never change the exact four-field `result.json`, exit
+status, per-case outcomes, no-replace publication, standalone cleanup or
+runner classification.
+
+The closed `case_probe` advisory kind records test-local phase/outcome evidence
+for F2 diagnostics without production instrumentation or extra remote reads.
+Its closed `phase` set is `authority_t1_second_publish`,
+`authority_t3_second_publish`, `authority_t5_second_publish`, `writer_publish`,
+`placement_setup`, `placement_negative`, `placement_local_open`,
+`placement_guarded_drain`, `placement_cleanup`, and the R09 milestones
+`r09_one_setup`, `r09_one_parked`, `r09_one_bound`, `r09_one_release`,
+`r09_one_settlement`, `r09_one_cleanup`, `r09_two_setup`, `r09_two_parked`,
+`r09_two_bound`, `r09_two_release`, `r09_two_settlement` and
+`r09_two_cleanup`; its closed `outcome` set is `begin`, `complete`, the fixed
+publication categories (`committed_current`, `committed_historical`,
+`conflict`, `rejected`, `outcome_unknown`, `cancelled`, `failed_*`,
+`unknown_result`), and the fixed `call_error_*` categories for typed
+control/RPC errors. T1/T3/T5 second-publication assertions report the
+exhaustive `PublicationCallResult`/`ReconcileOutcome` category and never format
+`Debug` response content; writer publication records the typed call result
+before its existing `expect`/`CommittedCurrent` assertion; placement D2 records
+bounded phase milestones before and after setup, negative no-owner checks,
+local-owner open, guarded drain and cleanup. The same closed schema is
+revalidated at the direct helper and relay boundaries, and advisory retention
+failure cannot change the original test verdict or result protocol.
+
+### R09 phase diagnostic contract
+
+`run_r09_case` emits the same closed `case_probe` events for its one-permit and
+two-permit variants at six existing boundaries. `begin` is emitted immediately
+before the existing phase work and `complete` only after those existing
+assertions succeed:
+
+- `setup`: before `prepare_rig` through installation of the proxy delay rule.
+- `parked`: child start through the observed GET, enrolment and reader
+  assignment.
+- `bound`: HEAD command through the one- or two-permit assertions.
+- `release`: the existing release notification.
+- `settlement`: the DONE frame, settled counters, forwarded HEAD, reader report
+  and upstream GET assertions.
+- `cleanup`: before graceful stop through `proxy.stop` and `rig.finish`.
+
+The second variant's `r09_two_setup` `begin` replaces the first variant's final
+`r09_one_cleanup` `complete` as the retained last event, because the advisory
+parser retains only the last snapshot per kind. A failure inside a phase leaves
+that phase's `begin` as the last retained event until its assertions complete.
+The full successful sequence is 24 small JSON lines, well within the existing
+16,384-byte observation cap even with other retained events; it adds no service
+request, polling iteration, per-frame event or task. The existing runner owns
+the private observation file and cleanup, and malformed, missing, forbidden,
+oversized or non-writable advisory evidence cannot change the verdict, exact
+four-field `result.json`, exit status, per-case entry or cleanup. The advisory
+helper never fabricates `result.json`; the unchanged parent publication runner
+continues to own the journaled artifact directory and result protocol.
+
+The native test
+`host::tests_real::r09_probe_phase_events_are_closed_and_survive_failure`
+exercises the exact emission seam in an isolated child process with a private
+mode-0600 observation file. The negative child completes the one-call sequence
+and the two-call `bound` milestone, then fails deliberately with a fixed safe
+sentinel before `two_release`; its parent requires exit 101, the exact ordered
+closed events, `r09_two_bound complete` as the last phase, no later phase, no
+sentinel in the observation file and cleanup of the private file and directory.
+The positive control emits both complete sequences with exit 0. These controls
+prove the producer and validator only; a synthetic diagnostic cannot establish
+the cause of the historical R09 failure below.
+
+### Causal limits
+
+The historical D05-G2 R05 failure cause was not established from the available
+evidence, and the shared panic location and total Cargo duration did not prove
+which phase stalled or whether the 45-second aggregate limit was reached. One
+unchanged-candidate `bash tests/distributed/run-publication.sh --host-smoke`
+diagnostic passed all eight host-smoke cases including R05 and both R05 retry
+controls; that is non-reproduction for that single run only and does not
+explain or discharge the historical failure. The deterministic paused-time
+negative control proves that the old 45-second aggregate wait rejects a valid
+100-cycle stream delivered over 100 seconds; it is not evidence that the
+historical failure took that path.
+
+### Retained F2 failure classifications
+
+Before review, one default-feature all-targets coding run retained six separate
+`authority_rpc_native` failures and one full publication run retained one real
+placement failure. These identities and observations remain distinct:
+
+- `authority_rpc_native_t1_mtls_authentication_revocation_and_fresh_channel`:
+the second publish's `CommittedCurrent` assertion failed at line 1496; the actual
+returned outcome was not retained. Classification: UNKNOWN historical failure.
+- `authority_rpc_native_t3_roundtrip_reply_validation_and_message_limit`: the
+second publish's `CommittedCurrent` assertion failed at line 1765; the actual
+returned outcome was not retained. Classification: UNKNOWN historical failure.
+- `authority_rpc_native_t4_bounds_cancellation_and_channel_reuse`: joining a
+released held entry call exceeded its finite join watchdog at line 2349
+(`Elapsed(())`). Classification: UNKNOWN historical failure.
+- `authority_rpc_native_t5_revocation_takeover_and_historical_boundary`: the
+second publish's `CommittedCurrent` assertion failed at line 2941; the actual
+returned outcome was not retained. Classification: UNKNOWN historical failure.
+- `authority_rpc_native_t6_post_inner_verification_failure_negative_and_positive_controls`:
+the positive-control hold observed `inner_current = 0` rather than the expected
+increment to 1 at line 3840. Classification: UNKNOWN historical failure.
+- `authority_rpc_native_t9_raw_server_envelope_and_capability_matrix`: the valid
+raw capability-3 publish returned tonic `Cancelled` with transport
+`TimeoutExpired` at line 4281. Classification: UNKNOWN historical failure.
+- `local::reader_real::placement_real_d2_guarded_drain_uses_real_owner_and_authority`:
+the full publication runner recorded exit 101, `CASE_COMMAND_UNKNOWN`,
+`EXIT_101`, sanitized diagnostics `kind=panic`, `process=unknown` with no
+location, and elapsed 5 s. Classification: UNKNOWN historical failure.
+- `local::writer_real::writer_real_r04_parked_get_gate_change_discards_and_cleans`:
+a first final-candidate publication run failed at the shared initial
+`publish_generation` call's `CommittedCurrent` assertion in
+`tests/support/writer_real.rs:1089`; the actual returned outcome or call-error
+category was not retained. A later writer-only subset and complete publication
+run passed for their own runs without establishing the failed run's cause.
+Classification: UNKNOWN historical failure.
+- `host::tests_real::host_real_r09_live_in_flight_bound_and_recovery`: a first
+final-candidate publication run recorded exit 101, delegated outcome `UNKNOWN`,
+reason `CASE_COMMAND_UNKNOWN`, elapsed 5 s, and sanitized diagnostics
+`failure {kind: panic, process: unknown}` with no source location.
+Classification: UNKNOWN historical failure. A later bounded
+`bash tests/distributed/run-publication.sh --host-smoke` diagnostic passed that
+case, and the complete final publication rerun passed for its own run; those
+later runs do not establish the failed run's cause.
+
+For every authority identity the retained observation is the failed assertion
+outcome (T1/T3/T5 second publication, T4 held-call join expiry, T6
+`inner_current` mismatch, T9 typed `Cancelled`/`TimeoutExpired`), while the
+exact returned publication category or discriminating phase/counter detail
+for those historical runs remains missing. For placement D2 the retained
+observation is a location-free `CASE_COMMAND_UNKNOWN` panic, so its last
+completed phase remains missing. For writer R04 the retained observation is
+the shared assertion's exit 101, so its typed publish outcome or call-error
+category remains missing. For host R09 the retained observation is the
+location-free `CASE_COMMAND_UNKNOWN` panic and 5 s exit 101, so its failing
+phase and cause remain missing. No new authorized diagnostic rerun on this
+candidate has reproduced any of these historical failures; the closed
+`case_probe` observations above make a future repeat report its phase/outcome
+without assigning a cause to the earlier failures.
+
+Each of these later had a passing run, and on the unchanged reviewed head
+`50481925109973fbdc4d1257bc67e636de1daec6` one diagnostic invocation of
+the exact default-feature all-targets command passed in 26 s (including all six
+authority identities), followed sequentially by one full publication-runner
+invocation that passed in 1690 s with the placement case reported `ok`. Those
+later passes are non-reproduction for their own runs only: they do not establish
+whether the retained failures were scheduling pressure, harness behavior, test
+defects or production behavior. No in-scope test defect was demonstrated for F2,
+and no production or runner repair is implied; the retained failures remain
+unresolved for maintainer disposition and are not classified as flaky,
+pre-existing, fixed or environmental.
+
+### Retained native-suite listener rebind observation
+
+An independent VERIFY coverage run (`cargo llvm-cov --locked -p
+quervant-distributed --all-targets --all-features --no-cfg-coverage
+--fail-under-lines 85`) exited 101 during native test execution before a
+coverage result was emitted: 1,288 passed, one failed and 109 ignored. The
+failing case was
+`host::tests_real::integration_i::listener_support_stop_propagates_panics_and_reaps_delayed_tasks`.
+Its scripted relay-child and listener-accept panics were expected injections;
+the decisive failure was `AddrInUse` (os error 98) when rebinding the aborted
+refusing-listener port at `integration_i.rs:1793`. The available assertion does
+not identify which socket held that port. The other consumers of the same
+fixtures are the real integration cases at lines 2867 and 4569. Classification:
+UNKNOWN historical failure. One unchanged-candidate exact-case diagnostic run
+(`timeout --signal=TERM --kill-after=5s 360s cargo test --locked -p
+quervant-distributed --all-features --lib
+host::tests_real::integration_i::listener_support_stop_propagates_panics_and_reaps_delayed_tasks
+-- --exact`) executed one test and passed (1 passed, 0 failed, 0.11 s, exit 0).
+That is non-reproduction for that single run only; it does not identify the
+occupying socket or assign a fixture, port-collision, `TIME_WAIT`, environmental
+or flaky cause, so the VERIFY failure remains UNKNOWN. The fixture ownership,
+stop/reap contracts, live-port refusal and post-stop port-reuse assertions are
+unchanged, and no fix is claimed for an unproved cause.
+
+### Retained historical failure reconciliation
+
+Every retained failure below remains a separate historical observation. Later
+passing runs establish only their own executions; they do not reconstruct the
+missing original outcome, phase or socket owner, and no identity is labelled
+flaky, pre-existing, environmental or fixed. The R09 phase producer and the
+other closed `case_probe` producers can report a future repeat, but they cannot
+retroactively assign a cause to an earlier run.
+
+| Retained identity | Original failed assertion or typed result | Evidence absent from the original run | What later runs establish | Status and required independent observation on a future repeat |
+|---|---|---|---|---|
+| Authority T1 (line 1496) | Second publish's `CommittedCurrent` assertion failed. | Typed `PublicationCallResult` outcome and independent effect/non-effect proof for that attempt. | Later default-feature all-targets and complete publication runs, and VERIFY attempt 18, passed for their own runs. | Cause UNKNOWN. A repeat requires the closed `authority_t1_second_publish` category plus root-observed `CURRENT`/intent state showing whether any second write or revision occurred. |
+| Authority T3 (line 1765) | Second publish's `CommittedCurrent` assertion failed. | Typed publication outcome or call-error category and independent pointer-effect proof. | Same later passes as T1; they do not identify this original outcome. | Cause UNKNOWN. A repeat requires the closed `authority_t3_second_publish` category and independent root/authority state. |
+| Authority T4 (line 2349) | Released held-entry call join exceeded its finite watchdog with `Elapsed(())`. | Held-call/join phase, cancellation and acknowledgment state, and independent request-completion evidence. | Later all-targets and publication runs passed their own T4 executions. | Cause UNKNOWN. A repeat requires the exact join/hold phase, typed held-call outcome and independent server request or acknowledgment observation. |
+| Authority T5 (line 2941) | Second publish's `CommittedCurrent` assertion failed. | Typed publication outcome or call-error category and independent effect/non-effect proof. | Later all-targets, complete publication and VERIFY attempt 18 passed for their own runs. | Cause UNKNOWN. A repeat requires the closed `authority_t5_second_publish` category plus independent root/authority state. |
+| Authority T6 (line 3840) | Positive-control hold observed `inner_current = 0` instead of incrementing to 1. | Ordered inner-verification observations, timing/phase, and independent raw etcd state for that positive control. | Later all-targets and publication runs passed their own T6 executions. | Cause UNKNOWN. A repeat requires the exact phase and ordered inner-current observations plus independent etcd/quarantine state. |
+| Authority T9 (line 4281) | Valid raw capability-3 publish returned tonic `Cancelled` with transport `TimeoutExpired`. | Server-side receipt/status or completion evidence distinguishing server cancellation from client deadline. | Later all-targets and publication runs passed their own T9 executions. | Cause UNKNOWN. A repeat requires the closed call-error category plus independent server receipt/completion or raw transcript evidence. |
+| Placement D2 | Publication runner recorded exit 101, `CASE_COMMAND_UNKNOWN`, `EXIT_101`, panic with `process=unknown`, no location, elapsed 5 s. | Last completed placement phase, exact guarded outcome and root effect/non-effect detail. | A later full publication run reported placement `ok`, and VERIFY attempt 18 passed its own roster. | Cause UNKNOWN; the single location-free panic cannot be assigned to a phase. A repeat requires the retained `case_probe` phase and exact failing assertion/typed guarded outcome with independent desired/pointer/charge/probe state. |
+| Writer R04 (`tests/support/writer_real.rs:1089`) | Shared initial `publish_generation` call failed its `CommittedCurrent` assertion. | Typed publish result or call-error category and independent provider/root effect. | Later writer subset, full publication and VERIFY attempt 18 passed for their own runs. | Cause UNKNOWN. A repeat requires the `writer_publish` closed category before the assertion plus independent root/provider state. |
+| Host R09 | Publication runner recorded exit 101, delegated `UNKNOWN`, `CASE_COMMAND_UNKNOWN`, elapsed 5 s, panic with `process=unknown`, no location. | Which of the one-call/two-call milestones failed, the assertion outcome and fixture effects. | One bounded `--host-smoke` diagnostic and later complete publication/VERIFY runs passed for their own runs. | Cause UNKNOWN. A future repeat requires the last retained `r09_one_*` or `r09_two_*` phase, the failing assertion location and independent child/provider/cleanup effect evidence. A phase marker alone is not causal proof. |
+| Listener CHECK-2 (`integration_i.rs:1793`) | `AddrInUse` (os error 98) rebinding the aborted refusing-listener port after stop/reap. | Which socket held the port and its owner/lifecycle state. | One unchanged exact-case diagnostic passed in 0.11 s; later VERIFY attempt 18 coverage passed its own run. | Cause UNKNOWN. A repeat requires an independent socket-owner observation and fixture/task lifecycle evidence; without one the fixture-ownership decision remains with A0-F/maintainer. |
+| Historical D05-G2 R05 | Shared panic location and total Cargo duration only. | Which R05 phase stalled and whether the old 45-second aggregate wait expired. | One `--host-smoke` diagnostic passed R05 and both retry controls; deterministic paused time proves the old aggregate limit rejects 100 cycles delivered over 100 s. | Cause UNKNOWN, treated separately from the F2 identities. A repeat requires the closed `sync_wait` reason/invariant/counters or exact stalled child-phase observation; a shared panic site is insufficient. |
+
+No new authorized diagnostic run repeats the exhausted authority, placement,
+writer, R09 or listener probes to seek a pass, and no historical failure is
+presented as causally closed by green local or hosted checks. Every mandatory
+local roadmap check still runs on the final candidate; hosted `FULL` and the
+unknown-cause identities require independent VERIFY and maintainer disposition
+where stated.

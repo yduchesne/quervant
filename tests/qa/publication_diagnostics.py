@@ -73,6 +73,48 @@ SCHEMAS = {
     },
     "child": {"command": ("STAT", "HOSTOBS", "STATUS"),
               "issue": ("send_failed", "missing_reply", "invalid_reply")},
+    "sync_wait": {
+        "phase": ("stable",),
+        "reason": ("inactivity", "overall_expiry", "duplicate_or_regression",
+                   "malformed_frame", "oversized_frame", "unknown_qv_frame",
+                   "closed_stream", "read_error", "frame_cap", "invariant"),
+        "invariant": ("none", "cycle_overflow", "records", "tasks_started",
+                      "queued", "unsettled_tasks", "pins", "reader_core_opens",
+                      "writer_core_opens", "authority_channels", "peak_reader_slots",
+                      "peak_writer_slots", "peak_materialization_slots",
+                      "control_physical_dials", "control_view_attempts",
+                      "control_view_completions", "reconcile_attempts",
+                      "reconcile_completions", "reader_qpub_reads", "writer_qpub_reads"),
+        **counters("target_cycles baseline_cycles last_valid_present last_cycles "
+                   "last_records last_tasks_started last_queued last_unsettled_tasks "
+                   "last_pins last_reader_core_opens last_writer_core_opens "
+                   "last_reader_qpub_reads last_writer_qpub_reads last_authority_channels "
+                   "last_control_view_attempts last_control_view_completions "
+                   "last_control_connect_attempts last_control_physical_dials "
+                   "last_reconcile_attempts last_reconcile_completions "
+                   "last_peak_reader_slots last_peak_writer_slots "
+                   "last_peak_materialization_slots frames elapsed_ms idle_ms"),
+    },
+    "case_probe": {
+        "phase": ("authority_t1_second_publish", "authority_t3_second_publish",
+                  "authority_t5_second_publish", "writer_publish", "placement_setup",
+                  "placement_negative", "placement_local_open",
+                  "placement_guarded_drain", "placement_cleanup",
+                  "r09_one_setup", "r09_one_parked", "r09_one_bound",
+                  "r09_one_release", "r09_one_settlement", "r09_one_cleanup",
+                  "r09_two_setup", "r09_two_parked", "r09_two_bound",
+                  "r09_two_release", "r09_two_settlement", "r09_two_cleanup"),
+        "outcome": ("begin", "complete", "committed_current", "committed_historical",
+                    "conflict", "rejected", "outcome_unknown", "cancelled",
+                    "failed_not_authorized", "failed_not_admitted", "failed_candidate",
+                    "failed_metadata", "failed_deadline", "failed_unavailable",
+                    "failed_outcome_unknown", "unknown_result",
+                    "call_error_local_validation", "call_error_remote",
+                    "call_error_transport_connect", "call_error_transport_tls_or_connect",
+                    "call_error_transport_status", "call_error_transport_deadline",
+                    "call_error_transport_closed", "call_error_protocol_reply",
+                    "call_error_protocol_transcript"),
+    },
 }
 RESOURCE_FIELDS = ("tmp_free_mib", "tmp_free_inodes", "repo_free_mib", "mem_available_mib")
 
@@ -95,6 +137,9 @@ def check_event(kind, fields):
         if kind == "lease" and type(value) is int and value == -1:
             continue  # etcd reports -1 for an expired lease.
         if name == "control_bytes" and value is None:
+            continue
+        if kind == "sync_wait" and name == "last_valid_present":
+            require(type(value) is int and value in (0, 1))
             continue
         require(number(value) if allowed is int else value in allowed)
 

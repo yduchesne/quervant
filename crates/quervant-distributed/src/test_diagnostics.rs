@@ -112,3 +112,72 @@ fn prepare_observation_discards_keys_and_io_messages() {
         })
     );
 }
+
+/// Record one closed test-phase/outcome observation for a future failure.
+pub(crate) fn case_probe(phase: &'static str, outcome: &'static str) {
+    record(json!({
+        "kind": "case_probe",
+        "phase": phase,
+        "outcome": outcome,
+    }));
+}
+
+/// Closed category for one typed publication call result.
+pub(crate) fn publication_call_category(
+    result: &crate::service::application::PublicationCallResult,
+) -> &'static str {
+    use crate::service::application::PublicationCallResult as Result;
+    match result {
+        Result::Completed(outcome) => reconcile_outcome_category(outcome),
+        Result::Failed(error) => publish_error_category(error),
+        Result::Cancelled => "cancelled",
+    }
+}
+
+/// Closed category for one reconciliation outcome.
+pub(crate) fn reconcile_outcome_category(
+    outcome: &crate::publication::ReconcileOutcome,
+) -> &'static str {
+    use crate::publication::ReconcileOutcome as Outcome;
+    match outcome {
+        Outcome::CommittedCurrent => "committed_current",
+        Outcome::CommittedHistorical => "committed_historical",
+        Outcome::Conflict { .. } => "conflict",
+        Outcome::Rejected => "rejected",
+        Outcome::OutcomeUnknown => "outcome_unknown",
+    }
+}
+
+/// Closed category for one publication failure.
+pub(crate) fn publish_error_category(error: &crate::publication::PublishError) -> &'static str {
+    use crate::publication::PublishError as Error;
+    match error {
+        Error::NotAuthorized(_) => "failed_not_authorized",
+        Error::NotAdmitted(_) => "failed_not_admitted",
+        Error::Candidate(_) => "failed_candidate",
+        Error::Metadata(_) => "failed_metadata",
+        Error::Deadline => "failed_deadline",
+        Error::Unavailable => "failed_unavailable",
+        Error::OutcomeUnknown => "failed_outcome_unknown",
+    }
+}
+
+/// Closed category for one RPC client call error without formatting content.
+pub(crate) fn call_error_category(error: &crate::rpc::client::CallError) -> &'static str {
+    use crate::rpc::client::{CallError as Error, ProtocolViolation, TransportFailure};
+    match error {
+        Error::LocalValidation(_) => "call_error_local_validation",
+        Error::Remote(_) => "call_error_remote",
+        Error::Transport(failure) => match failure {
+            TransportFailure::Connect => "call_error_transport_connect",
+            TransportFailure::TlsOrConnect => "call_error_transport_tls_or_connect",
+            TransportFailure::Status(_) => "call_error_transport_status",
+            TransportFailure::Deadline => "call_error_transport_deadline",
+            TransportFailure::Closed => "call_error_transport_closed",
+        },
+        Error::ProtocolViolation(violation) => match violation {
+            ProtocolViolation::Reply => "call_error_protocol_reply",
+            ProtocolViolation::Transcript => "call_error_protocol_transcript",
+        },
+    }
+}

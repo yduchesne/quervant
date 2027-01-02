@@ -1525,6 +1525,20 @@ class SyntheticRunnerProtocolTests(unittest.TestCase):
             "control::tests::publication_g2_real::active_real_publication_recovery_barrier": [
                 dict(kind="prepare", document="beta", cause="io", operation="write", io="timeout"),
             ],
+            "host::tests_real::host_real_r05_stable_cycles_and_coordinator_disconnection": [
+                dict(kind="sync_wait", phase="stable", reason="invariant", invariant="records",
+                     target_cycles=110, baseline_cycles=10, last_valid_present=1, last_cycles=42,
+                     last_records=2, last_tasks_started=6, last_queued=0,
+                     last_unsettled_tasks=0, last_pins=0, last_reader_core_opens=1,
+                     last_writer_core_opens=1, last_reader_qpub_reads=42,
+                     last_writer_qpub_reads=42, last_authority_channels=1,
+                     last_control_view_attempts=42, last_control_view_completions=42,
+                     last_control_connect_attempts=42, last_control_physical_dials=2,
+                     last_reconcile_attempts=42, last_reconcile_completions=42,
+                     last_peak_reader_slots=1, last_peak_writer_slots=2,
+                     last_peak_materialization_slots=3, frames=42, elapsed_ms=8000,
+                     idle_ms=8000),
+            ],
         }
         for case, events in snapshots.items():
             with self.subTest(case=case), tempfile.TemporaryDirectory() as raw:
@@ -1615,6 +1629,292 @@ class SyntheticRunnerProtocolTests(unittest.TestCase):
             self.assertNotEqual(relay().returncode, 0)
             self.assertEqual(json.loads(destination.read_text()), report)
 
+    def test_sync_wait_diagnostics_closed_schema_missing_and_preservation(self):
+        helper = HELPER.with_name("publication_diagnostics.py")
+        case = "host::tests_real::host_real_r05_stable_cycles_and_coordinator_disconnection"
+        valid = dict(
+            kind="sync_wait", phase="stable", reason="inactivity", invariant="none",
+            target_cycles=110, baseline_cycles=10, last_valid_present=1, last_cycles=42,
+            last_records=2, last_tasks_started=6, last_queued=0,
+            last_unsettled_tasks=0, last_pins=0, last_reader_core_opens=1,
+            last_writer_core_opens=1, last_reader_qpub_reads=42,
+            last_writer_qpub_reads=42, last_authority_channels=1,
+            last_control_view_attempts=42, last_control_view_completions=42,
+            last_control_connect_attempts=42, last_control_physical_dials=2,
+            last_reconcile_attempts=42, last_reconcile_completions=42,
+            last_peak_reader_slots=1, last_peak_writer_slots=2,
+            last_peak_materialization_slots=3, frames=42, elapsed_ms=8000,
+            idle_ms=8000,
+        )
+        expected_event = {key: value for key, value in valid.items() if key != "kind"}
+
+        def run_case(source: Path, destination: Path, with_case: bool):
+            args = [sys.executable, str(helper), "--dir", str(source),
+                    "--destination", str(destination)]
+            if with_case:
+                args += ["--case", case, "--elapsed", "45", "--status", "101"]
+            return subprocess.run(args, capture_output=True, text=True, timeout=10)
+
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            source = private_dir(base, "source")
+            observations = source / "observations.jsonl"
+            observations.write_text(json.dumps(valid) + "\n")
+            observations.chmod(0o600)
+            direct = private_dir(base, "direct")
+            result = run_case(source, direct, True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            report = json.loads((direct / "diagnostics.json").read_text())
+            self.assertEqual(report["case"], case)
+            self.assertEqual(report["observations"]["sync_wait"], expected_event)
+            self.assertIn("inactivity", result.stderr)
+
+            # An existing destination is preserved and never replaced.
+            preserved = private_dir(base, "preserved")
+            sentinel = b'{"version":1,"case":"sentinel","elapsed_s":0,"exit_code":1,"resources":{},"observations":{}}\n'
+            (preserved / "diagnostics.json").write_bytes(sentinel)
+            (preserved / "diagnostics.json").chmod(0o600)
+            again = run_case(source, preserved, True)
+            self.assertNotEqual(again.returncode, 0)
+            self.assertEqual((preserved / "diagnostics.json").read_bytes(), sentinel)
+
+            # Empty observations remain a valid advisory report with no fabricated event.
+            empty_source = private_dir(base, "empty-source")
+            (empty_source / "observations.jsonl").touch(mode=0o600)
+            empty_dest = private_dir(base, "empty-dest")
+            empty = run_case(empty_source, empty_dest, True)
+            self.assertEqual(empty.returncode, 0, empty.stderr)
+            self.assertNotIn("sync_wait", json.loads((empty_dest / "diagnostics.json").read_text())["observations"])
+
+            # Absent evidence fails closed without fabricating a report.
+            absent_source = private_dir(base, "absent-source")
+            absent_dest = private_dir(base, "absent-dest")
+            absent = run_case(absent_source, absent_dest, True)
+            self.assertNotEqual(absent.returncode, 0)
+            self.assertFalse((absent_dest / "diagnostics.json").exists())
+
+            # Malformed, malicious, wrong-type, out-of-range and oversized inputs fail closed.
+            secret = "RAW-FRAME-SECRET"
+            invalid_events = [
+                dict(valid, reason=secret),
+                dict(valid, invariant=secret),
+                dict(valid, phase="private-detail"),
+                dict(valid, reason="inactivity", frame=secret),
+                {key: value for key, value in valid.items() if key != "idle_ms"},
+                dict(valid, elapsed_ms=True),
+                dict(valid, idle_ms=-1),
+                dict(valid, target_cycles=2**63),
+                dict(valid, last_valid_present=2),
+                dict(valid, last_records="2"),
+            ]
+            for index, event in enumerate(invalid_events):
+                with self.subTest(index=index):
+                    bad_source = private_dir(base, f"bad-{index}")
+                    bad_file = bad_source / "observations.jsonl"
+                    bad_file.write_text(json.dumps(event) + "\n")
+                    bad_file.chmod(0o600)
+                    bad_dest = private_dir(base, f"bad-dest-{index}")
+                    bad = run_case(bad_source, bad_dest, True)
+                    self.assertNotEqual(bad.returncode, 0)
+                    self.assertNotIn(secret, bad.stdout + bad.stderr)
+                    self.assertFalse((bad_dest / "diagnostics.json").exists())
+
+            oversized_source = private_dir(base, "oversized-source")
+            oversized_file = oversized_source / "observations.jsonl"
+            oversized_file.write_text(json.dumps(valid) + "\n" + "x" * 16384)
+            oversized_file.chmod(0o600)
+            oversized_dest = private_dir(base, "oversized-dest")
+            oversized = run_case(oversized_source, oversized_dest, True)
+            self.assertNotEqual(oversized.returncode, 0)
+            self.assertFalse((oversized_dest / "diagnostics.json").exists())
+
+            # Relay revalidates sync_wait observations and preserves prior output.
+            child = private_dir(base, "child")
+            parent = private_dir(base, "parent")
+            cases = child / "cases.json"
+            cases.write_text(json.dumps({"version": 1, "cases": [{
+                "id": case, "status": "FAIL", "error_code": "EXIT_101",
+                "source": "tests/rustfs/run-d04.sh", "context": "host",
+            }]}))
+            cases.chmod(0o600)
+            relayed = dict(version=1, case=case, elapsed_s=31, exit_code=101,
+                           resources={}, observations={"sync_wait": expected_event})
+            child_report = child / "diagnostics.json"
+            child_report.write_text(json.dumps(relayed))
+            child_report.chmod(0o600)
+            first = run_case(child, parent, False)
+            self.assertEqual(first.returncode, 0, first.stderr)
+            self.assertEqual(json.loads((parent / "diagnostics.json").read_text()), relayed)
+            child_report.write_text(json.dumps(dict(
+                relayed,
+                observations={"sync_wait": dict(expected_event, reason=secret)},
+            )))
+            child_report.chmod(0o600)
+            second = run_case(child, parent, False)
+            self.assertNotEqual(second.returncode, 0)
+            self.assertNotIn(secret, second.stdout + second.stderr)
+            self.assertEqual(json.loads((parent / "diagnostics.json").read_text()), relayed)
+
+    def test_case_probe_diagnostics_closed_schema_missing_and_preservation(self):
+        helper = HELPER.with_name("publication_diagnostics.py")
+        case = "local::writer_real::writer_real_r04_parked_get_gate_change_discards_and_cleans"
+        valid_events = [
+            dict(kind="case_probe", phase="authority_t1_second_publish",
+                 outcome="committed_current"),
+            dict(kind="case_probe", phase="authority_t3_second_publish",
+                 outcome="failed_deadline"),
+            dict(kind="case_probe", phase="authority_t5_second_publish",
+                 outcome="call_error_transport_deadline"),
+            dict(kind="case_probe", phase="writer_publish",
+                 outcome="failed_deadline"),
+            dict(kind="case_probe", phase="placement_setup", outcome="begin"),
+            dict(kind="case_probe", phase="placement_negative", outcome="complete"),
+            dict(kind="case_probe", phase="placement_local_open", outcome="complete"),
+            dict(kind="case_probe", phase="placement_guarded_drain", outcome="complete"),
+            dict(kind="case_probe", phase="placement_cleanup", outcome="complete"),
+        ]
+        r09_phases = (
+            "r09_one_setup", "r09_one_parked", "r09_one_bound",
+            "r09_one_release", "r09_one_settlement", "r09_one_cleanup",
+            "r09_two_setup", "r09_two_parked", "r09_two_bound",
+            "r09_two_release", "r09_two_settlement", "r09_two_cleanup",
+        )
+        valid_events += [
+            dict(kind="case_probe", phase=phase, outcome=outcome)
+            for phase in r09_phases
+            for outcome in ("begin", "complete")
+        ]
+
+        def run_case(source: Path, destination: Path, with_case: bool):
+            args = [sys.executable, str(helper), "--dir", str(source),
+                    "--destination", str(destination)]
+            if with_case:
+                args += ["--case", case, "--elapsed", "7", "--status", "101"]
+            return subprocess.run(args, capture_output=True, text=True, timeout=10)
+
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            source = private_dir(base, "source")
+            observations = source / "observations.jsonl"
+            observations.touch(mode=0o600)
+            for index, event in enumerate(valid_events):
+                with self.subTest(event=event):
+                    observations.write_text(json.dumps(event) + "\n")
+                    observations.chmod(0o600)
+                    destination = private_dir(base, f"allowed-{index}")
+                    result = run_case(source, destination, True)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertFalse(result.stdout)
+                    path = destination / "diagnostics.json"
+                    self.assertTrue(path.exists())
+                    st = os.lstat(path)
+                    self.assertTrue(stat.S_ISREG(st.st_mode))
+                    self.assertEqual(st.st_nlink, 1)
+                    self.assertEqual(st.st_mode & 0o777, 0o600)
+                    self.assertLessEqual(st.st_size, 16384)
+                    report = json.loads(path.read_text())
+                    self.assertEqual(report["case"], case)
+                    self.assertEqual(report["exit_code"], 101)
+                    self.assertEqual(
+                        report["observations"]["case_probe"],
+                        {key: value for key, value in event.items() if key != "kind"},
+                    )
+                    self.assertFalse((destination / "result.json").exists())
+                    self.assertFalse((source / "result.json").exists())
+
+            # An existing destination is preserved and never replaced by the
+            # advisory helper.
+            preserved = private_dir(base, "preserved")
+            sentinel = b'{\"version\":1,\"case\":\"sentinel\",\"elapsed_s\":0,\"exit_code\":1,\"resources\":{},\"observations\":{}}\n'
+            (preserved / "diagnostics.json").write_bytes(sentinel)
+            (preserved / "diagnostics.json").chmod(0o600)
+            again = run_case(source, preserved, True)
+            self.assertNotEqual(again.returncode, 0)
+            self.assertEqual((preserved / "diagnostics.json").read_bytes(), sentinel)
+
+            # Absent observations fail closed without fabricating a report or
+            # touching result.json.
+            absent_source = private_dir(base, "absent-source")
+            absent_dest = private_dir(base, "absent-dest")
+            absent = run_case(absent_source, absent_dest, True)
+            self.assertNotEqual(absent.returncode, 0)
+            self.assertFalse((absent_dest / "diagnostics.json").exists())
+            self.assertFalse((absent_dest / "result.json").exists())
+
+            # Forbidden, malformed, wrong-type, extra-field and missing-field
+            # case_probe observations fail closed and never echo markers.
+            secret = "CASE-PROBE-FORBIDDEN-MARKER"
+            valid = valid_events[0]
+            invalid_events = [
+                dict(valid, phase=secret),
+                dict(valid, outcome=secret),
+                dict(valid, outcome="private-detail"),
+                dict(valid, outcome="call_error_private_detail"),
+                dict(valid, phase=secret, outcome="complete"),
+                dict(valid, extra=secret),
+                {key: value for key, value in valid.items() if key != "outcome"},
+                {key: value for key, value in valid.items() if key != "phase"},
+                {key: value for key, value in valid.items() if key != "kind"},
+                dict(valid, phase=["writer_publish"]),
+                dict(valid, outcome=1),
+                [valid],
+            ]
+            for index, event in enumerate(invalid_events):
+                with self.subTest(invalid=index):
+                    bad_source = private_dir(base, f"bad-{index}")
+                    bad_file = bad_source / "observations.jsonl"
+                    bad_file.write_text(json.dumps(event) + "\n")
+                    bad_file.chmod(0o600)
+                    bad_dest = private_dir(base, f"bad-dest-{index}")
+                    bad = run_case(bad_source, bad_dest, True)
+                    self.assertNotEqual(bad.returncode, 0)
+                    self.assertNotIn(secret, bad.stdout + bad.stderr)
+                    self.assertFalse((bad_dest / "diagnostics.json").exists())
+                    self.assertFalse((bad_dest / "result.json").exists())
+
+            oversized_source = private_dir(base, "oversized-source")
+            oversized_file = oversized_source / "observations.jsonl"
+            oversized_file.write_text(json.dumps(valid_events[0]) + "\n" + "x" * 16384)
+            oversized_file.chmod(0o600)
+            oversized_dest = private_dir(base, "oversized-dest")
+            oversized = run_case(oversized_source, oversized_dest, True)
+            self.assertNotEqual(oversized.returncode, 0)
+            self.assertFalse((oversized_dest / "diagnostics.json").exists())
+            self.assertFalse((oversized_dest / "result.json").exists())
+
+            # Relay revalidates case_probe observations and preserves earlier
+            # parent evidence on a later invalid child report.
+            child = private_dir(base, "child")
+            parent = private_dir(base, "parent")
+            cases = child / "cases.json"
+            cases.write_text(json.dumps({"version": 1, "cases": [{
+                "id": case, "status": "FAIL", "error_code": "EXIT_101",
+                "source": "tests/rustfs/run-d04.sh", "context": "writer",
+            }]}))
+            cases.chmod(0o600)
+            event = dict(kind="case_probe", phase="r09_two_bound",
+                         outcome="complete")
+            expected_event = {key: value for key, value in event.items() if key != "kind"}
+            relayed = dict(version=1, case=case, elapsed_s=7, exit_code=101,
+                           resources={}, observations={"case_probe": expected_event})
+            child_report = child / "diagnostics.json"
+            child_report.write_text(json.dumps(relayed))
+            child_report.chmod(0o600)
+            first = run_case(child, parent, False)
+            self.assertEqual(first.returncode, 0, first.stderr)
+            self.assertEqual(json.loads((parent / "diagnostics.json").read_text()), relayed)
+            self.assertEqual((parent / "diagnostics.json").stat().st_mode & 0o777, 0o600)
+            self.assertFalse((parent / "result.json").exists())
+            child_report.write_text(json.dumps(dict(
+                relayed,
+                observations={"case_probe": dict(expected_event, outcome=secret)},
+            )))
+            child_report.chmod(0o600)
+            second = run_case(child, parent, False)
+            self.assertNotEqual(second.returncode, 0)
+            self.assertNotIn(secret, second.stdout + second.stderr)
+            self.assertEqual(json.loads((parent / "diagnostics.json").read_text()), relayed)
+
     def test_exact_failure_retains_private_observations_without_changing_unknown(self):
         with tempfile.TemporaryDirectory() as raw:
             base = Path(raw)
@@ -1656,6 +1956,240 @@ class SyntheticRunnerProtocolTests(unittest.TestCase):
                 self.assertEqual(report["observations"]["bootstrap"],
                                  {k: v for k, v in event.items() if k != "kind"})
                 self.assertIn("tmp_free_mib", report["resources"])
+
+    def test_sync_wait_diagnostics_remain_advisory_for_runner_outcome(self):
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            tmp = private_dir(base, "tmp")
+            env = self.lifecycle_runner_env(base, os.environ.copy())
+            self._install_publication_stubs(base)
+            suffix = "host_real_r05_stable_cycles_and_coordinator_disconnection"
+            event = dict(
+                kind="sync_wait", phase="stable", reason="inactivity", invariant="none",
+                target_cycles=110, baseline_cycles=10, last_valid_present=1, last_cycles=42,
+                last_records=2, last_tasks_started=6, last_queued=0,
+                last_unsettled_tasks=0, last_pins=0, last_reader_core_opens=1,
+                last_writer_core_opens=1, last_reader_qpub_reads=42,
+                last_writer_qpub_reads=42, last_authority_channels=1,
+                last_control_view_attempts=42, last_control_view_completions=42,
+                last_control_connect_attempts=42, last_control_physical_dials=2,
+                last_reconcile_attempts=42, last_reconcile_completions=42,
+                last_peak_reader_slots=1, last_peak_writer_slots=2,
+                last_peak_materialization_slots=3, frames=42, elapsed_ms=8000,
+                idle_ms=8000,
+            )
+            for name, observations, diagnostic_expected, reason in (
+                ("valid", json.dumps(event), True, "inactivity"),
+                ("missing", None, True, None),
+                ("invalid", json.dumps(dict(event, reason="raw-frame-secret")), False, None),
+            ):
+                with self.subTest(name=name):
+                    artifact = private_dir(base, f"run-{name}")
+                    run_env = dict(
+                        env, TMPDIR=str(tmp), QA_EMIT_FAILED_LINE="1",
+                        QA_FAILED_SUFFIX=suffix, QA_FAIL_LIFECYCLE_STATUS="101",
+                        CODEGRINDER_CHECK_ARTIFACT_DIR=str(artifact),
+                    )
+                    if observations is not None:
+                        run_env["QA_OBSERVATIONS"] = observations
+                    result = subprocess.run(
+                        ["bash", str(RUN_PUBLICATION), "--host-smoke"],
+                        cwd=ROOT, env=run_env, capture_output=True, text=True,
+                        timeout=120,
+                    )
+                    self.assertEqual(result.returncode, 101, result.stderr)
+                    assert_result_schema(self, artifact, "UNKNOWN", 101)
+                    self.assertEqual(list(tmp.iterdir()), [])
+                    persisted = result.stdout + result.stderr + "".join(
+                        path.read_text() for path in artifact.iterdir()
+                    )
+                    self.assertNotIn("raw-frame-secret", persisted)
+                    path = artifact / "diagnostics.json"
+                    if not diagnostic_expected:
+                        self.assertFalse(path.exists())
+                        continue
+                    self.assertTrue(path.exists())
+                    report = json.loads(path.read_text())
+                    self.assertTrue(report["case"].endswith(suffix))
+                    self.assertEqual(report["exit_code"], 101)
+                    if reason is None:
+                        self.assertNotIn("sync_wait", report["observations"])
+                    else:
+                        self.assertEqual(report["observations"]["sync_wait"]["reason"], reason)
+                        self.assertIn(reason, result.stderr[-1500:])
+                        self.assertNotIn(reason, result.stdout)
+
+    def test_case_probe_diagnostics_remain_advisory_for_runner_outcome(self):
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            tmp = private_dir(base, "tmp")
+            env = self.lifecycle_runner_env(base, os.environ.copy())
+            self._install_publication_stubs(base)
+            suffix = "host_real_r05_stable_cycles_and_coordinator_disconnection"
+            event = dict(kind="case_probe", phase="placement_setup", outcome="complete")
+            for name, observations, diagnostic_expected, expected_event in (
+                ("valid", json.dumps(event), True, event),
+                ("missing", None, True, None),
+                ("invalid", json.dumps(dict(event, outcome="raw-frame-secret")), False, None),
+            ):
+                with self.subTest(name=name):
+                    artifact = private_dir(base, f"run-{name}")
+                    run_env = dict(
+                        env, TMPDIR=str(tmp), QA_EMIT_FAILED_LINE="1",
+                        QA_FAILED_SUFFIX=suffix, QA_FAIL_LIFECYCLE_STATUS="101",
+                        CODEGRINDER_CHECK_ARTIFACT_DIR=str(artifact),
+                    )
+                    if observations is not None:
+                        run_env["QA_OBSERVATIONS"] = observations
+                    result = subprocess.run(
+                        ["bash", str(RUN_PUBLICATION), "--host-smoke"],
+                        cwd=ROOT, env=run_env, capture_output=True, text=True,
+                        timeout=120,
+                    )
+                    self.assertEqual(result.returncode, 101, result.stderr)
+                    assert_result_schema(self, artifact, "UNKNOWN", 101)
+                    self.assertEqual(list(tmp.iterdir()), [])
+                    cases = json.loads((artifact / "cases.json").read_text())["cases"]
+                    failed = [
+                        case for case in cases
+                        if case["id"].endswith(suffix) and case["status"] == "FAIL"
+                    ]
+                    self.assertEqual(len(failed), 1, cases)
+                    self.assertEqual(failed[0]["error_code"], "EXIT_101")
+                    persisted = result.stdout + result.stderr + "".join(
+                        path.read_text() for path in artifact.iterdir()
+                    )
+                    self.assertNotIn("raw-frame-secret", persisted)
+                    path = artifact / "diagnostics.json"
+                    if not diagnostic_expected:
+                        self.assertFalse(path.exists())
+                        continue
+                    self.assertTrue(path.exists())
+                    self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+                    report = json.loads(path.read_text())
+                    self.assertTrue(report["case"].endswith(suffix))
+                    self.assertEqual(report["exit_code"], 101)
+                    if expected_event is None:
+                        self.assertNotIn("case_probe", report["observations"])
+                    else:
+                        self.assertEqual(
+                            report["observations"]["case_probe"],
+                            {key: value for key, value in expected_event.items() if key != "kind"},
+                        )
+                        self.assertIn("placement_setup", result.stderr[-1500:])
+                        self.assertNotIn("placement_setup", result.stdout)
+
+    def test_r09_case_probe_phases_are_advisory_and_preserve_result(self):
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            tmp = private_dir(base, "tmp")
+            env = self.lifecycle_runner_env(base, os.environ.copy())
+            self._install_publication_stubs(base)
+            suffix = "host_real_r09_live_in_flight_bound_and_recovery"
+            phases = (
+                "r09_one_setup", "r09_one_parked", "r09_one_bound",
+                "r09_one_release", "r09_one_settlement", "r09_one_cleanup",
+                "r09_two_setup", "r09_two_parked", "r09_two_bound",
+                "r09_two_release", "r09_two_settlement", "r09_two_cleanup",
+            )
+
+            def run(artifact_name: str, observations: dict | None, *, preexisting=False):
+                artifact = private_dir(base, artifact_name)
+                sentinel = b'{"sentinel":true}\n'
+                if preexisting:
+                    path = artifact / "diagnostics.json"
+                    path.write_bytes(sentinel)
+                    path.chmod(0o600)
+                run_env = dict(
+                    env, TMPDIR=str(tmp), QA_EMIT_FAILED_LINE="1",
+                    QA_FAILED_SUFFIX=suffix, QA_FAIL_LIFECYCLE_STATUS="101",
+                    CODEGRINDER_CHECK_ARTIFACT_DIR=str(artifact),
+                )
+                if observations is not None:
+                    run_env["QA_OBSERVATIONS"] = json.dumps(observations)
+                result = subprocess.run(
+                    ["bash", str(RUN_PUBLICATION), "--host-smoke"],
+                    cwd=ROOT, env=run_env, capture_output=True, text=True,
+                    timeout=120,
+                )
+                return result, artifact, sentinel
+
+            for phase in phases:
+                event = dict(kind="case_probe", phase=phase, outcome="begin")
+                with self.subTest(phase=phase):
+                    result, artifact, _ = run(f"r09-{phase}", event)
+                    self.assertEqual(result.returncode, 101, result.stderr)
+                    assert_result_schema(self, artifact, "UNKNOWN", 101)
+                    cases = json.loads((artifact / "cases.json").read_text())["cases"]
+                    failed = [
+                        case for case in cases
+                        if case["id"].endswith(suffix) and case["status"] == "FAIL"
+                    ]
+                    self.assertEqual(len(failed), 1, cases)
+                    self.assertEqual(failed[0]["error_code"], "EXIT_101")
+                    child_failed = [
+                        case for case in cases
+                        if case["id"] == "rustfs_child_host-smoke"
+                        and case["status"] == "FAIL"
+                    ]
+                    self.assertEqual(len(child_failed), 1, cases)
+                    self.assertEqual(child_failed[0]["error_code"], "CHILD_EXIT_101")
+                    path = artifact / "diagnostics.json"
+                    self.assertTrue(path.exists())
+                    self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+                    report = json.loads(path.read_text())
+                    self.assertTrue(report["case"].endswith(suffix))
+                    self.assertEqual(report["exit_code"], 101)
+                    self.assertEqual(
+                        report["observations"]["case_probe"],
+                        {"phase": phase, "outcome": "begin"},
+                    )
+                    self.assertIn(phase, result.stderr[-1500:])
+                    self.assertNotIn(phase, result.stdout)
+                    self.assertEqual(list(tmp.iterdir()), [])
+
+            # Missing observations remain advisory with no fabricated phase.
+            missing_result, missing_artifact, _ = run("r09-missing", None)
+            self.assertEqual(missing_result.returncode, 101, missing_result.stderr)
+            assert_result_schema(self, missing_artifact, "UNKNOWN", 101)
+            missing_report = json.loads(
+                (missing_artifact / "diagnostics.json").read_text()
+            )
+            self.assertNotIn("case_probe", missing_report["observations"])
+            self.assertEqual(list(tmp.iterdir()), [])
+
+            # Forbidden, malformed and oversized advisory evidence fail closed
+            # without changing the runner verdict, exit or cleanup.
+            secret = "R09-ADVISORY-SECRET"
+            for name, observations in (
+                ("forbidden", {"kind": "case_probe", "phase": secret, "outcome": "begin"}),
+                ("malformed", {"kind": "case_probe", "phase": "r09_one_setup",
+                               "outcome": secret}),
+                ("oversized", {"kind": "case_probe", "phase": "r09_one_setup",
+                               "outcome": "begin", "padding": "x" * 16384}),
+            ):
+                with self.subTest(evidence=name):
+                    result, artifact, _ = run(f"r09-{name}", observations)
+                    self.assertEqual(result.returncode, 101, result.stderr)
+                    assert_result_schema(self, artifact, "UNKNOWN", 101)
+                    self.assertFalse((artifact / "diagnostics.json").exists())
+                    persisted = result.stdout + result.stderr + "".join(
+                        path.read_text() for path in artifact.iterdir()
+                    )
+                    self.assertNotIn(secret, persisted)
+                    self.assertEqual(list(tmp.iterdir()), [])
+
+            # A pre-existing destination is preserved while the runner verdict
+            # and independent per-case result remain exact.
+            event = {"kind": "case_probe", "phase": "r09_two_bound",
+                     "outcome": "complete"}
+            pre_result, pre_artifact, sentinel = run(
+                "r09-preexisting", event, preexisting=True
+            )
+            self.assertEqual(pre_result.returncode, 101, pre_result.stderr)
+            assert_result_schema(self, pre_artifact, "UNKNOWN", 101)
+            self.assertEqual((pre_artifact / "diagnostics.json").read_bytes(), sentinel)
+            self.assertEqual(list(tmp.iterdir()), [])
 
     def test_uninstrumented_case_reaches_publication_with_normalized_source(self):
         with tempfile.TemporaryDirectory() as raw:
