@@ -2124,6 +2124,22 @@ before parsing or predicate invocation. Child frame producers in the host tests
 already write newline-terminated `QV` frames; `ScriptedFrameSource` remains a
 controlled-time timing oracle rather than a framing oracle.
 
+Frame-kind and frame-I/O diagnostics use closed vocabularies. The static
+`FrameKind` enum recognizes only the exact protocol/test tokens already emitted
+or consumed by these tests (`ARM`, `MARK`, `SNAP`, `TRIGGER`, `SELECTION`,
+`HEAD`, `STAT`, `HOSTOBS`, `STATUS`, and the `QV*` test frames such as
+`QVCYCLE`, `QVCMD`, `QVCAP`, `QVATT`, `QVEND`, `QVTRIG`, `QVPROBE`, `QVDONE`,
+`QVINS`, `QVASSIGN`, `QVI`, `QVOK` and their inspected peers) with an exact
+separator or end of token; every unknown, prefixed-lookalike, malformed,
+non-ASCII or overlong first token renders as `unknown`. No arbitrary child
+bytes are copied into a rendered `kind=`. `FrameReadError::Io` and child-command
+write/flush errors retain only a closed `FrameIoCategory` token and a bounded
+byte count, never the raw `std::io::Error` message. Direct bounded-reader,
+single-target, capture, command and self-child tests prove unknown tokens and
+injected I/O markers never enter rendered or retained failure text while exact
+known tokens, complete LF/CRLF frames, exact 4 KiB frames and positive controls
+remain accepted.
+
 The actual-duplex negative control sends a parseable target `QVCYCLE` without an
 LF; it fails on the pre-fix candidate by accepting the target at the baseline
 plus 100 cycles, and after repair reports `closed_stream` with `frames = 0` and
@@ -2183,6 +2199,24 @@ advisory diagnostics never change the exact four-field `result.json`, exit
 status, per-case outcomes, no-replace publication, standalone cleanup or
 runner classification.
 
+The closed `case_probe` advisory kind records test-local phase/outcome evidence
+for F2 diagnostics without production instrumentation or extra remote reads.
+Its closed `phase` set is `authority_t1_second_publish`,
+`authority_t3_second_publish`, `authority_t5_second_publish`, `writer_publish`,
+`placement_setup`, `placement_negative`, `placement_local_open`,
+`placement_guarded_drain` and `placement_cleanup`; its closed `outcome` set is
+`begin`, `complete`, the fixed publication categories (`committed_current`,
+`committed_historical`, `conflict`, `rejected`, `outcome_unknown`, `cancelled`,
+`failed_*`, `unknown_result`), and the fixed `call_error_*` categories for
+typed control/RPC errors. T1/T3/T5 second-publication assertions report the
+exhaustive `PublicationCallResult`/`ReconcileOutcome` category and never format
+`Debug` response content; writer publication records the typed call result
+before its existing `expect`/`CommittedCurrent` assertion; placement D2 records
+bounded phase milestones before and after setup, negative no-owner checks,
+local-owner open, guarded drain and cleanup. The same closed schema is
+revalidated at the direct helper and relay boundaries, and advisory retention
+failure cannot change the original test verdict or result protocol.
+
 ### Causal limits
 
 The historical D05-G2 R05 failure cause was not established from the available
@@ -2224,6 +2258,36 @@ raw capability-3 publish returned tonic `Cancelled` with transport
 the full publication runner recorded exit 101, `CASE_COMMAND_UNKNOWN`,
 `EXIT_101`, sanitized diagnostics `kind=panic`, `process=unknown` with no
 location, and elapsed 5 s. Classification: UNKNOWN historical failure.
+- `local::writer_real::writer_real_r04_parked_get_gate_change_discards_and_cleans`:
+a first final-candidate publication run failed at the shared initial
+`publish_generation` call's `CommittedCurrent` assertion in
+`tests/support/writer_real.rs:1089`; the actual returned outcome or call-error
+category was not retained. A later writer-only subset and complete publication
+run passed for their own runs without establishing the failed run's cause.
+Classification: UNKNOWN historical failure.
+- `host::tests_real::host_real_r09_live_in_flight_bound_and_recovery`: a first
+final-candidate publication run recorded exit 101, delegated outcome `UNKNOWN`,
+reason `CASE_COMMAND_UNKNOWN`, elapsed 5 s, and sanitized diagnostics
+`failure {kind: panic, process: unknown}` with no source location.
+Classification: UNKNOWN historical failure. A later bounded
+`bash tests/distributed/run-publication.sh --host-smoke` diagnostic passed that
+case, and the complete final publication rerun passed for its own run; those
+later runs do not establish the failed run's cause.
+
+For every authority identity the retained observation is the failed assertion
+outcome (T1/T3/T5 second publication, T4 held-call join expiry, T6
+`inner_current` mismatch, T9 typed `Cancelled`/`TimeoutExpired`), while the
+exact returned publication category or discriminating phase/counter detail
+for those historical runs remains missing. For placement D2 the retained
+observation is a location-free `CASE_COMMAND_UNKNOWN` panic, so its last
+completed phase remains missing. For writer R04 the retained observation is
+the shared assertion's exit 101, so its typed publish outcome or call-error
+category remains missing. For host R09 the retained observation is the
+location-free `CASE_COMMAND_UNKNOWN` panic and 5 s exit 101, so its failing
+phase and cause remain missing. No new authorized diagnostic rerun on this
+candidate has reproduced any of these historical failures; the closed
+`case_probe` observations above make a future repeat report its phase/outcome
+without assigning a cause to the earlier failures.
 
 Each of these later had a passing run, and on the unchanged reviewed head
 `50481925109973fbdc4d1257bc67e636de1daec6` one diagnostic invocation of
@@ -2236,3 +2300,27 @@ defects or production behavior. No in-scope test defect was demonstrated for F2,
 and no production or runner repair is implied; the retained failures remain
 unresolved for maintainer disposition and are not classified as flaky,
 pre-existing, fixed or environmental.
+
+### Retained native-suite listener rebind observation
+
+An independent VERIFY coverage run (`cargo llvm-cov --locked -p
+quervant-distributed --all-targets --all-features --no-cfg-coverage
+--fail-under-lines 85`) exited 101 during native test execution before a
+coverage result was emitted: 1,288 passed, one failed and 109 ignored. The
+failing case was
+`host::tests_real::integration_i::listener_support_stop_propagates_panics_and_reaps_delayed_tasks`.
+Its scripted relay-child and listener-accept panics were expected injections;
+the decisive failure was `AddrInUse` (os error 98) when rebinding the aborted
+refusing-listener port at `integration_i.rs:1793`. The available assertion does
+not identify which socket held that port. The other consumers of the same
+fixtures are the real integration cases at lines 2867 and 4569. Classification:
+UNKNOWN historical failure. One unchanged-candidate exact-case diagnostic run
+(`timeout --signal=TERM --kill-after=5s 360s cargo test --locked -p
+quervant-distributed --all-features --lib
+host::tests_real::integration_i::listener_support_stop_propagates_panics_and_reaps_delayed_tasks
+-- --exact`) executed one test and passed (1 passed, 0 failed, 0.11 s, exit 0).
+That is non-reproduction for that single run only; it does not identify the
+occupying socket or assign a fixture, port-collision, `TIME_WAIT`, environmental
+or flaky cause, so the VERIFY failure remains UNKNOWN. The fixture ownership,
+stop/reap contracts, live-port refusal and post-stop port-reuse assertions are
+unchanged, and no fix is claimed for an unproved cause.

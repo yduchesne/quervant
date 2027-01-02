@@ -595,6 +595,103 @@ fn completed_result(result: AuthorityCallResult) -> ApplicationOutcome {
     }
 }
 
+fn require_committed_publication_result(result: &PublicationCallResult, phase: &'static str) {
+    let category = crate::test_diagnostics::publication_call_category(result);
+    if category != "committed_current" {
+        crate::test_diagnostics::case_probe(phase, category);
+        panic!("{phase} expected committed_current outcome={category}");
+    }
+}
+
+fn require_committed_current(
+    result: Result<AuthorityCallResult, CallError>,
+    phase: &'static str,
+) -> ApplicationOutcome {
+    match result {
+        Ok(AuthorityCallResult::Outcome(outcome)) => {
+            require_committed_publication_result(outcome.result(), phase);
+            outcome
+        }
+        Ok(AuthorityCallResult::Unknown(_)) => {
+            crate::test_diagnostics::case_probe(phase, "unknown_result");
+            panic!("{phase} expected committed_current outcome=unknown_result");
+        }
+        Err(error) => {
+            let category = crate::test_diagnostics::call_error_category(&error);
+            crate::test_diagnostics::case_probe(phase, category);
+            panic!("{phase} expected committed_current outcome={category}");
+        }
+    }
+}
+
+#[test]
+fn committed_current_diagnostics_report_closed_categories() {
+    use crate::rpc::client::{CallError, TransportFailure};
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    let positive = PublicationCallResult::Completed(ReconcileOutcome::CommittedCurrent);
+    assert_eq!(
+        crate::test_diagnostics::publication_call_category(&positive),
+        "committed_current"
+    );
+    require_committed_publication_result(&positive, "authority_t1_second_publish");
+
+    let failed = PublicationCallResult::Failed(PublishError::Deadline);
+    let panic = catch_unwind(AssertUnwindSafe(|| {
+        require_committed_publication_result(&failed, "authority_t1_second_publish");
+    }))
+    .expect_err("failed publication must reach the assertion path");
+    let message = panic
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| panic.downcast_ref::<&str>().copied())
+        .expect("string panic");
+    assert!(
+        message.contains("authority_t1_second_publish")
+            && message.contains("outcome=failed_deadline"),
+        "{message}"
+    );
+
+    for (outcome, expected) in [
+        (
+            PublicationCallResult::Completed(ReconcileOutcome::CommittedHistorical),
+            "committed_historical",
+        ),
+        (
+            PublicationCallResult::Completed(ReconcileOutcome::Rejected),
+            "rejected",
+        ),
+        (
+            PublicationCallResult::Completed(ReconcileOutcome::OutcomeUnknown),
+            "outcome_unknown",
+        ),
+        (PublicationCallResult::Cancelled, "cancelled"),
+    ] {
+        assert_eq!(
+            crate::test_diagnostics::publication_call_category(&outcome),
+            expected
+        );
+    }
+
+    let panic = catch_unwind(AssertUnwindSafe(|| {
+        let _ = require_committed_current(
+            Err(CallError::Transport(TransportFailure::Deadline)),
+            "authority_t3_second_publish",
+        );
+    }))
+    .expect_err("transport failure must reach the assertion path");
+    let message = panic
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| panic.downcast_ref::<&str>().copied())
+        .expect("string panic");
+    assert!(
+        message.contains("authority_t3_second_publish")
+            && message.contains("outcome=call_error_transport_deadline"),
+        "{message}"
+    );
+}
+
 async fn wait_available_calls(
     client: &AuthorityClient,
     expected: usize,
@@ -1482,7 +1579,7 @@ async fn authority_rpc_native_t1_mtls_authentication_revocation_and_fresh_channe
     child.command("TAKEOVER").await;
     let attempt2 = child.prepare_gen2("m2", 2, 0xb2, 2).await;
     let next_client = connect_default(&fixture, child.port, "aggregator").await;
-    let outcome2 = completed_result(
+    let _ = require_committed_current(
         next_client
             .publish_generation(
                 header(CAP_PUBLISH_GENERATION_V1, 0x06),
@@ -1490,13 +1587,9 @@ async fn authority_rpc_native_t1_mtls_authentication_revocation_and_fresh_channe
                 Duration::from_secs(5),
                 &tokio_util::sync::CancellationToken::new(),
             )
-            .await
-            .expect("new incarnation publish"),
+            .await,
+        "authority_t1_second_publish",
     );
-    assert!(matches!(
-        outcome2.result(),
-        PublicationCallResult::Completed(ReconcileOutcome::CommittedCurrent)
-    ));
     let final_stats = child.stats().await;
     assert_eq!(final_stats["publish"], 2);
     assert_eq!(
@@ -1751,7 +1844,7 @@ async fn authority_rpc_native_t3_roundtrip_reply_validation_and_message_limit() 
 
     // Committed-base round trip.
     let attempt2 = child.prepare_gen2("r2", 2, 0xb2, 1).await;
-    let outcome2 = completed_result(
+    let _ = require_committed_current(
         client
             .publish_generation(
                 header(CAP_PUBLISH_GENERATION_V1, 0x32),
@@ -1759,13 +1852,9 @@ async fn authority_rpc_native_t3_roundtrip_reply_validation_and_message_limit() 
                 Duration::from_secs(5),
                 &cancel,
             )
-            .await
-            .expect("committed-base publish"),
+            .await,
+        "authority_t3_second_publish",
     );
-    assert!(matches!(
-        outcome2.result(),
-        PublicationCallResult::Completed(ReconcileOutcome::CommittedCurrent)
-    ));
 
     let intent2 = PublicationIntent::new(attempt2.clone(), super::owner_at(1, 1, 1)).unwrap();
     let canonical = intent2.encode().unwrap();
@@ -2927,7 +3016,7 @@ async fn authority_rpc_native_t5_revocation_takeover_and_historical_boundary() {
     // generation, proving the refusal was about fresh E admission not transport.
     let attempt2 = child.prepare_gen2("h2", 2, 0xb5, 2).await;
     let new_client = connect_default(&fixture, child.port, "aggregator").await;
-    let outcome2 = completed_result(
+    let _ = require_committed_current(
         new_client
             .publish_generation(
                 header(CAP_PUBLISH_GENERATION_V1, 0xb6),
@@ -2935,13 +3024,9 @@ async fn authority_rpc_native_t5_revocation_takeover_and_historical_boundary() {
                 Duration::from_secs(5),
                 &cancel,
             )
-            .await
-            .expect("new owner publish"),
+            .await,
+        "authority_t5_second_publish",
     );
-    assert!(matches!(
-        outcome2.result(),
-        PublicationCallResult::Completed(ReconcileOutcome::CommittedCurrent)
-    ));
     let final_stats = child.stats().await;
     assert_eq!(final_stats["publish"], 2);
     assert_eq!(

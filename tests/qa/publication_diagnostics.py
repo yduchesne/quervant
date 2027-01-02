@@ -95,6 +95,22 @@ SCHEMAS = {
                    "last_peak_reader_slots last_peak_writer_slots "
                    "last_peak_materialization_slots frames elapsed_ms idle_ms"),
     },
+    "case_probe": {
+        "phase": ("authority_t1_second_publish", "authority_t3_second_publish",
+                  "authority_t5_second_publish", "writer_publish", "placement_setup",
+                  "placement_negative", "placement_local_open",
+                  "placement_guarded_drain", "placement_cleanup"),
+        "outcome": ("begin", "complete", "committed_current", "committed_historical",
+                    "conflict", "rejected", "outcome_unknown", "cancelled",
+                    "failed_not_authorized", "failed_not_admitted", "failed_candidate",
+                    "failed_metadata", "failed_deadline", "failed_unavailable",
+                    "failed_outcome_unknown", "unknown_result",
+                    "call_error_local_validation", "call_error_remote",
+                    "call_error_transport_connect", "call_error_transport_tls_or_connect",
+                    "call_error_transport_status", "call_error_transport_deadline",
+                    "call_error_transport_closed", "call_error_protocol_reply",
+                    "call_error_protocol_transcript"),
+    },
 }
 RESOURCE_FIELDS = ("tmp_free_mib", "tmp_free_inodes", "repo_free_mib", "mem_available_mib")
 

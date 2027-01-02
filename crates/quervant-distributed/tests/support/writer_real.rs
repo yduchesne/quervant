@@ -741,6 +741,61 @@ struct RealWriterRig {
     grant: Option<WriterGrant>,
 }
 
+fn writer_publish_category(result: &Result<ReconcileOutcome, PublishError>) -> &'static str {
+    match result {
+        Ok(outcome) => crate::test_diagnostics::reconcile_outcome_category(outcome),
+        Err(error) => crate::test_diagnostics::publish_error_category(error),
+    }
+}
+
+fn assert_writer_publish_committed(
+    result: Result<ReconcileOutcome, PublishError>,
+) -> ReconcileOutcome {
+    let category = writer_publish_category(&result);
+    crate::test_diagnostics::case_probe("writer_publish", category);
+    let outcome = result.expect("publish generation");
+    assert_eq!(
+        outcome,
+        ReconcileOutcome::CommittedCurrent,
+        "writer publish expected committed_current outcome={category}"
+    );
+    outcome
+}
+
+#[test]
+fn writer_publish_diagnostic_category_is_closed_and_preserves_assertion() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    assert_eq!(
+        assert_writer_publish_committed(Ok(ReconcileOutcome::CommittedCurrent)),
+        ReconcileOutcome::CommittedCurrent
+    );
+    for (result, expected) in [
+        (Err(PublishError::Deadline), "failed_deadline"),
+        (Err(PublishError::Unavailable), "failed_unavailable"),
+        (
+            Ok(ReconcileOutcome::CommittedHistorical),
+            "committed_historical",
+        ),
+        (Ok(ReconcileOutcome::OutcomeUnknown), "outcome_unknown"),
+    ] {
+        assert_eq!(writer_publish_category(&result), expected);
+        let panic = catch_unwind(AssertUnwindSafe(|| {
+            let _ = assert_writer_publish_committed(result);
+        }))
+        .expect_err("non-current publication must fail the existing assertion");
+        let message = panic
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| panic.downcast_ref::<&str>().copied())
+            .expect("string panic");
+        assert!(
+            !message.is_empty() && !message.contains("private-detail"),
+            "{message}"
+        );
+    }
+}
+
 impl RealWriterRig {
     async fn start(label: &str) -> Self {
         Self::start_inner(label, true).await
@@ -1077,7 +1132,7 @@ impl RealWriterRig {
         )
         .expect("publish attempt");
         let verifier = self.verifier.clone();
-        let outcome = self
+        let result = self
             .coord
             .publish_generation(
                 &self.caller(),
@@ -1085,9 +1140,8 @@ impl RealWriterRig {
                 &verifier,
                 Arc::new(self.fixture.authority_store(0)),
             )
-            .await
-            .expect("publish generation");
-        assert_eq!(outcome, ReconcileOutcome::CommittedCurrent);
+            .await;
+        let _ = assert_writer_publish_committed(result);
         self.renew().await;
         self.pointer().revision().get()
     }

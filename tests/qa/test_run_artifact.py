@@ -1755,6 +1755,145 @@ class SyntheticRunnerProtocolTests(unittest.TestCase):
             self.assertNotIn(secret, second.stdout + second.stderr)
             self.assertEqual(json.loads((parent / "diagnostics.json").read_text()), relayed)
 
+    def test_case_probe_diagnostics_closed_schema_missing_and_preservation(self):
+        helper = HELPER.with_name("publication_diagnostics.py")
+        case = "local::writer_real::writer_real_r04_parked_get_gate_change_discards_and_cleans"
+        valid_events = [
+            dict(kind="case_probe", phase="authority_t1_second_publish",
+                 outcome="committed_current"),
+            dict(kind="case_probe", phase="authority_t3_second_publish",
+                 outcome="failed_deadline"),
+            dict(kind="case_probe", phase="authority_t5_second_publish",
+                 outcome="call_error_transport_deadline"),
+            dict(kind="case_probe", phase="writer_publish",
+                 outcome="failed_deadline"),
+            dict(kind="case_probe", phase="placement_setup", outcome="begin"),
+            dict(kind="case_probe", phase="placement_negative", outcome="complete"),
+            dict(kind="case_probe", phase="placement_local_open", outcome="complete"),
+            dict(kind="case_probe", phase="placement_guarded_drain", outcome="complete"),
+            dict(kind="case_probe", phase="placement_cleanup", outcome="complete"),
+        ]
+
+        def run_case(source: Path, destination: Path, with_case: bool):
+            args = [sys.executable, str(helper), "--dir", str(source),
+                    "--destination", str(destination)]
+            if with_case:
+                args += ["--case", case, "--elapsed", "7", "--status", "101"]
+            return subprocess.run(args, capture_output=True, text=True, timeout=10)
+
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            source = private_dir(base, "source")
+            observations = source / "observations.jsonl"
+            observations.touch(mode=0o600)
+            for index, event in enumerate(valid_events):
+                with self.subTest(event=event):
+                    observations.write_text(json.dumps(event) + "\n")
+                    observations.chmod(0o600)
+                    destination = private_dir(base, f"allowed-{index}")
+                    result = run_case(source, destination, True)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertFalse(result.stdout)
+                    path = destination / "diagnostics.json"
+                    self.assertTrue(path.exists())
+                    st = os.lstat(path)
+                    self.assertTrue(stat.S_ISREG(st.st_mode))
+                    self.assertEqual(st.st_nlink, 1)
+                    self.assertEqual(st.st_mode & 0o777, 0o600)
+                    self.assertLessEqual(st.st_size, 16384)
+                    report = json.loads(path.read_text())
+                    self.assertEqual(report["case"], case)
+                    self.assertEqual(report["exit_code"], 101)
+                    self.assertEqual(
+                        report["observations"]["case_probe"],
+                        {key: value for key, value in event.items() if key != "kind"},
+                    )
+                    self.assertFalse((destination / "result.json").exists())
+                    self.assertFalse((source / "result.json").exists())
+
+            # An existing destination is preserved and never replaced by the
+            # advisory helper.
+            preserved = private_dir(base, "preserved")
+            sentinel = b'{\"version\":1,\"case\":\"sentinel\",\"elapsed_s\":0,\"exit_code\":1,\"resources\":{},\"observations\":{}}\n'
+            (preserved / "diagnostics.json").write_bytes(sentinel)
+            (preserved / "diagnostics.json").chmod(0o600)
+            again = run_case(source, preserved, True)
+            self.assertNotEqual(again.returncode, 0)
+            self.assertEqual((preserved / "diagnostics.json").read_bytes(), sentinel)
+
+            # Absent observations fail closed without fabricating a report or
+            # touching result.json.
+            absent_source = private_dir(base, "absent-source")
+            absent_dest = private_dir(base, "absent-dest")
+            absent = run_case(absent_source, absent_dest, True)
+            self.assertNotEqual(absent.returncode, 0)
+            self.assertFalse((absent_dest / "diagnostics.json").exists())
+            self.assertFalse((absent_dest / "result.json").exists())
+
+            # Forbidden, malformed, wrong-type, extra-field and missing-field
+            # case_probe observations fail closed and never echo markers.
+            secret = "CASE-PROBE-FORBIDDEN-MARKER"
+            valid = valid_events[0]
+            invalid_events = [
+                dict(valid, phase=secret),
+                dict(valid, outcome=secret),
+                dict(valid, outcome="private-detail"),
+                dict(valid, outcome="call_error_private_detail"),
+                dict(valid, phase=secret, outcome="complete"),
+                dict(valid, extra=secret),
+                {key: value for key, value in valid.items() if key != "outcome"},
+                {key: value for key, value in valid.items() if key != "phase"},
+                {key: value for key, value in valid.items() if key != "kind"},
+                dict(valid, phase=["writer_publish"]),
+                dict(valid, outcome=1),
+                [valid],
+            ]
+            for index, event in enumerate(invalid_events):
+                with self.subTest(invalid=index):
+                    bad_source = private_dir(base, f"bad-{index}")
+                    bad_file = bad_source / "observations.jsonl"
+                    bad_file.write_text(json.dumps(event) + "\n")
+                    bad_file.chmod(0o600)
+                    bad_dest = private_dir(base, f"bad-dest-{index}")
+                    bad = run_case(bad_source, bad_dest, True)
+                    self.assertNotEqual(bad.returncode, 0)
+                    self.assertNotIn(secret, bad.stdout + bad.stderr)
+                    self.assertFalse((bad_dest / "diagnostics.json").exists())
+                    self.assertFalse((bad_dest / "result.json").exists())
+
+            # Relay revalidates case_probe observations and preserves earlier
+            # parent evidence on a later invalid child report.
+            child = private_dir(base, "child")
+            parent = private_dir(base, "parent")
+            cases = child / "cases.json"
+            cases.write_text(json.dumps({"version": 1, "cases": [{
+                "id": case, "status": "FAIL", "error_code": "EXIT_101",
+                "source": "tests/rustfs/run-d04.sh", "context": "writer",
+            }]}))
+            cases.chmod(0o600)
+            event = dict(kind="case_probe", phase="writer_publish",
+                         outcome="failed_deadline")
+            expected_event = {key: value for key, value in event.items() if key != "kind"}
+            relayed = dict(version=1, case=case, elapsed_s=7, exit_code=101,
+                           resources={}, observations={"case_probe": expected_event})
+            child_report = child / "diagnostics.json"
+            child_report.write_text(json.dumps(relayed))
+            child_report.chmod(0o600)
+            first = run_case(child, parent, False)
+            self.assertEqual(first.returncode, 0, first.stderr)
+            self.assertEqual(json.loads((parent / "diagnostics.json").read_text()), relayed)
+            self.assertEqual((parent / "diagnostics.json").stat().st_mode & 0o777, 0o600)
+            self.assertFalse((parent / "result.json").exists())
+            child_report.write_text(json.dumps(dict(
+                relayed,
+                observations={"case_probe": dict(expected_event, outcome=secret)},
+            )))
+            child_report.chmod(0o600)
+            second = run_case(child, parent, False)
+            self.assertNotEqual(second.returncode, 0)
+            self.assertNotIn(secret, second.stdout + second.stderr)
+            self.assertEqual(json.loads((parent / "diagnostics.json").read_text()), relayed)
+
     def test_exact_failure_retains_private_observations_without_changing_unknown(self):
         with tempfile.TemporaryDirectory() as raw:
             base = Path(raw)
@@ -1858,6 +1997,66 @@ class SyntheticRunnerProtocolTests(unittest.TestCase):
                         self.assertEqual(report["observations"]["sync_wait"]["reason"], reason)
                         self.assertIn(reason, result.stderr[-1500:])
                         self.assertNotIn(reason, result.stdout)
+
+    def test_case_probe_diagnostics_remain_advisory_for_runner_outcome(self):
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            tmp = private_dir(base, "tmp")
+            env = self.lifecycle_runner_env(base, os.environ.copy())
+            self._install_publication_stubs(base)
+            suffix = "host_real_r05_stable_cycles_and_coordinator_disconnection"
+            event = dict(kind="case_probe", phase="placement_setup", outcome="complete")
+            for name, observations, diagnostic_expected, expected_event in (
+                ("valid", json.dumps(event), True, event),
+                ("missing", None, True, None),
+                ("invalid", json.dumps(dict(event, outcome="raw-frame-secret")), False, None),
+            ):
+                with self.subTest(name=name):
+                    artifact = private_dir(base, f"run-{name}")
+                    run_env = dict(
+                        env, TMPDIR=str(tmp), QA_EMIT_FAILED_LINE="1",
+                        QA_FAILED_SUFFIX=suffix, QA_FAIL_LIFECYCLE_STATUS="101",
+                        CODEGRINDER_CHECK_ARTIFACT_DIR=str(artifact),
+                    )
+                    if observations is not None:
+                        run_env["QA_OBSERVATIONS"] = observations
+                    result = subprocess.run(
+                        ["bash", str(RUN_PUBLICATION), "--host-smoke"],
+                        cwd=ROOT, env=run_env, capture_output=True, text=True,
+                        timeout=120,
+                    )
+                    self.assertEqual(result.returncode, 101, result.stderr)
+                    assert_result_schema(self, artifact, "UNKNOWN", 101)
+                    self.assertEqual(list(tmp.iterdir()), [])
+                    cases = json.loads((artifact / "cases.json").read_text())["cases"]
+                    failed = [
+                        case for case in cases
+                        if case["id"].endswith(suffix) and case["status"] == "FAIL"
+                    ]
+                    self.assertEqual(len(failed), 1, cases)
+                    self.assertEqual(failed[0]["error_code"], "EXIT_101")
+                    persisted = result.stdout + result.stderr + "".join(
+                        path.read_text() for path in artifact.iterdir()
+                    )
+                    self.assertNotIn("raw-frame-secret", persisted)
+                    path = artifact / "diagnostics.json"
+                    if not diagnostic_expected:
+                        self.assertFalse(path.exists())
+                        continue
+                    self.assertTrue(path.exists())
+                    self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+                    report = json.loads(path.read_text())
+                    self.assertTrue(report["case"].endswith(suffix))
+                    self.assertEqual(report["exit_code"], 101)
+                    if expected_event is None:
+                        self.assertNotIn("case_probe", report["observations"])
+                    else:
+                        self.assertEqual(
+                            report["observations"]["case_probe"],
+                            {key: value for key, value in expected_event.items() if key != "kind"},
+                        )
+                        self.assertIn("placement_setup", result.stderr[-1500:])
+                        self.assertNotIn("placement_setup", result.stdout)
 
     def test_uninstrumented_case_reaches_publication_with_normalized_source(self):
         with tempfile.TemporaryDirectory() as raw:

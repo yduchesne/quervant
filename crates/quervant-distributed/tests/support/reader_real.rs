@@ -4736,9 +4736,11 @@ async fn d2_write_root_denial(rig: &RealReaderRig) {
 #[tokio::test]
 #[ignore = "requires owned three-member etcd and pinned RustFS; run tests/distributed/run-publication.sh"]
 async fn placement_real_d2_guarded_drain_uses_real_owner_and_authority() {
+    crate::test_diagnostics::case_probe("placement_setup", "begin");
     let mut rig =
         RealReaderRig::start_staged_target("d05-d2-placement", 2, 2, 2, false, true, 1).await;
     d2_settle_placement(&mut rig).await;
+    crate::test_diagnostics::case_probe("placement_setup", "complete");
     let local = rig.reader_assignment;
 
     assert_eq!(
@@ -4788,6 +4790,7 @@ async fn placement_real_d2_guarded_drain_uses_real_owner_and_authority() {
 
     // Negative: the exact report matches Empty authority, but the target has no
     // installed physical owner. Nothing may drain and no authority may move.
+    crate::test_diagnostics::case_probe("placement_negative", "begin");
     for _ in 0..2 {
         let outcome = guarded.tick().await.expect("guarded tick");
         let rows = d2_reader_rows(&d2_view(&rig).await);
@@ -4865,13 +4868,17 @@ async fn placement_real_d2_guarded_drain_uses_real_owner_and_authority() {
         "each negative tick read CURRENT once and skipped the post-probe read"
     );
 
+    crate::test_diagnostics::case_probe("placement_negative", "complete");
     // Positive control: install only the exact local owner. The seeded report is
     // deliberately left unchanged; the actual probe is now the only change.
+    crate::test_diagnostics::case_probe("placement_local_open", "begin");
     assert_eq!(
         rig.reconcile(local).await.expect("local open"),
         ReaderObservation::Empty
     );
     let live_after_open = root_live_bytes(&rig, node()).await;
+    crate::test_diagnostics::case_probe("placement_local_open", "complete");
+    crate::test_diagnostics::case_probe("placement_guarded_drain", "begin");
     let view = d2_tick_until_mode(&rig, &mut guarded, foreign.node_id(), ReaderMode::Drain).await;
     assert_eq!(
         view.managed()[0].shards()[0]
@@ -4938,7 +4945,10 @@ async fn placement_real_d2_guarded_drain_uses_real_owner_and_authority() {
         }),
         "the elective row retains its physical charge"
     );
+    crate::test_diagnostics::case_probe("placement_guarded_drain", "complete");
+    crate::test_diagnostics::case_probe("placement_cleanup", "begin");
     rig.finish().await;
+    crate::test_diagnostics::case_probe("placement_cleanup", "complete");
 }
 
 /// Target-one P-3 committed replacement: a real Empty -> generation-one

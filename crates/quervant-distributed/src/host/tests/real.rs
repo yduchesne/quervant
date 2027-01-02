@@ -280,28 +280,246 @@ const ALLOWED_DIAGNOSTIC_MARKERS: &[&str] = &[
     "HOST_INVALID_ARGUMENTS",
 ];
 
-fn safe_frame_kind_from_bytes<I>(bytes: I) -> String
-where
-    I: Iterator<Item = u8>,
-{
-    let mut kind = String::new();
-    for byte in bytes.take(64) {
-        if byte == b'\t' || byte == b'\r' || byte == b'\n' || byte == b' ' {
-            break;
-        }
-        if (byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.')) && kind.len() < 32 {
-            kind.push(char::from(byte));
+const MAX_FRAME_KIND_BYTES: usize = 16;
+const MAX_FRAME_KIND_SCAN_BYTES: usize = 64;
+
+/// Closed, allocation-free vocabulary for protocol/test frame kinds rendered
+/// in diagnostics. Any unknown, malformed, non-ASCII, prefixed-lookalike or
+/// overlong token becomes [`Self::Unknown`]; arbitrary child bytes are never
+/// retained or formatted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FrameKind {
+    Unknown,
+    Arm,
+    Mark,
+    Snap,
+    Trigger,
+    Selection,
+    Head,
+    Stat,
+    HostObs,
+    Status,
+    QvAssign,
+    QvAtt,
+    QvCap,
+    QvCmd,
+    QvCycle,
+    QvDirty,
+    QvDone,
+    QvEnd,
+    QvEof,
+    QvF1,
+    QvF2,
+    QvHug,
+    QvI,
+    QvIns,
+    QvOk,
+    QvPause,
+    QvProbe,
+    QvQuar,
+    QvR09,
+    QvSettle,
+    QvTrig,
+    QvWhat,
+}
+
+impl FrameKind {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Unknown => "unknown",
+            Self::Arm => "ARM",
+            Self::Mark => "MARK",
+            Self::Snap => "SNAP",
+            Self::Trigger => "TRIGGER",
+            Self::Selection => "SELECTION",
+            Self::Head => "HEAD",
+            Self::Stat => "STAT",
+            Self::HostObs => "HOSTOBS",
+            Self::Status => "STATUS",
+            Self::QvAssign => "QVASSIGN",
+            Self::QvAtt => "QVATT",
+            Self::QvCap => "QVCAP",
+            Self::QvCmd => "QVCMD",
+            Self::QvCycle => "QVCYCLE",
+            Self::QvDirty => "QVDIRTY",
+            Self::QvDone => "QVDONE",
+            Self::QvEnd => "QVEND",
+            Self::QvEof => "QVEOF",
+            Self::QvF1 => "QVF1",
+            Self::QvF2 => "QVF2",
+            Self::QvHug => "QVHUG",
+            Self::QvI => "QVI",
+            Self::QvIns => "QVINS",
+            Self::QvOk => "QVOK",
+            Self::QvPause => "QVPAUSE",
+            Self::QvProbe => "QVPROBE",
+            Self::QvQuar => "QVQUAR",
+            Self::QvR09 => "QVR09",
+            Self::QvSettle => "QVSETTLE",
+            Self::QvTrig => "QVTRIG",
+            Self::QvWhat => "QVWHAT",
         }
     }
-    if kind.is_empty() {
-        "unknown".to_owned()
-    } else {
-        kind
+
+    fn from_bytes<I>(bytes: I) -> Self
+    where
+        I: Iterator<Item = u8>,
+    {
+        let mut token = [0u8; MAX_FRAME_KIND_BYTES];
+        let mut length = 0usize;
+        for byte in bytes.take(MAX_FRAME_KIND_SCAN_BYTES) {
+            if matches!(byte, b'\t' | b'\r' | b'\n' | b' ') {
+                break;
+            }
+            if !(byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
+                || length >= MAX_FRAME_KIND_BYTES
+            {
+                return Self::Unknown;
+            }
+            token[length] = byte;
+            length += 1;
+        }
+        if length == 0 {
+            return Self::Unknown;
+        }
+        match &token[..length] {
+            b"ARM" => Self::Arm,
+            b"MARK" => Self::Mark,
+            b"SNAP" => Self::Snap,
+            b"TRIGGER" => Self::Trigger,
+            b"SELECTION" => Self::Selection,
+            b"HEAD" => Self::Head,
+            b"STAT" => Self::Stat,
+            b"HOSTOBS" => Self::HostObs,
+            b"STATUS" => Self::Status,
+            b"QVASSIGN" => Self::QvAssign,
+            b"QVATT" => Self::QvAtt,
+            b"QVCAP" => Self::QvCap,
+            b"QVCMD" => Self::QvCmd,
+            b"QVCYCLE" => Self::QvCycle,
+            b"QVDIRTY" => Self::QvDirty,
+            b"QVDONE" => Self::QvDone,
+            b"QVEND" => Self::QvEnd,
+            b"QVEOF" => Self::QvEof,
+            b"QVF1" => Self::QvF1,
+            b"QVF2" => Self::QvF2,
+            b"QVHUG" => Self::QvHug,
+            b"QVI" => Self::QvI,
+            b"QVINS" => Self::QvIns,
+            b"QVOK" => Self::QvOk,
+            b"QVPAUSE" => Self::QvPause,
+            b"QVPROBE" => Self::QvProbe,
+            b"QVQUAR" => Self::QvQuar,
+            b"QVR09" => Self::QvR09,
+            b"QVSETTLE" => Self::QvSettle,
+            b"QVTRIG" => Self::QvTrig,
+            b"QVWHAT" => Self::QvWhat,
+            _ => Self::Unknown,
+        }
     }
 }
 
-fn safe_frame_kind(line: &str) -> String {
-    safe_frame_kind_from_bytes(line.bytes())
+impl std::fmt::Display for FrameKind {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+fn safe_frame_kind(line: &str) -> FrameKind {
+    FrameKind::from_bytes(line.bytes())
+}
+
+/// Closed I/O error category rendered for frame read/write diagnostics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FrameIoCategory {
+    TimedOut,
+    Interrupted,
+    WouldBlock,
+    PermissionDenied,
+    NotFound,
+    ConnectionRefused,
+    ConnectionReset,
+    ConnectionAborted,
+    NotConnected,
+    AddrInUse,
+    AddrNotAvailable,
+    BrokenPipe,
+    AlreadyExists,
+    InvalidInput,
+    InvalidData,
+    UnexpectedEof,
+    WriteZero,
+    StorageFull,
+    Unsupported,
+    OutOfMemory,
+    Other,
+}
+
+impl FrameIoCategory {
+    fn from_error(error: &std::io::Error) -> Self {
+        use std::io::ErrorKind;
+        match error.kind() {
+            ErrorKind::TimedOut => Self::TimedOut,
+            ErrorKind::Interrupted => Self::Interrupted,
+            ErrorKind::WouldBlock => Self::WouldBlock,
+            ErrorKind::PermissionDenied => Self::PermissionDenied,
+            ErrorKind::NotFound => Self::NotFound,
+            ErrorKind::ConnectionRefused => Self::ConnectionRefused,
+            ErrorKind::ConnectionReset => Self::ConnectionReset,
+            ErrorKind::ConnectionAborted => Self::ConnectionAborted,
+            ErrorKind::NotConnected => Self::NotConnected,
+            ErrorKind::AddrInUse => Self::AddrInUse,
+            ErrorKind::AddrNotAvailable => Self::AddrNotAvailable,
+            ErrorKind::BrokenPipe => Self::BrokenPipe,
+            ErrorKind::AlreadyExists => Self::AlreadyExists,
+            ErrorKind::InvalidInput => Self::InvalidInput,
+            ErrorKind::InvalidData => Self::InvalidData,
+            ErrorKind::UnexpectedEof => Self::UnexpectedEof,
+            ErrorKind::WriteZero => Self::WriteZero,
+            ErrorKind::StorageFull => Self::StorageFull,
+            ErrorKind::Unsupported => Self::Unsupported,
+            ErrorKind::OutOfMemory => Self::OutOfMemory,
+            _ => Self::Other,
+        }
+    }
+
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::TimedOut => "timed_out",
+            Self::Interrupted => "interrupted",
+            Self::WouldBlock => "would_block",
+            Self::PermissionDenied => "permission_denied",
+            Self::NotFound => "not_found",
+            Self::ConnectionRefused => "connection_refused",
+            Self::ConnectionReset => "connection_reset",
+            Self::ConnectionAborted => "connection_aborted",
+            Self::NotConnected => "not_connected",
+            Self::AddrInUse => "addr_in_use",
+            Self::AddrNotAvailable => "addr_not_available",
+            Self::BrokenPipe => "broken_pipe",
+            Self::AlreadyExists => "already_exists",
+            Self::InvalidInput => "invalid_input",
+            Self::InvalidData => "invalid_data",
+            Self::UnexpectedEof => "unexpected_eof",
+            Self::WriteZero => "write_zero",
+            Self::StorageFull => "storage_full",
+            Self::Unsupported => "unsupported",
+            Self::OutOfMemory => "out_of_memory",
+            Self::Other => "other",
+        }
+    }
+}
+
+fn frame_command_io_error(
+    action: &str,
+    kind: FrameKind,
+    bytes: usize,
+    error: &std::io::Error,
+) -> String {
+    format!(
+        "{action} child command kind={kind} bytes={bytes} failed: io={}",
+        FrameIoCategory::from_error(error).as_str()
+    )
 }
 
 fn request_deadline(outer: Option<tokio::time::Instant>, cap: Duration) -> tokio::time::Instant {
@@ -319,16 +537,16 @@ enum FrameReadError {
     },
     Io {
         bytes: usize,
-        message: String,
+        category: FrameIoCategory,
     },
     Oversized {
         bytes: usize,
         cap: usize,
-        kind: String,
+        kind: FrameKind,
     },
     Unterminated {
         bytes: usize,
-        kind: String,
+        kind: FrameKind,
     },
 }
 
@@ -341,12 +559,11 @@ impl std::fmt::Display for FrameReadError {
                     "deadline expired reading frame after {bytes} bytes"
                 )
             }
-            Self::Io { bytes, message } => {
-                write!(
-                    formatter,
-                    "read child stdout failed after {bytes} bytes: {message}"
-                )
-            }
+            Self::Io { bytes, category } => write!(
+                formatter,
+                "read child stdout failed after {bytes} bytes: io={}",
+                category.as_str()
+            ),
             Self::Oversized { bytes, cap, kind } => write!(
                 formatter,
                 "oversized child frame kind={kind} bytes={bytes} cap={cap}"
@@ -420,7 +637,7 @@ impl<R: AsyncBufRead + Unpin> BoundedFrameReader<R> {
                 Ok(Err(error)) => {
                     return Err(FrameReadError::Io {
                         bytes: bytes.len(),
-                        message: error.to_string(),
+                        category: FrameIoCategory::from_error(&error),
                     });
                 }
                 Ok(Ok(available)) => available,
@@ -429,7 +646,7 @@ impl<R: AsyncBufRead + Unpin> BoundedFrameReader<R> {
                 if bytes.is_empty() {
                     return Ok(None);
                 }
-                let kind = safe_frame_kind_from_bytes(bytes.iter().copied());
+                let kind = FrameKind::from_bytes(bytes.iter().copied());
                 return Err(FrameReadError::Unterminated {
                     bytes: bytes.len(),
                     kind,
@@ -442,8 +659,7 @@ impl<R: AsyncBufRead + Unpin> BoundedFrameReader<R> {
                 let content = &available[..position];
                 let total = bytes.len().saturating_add(content.len());
                 if total > self.max_frame_bytes {
-                    let kind =
-                        safe_frame_kind_from_bytes(bytes.iter().chain(content.iter()).copied());
+                    let kind = FrameKind::from_bytes(bytes.iter().chain(content.iter()).copied());
                     oversized = Some(FrameReadError::Oversized {
                         bytes: total,
                         cap: self.max_frame_bytes,
@@ -460,8 +676,7 @@ impl<R: AsyncBufRead + Unpin> BoundedFrameReader<R> {
             } else {
                 let total = bytes.len().saturating_add(available.len());
                 if total > self.max_frame_bytes {
-                    let kind =
-                        safe_frame_kind_from_bytes(bytes.iter().chain(available.iter()).copied());
+                    let kind = FrameKind::from_bytes(bytes.iter().chain(available.iter()).copied());
                     oversized = Some(FrameReadError::Oversized {
                         bytes: total,
                         cap: self.max_frame_bytes,
@@ -815,6 +1030,7 @@ impl SelfChild {
     ) -> Result<(), String> {
         use tokio::io::AsyncWriteExt;
         let kind = safe_frame_kind(line);
+        let bytes = line.len();
         let write = async {
             let stdin = self
                 .stdin
@@ -823,20 +1039,21 @@ impl SelfChild {
             stdin
                 .write_all(line.as_bytes())
                 .await
-                .map_err(|error| format!("write child command kind={kind} failed: {error}"))?;
-            stdin.write_all(b"\n").await.map_err(|error| {
-                format!("write child command newline kind={kind} failed: {error}")
-            })?;
+                .map_err(|error| frame_command_io_error("write", kind, bytes, &error))?;
+            stdin
+                .write_all(b"\n")
+                .await
+                .map_err(|error| frame_command_io_error("write newline", kind, bytes, &error))?;
             stdin
                 .flush()
                 .await
-                .map_err(|error| format!("flush child command kind={kind} failed: {error}"))?;
+                .map_err(|error| frame_command_io_error("flush", kind, bytes, &error))?;
             Ok::<(), String>(())
         };
         match tokio::time::timeout_at(deadline, write).await {
             Ok(result) => result,
             Err(_) => Err(format!(
-                "deadline expired sending child command kind={kind}"
+                "deadline expired sending child command kind={kind} bytes={bytes}"
             )),
         }
     }
@@ -3953,9 +4170,10 @@ fn capture_error(
     frames: usize,
     attempts: usize,
     ignored_frames: usize,
-    last_kind: &str,
+    last_kind: Option<FrameKind>,
     detail: impl std::fmt::Display,
 ) -> String {
+    let last_kind = last_kind.map_or("none", FrameKind::as_str);
     format!(
         "capture stage={stage} frames={frames} attempts={attempts} ignored_frames={ignored_frames} last_kind={last_kind} error={detail}"
     )
@@ -3969,7 +4187,7 @@ async fn receive_capture_from<S: FrameSource>(
     let mut attempts: Vec<String> = Vec::new();
     let mut frames = 0usize;
     let mut ignored_frames = 0usize;
-    let mut last_kind = "none".to_owned();
+    let mut last_kind: Option<FrameKind> = None;
     loop {
         let line = match source.next_line_at(deadline).await {
             Ok(line) => line,
@@ -3979,7 +4197,7 @@ async fn receive_capture_from<S: FrameSource>(
                     frames,
                     attempts.len(),
                     ignored_frames,
-                    &last_kind,
+                    last_kind,
                     error,
                 ));
             }
@@ -3990,13 +4208,13 @@ async fn receive_capture_from<S: FrameSource>(
                 frames,
                 attempts.len(),
                 ignored_frames,
-                &last_kind,
+                last_kind,
                 "deadline expired before accepting capture frame",
             ));
         }
         frames = frames.saturating_add(1);
         let kind = safe_frame_kind(&line);
-        last_kind = kind.clone();
+        last_kind = Some(kind);
         if header.is_none() {
             if line.starts_with("QVCAP") {
                 if super::test_support::HostCaptureSnapshot::parse_frames(&line, &[]).is_none() {
@@ -4005,7 +4223,7 @@ async fn receive_capture_from<S: FrameSource>(
                         frames,
                         0,
                         ignored_frames,
-                        &kind,
+                        Some(kind),
                         "malformed QVCAP header",
                     ));
                 }
@@ -4024,7 +4242,7 @@ async fn receive_capture_from<S: FrameSource>(
                         frames,
                         attempts.len(),
                         ignored_frames,
-                        &kind,
+                        Some(kind),
                         format_args!(
                             "capture attempt cap {MAX_CAPTURE_FRAMES} exceeded before retaining attempt {}",
                             attempts.len().saturating_add(1)
@@ -4043,7 +4261,7 @@ async fn receive_capture_from<S: FrameSource>(
                     frames,
                     attempts.len(),
                     ignored_frames,
-                    &kind,
+                    Some(kind),
                     "malformed QVEND end frame",
                 ));
             }
@@ -4055,7 +4273,7 @@ async fn receive_capture_from<S: FrameSource>(
                         frames,
                         attempts.len(),
                         ignored_frames,
-                        &kind,
+                        Some(kind),
                         "malformed QVEND attempt count",
                     ));
                 }
@@ -4066,7 +4284,7 @@ async fn receive_capture_from<S: FrameSource>(
                     frames,
                     attempts.len(),
                     ignored_frames,
-                    &kind,
+                    Some(kind),
                     format_args!(
                         "QVEND declared={declared} received={} mismatch",
                         attempts.len()
@@ -4081,7 +4299,7 @@ async fn receive_capture_from<S: FrameSource>(
                         frames,
                         attempts.len(),
                         ignored_frames,
-                        &kind,
+                        Some(kind),
                         "malformed bounded capture frames",
                     )
                 });
@@ -12852,7 +13070,7 @@ async fn bounded_frame_reader_rejects_unterminated_eof_and_preserves_frames() {
         Err(FrameReadError::Oversized { bytes, cap, kind }) => {
             assert_eq!(bytes, MAX_SELF_CHILD_FRAME_BYTES + 1);
             assert_eq!(cap, MAX_SELF_CHILD_FRAME_BYTES);
-            assert_eq!(kind, "x".repeat(32));
+            assert_eq!(kind, FrameKind::Unknown);
         }
         other => panic!("expected oversized error, got {other:?}"),
     }
@@ -12872,7 +13090,7 @@ async fn bounded_frame_reader_rejects_unterminated_eof_and_preserves_frames() {
     match &error {
         FrameReadError::Unterminated { bytes, kind } => {
             assert_eq!(*bytes, fragment.len());
-            assert_eq!(kind, "QVCYCLE");
+            assert_eq!(*kind, FrameKind::QvCycle);
         }
         other => panic!("expected unterminated error, got {other:?}"),
     }
@@ -12894,10 +13112,262 @@ async fn bounded_frame_reader_rejects_unterminated_eof_and_preserves_frames() {
     match reader.next_line_at(deadline()).await {
         Err(FrameReadError::Unterminated { bytes, kind }) => {
             assert_eq!(bytes, cr.len());
-            assert_eq!(kind, "QVOK");
+            assert_eq!(kind, FrameKind::QvOk);
         }
         other => panic!("expected unterminated CR error, got {other:?}"),
     }
+}
+
+struct MarkerIoReader;
+
+impl tokio::io::AsyncRead for MarkerIoReader {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+        _buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Err(std::io::Error::other("F1-RAW-IO-MARKER")))
+    }
+}
+
+impl tokio::io::AsyncBufRead for MarkerIoReader {
+    fn poll_fill_buf(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<&[u8]>> {
+        std::task::Poll::Ready(Err(std::io::Error::other("F1-RAW-IO-MARKER")))
+    }
+
+    fn consume(self: std::pin::Pin<&mut Self>, _amt: usize) {}
+}
+
+struct MarkerIoFrameSource(BoundedFrameReader<MarkerIoReader>);
+
+impl FrameSource for MarkerIoFrameSource {
+    async fn next_line_at(&mut self, deadline: tokio::time::Instant) -> Result<String, String> {
+        match self.0.next_line_at(deadline).await {
+            Ok(Some(line)) => Ok(line),
+            Ok(None) => Err("child stdout closed".to_owned()),
+            Err(error) => Err(error.to_string()),
+        }
+    }
+
+    async fn next_prefixed_line_at(
+        &mut self,
+        prefix: &str,
+        deadline: tokio::time::Instant,
+    ) -> Result<String, String> {
+        read_prefixed_line(&mut self.0, prefix, deadline)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    async fn next_stable_line_at(
+        &mut self,
+        deadline: tokio::time::Instant,
+    ) -> Result<String, StableLineReadError> {
+        map_stable_line_result(self.0.next_line_at(deadline).await)
+    }
+}
+
+#[tokio::test]
+async fn frame_diagnostics_never_retain_arbitrary_token_or_io_text() {
+    use tokio::io::AsyncWriteExt;
+
+    let deadline = || tokio::time::Instant::now() + Duration::from_secs(2);
+    let marker = "F1-UNKNOWN-TOKEN-MARKER";
+
+    // Exact known protocol/test tokens remain identifiable, including at the
+    // end of input or before an exact separator.
+    for (line, expected) in [
+        ("ARM", FrameKind::Arm),
+        ("MARK\tBEGIN\tOK", FrameKind::Mark),
+        ("SNAP", FrameKind::Snap),
+        ("TRIGGER\tOK", FrameKind::Trigger),
+        ("SELECTION\tNONE\t0", FrameKind::Selection),
+        ("HEAD\t1", FrameKind::Head),
+        ("STAT", FrameKind::Stat),
+        ("HOSTOBS\t1", FrameKind::HostObs),
+        ("STATUS\twriter", FrameKind::Status),
+        ("QVCYCLE", FrameKind::QvCycle),
+        ("QVCMD\tARM\tOK", FrameKind::QvCmd),
+        ("QVCAP\t0", FrameKind::QvCap),
+        ("QVATT\tM", FrameKind::QvAtt),
+        ("QVEND\t0", FrameKind::QvEnd),
+        ("QVI\t1\tSTAT", FrameKind::QvI),
+        ("QVINS\tSTART", FrameKind::QvIns),
+        ("QVASSIGN\tREADER", FrameKind::QvAssign),
+        ("QVDIRTY\tOK", FrameKind::QvDirty),
+        ("QVDONE\tOK", FrameKind::QvDone),
+        ("QVEOF", FrameKind::QvEof),
+        ("QVF1\tOK", FrameKind::QvF1),
+        ("QVF2\tOK", FrameKind::QvF2),
+        ("QVHUG", FrameKind::QvHug),
+        ("QVPAUSE\tOK", FrameKind::QvPause),
+        ("QVPROBE\tTIMEOUT", FrameKind::QvProbe),
+        ("QVQUAR\tSETTLED", FrameKind::QvQuar),
+        ("QVR09\tPRED", FrameKind::QvR09),
+        ("QVSETTLE\t0", FrameKind::QvSettle),
+        ("QVTRIG\tNONE", FrameKind::QvTrig),
+        ("QVWHAT\t1", FrameKind::QvWhat),
+        ("QVOK", FrameKind::QvOk),
+        ("QVOK\r", FrameKind::QvOk),
+    ] {
+        assert_eq!(safe_frame_kind(line), expected, "{line}");
+    }
+
+    // Unknown, prefixed-lookalike, malformed, non-ASCII and overlong tokens
+    // collapse to the fixed unknown label.
+    for line in [
+        "",
+        " ",
+        marker,
+        "QVCYCLEX\t1",
+        "QVCYCLE_EXTRA\t1",
+        "QVOKX",
+        "ARMED",
+        "MARKED",
+        "QVOK!",
+        "QVOK:bad",
+        "QVOK@bad",
+        "QVOK\u{00e9}",
+        &"Q".repeat(64),
+    ] {
+        assert_eq!(safe_frame_kind(line), FrameKind::Unknown, "{line}");
+    }
+
+    // Unterminated unknown first token must not retain arbitrary child bytes.
+    let fragment = format!("{marker}\tpayload");
+    let (client, mut server) = tokio::io::duplex(256);
+    server.write_all(fragment.as_bytes()).await.unwrap();
+    drop(server);
+    let mut reader = BoundedFrameReader::new(BufReader::new(client), MAX_SELF_CHILD_FRAME_BYTES);
+    let error = reader
+        .next_line_at(deadline())
+        .await
+        .expect_err("unterminated unknown frame rejected");
+    let rendered = error.to_string();
+    assert!(
+        rendered.contains("kind=unknown") && !rendered.contains(marker),
+        "unterminated unknown token retained arbitrary text: {rendered}"
+    );
+
+    // Oversized unknown first token must not retain arbitrary child bytes.
+    let oversized = format!("{marker}\t{}", "9".repeat(MAX_SELF_CHILD_FRAME_BYTES + 32));
+    let (client, mut server) = tokio::io::duplex(16 * 1024);
+    server.write_all(oversized.as_bytes()).await.unwrap();
+    drop(server);
+    let mut reader = BoundedFrameReader::new(BufReader::new(client), MAX_SELF_CHILD_FRAME_BYTES);
+    let error = reader
+        .next_line_at(deadline())
+        .await
+        .expect_err("oversized unknown frame rejected");
+    let rendered = error.to_string();
+    assert!(
+        rendered.contains("kind=unknown") && !rendered.contains(marker),
+        "oversized unknown token retained arbitrary text: {rendered}"
+    );
+
+    // Known-token lookalikes in oversized frames are also reduced to unknown.
+    let lookalike_oversized = format!("QVCYCLEX\t{}", "9".repeat(MAX_SELF_CHILD_FRAME_BYTES + 32));
+    let (client, mut server) = tokio::io::duplex(16 * 1024);
+    server
+        .write_all(lookalike_oversized.as_bytes())
+        .await
+        .unwrap();
+    drop(server);
+    let mut reader = BoundedFrameReader::new(BufReader::new(client), MAX_SELF_CHILD_FRAME_BYTES);
+    let error = reader
+        .next_line_at(deadline())
+        .await
+        .expect_err("oversized lookalike frame rejected");
+    let rendered = error.to_string();
+    assert!(
+        rendered.contains("kind=unknown") && !rendered.contains("QVCYCLEX"),
+        "{rendered}"
+    );
+
+    // Injected read errors must retain only a closed I/O category, never the
+    // arbitrary error message.
+    let mut reader = BoundedFrameReader::new(MarkerIoReader, MAX_SELF_CHILD_FRAME_BYTES);
+    let error = reader
+        .next_line_at(deadline())
+        .await
+        .expect_err("injected read error rejected");
+    let rendered = error.to_string();
+    assert!(
+        rendered.contains("io=other") && !rendered.contains("F1-RAW-IO-MARKER"),
+        "raw child read error text was retained: {rendered}"
+    );
+
+    // Command write/flush error rendering uses the same closed I/O vocabulary
+    // and never retains arbitrary error text.
+    let injected = std::io::Error::new(std::io::ErrorKind::BrokenPipe, "F1-RAW-IO-MARKER");
+    for action in ["write", "write newline", "flush"] {
+        let rendered = frame_command_io_error(action, FrameKind::Unknown, 17, &injected);
+        assert!(
+            rendered.contains("kind=unknown")
+                && rendered.contains("bytes=17")
+                && rendered.contains("io=broken_pipe")
+                && !rendered.contains("F1-RAW-IO-MARKER"),
+            "{rendered}"
+        );
+    }
+
+    // Consumer rejection happens before parsing/predicate invocation and keeps
+    // only the closed unknown kind or I/O category.
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let calls = AtomicUsize::new(0);
+    let (client, mut server) = tokio::io::duplex(256);
+    server.write_all(marker.as_bytes()).await.unwrap();
+    drop(server);
+    let mut source = TestFrameSource::new(client);
+    let error = wait_for_cycle_snapshot(&mut source, "f1-unknown-single", deadline(), |_| {
+        calls.fetch_add(1, Ordering::SeqCst);
+        Ok(true)
+    })
+    .await
+    .expect_err("unterminated unknown single-target frame rejected");
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert!(
+        error.contains("kind=unknown")
+            && !error.contains(marker)
+            && !error.contains("malformed cycle frame"),
+        "{error}"
+    );
+
+    let calls = AtomicUsize::new(0);
+    let mut source = MarkerIoFrameSource(BoundedFrameReader::new(
+        MarkerIoReader,
+        MAX_SELF_CHILD_FRAME_BYTES,
+    ));
+    let error = wait_for_cycle_snapshot(&mut source, "f1-io-single", deadline(), |_| {
+        calls.fetch_add(1, Ordering::SeqCst);
+        Ok(true)
+    })
+    .await
+    .expect_err("injected read error single-target frame rejected");
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert!(
+        error.contains("io=other") && !error.contains("F1-RAW-IO-MARKER"),
+        "{error}"
+    );
+
+    let (client, mut server) = tokio::io::duplex(256);
+    server.write_all(marker.as_bytes()).await.unwrap();
+    drop(server);
+    let mut source = TestFrameSource::new(client);
+    let error = receive_capture_from(&mut source, deadline())
+        .await
+        .expect_err("unterminated unknown capture header rejected");
+    assert!(
+        error.contains("stage=header")
+            && error.contains("frames=0")
+            && error.contains("kind=unknown")
+            && !error.contains(marker)
+            && !error.contains("malformed QVCAP header"),
+        "{error}"
+    );
 }
 
 #[tokio::test]
@@ -13609,9 +14079,10 @@ async fn self_child_bounded_io_positive_and_oversized_frames() {
     .expect_err("oversized frame must fail");
     assert!(
         error.contains("oversized child frame")
-            && error.contains("kind=QVHUG")
+            && error.contains("kind=unknown")
             && error.contains("cap=4096")
-            && error.contains("failed before QVHUG"),
+            && error.contains("failed before QVHUG")
+            && !error.contains("xxxxxxxx"),
         "{error}"
     );
     let status = child.wait_timeout(Duration::from_secs(2)).await;
@@ -13626,7 +14097,7 @@ async fn self_child_bounded_io_positive_and_oversized_frames() {
 #[tokio::test]
 async fn self_child_bounded_io_command_send_timeout_and_reap() {
     let mut child = shell_self_child("exec 1>&-; exec sleep 30");
-    let payload = "X".repeat(256 * 1024);
+    let payload = format!("F1-COMMAND-MARKER{}", "X".repeat(256 * 1024));
     let deadline = tokio::time::Instant::now() + Duration::from_millis(100);
     let error = tokio::time::timeout(
         Duration::from_secs(2),
@@ -13636,7 +14107,9 @@ async fn self_child_bounded_io_command_send_timeout_and_reap() {
     .expect("send timeout outer guard expired")
     .expect_err("full child stdin pipe must hit the request deadline");
     assert!(
-        error.contains("deadline expired sending child command kind="),
+        error.contains("deadline expired sending child command kind=unknown")
+            && error.contains(&format!("bytes={}", payload.len()))
+            && !error.contains("F1-COMMAND-MARKER"),
         "{error}"
     );
     let status = tokio::time::timeout(Duration::from_secs(2), child.kill_abrupt())
